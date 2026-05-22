@@ -10,7 +10,7 @@ package options
 import (
 	"github.com/ilyakaznacheev/cleanenv"
 
-	"gitlab.com/postgres-ai/joe/features/definition"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/features/definition"
 )
 
 // EnterpriseContainer provides a wrapper for Enterprise configuration options.

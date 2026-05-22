@@ -14,7 +14,7 @@ import (
 	"io"
 	"strings"
 
-	"gitlab.com/postgres-ai/joe/pkg/util"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/util"
 )
 
 type EstimateDirection string

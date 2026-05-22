@@ -20,7 +20,7 @@ func TestForeword(t *testing.T) {
 		dbSize       = "730 GB"
 
 		expectedForeword = "Say `help` to see the full list of commands.\n" +
-			`Made with :hearts: by Postgres.ai. Bug reports, ideas, and merge requests are welcome: https://gitlab.com/postgres-ai/joe 
+			`Made with :hearts: by Postgres.ai. Bug reports, ideas, and merge requests are welcome: https://gitlab.com/postgres-ai/database-lab/v3/joe 
 ` + "```" + `
 Session started: joe-bu8pgsrri60udnrile70
 Idle session timeout: 20 minutes

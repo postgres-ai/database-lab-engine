@@ -17,7 +17,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/runners"
 
-	"gitlab.com/postgres-ai/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
 )
 
 const (

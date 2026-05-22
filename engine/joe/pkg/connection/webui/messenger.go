@@ -11,8 +11,8 @@ import (
 
 	"github.com/pkg/errors"
 
-	"gitlab.com/postgres-ai/joe/pkg/models"
-	"gitlab.com/postgres-ai/joe/pkg/services/platform"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/platform"
 )
 
 // Messenger provides a communication via Platform API.

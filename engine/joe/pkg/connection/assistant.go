@@ -7,9 +7,9 @@ package connection
 import (
 	"context"
 
-	"gitlab.com/postgres-ai/joe/pkg/models"
-	"gitlab.com/postgres-ai/joe/pkg/services/dblab"
-	"gitlab.com/postgres-ai/joe/pkg/services/usermanager"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/dblab"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/usermanager"
 )
 
 // Assistant defines the interface of a Query Optimization assistant.

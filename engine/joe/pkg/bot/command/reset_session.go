@@ -12,12 +12,12 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi/types"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 
-	"gitlab.com/postgres-ai/joe/pkg/connection"
-	"gitlab.com/postgres-ai/joe/pkg/foreword"
-	"gitlab.com/postgres-ai/joe/pkg/models"
-	"gitlab.com/postgres-ai/joe/pkg/services/platform"
-	"gitlab.com/postgres-ai/joe/pkg/services/usermanager"
-	"gitlab.com/postgres-ai/joe/pkg/util"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/connection"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/foreword"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/platform"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/usermanager"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/util"
 )
 
 // ResetSession provides a command to reset a Database Lab session.

@@ -17,10 +17,10 @@ import (
 	dblabmodels "gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util"
 
-	"gitlab.com/postgres-ai/joe/pkg/connection"
-	"gitlab.com/postgres-ai/joe/pkg/models"
-	"gitlab.com/postgres-ai/joe/pkg/services/platform"
-	"gitlab.com/postgres-ai/joe/pkg/services/usermanager"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/connection"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/platform"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/usermanager"
 )
 
 const (

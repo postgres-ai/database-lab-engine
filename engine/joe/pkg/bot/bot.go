@@ -19,17 +19,17 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 
-	"gitlab.com/postgres-ai/joe/features"
-	"gitlab.com/postgres-ai/joe/pkg/config"
-	"gitlab.com/postgres-ai/joe/pkg/connection"
-	"gitlab.com/postgres-ai/joe/pkg/connection/slack"
-	"gitlab.com/postgres-ai/joe/pkg/connection/slackrtm"
-	"gitlab.com/postgres-ai/joe/pkg/connection/slacksm"
-	"gitlab.com/postgres-ai/joe/pkg/connection/webui"
-	"gitlab.com/postgres-ai/joe/pkg/services/dblab"
-	"gitlab.com/postgres-ai/joe/pkg/services/platform"
-	"gitlab.com/postgres-ai/joe/pkg/services/storage"
-	"gitlab.com/postgres-ai/joe/pkg/util"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/features"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/config"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/connection"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/connection/slack"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/connection/slackrtm"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/connection/slacksm"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/connection/webui"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/dblab"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/platform"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/storage"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/util"
 )
 
 // InactiveCloneCheckInterval defines an interval for check of idleness sessions.

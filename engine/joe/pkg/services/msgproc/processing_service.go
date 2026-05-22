@@ -20,17 +20,17 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 
-	"gitlab.com/postgres-ai/joe/features"
-	"gitlab.com/postgres-ai/joe/features/definition"
-	"gitlab.com/postgres-ai/joe/pkg/bot/command"
-	"gitlab.com/postgres-ai/joe/pkg/config"
-	"gitlab.com/postgres-ai/joe/pkg/connection"
-	"gitlab.com/postgres-ai/joe/pkg/models"
-	"gitlab.com/postgres-ai/joe/pkg/services/platform"
-	"gitlab.com/postgres-ai/joe/pkg/services/usermanager"
-	"gitlab.com/postgres-ai/joe/pkg/transmission/pgtransmission"
-	"gitlab.com/postgres-ai/joe/pkg/util/operator"
-	"gitlab.com/postgres-ai/joe/pkg/util/text"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/features"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/features/definition"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/bot/command"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/config"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/connection"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/platform"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/usermanager"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/transmission/pgtransmission"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/util/operator"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/util/text"
 )
 
 // Constants declare supported commands.
@@ -304,7 +304,7 @@ func (s *ProcessingService) ProcessMessageEvent(ctx context.Context, incomingMes
 			s.featurePack.Entertainer().GetEdition())
 
 		// TODO(akartasov): Find permanent solution,
-		//  it's a temporary fix for https://gitlab.com/postgres-ai/joe/-/issues/132.
+		//  it's a temporary fix for https://gitlab.com/postgres-ai/database-lab/v3/joe/-/issues/132.
 		if err != nil {
 			log.Err(fmt.Sprintf("Failed to reset session: %v. Trying to reboot session.", err))
 

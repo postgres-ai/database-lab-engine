@@ -9,9 +9,9 @@
 package features
 
 import (
-	"gitlab.com/postgres-ai/joe/features/edition/ce/command/builder"
-	"gitlab.com/postgres-ai/joe/features/edition/ce/entertainer"
-	"gitlab.com/postgres-ai/joe/features/edition/ce/options"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/features/edition/ce/command/builder"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/features/edition/ce/entertainer"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/features/edition/ce/options"
 )
 
 // nolint:gochecknoinits

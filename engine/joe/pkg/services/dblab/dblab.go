@@ -8,7 +8,7 @@ package dblab
 import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi"
 
-	"gitlab.com/postgres-ai/joe/pkg/config"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/config"
 )
 
 // Instance contains a Database Lab client and its configuration.

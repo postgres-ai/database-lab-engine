@@ -19,7 +19,7 @@ import (
 
 // MsgSessionForewordTpl provides a template of session foreword message.
 const MsgSessionForewordTpl = "Say `help` to see the full list of commands.\n" +
-	"Made with :hearts: by Postgres.ai. Bug reports, ideas, and merge requests are welcome: https://gitlab.com/postgres-ai/joe \n" +
+	"Made with :hearts: by Postgres.ai. Bug reports, ideas, and merge requests are welcome: https://gitlab.com/postgres-ai/database-lab/v3/joe \n" +
 	"```" + `
 Session started: %s
 Idle session timeout: %s

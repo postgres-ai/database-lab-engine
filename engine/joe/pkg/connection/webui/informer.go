@@ -5,7 +5,7 @@
 package webui
 
 import (
-	"gitlab.com/postgres-ai/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
 )
 
 // UserInformer provides a service for getting user info.

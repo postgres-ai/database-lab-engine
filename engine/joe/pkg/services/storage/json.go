@@ -6,7 +6,7 @@ import (
 
 	"github.com/pkg/errors"
 
-	"gitlab.com/postgres-ai/joe/pkg/services/usermanager"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/usermanager"
 )
 
 // JSONSessionStorage stores user session in file in json format.

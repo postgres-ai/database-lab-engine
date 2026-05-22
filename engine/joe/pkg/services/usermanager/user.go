@@ -15,8 +15,8 @@ import (
 
 	dblabmodels "gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 
-	"gitlab.com/postgres-ai/joe/pkg/models"
-	"gitlab.com/postgres-ai/joe/pkg/util"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/util"
 )
 
 // User defines user info and session.

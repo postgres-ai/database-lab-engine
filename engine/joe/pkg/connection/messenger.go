@@ -6,7 +6,7 @@
 package connection
 
 import (
-	"gitlab.com/postgres-ai/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
 )
 
 // Messenger defines the interface for communication with an assistant.

@@ -5,7 +5,7 @@
 package features
 
 import (
-	"gitlab.com/postgres-ai/joe/features/definition"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/features/definition"
 )
 
 // entertainerService contains the entertainer service for different editions of the application.

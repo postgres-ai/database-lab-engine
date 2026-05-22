@@ -7,8 +7,8 @@ package slack
 import (
 	"github.com/pkg/errors"
 
-	"gitlab.com/postgres-ai/joe/pkg/models"
-	"gitlab.com/postgres-ai/joe/pkg/util"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/util"
 )
 
 // MessageValidator validates incoming messages.

@@ -6,7 +6,7 @@
 package storage
 
 import (
-	"gitlab.com/postgres-ai/joe/pkg/services/usermanager"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/usermanager"
 )
 
 // SessionStorage getters and setters for users data.

@@ -10,8 +10,8 @@ import (
 
 	"github.com/pkg/errors"
 
-	"gitlab.com/postgres-ai/joe/features/definition"
-	"gitlab.com/postgres-ai/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/features/definition"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
 )
 
 // UserInformer defines an interface for getting user info.

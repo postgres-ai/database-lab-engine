@@ -9,7 +9,7 @@
 package options
 
 import (
-	"gitlab.com/postgres-ai/joe/features/definition"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/features/definition"
 )
 
 // Default values (changing these options you confirm that you have active

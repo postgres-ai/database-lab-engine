@@ -6,7 +6,7 @@
 package entertainer
 
 import (
-	"gitlab.com/postgres-ai/joe/features/definition"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/features/definition"
 )
 
 // Constants provide features description.

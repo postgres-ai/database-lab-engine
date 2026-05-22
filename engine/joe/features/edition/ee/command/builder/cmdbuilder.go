@@ -10,10 +10,10 @@ package builder
 import (
 	"github.com/jackc/pgx/v4/pgxpool"
 
-	"gitlab.com/postgres-ai/joe/features/definition"
-	"gitlab.com/postgres-ai/joe/pkg/connection"
-	"gitlab.com/postgres-ai/joe/pkg/models"
-	"gitlab.com/postgres-ai/joe/pkg/services/platform"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/features/definition"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/connection"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/services/platform"
 )
 
 // EnterpriseBuilder defines an enterprise command builder.
