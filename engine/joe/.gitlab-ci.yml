@@ -1,0 +1,186 @@
+image: golang:1.24
+
+include:
+  - template: Security/SAST.gitlab-ci.yml
+  - project: 'postgres-ai/infra'
+    file: '/ci/templates/approval-check.yml'
+
+variables:
+  DOCKER_FILE: "Dockerfile"
+
+# Run a single pipeline per change: MR pipeline when an MR is open, branch
+# pipeline otherwise. Tags always trigger their own pipeline.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID != "11828313"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: always
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+      when: always
+    - if: $CI_COMMIT_TAG
+      when: always
+
+stages:
+  - test
+  - build-binary
+  - build-image
+
+test:
+  stage: test
+  only:
+    - branches
+    - tags
+    - merge_requests
+  script:
+    - make vet
+    - make test
+
+lint:
+  stage: test
+  image: golangci/golangci-lint:v2.11.4
+  only:
+    - branches
+    - tags
+    - merge_requests
+  script:
+    - golangci-lint run
+
+build-binary:
+  stage: build-binary
+  only:
+    refs:
+      - branches
+      - tags
+      - merge_requests
+  artifacts:
+    paths:
+      - bin
+  script:
+    - make build
+    - make build-ee
+
+.job_template: &build_image_definition
+  image: docker:20
+  stage: build-image
+  artifacts:
+    paths:
+      - bin
+  services:
+    - docker:dind
+  script:
+    - apk add --no-cache bash # TODO(anatoly): Remove dependency.
+    - bash ./scripts/ci_docker_build_push.sh
+
+.only_var_template: &only_tag_release
+  only:
+    variables:
+      - $CI_COMMIT_TAG =~ /^[0-9.]+$/
+
+.only_var_template: &only_tag_rc
+  only:
+    variables:
+      - $CI_COMMIT_TAG =~ /^[0-9.]+[\-_]*[a-zA-Z]+[a-zA-Z0-9.\-_]*[a-zA-Z0-9]+$/
+
+.only_var_template: &only_master
+  only:
+    - master
+
+.only_var_template: &only_feature
+  only:
+    refs:
+      - branches
+      - tags
+      - merge_requests
+    variables:
+      - $CI_COMMIT_TAG == null
+      - $CI_COMMIT_REF_SLUG != "master"
+
+build-image-feature:
+  <<: *build_image_definition
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_COMMIT_REF_SLUG == "master"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == "11828313"
+      when: on_success
+    - if: $CI_COMMIT_BRANCH
+      when: on_success
+  variables:
+    REGISTRY_USER: "${CI_REGISTRY_USER}"
+    REGISTRY_PASSWORD: "${CI_REGISTRY_PASSWORD}"
+    REGISTRY: "${CI_REGISTRY}"
+    DOCKER_NAME: "registry.gitlab.com/postgres-ai/joe"
+    TAGS: "${DOCKER_NAME}:${CI_COMMIT_REF_SLUG}"
+
+build-image-master:
+  <<: *build_image_definition
+  <<: *only_master
+  variables:
+    DOCKER_NAME: "registry.gitlab.com/postgres-ai/joe"
+    TAGS: "${DOCKER_NAME}:master,${DOCKER_NAME}:master-${CI_COMMIT_SHORT_SHA}"
+
+build-image-latest:
+  <<: *build_image_definition
+  <<: *only_tag_release
+  variables:
+    REGISTRY_USER: "${DH_CI_REGISTRY_USER}"
+    REGISTRY_PASSWORD: "${DH_CI_REGISTRY_PASSWORD}"
+    REGISTRY: "${DH_CI_REGISTRY}"
+    DOCKER_NAME: postgresai/joe
+    TAGS: "${DOCKER_NAME}:latest,${DOCKER_NAME}:${CI_COMMIT_TAG}"
+
+build-image-latest-dev-registry:
+  <<: *build_image_definition
+  <<: *only_tag_release
+  variables:
+    REGISTRY_USER: "${CI_REGISTRY_USER}"
+    REGISTRY_PASSWORD: "${CI_REGISTRY_PASSWORD}"
+    REGISTRY: "${CI_REGISTRY}"
+    DOCKER_NAME: "registry.gitlab.com/postgres-ai/joe"
+    TAGS: "${DOCKER_NAME}:${CI_COMMIT_TAG}"
+
+build-image-release-dev-registry-ee:
+  <<: *build_image_definition
+  <<: *only_tag_release
+  variables:
+    REGISTRY_USER: "${CI_REGISTRY_USER}"
+    REGISTRY_PASSWORD: "${CI_REGISTRY_PASSWORD}"
+    REGISTRY: "${CI_REGISTRY}"
+    DOCKER_NAME: "registry.gitlab.com/postgres-ai/joe"
+    DOCKER_FILE: "Dockerfile.ee"
+    TAGS: "${DOCKER_NAME}:${CI_COMMIT_TAG}-ee"
+
+build-image-rc:
+  <<: *build_image_definition
+  <<: *only_tag_rc
+  variables:
+    REGISTRY_USER: "${DH_CI_REGISTRY_USER}"
+    REGISTRY_PASSWORD: "${DH_CI_REGISTRY_PASSWORD}"
+    REGISTRY: "${DH_CI_REGISTRY}"
+    DOCKER_NAME: postgresai/joe
+    TAGS: "${DOCKER_NAME}:${CI_COMMIT_TAG}"
+
+build-image-rc-dev-registry:
+  <<: *build_image_definition
+  <<: *only_tag_rc
+  variables:
+    REGISTRY_USER: "${CI_REGISTRY_USER}"
+    REGISTRY_PASSWORD: "${CI_REGISTRY_PASSWORD}"
+    REGISTRY: "${CI_REGISTRY}"
+    DOCKER_NAME: "registry.gitlab.com/postgres-ai/joe"
+    TAGS: "${DOCKER_NAME}:${CI_COMMIT_TAG}"
+
+build-image-rc-dev-registry-ee:
+  <<: *build_image_definition
+  <<: *only_tag_rc
+  variables:
+    REGISTRY_USER: "${CI_REGISTRY_USER}"
+    REGISTRY_PASSWORD: "${CI_REGISTRY_PASSWORD}"
+    REGISTRY: "${CI_REGISTRY}"
+    DOCKER_NAME: "registry.gitlab.com/postgres-ai/joe"
+    DOCKER_FILE: "Dockerfile.ee"
+    TAGS: "${DOCKER_NAME}:${CI_COMMIT_TAG}-ee"
