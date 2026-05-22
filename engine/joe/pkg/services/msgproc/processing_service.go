@@ -15,7 +15,7 @@ import (
 	"unicode"
 
 	"github.com/pkg/errors"
-	"gitlab.com/postgres-ai/database-lab/v3/pkg/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
@@ -304,7 +304,7 @@ func (s *ProcessingService) ProcessMessageEvent(ctx context.Context, incomingMes
 			s.featurePack.Entertainer().GetEdition())
 
 		// TODO(akartasov): Find permanent solution,
-		//  it's a temporary fix for https://gitlab.com/postgres-ai/database-lab/v3/joe/-/issues/132.
+		//  it's a temporary fix for https://gitlab.com/postgres-ai/joe/-/issues/132.
 		if err != nil {
 			log.Err(fmt.Sprintf("Failed to reset session: %v. Trying to reboot session.", err))
 

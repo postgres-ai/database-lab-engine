@@ -15,11 +15,21 @@ import (
 	"github.com/pkg/errors"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
+
+// FormatDSA renders a snapshot's DataStateAt as an RFC3339 timestamp.
+func FormatDSA(t *models.LocalTime) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+
+	return t.Local().Format(time.RFC3339)
+}
 
 // MsgSessionForewordTpl provides a template of session foreword message.
 const MsgSessionForewordTpl = "Say `help` to see the full list of commands.\n" +
-	"Made with :hearts: by Postgres.ai. Bug reports, ideas, and merge requests are welcome: https://gitlab.com/postgres-ai/database-lab/v3/joe \n" +
+	"Made with :hearts: by Postgres.ai. Bug reports, ideas, and merge requests are welcome: https://gitlab.com/postgres-ai/joe \n" +
 	"```" + `
 Session started: %s
 Idle session timeout: %s

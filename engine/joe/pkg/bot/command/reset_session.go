@@ -71,7 +71,7 @@ func ResetSession(ctx context.Context, cmd *platform.Command, msg *models.Messag
 		AppVersion: appVersion,
 		Edition:    edition,
 		DBName:     session.ConnParams.Name,
-		DSA:        clone.Snapshot.DataStateAt,
+		DSA:        foreword.FormatDSA(clone.Snapshot.DataStateAt),
 		DBSize:     util.NA,
 		DSADiff:    "-",
 	}

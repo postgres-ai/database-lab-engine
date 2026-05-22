@@ -122,7 +122,7 @@ func (s *ProcessingService) runSession(ctx context.Context, user *usermanager.Us
 		AppVersion: s.config.App.Version,
 		Edition:    s.featurePack.Entertainer().GetEdition(),
 		DBName:     s.config.DBLab.DBName,
-		DSA:        clone.Snapshot.DataStateAt,
+		DSA:        foreword.FormatDSA(clone.Snapshot.DataStateAt),
 		DBSize:     util.NA,
 		DSADiff:    "-",
 	}
