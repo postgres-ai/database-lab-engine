@@ -14,10 +14,9 @@ import (
 
 	"github.com/pkg/errors"
 
-	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
-
 	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 )
 
 const (
@@ -87,10 +86,13 @@ func (tr Transmitter) runPsql(command string) ([]byte, error) {
 		return nil, errors.WithStack(err)
 	}
 
-	cmdStr := fmt.Sprintf("%s psql %s -X -f %s",
-		commandEnvString(tr.clone), commandConnString(tr.clone), tempFile.Name())
+	cmd := exec.Command("psql",
+		"--host="+tr.clone.Host, "--port="+tr.clone.Port,
+		"--user="+tr.clone.Username, "--dbname="+tr.clone.Name,
+		"-X", "-f", tempFile.Name())
+	cmd.Env = append(cmd.Environ(), "PGPASSWORD="+tr.clone.Password, "PGSSLMODE="+tr.clone.SSLMode)
 
-	return executeCommand(cmdStr)
+	return executeCommand(cmd)
 }
 
 // format formats output.
@@ -137,23 +139,11 @@ func prepareCommandParam(command string) (string, error) {
 	return command, nil
 }
 
-// commandEnvString returns a string of environment variables to use.
-func commandEnvString(clone models.Clone) string {
-	return fmt.Sprintf("PGPASSWORD=%s PGSSLMODE=%s", clone.Password, clone.SSLMode)
-}
+func executeCommand(cmd *exec.Cmd) ([]byte, error) {
+	cmdStr := fmt.Sprintf("%q", cmd.Args)
+	log.Dbg(fmt.Sprintf("sql run: %s", cmdStr))
 
-func commandConnString(clone models.Clone) string {
-	return fmt.Sprintf("--host=%s --port=%s --user=%q --dbname=%q",
-		clone.Host, clone.Port, clone.Username, clone.Name)
-}
-
-func executeCommand(cmdStr string) ([]byte, error) {
-	log.Dbg(fmt.Sprintf(`SQLRun: "%s"`, cmdStr))
-
-	var out bytes.Buffer
-	var stderr bytes.Buffer
-
-	cmd := exec.Command("/bin/bash", "-c", cmdStr)
+	var out, stderr bytes.Buffer
 
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
@@ -166,6 +156,7 @@ func executeCommand(cmdStr string) ([]byte, error) {
 		runnerError := runners.NewRunnerError(cmdStr, stderr.String(), err)
 
 		log.Err(runnerError)
+
 		return nil, runnerError
 	}
 
