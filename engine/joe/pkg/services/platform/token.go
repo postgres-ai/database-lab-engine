@@ -7,7 +7,6 @@ package platform
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/pkg/errors"
 
@@ -37,7 +36,7 @@ func (p *Client) CheckPlatformToken(ctx context.Context, request TokenCheckReque
 	}
 
 	if respData.Code != "" || respData.Message != "" {
-		log.Dbg(fmt.Sprintf("Unsuccessful response given. Request: %v", request))
+		log.Dbg("platform token check returned an unsuccessful response")
 
 		return respData, errors.Errorf("error: %v", respData)
 	}
