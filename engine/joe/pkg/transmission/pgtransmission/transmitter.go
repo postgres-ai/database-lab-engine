@@ -16,6 +16,7 @@ import (
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/transmission"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 )
 
@@ -109,34 +110,13 @@ func (tr Transmitter) format(out []byte) string {
 	return string(outFormatted)
 }
 
-// Use for user defined commands to DB. Currently we only need
-// to support limited number of PSQL meta information commands.
-// That's why it's ok to restrict usage of some symbols.
+// prepareCommandParam validates a single supported metadata command.
 func prepareCommandParam(command string) (string, error) {
-	command = strings.Trim(command, " \n")
-	if len(command) == 0 {
-		return "", errors.New("empty command")
+	if err := transmission.ValidateCommand(command); err != nil {
+		return "", err
 	}
 
-	// Psql file option (-f) allows to run any number of commands.
-	// We need to take measures to restrict multiple commands support,
-	// as we only check the first command.
-
-	// User can run backslash commands on the same line with the first
-	// backslash command (even without space separator),
-	// e.g. `\d table1\d table2`.
-
-	// Remove all backslashes except the one in the beginning.
-	command = string(command[0]) + strings.ReplaceAll(command[1:], "\\", "")
-
-	// Semicolon creates possibility to run consequent command.
-	command = strings.ReplaceAll(command, ";", "")
-
-	// User can run any command (including DML queries) on other lines.
-	// Restricting usage of multiline commands.
-	command = strings.ReplaceAll(command, "\n", "")
-
-	return command, nil
+	return strings.Trim(command, " \t"), nil
 }
 
 func executeCommand(cmd *exec.Cmd) ([]byte, error) {

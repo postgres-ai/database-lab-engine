@@ -6,9 +6,6 @@ package command
 
 import (
 	"fmt"
-	"strings"
-
-	"github.com/pkg/errors"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 
@@ -21,15 +18,10 @@ import (
 
 // Transmit transmits to runner a psql command.
 func Transmit(cmd *platform.Command, msg *models.Message, msgSvc connection.Messenger, runner transmission.Runner) error {
-	// See transmission.prepareCommandParam for more comments.
-	if strings.ContainsAny(cmd.Query, "\n;\\ ") {
-		err := errors.New("query should not contain semicolons, new lines, spaces, and excess backslashes")
-		log.Err(err)
-
+	transmissionCmd := cmd.Command + " " + cmd.Query
+	if err := transmission.ValidateCommand(transmissionCmd); err != nil {
 		return err
 	}
-
-	transmissionCmd := cmd.Command + " " + cmd.Query
 
 	output, err := runner.Run(transmissionCmd)
 	if err != nil {
