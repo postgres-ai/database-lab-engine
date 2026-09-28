@@ -15,40 +15,40 @@ import (
 
 func TestVisualize(t *testing.T) {
 	tests := []struct {
-		inputJson string
+		inputJSON string
 		expected  string
 	}{
 		{
-			inputJson: InputJSON0,
+			inputJSON: InputJSON0,
 			expected:  ExpectedText0,
 		},
 		{
-			inputJson: InputJSON1,
+			inputJSON: InputJSON1,
 			expected:  ExpectedText1,
 		},
 		{
-			inputJson: InputJSON2,
+			inputJSON: InputJSON2,
 			expected:  ExpectedText2,
 		},
 		{
-			inputJson: InputJSON3,
+			inputJSON: InputJSON3,
 			expected:  ExpectedText3,
 		},
 		{
-			inputJson: InputJSON4,
+			inputJSON: InputJSON4,
 			expected:  ExpectedText4,
 		},
 		{
-			inputJson: InputJSON4Postgres17,
+			inputJSON: InputJSON4Postgres17,
 			expected:  ExpectedText4,
 		},
 	}
 
 	for i, test := range tests {
-		inputJson := test.inputJson
+		inputJSON := test.inputJSON
 		expected := test.expected
 
-		explain, err := NewExplain(inputJson)
+		explain, err := NewExplain(inputJSON)
 		if err != nil {
 			t.Errorf("(%d) explain parsing failed: %v", i, err)
 			t.FailNow()
@@ -65,28 +65,28 @@ func TestVisualize(t *testing.T) {
 func TestVisualizeWithoutCosts(t *testing.T) {
 	testCases := []struct {
 		name      string
-		inputJson string
+		inputJSON string
 		expected  string
 	}{
 		{
 			name:      "Hash Join And Nested Loop",
-			inputJson: InputJSON5HashJoinAndNestedLoop,
+			inputJSON: InputJSON5HashJoinAndNestedLoop,
 			expected:  ExpectedText5HashJoinAndNestedLoop,
 		},
 		{
 			name:      "SubqueryScan",
-			inputJson: InputJSON6SubqueryScan,
+			inputJSON: InputJSON6SubqueryScan,
 			expected:  ExpectedText6SubqueryScan,
 		},
 		{
 			name:      "AntiJoin",
-			inputJson: InputJSON7AntiJoin,
+			inputJSON: InputJSON7AntiJoin,
 			expected:  ExpectedText7AntiJoin,
 		},
 	}
 
 	for _, testCase := range testCases {
-		explain, err := NewExplain(testCase.inputJson)
+		explain, err := NewExplain(testCase.inputJSON)
 		if err != nil {
 			t.Errorf("(%s) explain parsing failed: %v", testCase.name, err)
 			t.FailNow()

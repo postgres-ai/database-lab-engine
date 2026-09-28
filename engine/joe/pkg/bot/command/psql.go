@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/pkg/errors"
+
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 
 	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/connection"
@@ -24,6 +25,7 @@ func Transmit(cmd *platform.Command, msg *models.Message, msgSvc connection.Mess
 	if strings.ContainsAny(cmd.Query, "\n;\\ ") {
 		err := errors.New("query should not contain semicolons, new lines, spaces, and excess backslashes")
 		log.Err(err)
+
 		return err
 	}
 
@@ -40,6 +42,7 @@ func Transmit(cmd *platform.Command, msg *models.Message, msgSvc connection.Mess
 	cmdPreview, trnd := text.CutText(output, PlanSize, SeparatorPlan)
 
 	msg.AppendText(fmt.Sprintf("*Command output:*\n```%s```", cmdPreview))
+
 	if err = msgSvc.UpdateText(msg); err != nil {
 		log.Err("Show command output:", err)
 		return err
@@ -57,6 +60,7 @@ func Transmit(cmd *platform.Command, msg *models.Message, msgSvc connection.Mess
 	}
 
 	msg.AppendText(fmt.Sprintf("<%s|Full command output>%s\n", fileCmdPermalink, detailsText))
+
 	if err = msgSvc.UpdateText(msg); err != nil {
 		log.Err("File: ", err)
 		return err

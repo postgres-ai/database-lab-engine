@@ -30,9 +30,12 @@ const (
 const HypoPGCaption = "*HypoPG response:*\n"
 
 // hypoPGExceptionMessage defines an error message on failure of extension initialize.
-const hypoPGExceptionMessage = `:warning: The HypoPG extension is not installed.
-Make sure that the extension has been installed in your Postgres image for Database Lab: https://postgres.ai/docs/database-lab/supported_databases.
-For a quick start, you can use prepared images: https://hub.docker.com/repository/docker/postgresai/extended-postgres created by *Postgres.ai*, or prepare your own.`
+const hypoPGExceptionMessage = ":warning: The HypoPG extension is not installed.\n" +
+	"Make sure that the extension has been installed in your Postgres image for Database Lab: " +
+	"https://postgres.ai/docs/database-lab/supported_databases.\n" +
+	"For a quick start, you can use prepared images: " +
+	"https://hub.docker.com/repository/docker/postgresai/extended-postgres " +
+	"created by *Postgres.ai*, or prepare your own."
 
 // errHypoPGNotInstalled defines an error when the HypoPG extension is not installed.
 var errHypoPGNotInstalled = errors.New("the HypoPG extension is not installed")
@@ -148,6 +151,7 @@ func (h *HypoCmd) describe(ctx context.Context, indexID string) error {
 		query = `select indexrelid::text, indexname, hypopg_get_indexdef(indexrelid), 
 			pg_size_pretty(hypopg_relation_size(indexrelid)) 
 			from hypopg_list_indexes() where indexrelid = $1`
+
 		queryArgs = append(queryArgs, indexID)
 	}
 
@@ -161,6 +165,7 @@ func (h *HypoCmd) describe(ctx context.Context, indexID string) error {
 	querier.RenderTable(tableString, res)
 
 	h.message.AppendText(tableString.String())
+
 	if err := h.messenger.UpdateText(h.message); err != nil {
 		return errors.Wrap(err, "failed to publish message")
 	}

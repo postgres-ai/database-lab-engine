@@ -2,6 +2,7 @@
 2019 © Postgres.ai
 */
 
+// Package querier executes queries and renders their results.
 package querier
 
 import (
@@ -14,6 +15,7 @@ import (
 	"github.com/olekukonko/tablewriter"
 	"github.com/olekukonko/tablewriter/tw"
 	"github.com/pkg/errors"
+
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 )
 
@@ -190,8 +192,7 @@ func clarifyQueryError(query []byte, err error) error {
 		return err
 	}
 
-	switch queryErr := err.(type) {
-	case *pgconn.PgError:
+	if queryErr, ok := err.(*pgconn.PgError); ok {
 		switch queryErr.Code {
 		case SyntaxPQErrorCode:
 			// Check &nbsp; - ASCII code 160

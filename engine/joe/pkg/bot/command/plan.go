@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v4"
 	"github.com/pkg/errors"
+
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 
 	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/bot/querier"
@@ -99,6 +100,7 @@ func (cmd *PlanCmd) explainWithoutExecution(ctx context.Context) (string, error)
 			planPreview, isTruncated = text.CutText(explainResultWithoutHypo, PlanSize, SeparatorPlan)
 
 			cmd.message.AppendText(fmt.Sprintf("*Plan without HypoPG indexes:*\n```%s```", planPreview))
+
 			if err := cmd.messenger.UpdateText(cmd.message); err != nil {
 				log.Err("Show plan: ", err)
 				return "", err
@@ -122,6 +124,7 @@ func (cmd *PlanCmd) explainWithoutExecution(ctx context.Context) (string, error)
 	}
 
 	cmd.message.AppendText(fmt.Sprintf("<%s|Full plan (w/o execution)>%s", permalink, detailsText))
+
 	err = cmd.messenger.UpdateText(cmd.message)
 	if err != nil {
 		log.Err("File: ", err)

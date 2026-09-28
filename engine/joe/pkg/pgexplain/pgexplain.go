@@ -15,37 +15,38 @@ import (
 	"strings"
 
 	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/util"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 )
 
 type EstimateDirection string
 
-const (
-	Over  EstimateDirection = "Over"
-	Under                   = "Under"
-)
+const Over EstimateDirection = "Over"
+
+const Under = "Under"
 
 type NodeType string
 
+const Limit NodeType = "Limit"
+
 const (
-	Limit           NodeType = "Limit"
-	Append                   = "Append"
-	Sort                     = "Sort"
-	NestedLoop               = "Nested Loop"
-	MergeJoin                = "Merge Join"
-	Hash                     = "Hash"
-	HashJoin                 = "Hash Join"
-	Aggregate                = "Aggregate"
-	Hashaggregate            = "Hashaggregate"
-	SequenceScan             = "Seq Scan"
-	IndexScan                = "Index Scan"
-	IndexOnlyScan            = "Index Only Scan"
-	BitmapHeapScan           = "Bitmap Heap Scan"
-	BitmapIndexScan          = "Bitmap Index Scan"
-	CTEScan                  = "CTE Scan"
-	FunctionScan             = "Function Scan"
-	SubqueryScan             = "Subquery Scan"
-	ValuesScan               = "Values Scan"
-	ModifyTable              = "Modify Table"
+	Append          = "Append"
+	Sort            = "Sort"
+	NestedLoop      = "Nested Loop"
+	MergeJoin       = "Merge Join"
+	Hash            = "Hash"
+	HashJoin        = "Hash Join"
+	Aggregate       = "Aggregate"
+	Hashaggregate   = "Hashaggregate"
+	SequenceScan    = "Seq Scan"
+	IndexScan       = "Index Scan"
+	IndexOnlyScan   = "Index Only Scan"
+	BitmapHeapScan  = "Bitmap Heap Scan"
+	BitmapIndexScan = "Bitmap Index Scan"
+	CTEScan         = "CTE Scan"
+	FunctionScan    = "Function Scan"
+	SubqueryScan    = "Subquery Scan"
+	ValuesScan      = "Values Scan"
+	ModifyTable     = "Modify Table"
 )
 
 type Explain struct {
@@ -185,10 +186,10 @@ type Tip struct {
 	Code        string `yaml:"code"`
 	Name        string `yaml:"name"`
 	Description string `yaml:"description"`
-	DetailsUrl  string `yaml:"detailsUrl"`
+	DetailsUrl  string `yaml:"detailsUrl"` //nolint:staticcheck // preserve the exported field and default json key
 }
 
-// Explain Processing.
+// NewExplain parses and processes a JSON explain plan.
 func NewExplain(explainJSON string) (*Explain, error) {
 	var explains []Explain
 
@@ -199,11 +200,12 @@ func NewExplain(explainJSON string) (*Explain, error) {
 	}
 
 	if len(explains) == 0 {
-		return nil, errors.New("Empty explain")
+		return nil, errors.New("Empty explain") //nolint:staticcheck // preserve the existing user-visible error text
 	}
 
 	// TODO(anatoly): Is it possible to have more than one explain?
 	var ex = &explains[0]
+
 	ex.processExplain()
 
 	return ex, nil
@@ -212,12 +214,14 @@ func NewExplain(explainJSON string) (*Explain, error) {
 func (ex *Explain) RenderPlanText() string {
 	buf := new(bytes.Buffer)
 	ex.writeExplainText(buf)
+
 	return buf.String()
 }
 
 func (ex *Explain) RenderStats() string {
 	buf := new(bytes.Buffer)
 	ex.writeStatsText(buf)
+
 	return buf.String()
 }
 
@@ -319,6 +323,7 @@ func (ex *Explain) calculatePlannerEstimate(plan *Plan) {
 	if plan.PlannerRowEstimateFactor < 1.0 {
 		plan.PlannerRowEstimateFactor = 0
 		plan.PlannerRowEstimateDirection = Over
+
 		if plan.ActualRows != 0 {
 			plan.PlannerRowEstimateFactor = float64(plan.PlanRows) / float64(plan.ActualRows)
 		}
@@ -331,8 +336,8 @@ func (ex *Explain) calculateActuals(plan *Plan) {
 
 	for _, child := range plan.Plans {
 		if child.NodeType != CTEScan {
-			plan.ActualDuration = plan.ActualDuration - child.ActualTotalTime
-			plan.ActualCost = plan.ActualCost - child.TotalCost
+			plan.ActualDuration -= child.ActualTotalTime
+			plan.ActualCost -= child.TotalCost
 		}
 	}
 
@@ -340,18 +345,20 @@ func (ex *Explain) calculateActuals(plan *Plan) {
 		plan.ActualCost = 0
 	}
 
-	ex.TotalCost = ex.TotalCost + plan.ActualCost
+	ex.TotalCost += plan.ActualCost
 
-	plan.ActualDuration = plan.ActualDuration * float64(plan.ActualLoops)
+	plan.ActualDuration *= float64(plan.ActualLoops)
 }
 
 func (ex *Explain) calculateMaximums(plan *Plan) {
 	if ex.MaxRows < plan.ActualRows {
 		ex.MaxRows = plan.ActualRows
 	}
+
 	if ex.MaxCost < plan.ActualCost {
 		ex.MaxCost = plan.ActualCost
 	}
+
 	if ex.MaxDuration < plan.ActualDuration {
 		ex.MaxDuration = plan.ActualDuration
 	}
@@ -455,24 +462,32 @@ func (ex *Explain) writeBlocks(writer io.Writer, name string, blocks uint64, cmm
 	}
 
 	if blocks == 0 {
-		fmt.Fprintf(writer, "  - %s: 0%s\n", name, cmmt)
+		if _, err := fmt.Fprintf(writer, "  - %s: 0%s\n", name, cmmt); err != nil {
+			log.Err("failed to write block statistics:", err)
+		}
+
 		return
 	}
 
-	fmt.Fprintf(writer, "  - %s: %d (~%s)%s\n", name, blocks, blocksToBytes(blocks), cmmt)
+	if _, err := fmt.Fprintf(writer, "  - %s: %d (~%s)%s\n", name, blocks, blocksToBytes(blocks), cmmt); err != nil {
+		log.Err("failed to write block statistics:", err)
+	}
 }
 
 func (ex *Explain) writePlanText(writer io.Writer, plan *Plan, prefix string, depth int, withCosts bool) {
 	currentPrefix := prefix
 	subplanPrefix := ""
 
-	var outputFn = func(format string, a ...interface{}) (int, error) {
-		return fmt.Fprintf(writer, fmt.Sprintf("%s%s\n", currentPrefix, format), a...)
+	var outputFn = func(format string, a ...interface{}) {
+		if _, err := fmt.Fprintf(writer, fmt.Sprintf("%s%s\n", currentPrefix, format), a...); err != nil {
+			log.Err("failed to write explain plan:", err)
+		}
 	}
 
 	// Treat subplan as additional details.
 	if plan.SubplanName != "" {
 		writeSubplanTextNodeCaption(outputFn, plan)
+
 		subplanPrefix = "  "
 		depth++
 	}
@@ -495,18 +510,19 @@ func (ex *Explain) writePlanText(writer io.Writer, plan *Plan, prefix string, de
 	}
 }
 
-func writeSubplanTextNodeCaption(outputFn func(string, ...interface{}) (int, error), plan *Plan) {
+func writeSubplanTextNodeCaption(outputFn func(string, ...interface{}), plan *Plan) {
 	outputFn("%s", plan.SubplanName)
 }
 
 func planCostsAndTiming(plan *Plan) string {
 	costs := fmt.Sprintf("(cost=%.2f..%.2f rows=%d width=%d)", plan.StartupCost, plan.TotalCost, plan.PlanRows, plan.PlanWidth)
-	timing := fmt.Sprintf("(actual time=%.3f..%.3f rows=%d loops=%d)", plan.ActualStartupTime, plan.ActualTotalTime, plan.ActualRows, plan.ActualLoops)
+	timing := fmt.Sprintf("(actual time=%.3f..%.3f rows=%d loops=%d)",
+		plan.ActualStartupTime, plan.ActualTotalTime, plan.ActualRows, plan.ActualLoops)
 
 	return fmt.Sprintf("  %s %s", costs, timing)
 }
 
-func writePlanTextNodeCaption(outputFn func(string, ...interface{}) (int, error), plan *Plan, withCostsAndTiming bool) {
+func writePlanTextNodeCaption(outputFn func(string, ...interface{}), plan *Plan, withCostsAndTiming bool) {
 	costsAndTiming := ""
 
 	if withCostsAndTiming {
@@ -519,16 +535,19 @@ func writePlanTextNodeCaption(outputFn func(string, ...interface{}) (int, error)
 	}
 
 	on := ""
+
 	if plan.RelationName != "" || plan.CteName != "" {
 		name := plan.RelationName
 		if name == "" {
 			name = plan.CteName
 		}
+
 		if plan.Schema != "" {
 			on = fmt.Sprintf(" on %v.%v", plan.Schema, name)
 		} else {
 			on = fmt.Sprintf(" on %v", name)
 		}
+
 		if plan.Alias != "" && plan.Alias != name {
 			on += fmt.Sprintf(" %s", plan.Alias)
 		}
@@ -576,18 +595,20 @@ func writePlanTextNodeCaption(outputFn func(string, ...interface{}) (int, error)
 
 	details := formatDetails(plan)
 
-	_, _ = outputFn("%s%v%s%s%s%s", parallel, nodeType, details, using, on, costsAndTiming)
+	outputFn("%s%v%s%s%s%s", parallel, nodeType, details, using, on, costsAndTiming)
 }
 
-func writePlanTextNodeDetails(outputFn func(string, ...interface{}) (int, error), plan *Plan) {
+func writePlanTextNodeDetails(outputFn func(string, ...interface{}), plan *Plan) {
 	if len(plan.SortKey) > 0 {
 		keys := ""
 		for _, key := range plan.SortKey {
 			if keys != "" {
 				keys += ", "
 			}
+
 			keys += key
 		}
+
 		outputFn("Sort Key: %s", keys)
 	}
 
@@ -596,12 +617,15 @@ func writePlanTextNodeDetails(outputFn func(string, ...interface{}) (int, error)
 		if plan.SortMethod != "" {
 			details += fmt.Sprintf("Sort Method: %s", plan.SortMethod)
 		}
+
 		if plan.SortSpaceType != "" {
 			if details != "" {
 				details += "  "
 			}
+
 			details += fmt.Sprintf("%s: %dkB", plan.SortSpaceType, plan.SortSpaceUsed)
 		}
+
 		outputFn("%s", details)
 	}
 
@@ -611,8 +635,10 @@ func writePlanTextNodeDetails(outputFn func(string, ...interface{}) (int, error)
 			if keys != "" {
 				keys += ", "
 			}
+
 			keys += key
 		}
+
 		outputFn("Group Key: %s", keys)
 	}
 
@@ -652,30 +678,38 @@ func writePlanTextNodeDetails(outputFn func(string, ...interface{}) (int, error)
 		if plan.SharedHitBlocks > 0 {
 			buffers += fmt.Sprintf(" hit=%d", plan.SharedHitBlocks)
 		}
+
 		if plan.SharedReadBlocks > 0 {
 			buffers += fmt.Sprintf(" read=%d", plan.SharedReadBlocks)
 		}
+
 		if plan.SharedDirtiedBlocks > 0 {
 			buffers += fmt.Sprintf(" dirtied=%d", plan.SharedDirtiedBlocks)
 		}
+
 		if plan.SharedWrittenBlocks > 0 {
 			buffers += fmt.Sprintf(" written=%d", plan.SharedWrittenBlocks)
 		}
 	}
+
 	if plan.LocalDirtiedBlocks > 0 || plan.LocalHitBlocks > 0 || plan.LocalReadBlocks > 0 || plan.LocalWrittenBlocks > 0 {
 		if buffers != "" {
 			buffers += " "
 		}
+
 		buffers += "local"
 		if plan.LocalHitBlocks > 0 {
 			buffers += fmt.Sprintf(" hit=%d", plan.LocalHitBlocks)
 		}
+
 		if plan.LocalReadBlocks > 0 {
 			buffers += fmt.Sprintf(" read=%d", plan.LocalReadBlocks)
 		}
+
 		if plan.LocalDirtiedBlocks > 0 {
 			buffers += fmt.Sprintf(" dirtied=%d", plan.LocalDirtiedBlocks)
 		}
+
 		if plan.LocalWrittenBlocks > 0 {
 			buffers += fmt.Sprintf(" written=%d", plan.LocalWrittenBlocks)
 		}
@@ -686,7 +720,7 @@ func writePlanTextNodeDetails(outputFn func(string, ...interface{}) (int, error)
 	}
 
 	if plan.WALRecords != 0 || plan.WALFPI != 0 || plan.WALBytes != 0 {
-		_, _ = outputFn(fmt.Sprintf("WAL: records=%d fpi=%d bytes=%d", plan.WALRecords, plan.WALFPI, plan.WALBytes))
+		outputFn(fmt.Sprintf("WAL: records=%d fpi=%d bytes=%d", plan.WALRecords, plan.WALFPI, plan.WALBytes))
 	}
 
 	ioTiming := ""

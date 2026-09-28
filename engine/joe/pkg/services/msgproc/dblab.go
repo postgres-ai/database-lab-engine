@@ -91,10 +91,16 @@ func (s *ProcessingService) runSession(ctx context.Context, user *usermanager.Us
 
 	messageText.WriteString(MsgSessionStarting)
 	sMsg.SetText(messageText.String())
-	s.messenger.Publish(sMsg)
+
+	if err := s.messenger.Publish(sMsg); err != nil {
+		log.Err("failed to publish session message:", err)
+	}
+
 	messageText.Reset()
 
-	s.messenger.UpdateStatus(sMsg, models.StatusRunning)
+	if err := s.messenger.UpdateStatus(sMsg, models.StatusRunning); err != nil {
+		log.Err("failed to update session status:", err)
+	}
 
 	sessionID := generateSessionID()
 	if incomingMessage.SessionID != "" {

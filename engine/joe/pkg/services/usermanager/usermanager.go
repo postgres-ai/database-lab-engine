@@ -36,6 +36,7 @@ func NewUserManager(informer UserInformer, quotaCfg definition.Quota, users User
 	if users == nil {
 		users = make(UserList)
 	}
+
 	return &UserManager{
 		UserInformer: informer,
 		QuotaConfig:  quotaCfg,

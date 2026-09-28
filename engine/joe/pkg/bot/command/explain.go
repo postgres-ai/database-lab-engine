@@ -164,6 +164,7 @@ func Explain(ctx context.Context, msgSvc connection.Messenger, command *platform
 	command.Stats = stats
 
 	msg.AppendText(fmt.Sprintf("*Summary:*\n```%s```", stats))
+
 	if err = msgSvc.UpdateText(msg); err != nil {
 		log.Err("Show summary: ", err)
 		return err
@@ -210,6 +211,7 @@ func listHypoIndexes(ctx context.Context, db pgxtype.Querier) ([]string, error) 
 	}
 
 	hypoIndexes := []string{}
+
 	for rows.Next() {
 		var indexName string
 		if err := rows.Scan(&indexName); err != nil {

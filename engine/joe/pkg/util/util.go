@@ -2,6 +2,7 @@
 2019 © Postgres.ai
 */
 
+// Package util provides shared Joe utilities.
 package util
 
 import (
@@ -22,6 +23,7 @@ func EqualStringSlicesUnordered(x, y []string) bool {
 	for _, xElem := range x {
 		xMap[xElem]++
 	}
+
 	for _, yElem := range y {
 		yMap[yElem]++
 	}
@@ -47,6 +49,7 @@ func Contains(list []string, s string) bool {
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -63,6 +66,7 @@ func MinutesAgo(ts time.Time) uint {
 func RunInterval(d time.Duration, fn func()) chan struct{} {
 	ticker := time.NewTicker(d)
 	quit := make(chan struct{})
+
 	go func() {
 		for {
 			select {
@@ -80,15 +84,21 @@ func RunInterval(d time.Duration, fn func()) chan struct{} {
 }
 
 func DurationToString(value time.Duration) string {
-	return MillisecondsToString(float64(value / 1000000))
+	return MillisecondsToString(float64(value / time.Millisecond))
 }
 
 func MillisecondsToString(value float64) string {
-	if value < 1000 {
+	const (
+		millisecondsPerSecond = float64(time.Second / time.Millisecond)
+		millisecondsPerMinute = float64(time.Minute / time.Millisecond)
+	)
+
+	switch {
+	case value < millisecondsPerSecond:
 		return fmt.Sprintf("%.3f ms", value)
-	} else if value < 60000 {
-		return fmt.Sprintf("%.3f s", value/1000.0)
-	} else {
-		return fmt.Sprintf("%.3f min", value/60000.0)
+	case value < millisecondsPerMinute:
+		return fmt.Sprintf("%.3f s", value/millisecondsPerSecond)
+	default:
+		return fmt.Sprintf("%.3f min", value/millisecondsPerMinute)
 	}
 }

@@ -40,7 +40,7 @@ type MessageFinalizer interface {
 	OK(message *models.Message) error
 }
 
-// MessageValidator defines the interface for artifacts management.
+// ArtifactLoader defines the interface for artifacts management.
 type ArtifactLoader interface {
 	// AddArtifact describes a method for an uploading message artifacts to a communication channel.
 	AddArtifact(name string, result string, channelID string, messageID string) (artifactLink string, err error)

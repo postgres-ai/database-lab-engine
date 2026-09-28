@@ -1,3 +1,4 @@
+//go:build ee
 // +build ee
 
 /*
@@ -39,6 +40,7 @@ type Audit struct {
 }
 
 // DBLab contains Database Lab configuration parameters.
+//
 //nolint:lll
 type DBLab struct {
 	InstanceLimit uint `yaml:"instanceLimit" env-default:"2" description:"limit of available Database Lab instances" env:"EE_DBLAB_INSTANCE_LIMIT"`

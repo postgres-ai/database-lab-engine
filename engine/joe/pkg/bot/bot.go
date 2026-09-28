@@ -2,6 +2,7 @@
 2019 © Postgres.ai
 */
 
+// Package bot provides the Joe application.
 package bot
 
 import (
@@ -56,7 +57,7 @@ type HealthResponse struct {
 	CommunicationTypes []string `json:"communication_types"`
 }
 
-// Creates a new application.
+// NewApp creates a new application.
 func NewApp(cfg *config.Config, platformClient *platform.Client,
 	enterprise *features.Pack, sessions storage.PersistentSessionStorage) *App {
 	bot := App{

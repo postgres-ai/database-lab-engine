@@ -25,7 +25,10 @@ func ResetSession(ctx context.Context, cmd *platform.Command, msg *models.Messag
 	msgSvc connection.Messenger, session *usermanager.UserSession,
 	appVersion, edition string) error {
 	msg.AppendText("Resetting the state of the database...")
-	msgSvc.UpdateText(msg)
+
+	if err := msgSvc.UpdateText(msg); err != nil {
+		log.Err("failed to update reset message:", err)
+	}
 
 	clone := session.Clone
 
@@ -83,6 +86,7 @@ func ResetSession(ctx context.Context, cmd *platform.Command, msg *models.Messag
 	cmd.Response = "The state of the database has been reset."
 
 	msg.AppendText(fwData.GetForeword())
+
 	if err := msgSvc.UpdateText(msg); err != nil {
 		log.Err("Reset:", err)
 		return err

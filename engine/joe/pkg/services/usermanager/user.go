@@ -33,7 +33,7 @@ type UserSession struct {
 
 	Quota Quota
 
-	LastActionTs time.Time
+	LastActionTs time.Time //nolint:staticcheck // preserve the exported field and persisted json key
 	IdleInterval uint
 
 	Clone           *dblabmodels.Clone
@@ -79,6 +79,7 @@ func (u *User) RequestQuota() error {
 		}
 
 		u.Session.Quota.count++
+
 		return nil
 	}
 

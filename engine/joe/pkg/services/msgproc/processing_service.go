@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/pkg/errors"
+
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi"
@@ -105,10 +106,6 @@ type ProcessingService struct {
 	UserManager      *usermanager.UserManager
 	platformManager  *platform.Client
 	config           ProcessingConfig
-
-	// TODO (akartasov): Add specific services.
-	//Auditor
-	//Limiter
 }
 
 // ProcessingConfig declares a configuration of Processing Service.
@@ -344,6 +341,7 @@ func (s *ProcessingService) ProcessMessageEvent(ctx context.Context, incomingMes
 
 		if !s.isActiveSession(ctx, user.Session.Clone.ID) {
 			msg.AppendText("Session was closed by Database Lab.\n")
+
 			if err := s.messenger.UpdateText(msg); err != nil {
 				log.Err(fmt.Sprintf("failed to append message on session close: %+v", err))
 			}
