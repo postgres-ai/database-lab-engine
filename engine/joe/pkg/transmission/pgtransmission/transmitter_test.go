@@ -81,3 +81,27 @@ esac
 
 	require.Equal(t, 1, runnerError.ExitStatus)
 }
+
+func TestPrepareCommandParamValidation(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		valid   bool
+	}{
+		{`\d table`, true}, {`\dt+ schema.*`, true},
+		{`\d+`, true}, {`\dt`, true}, {`\di`, true}, {`\di+`, true},
+		{`\l`, true}, {`\l+`, true}, {`\dv`, true}, {`\dv+`, true}, {`\dm`, true}, {`\dm+`, true},
+		{"\\d `id`", false}, {`\d x \! id`, false}, {`\o |id`, false},
+		{`\i file`, false}, {`\dx`, false}, {"select 1", false}, {"", false},
+		{"\\d table\n", false}, {"\\d table\r", false}, {`\d table;`, false},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			got, err := prepareCommandParam(tc.command)
+			if tc.valid {
+				require.NoError(t, err)
+				require.Equal(t, tc.command, got)
+				return
+			}
+			require.Error(t, err)
+		})
+	}
+}
