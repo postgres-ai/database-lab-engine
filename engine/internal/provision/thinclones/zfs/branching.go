@@ -18,13 +18,15 @@ import (
 )
 
 const (
-	branchProp  = "dle:branch"
-	parentProp  = "dle:parent"
-	childProp   = "dle:child"
-	rootProp    = "dle:root"
-	messageProp = "dle:message"
-	branchSep   = ","
-	empty       = "-"
+	branchProp        = "dle:branch"
+	parentProp        = "dle:parent"
+	childProp         = "dle:child"
+	rootProp          = "dle:root"
+	messageProp       = "dle:message"
+	protectedTillProp = "dle:protected_till"
+	deleteAtProp      = "dle:delete_at"
+	branchSep         = ","
+	empty             = "-"
 )
 
 type cmdCfg struct {
@@ -44,9 +46,11 @@ func (m *Manager) InitBranching() error {
 
 	latest := snapshots[0]
 
-	if getPoolPrefix(latest.ID) != m.config.Pool.Name {
+	poolName := m.Pool().Name
+
+	if getPoolPrefix(latest.ID) != poolName {
 		for _, s := range snapshots {
-			if s.Pool == m.config.Pool.Name {
+			if s.Pool == poolName {
 				latest = s
 				break
 			}
@@ -98,7 +102,8 @@ func (m *Manager) InitBranching() error {
 	}
 
 	// If not exists pool/branch/main, init main branch dataset.
-	brName := m.Pool().BranchName(m.Pool().Name, branching.DefaultBranch)
+	pool := m.Pool()
+	brName := pool.BranchName(pool.Name, branching.DefaultBranch)
 
 	if err := m.CreateDataset(brName); err != nil {
 		return fmt.Errorf("failed to init main branch dataset: %w", err)
@@ -245,7 +250,7 @@ type parentChild struct {
 
 // readParentChildProperties reads dle:parent and dle:child for all snapshots in one zfs call.
 func (m *Manager) readParentChildProperties() (map[string]parentChild, error) {
-	cmd := fmt.Sprintf("zfs list -H -t snapshot -o name,%s,%s -r %s", parentProp, childProp, m.config.Pool.Name)
+	cmd := fmt.Sprintf("zfs list -H -t snapshot -o name,%s,%s -r %s", parentProp, childProp, m.Pool().Name)
 
 	out, err := m.runner.Run(cmd)
 	if err != nil {
@@ -273,7 +278,7 @@ func (m *Manager) readParentChildProperties() (map[string]parentChild, error) {
 
 // readRootProperties reads dle:root for all snapshots in the pool.
 func (m *Manager) readRootProperties() (map[string][]string, error) {
-	cmd := fmt.Sprintf("zfs list -H -t snapshot -o name,%s -r %s", rootProp, m.config.Pool.Name)
+	cmd := fmt.Sprintf("zfs list -H -t snapshot -o name,%s -r %s", rootProp, m.Pool().Name)
 
 	out, err := m.runner.Run(cmd)
 	if err != nil {
@@ -471,7 +476,7 @@ func (m *Manager) listBranches() (map[string]string, error) {
 	cmd := fmt.Sprintf(
 		// Get ZFS snapshots (-t) with options (-o) without output headers (-H) filtered by pool (-r).
 		// Excluding snapshots without "dle:branch" property ("grep -v").
-		`zfs list -H -t snapshot -o %s,name -r %s | grep -v "^-" | cat`, branchProp, m.config.Pool.Name,
+		`zfs list -H -t snapshot -o %s,name -r %s | grep -v "^-" | cat`, branchProp, m.Pool().Name,
 	)
 
 	out, err := m.runner.Run(cmd)
@@ -504,11 +509,14 @@ func (m *Manager) listBranches() (map[string]string, error) {
 	return branches, nil
 }
 
-var repoFields = []any{"name", parentProp, childProp, branchProp, rootProp, dataStateAtLabel, messageProp, "clones"}
+var repoFields = []any{
+	"name", parentProp, childProp, branchProp, rootProp, dataStateAtLabel, messageProp, "clones",
+	protectedTillProp, deleteAtProp,
+}
 
 // GetRepo provides repository details about snapshots and branches filtered by data pool.
 func (m *Manager) GetRepo() (*models.Repo, error) {
-	return m.getRepo(cmdCfg{pool: m.config.Pool.Name})
+	return m.getRepo(cmdCfg{pool: m.Pool().Name})
 }
 
 // GetAllRepo provides all repository details about snapshots and branches.
@@ -549,16 +557,29 @@ func (m *Manager) getRepo(cmdCfg cmdCfg) (*models.Repo, error) {
 
 		dataset, _, _ := strings.Cut(fields[0], "@")
 
+		protected, protectedTill, err := models.ParseProtectedTill(strings.Trim(fields[8], empty))
+		if err != nil {
+			log.Warn(err)
+		}
+
+		deleteAt, err := models.ParseDeleteAt(strings.Trim(fields[9], empty))
+		if err != nil {
+			log.Warn(err)
+		}
+
 		snDetail := models.SnapshotDetails{
-			ID:          fields[0],
-			Parent:      fields[1],
-			Child:       unwindField(fields[2]),
-			Branch:      unwindField(fields[3]),
-			Root:        unwindField(fields[4]),
-			DataStateAt: strings.Trim(fields[5], empty),
-			Message:     decodeCommitMessage(fields[6]),
-			Dataset:     dataset,
-			Clones:      unwindField(fields[7]),
+			ID:            fields[0],
+			Parent:        fields[1],
+			Child:         unwindField(fields[2]),
+			Branch:        unwindField(fields[3]),
+			Root:          unwindField(fields[4]),
+			DataStateAt:   strings.Trim(fields[5], empty),
+			Message:       decodeCommitMessage(fields[6]),
+			Dataset:       dataset,
+			Clones:        unwindField(fields[7]),
+			Protected:     protected,
+			ProtectedTill: protectedTill,
+			DeleteAt:      deleteAt,
 		}
 
 		repo.Snapshots[fields[0]] = snDetail
@@ -633,14 +654,16 @@ func (m *Manager) GetSnapshotProperties(snapshotName string) (thinclones.Snapsho
 	}
 
 	properties := thinclones.SnapshotProperties{
-		Name:        strings.Trim(fields[0], empty),
-		Parent:      strings.Trim(fields[1], empty),
-		Child:       strings.Trim(fields[2], empty),
-		Branch:      strings.Trim(fields[3], empty),
-		Root:        strings.Trim(fields[4], empty),
-		DataStateAt: strings.Trim(fields[5], empty),
-		Message:     decodeCommitMessage(fields[6]),
-		Clones:      strings.Trim(fields[7], empty),
+		Name:          strings.Trim(fields[0], empty),
+		Parent:        strings.Trim(fields[1], empty),
+		Child:         strings.Trim(fields[2], empty),
+		Branch:        strings.Trim(fields[3], empty),
+		Root:          strings.Trim(fields[4], empty),
+		DataStateAt:   strings.Trim(fields[5], empty),
+		Message:       decodeCommitMessage(fields[6]),
+		Clones:        strings.Trim(fields[7], empty),
+		ProtectedTill: strings.Trim(fields[8], empty),
+		DeleteAt:      strings.Trim(fields[9], empty),
 	}
 
 	return properties, nil
@@ -823,6 +846,79 @@ func (m *Manager) setProperty(property, value, snapshotName string) error {
 	}
 
 	return nil
+}
+
+// SetProtectedTill sets the protection-expiry timestamp on a snapshot or branch dataset.
+// An empty value clears the property.
+func (m *Manager) SetProtectedTill(value, target string) error {
+	return m.setProperty(protectedTillProp, value, target)
+}
+
+// SetDeleteAt sets the scheduled-deletion timestamp on a snapshot or branch dataset.
+// An empty value clears the property.
+func (m *Manager) SetDeleteAt(value, target string) error {
+	return m.setProperty(deleteAtProp, value, target)
+}
+
+// GetProtection returns the locally-set protection properties of a snapshot or branch
+// dataset in a single zfs call. Inherited values are excluded (-s local) so a branch-level
+// property is not reported for nested clones or snapshots that merely inherit it.
+func (m *Manager) GetProtection(target string) (thinclones.ProtectionProperties, error) {
+	cmd := fmt.Sprintf("zfs get -H -o property,value -s local %s,%s %s", protectedTillProp, deleteAtProp, target)
+
+	out, err := m.runner.Run(cmd)
+	if err != nil {
+		return thinclones.ProtectionProperties{}, fmt.Errorf("failed to get protection properties: %w. Out: %v", err, out)
+	}
+
+	props := thinclones.ProtectionProperties{}
+
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		property, value, _ := strings.Cut(line, "\t")
+		setProtectionField(&props, property, strings.Trim(value, empty))
+	}
+
+	return props, nil
+}
+
+// ListProtection returns the locally-set protection properties of every snapshot in the
+// pool, keyed by snapshot name, in a single zfs call. Inherited values are excluded
+// (-s local), so callers do not read each entity separately.
+func (m *Manager) ListProtection() (map[string]thinclones.ProtectionProperties, error) {
+	cmd := fmt.Sprintf("zfs get -H -o name,property,value -s local -t snapshot -r %s,%s %s",
+		protectedTillProp, deleteAtProp, m.Pool().Name)
+
+	out, err := m.runner.Run(cmd)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list protection properties: %w. Out: %v", err, out)
+	}
+
+	result := make(map[string]thinclones.ProtectionProperties)
+
+	const namePropertyValueColumns = 3
+
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		fields := strings.SplitN(line, "\t", namePropertyValueColumns)
+		if len(fields) != namePropertyValueColumns {
+			continue
+		}
+
+		props := result[fields[0]]
+		setProtectionField(&props, fields[1], strings.Trim(fields[2], empty))
+		result[fields[0]] = props
+	}
+
+	return result, nil
+}
+
+// setProtectionField assigns a single zfs property value to the matching protection field.
+func setProtectionField(props *thinclones.ProtectionProperties, property, value string) {
+	switch property {
+	case protectedTillProp:
+		props.ProtectedTill = value
+	case deleteAtProp:
+		props.DeleteAt = value
+	}
 }
 
 func unique(originalList []string) []string {

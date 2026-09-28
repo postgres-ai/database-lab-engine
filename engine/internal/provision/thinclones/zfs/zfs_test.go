@@ -3,9 +3,11 @@ package zfs
 import (
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -67,6 +69,24 @@ func (r *recordingRunnerMock) Run(cmd string, _ ...bool) (string, error) {
 		}
 
 		return "", nil
+	}
+
+	// Handle: zfs get -H -o property,value -s local prop1,prop2 target (GetProtection).
+	if after, ok := strings.CutPrefix(cmd, "zfs get -H -o property,value -s local "); ok {
+		props, target, _ := strings.Cut(after, " ")
+
+		var b strings.Builder
+
+		for _, prop := range strings.Split(props, ",") {
+			value := "-"
+			if v, ok := r.props[target+":"+prop]; ok {
+				value = v
+			}
+
+			b.WriteString(prop + "\t" + value + "\n")
+		}
+
+		return b.String(), nil
 	}
 
 	// Handle: zfs get -H -o value prop snapshot
@@ -168,6 +188,36 @@ dblab_pool/branch/main/cls19p20l4rc73bc2v9g/r0
 		require.NoError(t, err, testCase.caseName)
 		assert.Equal(t, testCase.cloneNames, listClones, testCase.caseName)
 	}
+}
+
+func TestListCloneDatasets(t *testing.T) {
+	m := Manager{
+		runner: runnerMock{
+			cmdOutput: `datastore
+datastore/branch
+datastore/branch/main
+datastore/branch/main/clone_pre_20200831030000
+datastore/branch/main/clone_pre_20200831030000/r0
+datastore/branch/main/cls19p20l4rc73bc2v9g
+datastore/branch/main/cls19p20l4rc73bc2v9g/r0
+datastore/branch/main/cls19p20l4rc73bc2v9g/r1
+datastore/branch/dev/cls184a0l4rc73bc2v90/r3
+datastore/branch/dev/broken/rev
+datastore/branch/dev/broken/x1
+dblab_pool/branch/main/cls19p20l4rc73bc2v9g/r0
+`,
+		},
+		config: Config{Pool: resources.NewPool("datastore"), PreSnapshotSuffix: "_pre"},
+	}
+
+	datasets, err := m.ListCloneDatasets()
+	require.NoError(t, err)
+
+	assert.Equal(t, []thinclones.CloneDataset{
+		{Branch: "main", Name: "cls19p20l4rc73bc2v9g", Revision: 0},
+		{Branch: "main", Name: "cls19p20l4rc73bc2v9g", Revision: 1},
+		{Branch: "dev", Name: "cls184a0l4rc73bc2v90", Revision: 3},
+	}, datasets)
 }
 
 func TestFailedListClones(t *testing.T) {
@@ -273,6 +323,19 @@ func TestBuildingCommands(t *testing.T) {
 	t.Run("Snapshot Size Command", func(t *testing.T) {
 		command := buildSizeCommand("testSnapshot")
 		require.Equal(t, "zfs get -H -p -o value used testSnapshot", command)
+	})
+
+	t.Run("chown clone command", func(t *testing.T) {
+		command := chownCloneCommand("/mnt/pool/branch/main/c1/r0/data", "/mnt/pool/branch/main/c1/r0", "dblab")
+		require.Equal(t, "if [ \"$(stat -c '%u' '/mnt/pool/branch/main/c1/r0/data' 2>/dev/null)\" = "+
+			"\"$(id -u 'dblab' 2>/dev/null || echo nouid)\" ]; then chown 'dblab' '/mnt/pool/branch/main/c1/r0'; "+
+			"else chown -R 'dblab' '/mnt/pool/branch/main/c1/r0'; fi", command)
+	})
+
+	t.Run("ensure ownership command", func(t *testing.T) {
+		command := ensureOwnershipCommand("/mnt/pool/data", "dblab")
+		require.Equal(t, "if ! [ \"$(stat -c '%u' '/mnt/pool/data' 2>/dev/null)\" = "+
+			"\"$(id -u 'dblab' 2>/dev/null || echo nouid)\" ]; then chown -R 'dblab' '/mnt/pool/data'; fi", command)
 	})
 }
 
@@ -528,27 +591,27 @@ func TestGetRepo(t *testing.T) {
 			wantBranches:  map[string]string{},
 		},
 		{
-			name:          "all 8 fields populated",
-			output:        "pool@snap1\tparent1\tchild1\tmain\troot1\t20250101\t" + msg + "\t-",
+			name:          "all fields populated",
+			output:        "pool@snap1\tparent1\tchild1\tmain\troot1\t20250101\t" + msg + "\t-\t-\t-",
 			wantSnapshots: 1,
 			wantBranches:  map[string]string{"main": "pool@snap1"},
 		},
 		{
-			name:          "line with fewer than 8 fields is skipped",
+			name:          "line with fewer than expected fields is skipped",
 			output:        "pool@snap1\tparent1\tchild1\tmain\troot1\t20250101\t" + msg,
 			wantSnapshots: 0,
 			wantBranches:  map[string]string{},
 		},
 		{
 			name:          "base64 commit message decodes correctly",
-			output:        "pool@snap1\t-\t-\tmain\t-\t20250101\t" + msg + "\t-",
+			output:        "pool@snap1\t-\t-\tmain\t-\t20250101\t" + msg + "\t-\t-\t-",
 			wantSnapshots: 1,
 			wantBranches:  map[string]string{"main": "pool@snap1"},
 		},
 		{
 			name: "multiple snapshots with branches",
-			output: "pool@snap1\t-\tpool@snap2\tmain\troot1\t20250101\t" + msg + "\t-\n" +
-				"pool@snap2\tpool@snap1\t-\tfeature\troot1\t20250102\t" + msg + "\t-",
+			output: "pool@snap1\t-\tpool@snap2\tmain\troot1\t20250101\t" + msg + "\t-\t-\t-\n" +
+				"pool@snap2\tpool@snap1\t-\tfeature\troot1\t20250102\t" + msg + "\t-\t-\t-",
 			wantSnapshots: 2,
 			wantBranches:  map[string]string{"main": "pool@snap1", "feature": "pool@snap2"},
 		},
@@ -574,6 +637,39 @@ func TestGetRepo(t *testing.T) {
 	}
 }
 
+func TestGetRepoProtection(t *testing.T) {
+	msg := base64.StdEncoding.EncodeToString([]byte("commit"))
+
+	testCases := []struct {
+		name              string
+		output            string
+		wantProtected     bool
+		wantProtectedTill bool
+		wantDeleteAt      bool
+	}{
+		{name: "no protection", output: "pool@snap1\t-\t-\tmain\t-\t20250101\t" + msg + "\t-\t-\t-", wantProtected: false},
+		{name: "timed protection", output: "pool@snap1\t-\t-\tmain\t-\t20250101\t" + msg + "\t-\t2026-06-17T14:30:00Z\t-", wantProtected: true, wantProtectedTill: true},
+		{name: "indefinite protection (forever)", output: "pool@snap1\t-\t-\tmain\t-\t20250101\t" + msg + "\t-\tforever\t-", wantProtected: true, wantProtectedTill: false},
+		{name: "scheduled deletion", output: "pool@snap1\t-\t-\tmain\t-\t20250101\t" + msg + "\t-\t-\t2026-06-18T00:00:00Z", wantDeleteAt: true},
+		{name: "malformed protected_till is treated as unprotected", output: "pool@snap1\t-\t-\tmain\t-\t20250101\t" + msg + "\t-\t2026-13-99\t-", wantProtected: false, wantProtectedTill: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := Manager{runner: runnerMock{cmdOutput: tc.output}, config: Config{Pool: resources.NewPool("pool")}}
+
+			repo, err := m.getRepo(cmdCfg{pool: "pool"})
+			require.NoError(t, err)
+			require.Len(t, repo.Snapshots, 1)
+
+			snap := repo.Snapshots["pool@snap1"]
+			assert.Equal(t, tc.wantProtected, snap.Protected)
+			assert.Equal(t, tc.wantProtectedTill, snap.ProtectedTill != nil)
+			assert.Equal(t, tc.wantDeleteAt, snap.DeleteAt != nil)
+		})
+	}
+}
+
 func TestGetSnapshotProperties(t *testing.T) {
 	msg := base64.StdEncoding.EncodeToString([]byte("test message"))
 
@@ -583,8 +679,8 @@ func TestGetSnapshotProperties(t *testing.T) {
 		expected thinclones.SnapshotProperties
 	}{
 		{
-			name:   "well-formed 8-field output",
-			output: "pool@snap1\tparent1\tchild1\tmain\troot1\t20250101\t" + msg + "\tclone1",
+			name:   "well-formed output",
+			output: "pool@snap1\tparent1\tchild1\tmain\troot1\t20250101\t" + msg + "\tclone1\t-\t-",
 			expected: thinclones.SnapshotProperties{
 				Name: "pool@snap1", Parent: "parent1", Child: "child1", Branch: "main",
 				Root: "root1", DataStateAt: "20250101", Message: "test message", Clones: "clone1",
@@ -592,10 +688,18 @@ func TestGetSnapshotProperties(t *testing.T) {
 		},
 		{
 			name:   "field containing spaces is preserved",
-			output: "pool@snap1\tparent with spaces\tchild1\tmain\troot1\t20250101\t" + msg + "\tclone1",
+			output: "pool@snap1\tparent with spaces\tchild1\tmain\troot1\t20250101\t" + msg + "\tclone1\t-\t-",
 			expected: thinclones.SnapshotProperties{
 				Name: "pool@snap1", Parent: "parent with spaces", Child: "child1", Branch: "main",
 				Root: "root1", DataStateAt: "20250101", Message: "test message", Clones: "clone1",
+			},
+		},
+		{
+			name:   "protection properties are parsed",
+			output: "pool@snap1\t-\t-\tmain\t-\t20250101\t" + msg + "\t-\t2026-06-17T14:30:00Z\t2026-06-18T00:00:00Z",
+			expected: thinclones.SnapshotProperties{
+				Name: "pool@snap1", Branch: "main", DataStateAt: "20250101", Message: "test message",
+				ProtectedTill: "2026-06-17T14:30:00Z", DeleteAt: "2026-06-18T00:00:00Z",
 			},
 		},
 	}
@@ -888,4 +992,88 @@ func countSetCmds(cmds []string) int {
 	}
 
 	return count
+}
+
+func TestUpdateConfigRacesWithConfigReaders(t *testing.T) {
+	t.Parallel()
+
+	m := NewFSManager(runnerMock{}, Config{Pool: resources.NewPool("dblab_pool"), PreSnapshotSuffix: "_pre", OSUsername: "postgres"})
+
+	const iterations = 200
+
+	var wg sync.WaitGroup
+
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+
+		for i := 0; i < iterations; i++ {
+			m.UpdateConfig(Config{
+				Pool:              resources.NewPool(fmt.Sprintf("dblab_pool_%d", i)),
+				PreSnapshotSuffix: "_pre",
+				OSUsername:        "postgres",
+			})
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+
+		for i := 0; i < iterations; i++ {
+			_ = m.Pool().Name
+			_ = m.Config().PreSnapshotSuffix
+			_ = m.Config().OSUsername
+		}
+	}()
+
+	wg.Wait()
+}
+
+func TestSnapshotListReturnsACopy(t *testing.T) {
+	m := NewFSManager(runnerMock{}, Config{Pool: resources.NewPool("dblab_pool")})
+	m.snapshots = []resources.Snapshot{{ID: "dblab_pool@snapshot_1"}, {ID: "dblab_pool@snapshot_2"}}
+
+	list := m.SnapshotList()
+	list[0] = resources.Snapshot{ID: "injected"}
+
+	assert.Equal(t, "dblab_pool@snapshot_1", m.SnapshotList()[0].ID, "mutating the returned list must not affect the manager")
+}
+
+func TestSnapshotListSurvivesConcurrentRemoval(t *testing.T) {
+	t.Parallel()
+
+	m := NewFSManager(runnerMock{}, Config{Pool: resources.NewPool("dblab_pool")})
+
+	const snapshots = 100
+
+	for i := 0; i < snapshots; i++ {
+		m.addSnapshotToList(resources.Snapshot{ID: fmt.Sprintf("dblab_pool@snapshot_%d", i)})
+	}
+
+	var wg sync.WaitGroup
+
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+
+		for i := 0; i < snapshots; i++ {
+			m.removeSnapshotFromList(fmt.Sprintf("dblab_pool@snapshot_%d", i))
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+
+		for i := 0; i < snapshots; i++ {
+			for _, snapshot := range m.SnapshotList() {
+				_ = snapshot.ID
+			}
+		}
+	}()
+
+	wg.Wait()
+
+	assert.Empty(t, m.SnapshotList())
 }

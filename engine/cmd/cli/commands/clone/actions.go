@@ -6,15 +6,16 @@
 package clone
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"path"
-	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pkg/errors"
 	"github.com/urfave/cli/v2"
@@ -26,69 +27,16 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
-// parseProtectedFlag parses the --protected flag value.
-// Returns (isProtected, durationMinutes, error).
-// durationMinutes is nil if default duration should be used.
-func parseProtectedFlag(cliCtx *cli.Context) (bool, *uint, error) {
-	if !cliCtx.IsSet("protected") {
-		return false, nil, nil
-	}
-
-	value := cliCtx.String("protected")
-
-	switch strings.ToLower(value) {
-	case "", "true":
-		return true, nil, nil
-	case "false":
-		return false, nil, nil
-	default:
-		minutes, err := parseDurationMinutes(value)
-		if err != nil {
-			return false, nil, errors.Errorf("invalid --protected value: %q (use 'true', 'false', minutes, or duration like 30m/2h/7d)", value)
-		}
-
-		d := uint(minutes)
-
-		return true, &d, nil
-	}
-}
-
-const (
-	minutesPerHour     = 60
-	minutesPerDay      = minutesPerHour * 24
-	maxDurationMinutes = 365 * minutesPerDay
-)
-
-// parseDurationMinutes parses a duration string into minutes.
-// Accepted formats: plain number (minutes), or number with suffix: m (minutes), h (hours), d (days).
-// Suffix matching is case-insensitive (m/M, h/H, d/D).
-func parseDurationMinutes(value string) (uint64, error) {
-	lower := strings.ToLower(value)
-
-	var multiplier uint64 = 1
-
-	switch {
-	case strings.HasSuffix(lower, "d"):
-		multiplier = minutesPerDay
-		lower = strings.TrimSuffix(lower, "d")
-	case strings.HasSuffix(lower, "h"):
-		multiplier = minutesPerHour
-		lower = strings.TrimSuffix(lower, "h")
-	case strings.HasSuffix(lower, "m"):
-		lower = strings.TrimSuffix(lower, "m")
-	}
-
-	n, err := strconv.ParseUint(lower, 10, 32)
+// protectedFlag parses the --protected flag for clone requests, where protection is two-state:
+// an unset flag means not protected. It delegates to the shared parser and collapses the
+// three-state result accordingly.
+func protectedFlag(cliCtx *cli.Context) (bool, *uint, error) {
+	protected, duration, err := commands.ParseProtectedFlag(cliCtx)
 	if err != nil {
-		return 0, err
+		return false, nil, err
 	}
 
-	result := n * multiplier
-	if result > maxDurationMinutes {
-		return 0, errors.Errorf("duration too large: %d minutes exceeds maximum of %d minutes (365 days)", result, maxDurationMinutes)
-	}
-
-	return result, nil
+	return protected != nil && *protected, duration, nil
 }
 
 // list runs a request to list clones of an instance.
@@ -162,7 +110,7 @@ func create(cliCtx *cli.Context) error {
 		return err
 	}
 
-	isProtected, protectionDuration, err := parseProtectedFlag(cliCtx)
+	isProtected, protectionDuration, err := protectedFlag(cliCtx)
 	if err != nil {
 		return err
 	}
@@ -184,7 +132,12 @@ func create(cliCtx *cli.Context) error {
 		cloneRequest.Snapshot = &types.SnapshotCloneFieldRequest{ID: cliCtx.String("snapshot-id")}
 	}
 
-	cloneRequest.ExtraConf = splitFlags(cliCtx.StringSlice("extra-config"))
+	extraConf, err := splitFlags(cliCtx.StringSlice("extra-config"))
+	if err != nil {
+		return fmt.Errorf("invalid --extra-config value: %w", err)
+	}
+
+	cloneRequest.ExtraConf = extraConf
 
 	var clone *models.Clone
 
@@ -256,7 +209,7 @@ func update(cliCtx *cli.Context) error {
 		return err
 	}
 
-	isProtected, protectionDuration, err := parseProtectedFlag(cliCtx)
+	isProtected, protectionDuration, err := protectedFlag(cliCtx)
 	if err != nil {
 		return err
 	}
@@ -330,6 +283,62 @@ func reset(cliCtx *cli.Context) error {
 	return err
 }
 
+// upgradeWaitTimeout bounds the synchronous wait for an upgrade. The engine reports progress
+// through the clone status, and watchCloneStatus only falls back to the client request timeout
+// when the caller sets no deadline of its own - which for an upgrade would be far too short.
+const upgradeWaitTimeout = 30 * time.Minute
+
+// upgrade runs a request to upgrade a clone to a newer PostgreSQL major version. The version is
+// the instance's, not the caller's: it comes from the configured upgrade image and is reported
+// back in the plan the engine accepted.
+func upgrade(cliCtx *cli.Context) error {
+	dblabClient, err := commands.ClientByCLIContext(cliCtx)
+	if err != nil {
+		return err
+	}
+
+	cloneID := cliCtx.Args().First()
+	upgradeRequest := types.CloneUpgradeRequest{DockerImage: cliCtx.String(cloneUpgradeDockerImageFlag)}
+
+	if cliCtx.Bool("async") {
+		plan, err := dblabClient.UpgradeCloneAsync(cliCtx.Context, cloneID, upgradeRequest)
+		if err != nil {
+			return err
+		}
+
+		_, err = fmt.Fprintf(cliCtx.App.Writer, "The clone is being upgraded%s: %s\n",
+			upgradeTargetSuffix(plan.TargetVersion), cloneID)
+
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(cliCtx.Context, upgradeWaitTimeout)
+	defer cancel()
+
+	// A failed upgrade surfaces as an error carrying the clone status message, which already
+	// names the version the clone ended up on and where to find the pg_upgrade log.
+	plan, err := dblabClient.UpgradeClone(ctx, cloneID, upgradeRequest)
+	if err != nil {
+		return err
+	}
+
+	_, err = fmt.Fprintf(cliCtx.App.Writer, "The clone has been upgraded%s: %s\n",
+		upgradeTargetSuffix(plan.TargetVersion), cloneID)
+
+	return err
+}
+
+// upgradeTargetSuffix names the target when the engine reported one. It may not have: the upgrade
+// is accepted the moment the engine answers, before the plan is read back, so a body that could
+// not be decoded costs the message its version and nothing else.
+func upgradeTargetSuffix(targetVersion int) string {
+	if targetVersion <= 0 {
+		return ""
+	}
+
+	return fmt.Sprintf(" to PostgreSQL %d", targetVersion)
+}
+
 // destroy runs a request to destroy clone.
 func destroy(cliCtx *cli.Context) error {
 	dblabClient, err := commands.ClientByCLIContext(cliCtx)
@@ -369,10 +378,15 @@ func startObservation(cliCtx *cli.Context) error {
 		MaxDuration:         cliCtx.Uint64("max-duration"),
 	}
 
+	tags, err := splitFlags(cliCtx.StringSlice("tags"))
+	if err != nil {
+		return fmt.Errorf("invalid --tags value: %w", err)
+	}
+
 	start := types.StartObservationRequest{
 		CloneID: cloneID,
 		Config:  observationConfig,
-		Tags:    splitFlags(cliCtx.StringSlice("tags")),
+		Tags:    tags,
 		DBName:  cliCtx.String("db-name"),
 	}
 
@@ -565,19 +579,18 @@ func retrieveClonePort(cliCtx *cli.Context, wg *sync.WaitGroup, remoteHost *url.
 	return clone.DB.Port, nil
 }
 
-func splitFlags(flags []string) map[string]string {
-	const maxSplitParts = 2
-
+// splitFlags parses repeated key=value flag entries into a map; an entry without "=" is an error.
+func splitFlags(flags []string) (map[string]string, error) {
 	extraConfig := make(map[string]string, len(flags))
 
-	if len(flags) == 0 {
-		return extraConfig
-	}
-
 	for _, cfg := range flags {
-		parsed := strings.SplitN(cfg, "=", maxSplitParts)
-		extraConfig[parsed[0]] = parsed[1]
+		key, value, found := strings.Cut(cfg, "=")
+		if !found || key == "" {
+			return nil, fmt.Errorf("%q is not in the key=value form", cfg)
+		}
+
+		extraConfig[key] = value
 	}
 
-	return extraConfig
+	return extraConfig, nil
 }

@@ -26,6 +26,9 @@ const (
 	// CloneResetEvent describes the clone reset event.
 	CloneResetEvent = "clone_reset"
 
+	// CloneUpgradeEvent describes the clone major upgrade event.
+	CloneUpgradeEvent = "clone_upgrade"
+
 	// CloneDestroyedEvent describes a clone destruction event.
 	CloneDestroyedEvent = "clone_destroyed"
 
@@ -35,13 +38,25 @@ const (
 	// SnapshotCreatedEvent describes a snapshot creation event.
 	SnapshotCreatedEvent = "snapshot_created"
 
+	// SnapshotUpdatedEvent describes a snapshot update event.
+	SnapshotUpdatedEvent = "snapshot_updated"
+
+	// SnapshotDestroyedEvent describes a snapshot destruction event.
+	SnapshotDestroyedEvent = "snapshot_destroyed"
+
 	// BranchCreatedEvent describes a branch creation event.
 	BranchCreatedEvent = "branch_created"
+
+	// BranchUpdatedEvent describes a branch update event.
+	BranchUpdatedEvent = "branch_updated"
 
 	// BranchDestroyedEvent describes a branch destruction event.
 	BranchDestroyedEvent = "branch_destroyed"
 
 	ConfigUpdatedEvent = "config_updated"
+
+	// ConfigProbedEvent describes a successful Simple-mode probe against a source database.
+	ConfigProbedEvent = "config_probed"
 
 	// AlertEvent describes alert events.
 	AlertEvent = "alert"
@@ -67,7 +82,7 @@ func (a *Agent) SendEvent(ctx context.Context, eventType string, payload interfa
 		return
 	}
 
-	_, err := a.platform.Client.SendTelemetryEvent(ctx, platform.TelemetryEvent{
+	_, err := a.platform.Client().SendTelemetryEvent(ctx, platform.TelemetryEvent{
 		InstanceID: a.instanceID,
 		EventType:  eventType,
 		Payload:    payload,

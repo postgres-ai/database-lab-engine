@@ -18,14 +18,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 	"github.com/pkg/errors"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/billing"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/cloning"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/diagnostic"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/embeddedui"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/mountcheck"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/observer"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision"
@@ -41,6 +41,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/config"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/config/global"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/goroutine"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/networks"
 	"gitlab.com/postgres-ai/database-lab/v3/version"
 )
@@ -62,7 +63,7 @@ func main() {
 
 	config.ApplyGlobals(cfg)
 
-	docker, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	docker, err := client.New(client.FromEnv)
 	if err != nil {
 		log.Fatal("Failed to create a Docker client:", err)
 	}
@@ -84,6 +85,8 @@ func main() {
 
 	log.Msg("Database Lab Instance ID:", engProps.InstanceID)
 	log.Msg("Database Lab Engine version:", version.GetVersion())
+
+	mountcheck.Report(ctx, docker, engProps.ContainerName)
 
 	// Create a platform service to make requests to Platform.
 	platformSvc, err := platform.New(ctx, cfg.Platform, engProps.InstanceID)
@@ -116,7 +119,7 @@ func main() {
 	webhookChan := make(chan webhooks.EventTyper, 1)
 	whs := webhooks.NewService(&cfg.Webhooks, webhookChan)
 
-	go whs.Run(ctx)
+	goroutine.Loop(ctx, "webhooks", func() { whs.Run(ctx) })
 
 	pm := pool.NewPoolManager(&cfg.PoolManager, runner)
 	if err = pm.ReloadPools(); err != nil {
@@ -143,7 +146,7 @@ func main() {
 		log.Errf(errors.WithMessage(err, `failed to init WebSockets Token Manager`).Error())
 	}
 
-	go tokenHolder.RunCleaningUp(ctx)
+	goroutine.Loop(ctx, "websocket token cleanup", func() { tokenHolder.RunCleaningUp(ctx) })
 
 	observingChan := make(chan string, 1)
 
@@ -162,9 +165,9 @@ func main() {
 	}
 
 	obs := observer.NewObserver(docker, &cfg.Observer, pm)
-	billingSvc := billing.New(platformSvc.Client, &engProps, pm)
+	billingSvc := billing.New(platformSvc.Client(), &engProps, pm)
 
-	go removeObservingClones(observingChan, obs)
+	goroutine.Loop(ctx, "observing clones removal", func() { removeObservingClones(observingChan, obs) })
 
 	embeddedUI := embeddedui.New(cfg.EmbeddedUI, engProps, runner, docker)
 
@@ -190,22 +193,23 @@ func main() {
 
 	server := srv.NewServer(&cfg.Server, &cfg.Global, &engProps, docker, cloningSvc, provisioner, retrievalSvc, platformSvc,
 		billingSvc, obs, pm, tm, tokenHolder, logFilter, embeddedUI, reloadConfigFn, webhookChan)
+	server.SetRetention(cfg.Retention)
 
 	server.InitHandlers()
 
-	go func() {
-		if err := server.Run(); err != nil {
+	goroutine.Go("http server", func() {
+		if err := server.Run(ctx); err != nil {
 			log.Msg(err)
 		}
-	}()
+	})
 
 	if cfg.EmbeddedUI.Enabled {
-		go func() {
+		goroutine.Go("embedded UI", func() {
 			if err := embeddedUI.Run(ctx); err != nil {
 				log.Err("failed to start embedded UI container:", err.Error())
 				return
 			}
-		}()
+		})
 	}
 
 	if err := provisioner.Init(); err != nil {
@@ -214,6 +218,11 @@ func main() {
 
 		return
 	}
+
+	// Resolving the clone upgrade target may have to fetch the upgrade image, which is several
+	// gigabytes. Startup does not wait for it: until it lands the status endpoint reports the
+	// upgrade as unavailable, which is what it would report anyway.
+	goroutine.Go("upgrade target resolution", provisioner.ResolveUpgradeTarget)
 
 	systemMetrics := billing.GetSystemMetrics(pm)
 
@@ -234,12 +243,14 @@ func main() {
 
 	shutdownCh := setShutdownListener()
 
-	go setReloadListener(ctx, engProps, provisioner, billingSvc,
-		retrievalSvc, pm, cloningSvc, platformSvc,
-		embeddedUI, server,
-		logCleaner, logFilter, whs)
+	goroutine.Loop(ctx, "config reload listener", func() {
+		setReloadListener(ctx, engProps, provisioner, billingSvc,
+			retrievalSvc, pm, cloningSvc, platformSvc,
+			embeddedUI, server,
+			logCleaner, logFilter, whs)
+	})
 
-	go billingSvc.CollectUsage(ctx, systemMetrics)
+	goroutine.Loop(ctx, "billing usage collection", func() { billingSvc.CollectUsage(ctx, systemMetrics) })
 
 	if err := retrievalSvc.Run(ctx); err != nil {
 		log.Err("failed to run data retrieval service:", err)
@@ -273,14 +284,16 @@ func main() {
 func getNetworkGateway(docker *client.Client, internalNetworkID string) string {
 	gateway := ""
 
-	networkResource, err := docker.NetworkInspect(context.Background(), internalNetworkID, network.InspectOptions{})
+	networkResource, err := docker.NetworkInspect(context.Background(), internalNetworkID, client.NetworkInspectOptions{})
 	if err != nil {
 		log.Err(err.Error())
 		return gateway
 	}
 
-	if len(networkResource.IPAM.Config) > 0 {
-		gateway = networkResource.IPAM.Config[0].Gateway
+	if len(networkResource.Network.IPAM.Config) > 0 {
+		if gw := networkResource.Network.IPAM.Config[0].Gateway; gw.IsValid() {
+			gateway = gw.String()
+		}
 	}
 
 	return gateway
@@ -292,7 +305,7 @@ func getEngineProperties(ctx context.Context, docker *client.Client, cfg *config
 		return global.EngineProps{}, errors.New("hostname is empty")
 	}
 
-	dleContainer, err := docker.ContainerInspect(ctx, hostname)
+	dleContainer, err := docker.ContainerInspect(ctx, hostname, client.ContainerInspectOptions{})
 	if err != nil {
 		return global.EngineProps{}, fmt.Errorf("failed to inspect DLE container: %w", err)
 	}
@@ -309,7 +322,7 @@ func getEngineProperties(ctx context.Context, docker *client.Client, cfg *config
 
 	engProps := global.EngineProps{
 		InstanceID:     instanceID,
-		ContainerName:  strings.Trim(dleContainer.Name, "/"),
+		ContainerName:  strings.Trim(dleContainer.Container.Name, "/"),
 		Infrastructure: infra,
 		EnginePort:     cfg.Server.Port,
 	}
@@ -361,11 +374,13 @@ func reloadConfig(ctx context.Context, engProp global.EngineProps, provisionSvc 
 	}
 
 	provisionSvc.Reload(cfg.Provision, dbCfg)
-	retrievalSvc.Reload(ctx, newRetrievalConfig)
+	retrievalSvc.Reload(ctx, newRetrievalConfig, cfg.Global)
 	cloningSvc.Reload(cfg.Cloning, cfg.Global)
 	platformSvc.Reload(newPlatformSvc)
-	billingSvc.Reload(newPlatformSvc.Client)
+	billingSvc.Reload(newPlatformSvc.Client())
 	server.Reload(cfg.Server)
+	server.SetGlobal(cfg.Global)
+	server.SetRetention(cfg.Retention)
 	whs.Reload(&cfg.Webhooks)
 
 	return nil

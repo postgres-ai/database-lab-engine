@@ -22,7 +22,7 @@ export const formatTuningParams = (
   let formattedTuningParams = ''
 
   if (tuningParams && Object.keys(tuningParams).length > 0) {
-    Object.entries(tuningParams).forEach(([key, value], index) => {
+    Object.entries(tuningParams).forEach(([key, value]) => {
       if (key !== 'shared_preload_libraries' && key !== 'shared_buffers') {
         formattedTuningParams += `${key}=${value}\n`
       }
@@ -33,8 +33,17 @@ export const formatTuningParams = (
   return formattedTuningParams
 }
 
-export const formatTuningParamsToObj = (tuningParams: string | undefined) => {
-  let formattedTuningParams: { [key: string]: string } = {}
+export const formatTuningParamsToObj = (
+  tuningParams: string | { [key: string]: string } | undefined,
+) => {
+  // Simple mode seeds tuningParams as an object (the proposed queryTuning map);
+  // Expert mode keeps it as the textarea string. Pass an already-parsed object
+  // through unchanged so callers never run .split on a non-string.
+  if (tuningParams && typeof tuningParams === 'object') {
+    return tuningParams
+  }
+
+  const formattedTuningParams: { [key: string]: string } = {}
 
   if (tuningParams) {
     const tuningParamsArr = tuningParams.split('\n')

@@ -1,26 +1,10 @@
 import { DatabaseType } from '@postgres.ai/shared/types/api/entities/config'
 
 import { dockerImageOptions } from '../configOptions'
+import { dockerImagesConfig, genericImagePrefix } from '../dockerCatalog'
 import { FormValues } from '../useForm'
 
 const seContainerRegistry = 'se-images'
-const genericImagePrefix = 'postgresai/extended-postgres'
-// Predefined list of Docker images for UI display
-// This list is shown to users for convenient selection
-// IMPORTANT: if user specified an image in config that's not in this list,
-// it will be automatically added via createEnhancedDockerImages()
-const dockerImagesConfig = {
-  '9.6': ['0.5.3', '0.5.2', '0.5.1'],
-  '10': ['0.5.3', '0.5.2', '0.5.1'],
-  '11': ['0.5.3', '0.5.2', '0.5.1'],
-  '12': ['0.5.3', '0.5.2', '0.5.1'],
-  '13': ['0.5.3', '0.5.2', '0.5.1'],
-  '14': ['0.5.3', '0.5.2', '0.5.1'],
-  '15': ['0.5.3', '0.5.2', '0.5.1'],
-  '16': ['0.5.3', '0.5.2', '0.5.1'],
-  '17': ['0.5.3', '0.5.2', '0.5.1'],
-  '18': ['0.6.1'],
-}
 
 export type FormValuesKey = keyof FormValues
 
@@ -35,9 +19,9 @@ type DockerImagesConfig = Record<string, string[]>
 
 export const uniqueChipValue = (values: string) => {
   const splitChipArray = values.split(/[,(\s)(\n)(\r)(\t)(\r\n)]/)
-  let databaseArray = []
+  const databaseArray = []
 
-  for (let i in splitChipArray) {
+  for (const i in splitChipArray) {
     if (
       splitChipArray[i] !== '' &&
       databaseArray.indexOf(splitChipArray[i]) === -1
@@ -70,20 +54,23 @@ const createDockerImages = (
   const dockerImages: DockerImage[] = []
 
   for (const pg_major_version in dockerImagesConfig) {
-    if (dockerImagesConfig.hasOwnProperty(pg_major_version)) {
-      const customTags = dockerImagesConfig[pg_major_version]
+    const hasVersion = Object.prototype.hasOwnProperty.call(
+      dockerImagesConfig,
+      pg_major_version,
+    )
 
-      customTags.forEach((tag) => {
-        const image: DockerImage = {
-          package_group: 'postgresai',
-          pg_major_version,
-          tag: `${pg_major_version}-${tag}`,
-          location: `${genericImagePrefix}:${pg_major_version}-${tag}`,
-        }
+    if (!hasVersion) continue
 
-        dockerImages.push(image)
-      })
-    }
+    dockerImagesConfig[pg_major_version].forEach((tag) => {
+      const image: DockerImage = {
+        package_group: 'postgresai',
+        pg_major_version,
+        tag: `${pg_major_version}-${tag}`,
+        location: `${genericImagePrefix}:${pg_major_version}-${tag}`,
+      }
+
+      dockerImages.push(image)
+    })
   }
 
   return dockerImages
@@ -126,7 +113,7 @@ export const getImageMajorVersion = (pgImage: string | undefined) => {
     return pgServerVersion.includes('.')
       ? pgServerVersion.split('.')[0]
       : pgServerVersion
-  } catch (error) {
+  } catch {
     // Return undefined for malformed image strings
     return undefined
   }
@@ -186,7 +173,7 @@ export const createEnhancedDockerImages = (
   configDockerPath?: string,
   configDockerTag?: string,
 ): DockerImage[] => {
-  let enhancedImages = [...genericDockerImages]
+  const enhancedImages = [...genericDockerImages]
 
   // If there's an image in config, check if we need to add it
   if (configDockerPath && configDockerTag) {

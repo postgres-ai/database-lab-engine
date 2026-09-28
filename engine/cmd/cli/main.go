@@ -15,6 +15,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/cmd/cli/commands/config"
 	"gitlab.com/postgres-ai/database-lab/v3/cmd/cli/commands/global"
 	"gitlab.com/postgres-ai/database-lab/v3/cmd/cli/commands/instance"
+	"gitlab.com/postgres-ai/database-lab/v3/cmd/cli/commands/localinstall"
 	"gitlab.com/postgres-ai/database-lab/v3/cmd/cli/commands/snapshot"
 	"gitlab.com/postgres-ai/database-lab/v3/cmd/cli/commands/teleport"
 	"gitlab.com/postgres-ai/database-lab/v3/cmd/cli/templates"
@@ -37,6 +38,7 @@ func main() {
 			branch.List(),
 
 			// Database Lab API.
+			localinstall.CommandList(),
 			clone.CommandList(),
 			instance.CommandList(),
 			snapshot.CommandList(),
@@ -135,7 +137,12 @@ func loadEnvironmentParams(c *cli.Context) error {
 		}
 
 		if !c.IsSet(commands.TokenKey) {
-			if err := c.Set(commands.TokenKey, env.Token); err != nil {
+			token, err := env.ResolvedToken()
+			if err != nil {
+				return err
+			}
+
+			if err := c.Set(commands.TokenKey, token); err != nil {
 				return err
 			}
 		}

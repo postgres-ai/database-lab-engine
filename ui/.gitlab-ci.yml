@@ -14,9 +14,7 @@ include:
         - ui/**/*
 
 .ui_cache: &ui_cache
-  image:
-    name: node:22-alpine
-    pull_policy: if-not-present
+  image: node:22-alpine
   cache: &cache
     key: "$CI_COMMIT_REF_SLUG"
     paths:
@@ -36,17 +34,50 @@ check-code-style:
 
   script:
     - pnpm --dir ui/ i
-    - pnpm --dir ui/ --filter @postgres.ai/ce lint
+    - pnpm --dir ui/ -r run lint
   interruptible: true
   cache:
     <<: *cache
     policy: push
 
+.ui_pnpm_setup: &ui_pnpm_setup
+  - corepack enable
+  - corepack prepare pnpm@8.15.9 --activate
+  - export PNPM_HOME=/usr/local/bin
+  - pnpm config set store-dir /builds/postgres-ai/database-lab/.pnpm-store/
+
+ui-unit-tests:
+  <<: *ui_checks
+  <<: *ui_cache
+  stage: test
+  variables:
+    CYPRESS_INSTALL_BINARY: "0"
+  before_script: *ui_pnpm_setup
+  script:
+    - pnpm --dir ui/ install --frozen-lockfile
+    - pnpm --dir ui/ -r run test
+  interruptible: true
+
+# The result depends on the advisory database at run time, not on the commit,
+# so a newly published CVE must not block unrelated merge requests.
+ce-dependency-audit:
+  <<: *ui_checks
+  <<: *ui_cache
+  stage: test
+  allow_failure: true
+  variables:
+    CYPRESS_INSTALL_BINARY: "0"
+  before_script: *ui_pnpm_setup
+  script:
+    - pnpm --dir ui/ install --frozen-lockfile
+    - pnpm --dir ui/ audit --prod --audit-level high
+  interruptible: true
+
 semgrep-sast:
   stage: test
   image:
     name: returntocorp/semgrep
-    pull_policy: if-not-present
+    pull_policy: always
   <<: *ui_checks
   variables:
     # See more at semgrep.dev/explore.
@@ -66,10 +97,8 @@ semgrep-sast:
 
 e2e-ce-ui-test:
   <<: *ui_checks
-  image:
-    name: node:22
-    pull_policy: if-not-present
-  stage: integration-test
+  image: node:22
+  stage: e2e
   variables:
     CYPRESS_CACHE_FOLDER: '$CI_PROJECT_DIR/cache/Cypress'
   before_script:

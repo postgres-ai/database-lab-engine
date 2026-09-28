@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/ws"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
@@ -27,6 +28,7 @@ const (
 // MockPersonalTokenVerifier mocks personal verifier methods.
 type MockPersonalTokenVerifier struct {
 	isPersonalTokenEnabled bool
+	email                  string
 }
 
 func (m MockPersonalTokenVerifier) IsAllowedToken(_ context.Context, token string) bool {
@@ -35,6 +37,14 @@ func (m MockPersonalTokenVerifier) IsAllowedToken(_ context.Context, token strin
 
 func (m MockPersonalTokenVerifier) IsPersonalTokenEnabled() bool {
 	return m.isPersonalTokenEnabled
+}
+
+func (m MockPersonalTokenVerifier) AuthenticatePersonalToken(_ context.Context, token string) (platform.UserIdentity, bool) {
+	if !m.isPersonalTokenEnabled || token != testPlatformAccessToken {
+		return platform.UserIdentity{}, false
+	}
+
+	return platform.UserIdentity{Email: m.email}, true
 }
 
 func TestAccess(t *testing.T) {
@@ -54,7 +64,7 @@ func TestAccess(t *testing.T) {
 	}
 
 	mw := Auth{
-		verificationToken: testVerificationToken,
+		verificationToken: StaticToken(testVerificationToken),
 	}
 
 	for _, tc := range testCases {
@@ -67,14 +77,14 @@ func TestAccess(t *testing.T) {
 }
 
 func TestAccess_EmptyVerificationToken(t *testing.T) {
-	mw := Auth{verificationToken: ""}
+	mw := Auth{verificationToken: StaticToken("")}
 
 	assert.True(t, mw.isAccessAllowed(context.Background(), ""))
 	assert.True(t, mw.isAccessAllowed(context.Background(), "anything"))
 }
 
 func TestAccess_NilPersonalTokenVerifier(t *testing.T) {
-	mw := Auth{verificationToken: testVerificationToken, personalTokenVerifier: nil}
+	mw := Auth{verificationToken: StaticToken(testVerificationToken), personalTokenVerifier: nil}
 
 	assert.False(t, mw.isAccessAllowed(context.Background(), "WrongToken"))
 	assert.True(t, mw.isAccessAllowed(context.Background(), testVerificationToken))
@@ -95,7 +105,7 @@ func TestAuthorized(t *testing.T) {
 		{name: "wrong token returns unauthorized", token: "wrong", wantStatus: http.StatusUnauthorized},
 	}
 
-	auth := NewAuth(testVerificationToken, nil)
+	auth := NewAuth(StaticToken(testVerificationToken), nil)
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,7 +120,7 @@ func TestAuthorized(t *testing.T) {
 }
 
 func TestAuthorized_ResponseBody(t *testing.T) {
-	auth := NewAuth(testVerificationToken, nil)
+	auth := NewAuth(StaticToken(testVerificationToken), nil)
 	handler := auth.Authorized(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
@@ -122,6 +132,93 @@ func TestAuthorized_ResponseBody(t *testing.T) {
 	var errResp models.Error
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &errResp))
 	assert.Equal(t, models.ErrCodeUnauthorized, errResp.Code)
+}
+
+func TestAuthorized_UserIdentity(t *testing.T) {
+	testCases := []struct {
+		name      string
+		token     string
+		wantOK    bool
+		wantEmail string
+	}{
+		{name: "personal token attaches identity", token: testPlatformAccessToken, wantOK: true, wantEmail: "u@acme.io"},
+		{name: "shared token has no identity", token: testVerificationToken, wantOK: false, wantEmail: ""},
+	}
+
+	auth := NewAuth(StaticToken(testVerificationToken), MockPersonalTokenVerifier{isPersonalTokenEnabled: true, email: "u@acme.io"})
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotIdentity platform.UserIdentity
+
+			var gotOK bool
+
+			handler := auth.Authorized(func(w http.ResponseWriter, r *http.Request) {
+				gotIdentity, gotOK = UserIdentityFromContext(r.Context())
+				w.WriteHeader(http.StatusOK)
+			})
+
+			req := httptest.NewRequest(http.MethodGet, "/clone", nil)
+			req.Header.Set(VerificationTokenHeader, tc.token)
+			rec := httptest.NewRecorder()
+			handler(rec, req)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			assert.Equal(t, tc.wantOK, gotOK)
+			assert.Equal(t, tc.wantEmail, gotIdentity.Email)
+		})
+	}
+}
+
+func TestAuthorized_ForwardedIdentity(t *testing.T) {
+	testCases := []struct {
+		name              string
+		verificationToken string
+		token             string
+		forwardedEmail    string
+		wantStatus        int
+		wantOK            bool
+		wantEmail         string
+	}{
+		{name: "shared token with forwarded email attaches identity", verificationToken: testVerificationToken,
+			token: testVerificationToken, forwardedEmail: "console@acme.io", wantStatus: http.StatusOK, wantOK: true, wantEmail: "console@acme.io"},
+		{name: "shared token without forwarded email has no identity", verificationToken: testVerificationToken,
+			token: testVerificationToken, wantStatus: http.StatusOK},
+		{name: "personal token ignores forwarded email", verificationToken: testVerificationToken,
+			token: testPlatformAccessToken, forwardedEmail: "spoofed@acme.io", wantStatus: http.StatusOK, wantOK: true, wantEmail: "u@acme.io"},
+		{name: "wrong token with forwarded email is unauthorized", verificationToken: testVerificationToken,
+			token: "wrong", forwardedEmail: "console@acme.io", wantStatus: http.StatusUnauthorized},
+		{name: "disabled authorization ignores forwarded email", verificationToken: "",
+			token: "", forwardedEmail: "console@acme.io", wantStatus: http.StatusOK},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotIdentity platform.UserIdentity
+
+			var gotOK bool
+
+			auth := NewAuth(StaticToken(tc.verificationToken), MockPersonalTokenVerifier{isPersonalTokenEnabled: true, email: "u@acme.io"})
+			handler := auth.Authorized(func(w http.ResponseWriter, r *http.Request) {
+				gotIdentity, gotOK = UserIdentityFromContext(r.Context())
+				w.WriteHeader(http.StatusOK)
+			})
+
+			req := httptest.NewRequest(http.MethodGet, "/clone", nil)
+			req.Header.Set(VerificationTokenHeader, tc.token)
+
+			if tc.forwardedEmail != "" {
+				req.Header.Set(ForwardedUserEmailHeader, tc.forwardedEmail)
+			}
+
+			rec := httptest.NewRecorder()
+			handler(rec, req)
+
+			require.Equal(t, tc.wantStatus, rec.Code)
+			assert.Equal(t, tc.wantOK, gotOK)
+			assert.Equal(t, tc.wantEmail, gotIdentity.Email)
+		})
+	}
 }
 
 func TestAdminMW(t *testing.T) {
@@ -139,7 +236,7 @@ func TestAdminMW(t *testing.T) {
 		{name: "wrong token returns unauthorized", token: "invalid", wantStatus: http.StatusUnauthorized},
 	}
 
-	auth := NewAuth(testVerificationToken, nil)
+	auth := NewAuth(StaticToken(testVerificationToken), nil)
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -154,7 +251,7 @@ func TestAdminMW(t *testing.T) {
 }
 
 func TestAdminMW_WithPersonalToken(t *testing.T) {
-	auth := NewAuth(testVerificationToken, MockPersonalTokenVerifier{isPersonalTokenEnabled: true})
+	auth := NewAuth(StaticToken(testVerificationToken), MockPersonalTokenVerifier{isPersonalTokenEnabled: true})
 	handler := auth.AdminMW(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -178,7 +275,7 @@ func TestWebSocketsMW(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	auth := NewAuth(testVerificationToken, nil)
+	auth := NewAuth(StaticToken(testVerificationToken), nil)
 
 	testCases := []struct {
 		name       string
@@ -213,7 +310,7 @@ func TestWebSocketsMW_TokenExpendedAfterUse(t *testing.T) {
 	token, err := keeper.IssueToken()
 	require.NoError(t, err)
 
-	auth := NewAuth(testVerificationToken, nil)
+	auth := NewAuth(StaticToken(testVerificationToken), nil)
 	handler := auth.WebSocketsMW(keeper, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
@@ -231,9 +328,53 @@ func TestWebSocketsMW_TokenExpendedAfterUse(t *testing.T) {
 
 func TestNewAuth(t *testing.T) {
 	verifier := MockPersonalTokenVerifier{isPersonalTokenEnabled: true}
-	auth := NewAuth("my-token", verifier)
+	auth := NewAuth(StaticToken("my-token"), verifier)
 
 	require.NotNil(t, auth)
-	assert.Equal(t, "my-token", auth.verificationToken)
+	assert.Equal(t, "my-token", auth.verificationToken())
 	assert.Equal(t, verifier, auth.personalTokenVerifier)
+}
+
+func TestAuthorized_TokenRotation(t *testing.T) {
+	const rotatedToken = "RotatedToken"
+
+	currentToken := testVerificationToken
+	auth := NewAuth(func() string { return currentToken }, nil)
+	handler := auth.Authorized(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+
+	request := func(token string) int {
+		req := httptest.NewRequest(http.MethodGet, "/test", nil)
+		req.Header.Set(VerificationTokenHeader, token)
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+
+		return rec.Code
+	}
+
+	assert.Equal(t, http.StatusOK, request(testVerificationToken))
+	assert.Equal(t, http.StatusUnauthorized, request(rotatedToken))
+
+	currentToken = rotatedToken
+
+	assert.Equal(t, http.StatusUnauthorized, request(testVerificationToken))
+	assert.Equal(t, http.StatusOK, request(rotatedToken))
+}
+
+func TestAdminMW_TokenRotation(t *testing.T) {
+	currentToken := testVerificationToken
+	auth := NewAuth(func() string { return currentToken }, nil)
+	handler := auth.AdminMW(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+	req.Header.Set(VerificationTokenHeader, testVerificationToken)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	currentToken = "RotatedToken"
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
 }

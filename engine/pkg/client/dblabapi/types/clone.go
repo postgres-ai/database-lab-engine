@@ -5,6 +5,8 @@
 // Package types provides request structures for Database Lab HTTP API.
 package types
 
+import "gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+
 // CloneCreateRequest represents clone params of a create request.
 type CloneCreateRequest struct {
 	ID                        string                     `json:"id"`
@@ -23,12 +25,33 @@ type CloneUpdateRequest struct {
 	ProtectionDurationMinutes *uint `json:"protectionDurationMinutes,omitempty"`
 }
 
+// SnapshotUpdateRequest represents params of a snapshot update request. Pointer fields
+// distinguish "unset" from a zero value; protection and scheduled deletion are mutually
+// exclusive (setting one clears the other).
+type SnapshotUpdateRequest struct {
+	Protected                 *bool             `json:"protected,omitempty"`
+	ProtectionDurationMinutes *uint             `json:"protectionDurationMinutes,omitempty"`
+	DeleteAt                  *models.LocalTime `json:"deleteAt,omitempty"`
+}
+
+// BranchUpdateRequest represents params of a branch update request. Pointer fields
+// distinguish "unset" from a zero value; protection and scheduled deletion are mutually
+// exclusive (setting one clears the other).
+type BranchUpdateRequest struct {
+	Protected                 *bool             `json:"protected,omitempty"`
+	ProtectionDurationMinutes *uint             `json:"protectionDurationMinutes,omitempty"`
+	DeleteAt                  *models.LocalTime `json:"deleteAt,omitempty"`
+}
+
 // DatabaseRequest represents database params of a clone request.
 type DatabaseRequest struct {
 	Username   string `json:"username"`
 	Password   string `json:"password"`
 	Restricted bool   `json:"restricted"`
 	DBName     string `json:"db_name"`
+	// OwnerUser is resolved server-side from the authenticated identity; it is
+	// never accepted from the client request body.
+	OwnerUser string `json:"-"`
 }
 
 // SnapshotCloneFieldRequest represents snapshot params of a create request.
@@ -40,6 +63,15 @@ type SnapshotCloneFieldRequest struct {
 type ResetCloneRequest struct {
 	SnapshotID string `json:"snapshotID"`
 	Latest     bool   `json:"latest"`
+}
+
+// CloneUpgradeRequest represents params of a clone major upgrade request. The target version is
+// not part of it: it follows from the upgrade image the instance is configured with, and clients
+// read it from the instance status. DockerImage pins the image the upgraded clone starts on; when
+// empty, the engine substitutes the major in the current image tag and keeps every other tag
+// component.
+type CloneUpgradeRequest struct {
+	DockerImage string `json:"dockerImage,omitempty"`
 }
 
 // SnapshotCreateRequest describes params for creating snapshot request.

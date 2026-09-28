@@ -9,6 +9,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"path"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -156,6 +158,7 @@ func (e *EmptyPoolError) Error() string {
 // Manager describes a filesystem manager for ZFS.
 type Manager struct {
 	runner    runners.Runner
+	cfgMu     sync.RWMutex
 	config    Config
 	mu        *sync.Mutex
 	snapshots []resources.Snapshot
@@ -182,17 +185,32 @@ func NewFSManager(runner runners.Runner, config Config) *Manager {
 
 // Pool gets a storage pool.
 func (m *Manager) Pool() *resources.Pool {
+	m.cfgMu.RLock()
+	defer m.cfgMu.RUnlock()
+
 	return m.config.Pool
+}
+
+// Config returns a snapshot of the manager's configuration. UpdateConfig swaps the whole value,
+// so the copy stays consistent after the lock is released; the pool it points to is shared on
+// purpose, because its status is updated in place.
+func (m *Manager) Config() Config {
+	m.cfgMu.RLock()
+	defer m.cfgMu.RUnlock()
+
+	return m.config
 }
 
 // UpdateConfig updates the manager's configuration.
 func (m *Manager) UpdateConfig(cfg Config) {
+	m.cfgMu.Lock()
 	m.config = cfg
+	m.cfgMu.Unlock()
 }
 
 // CreateClone creates a new ZFS clone.
 func (m *Manager) CreateClone(branchName, cloneName, snapshotID string, revision int) error {
-	cloneMountName := m.config.Pool.CloneName(branchName, cloneName, revision)
+	cloneMountName := m.Pool().CloneName(branchName, cloneName, revision)
 
 	log.Dbg(cloneMountName)
 
@@ -205,10 +223,12 @@ func (m *Manager) CreateClone(branchName, cloneName, snapshotID string, revision
 		return fmt.Errorf("clone %q is already exists; skipping", cloneName)
 	}
 
-	cloneMountLocation := m.config.Pool.CloneLocation(branchName, cloneName, revision)
+	cloneMountLocation := m.Pool().CloneLocation(branchName, cloneName, revision)
+	cloneDataDir := m.Pool().ClonePath(branchName, cloneName, revision)
 
-	cmd := fmt.Sprintf("zfs clone -p -o mountpoint=%s %s %s && chown -R %s %s",
-		cloneMountLocation, snapshotID, cloneMountName, m.config.OSUsername, cloneMountLocation)
+	cmd := fmt.Sprintf("zfs clone -p -o mountpoint=%s %s %s && %s",
+		cloneMountLocation, snapshotID, cloneMountName,
+		chownCloneCommand(cloneDataDir, cloneMountLocation, m.Config().OSUsername))
 
 	log.Dbg(cmd)
 
@@ -220,9 +240,52 @@ func (m *Manager) CreateClone(branchName, cloneName, snapshotID string, revision
 	return nil
 }
 
+// EnsureDataOwnership makes dataDir and its contents owned by the engine OS user, walking the tree
+// only when it is not already owned by that user. Running it once while preparing a snapshot lets
+// every clone created from that snapshot inherit correct ownership and skip the recursive walk.
+func (m *Manager) EnsureDataOwnership(dataDir string) error {
+	cmd := ensureOwnershipCommand(dataDir, m.Config().OSUsername)
+
+	log.Dbg(cmd)
+
+	out, err := m.runner.Run(cmd)
+	if err != nil {
+		return errors.Wrapf(err, "failed to ensure data ownership. Out: %v", out)
+	}
+
+	return nil
+}
+
+// ownedByUserCondition returns a shell test that succeeds when path is owned by osUsername. The
+// compared uid derives from osUsername, so the probe never disagrees with the chown that acts on it,
+// and it runs through the same runner as the operation it guards. A failed uid lookup falls back to a
+// non-numeric sentinel so that an unresolvable user never matches a missing path (empty == empty).
+func ownedByUserCondition(path, osUsername string) string {
+	return fmt.Sprintf("[ \"$(stat -c '%%u' '%s' 2>/dev/null)\" = \"$(id -u '%s' 2>/dev/null || echo nouid)\" ]",
+		path, osUsername)
+}
+
+// chownCloneCommand builds the ownership step for a freshly created clone. A ZFS clone inherits file
+// ownership from its origin snapshot, so when the clone data directory is already owned by the engine
+// OS user the expensive recursive walk over the whole data directory is skipped and only the mount
+// directory is adjusted; otherwise ownership is applied recursively. The data directory owner is a
+// sound probe because every ownership change in the pipeline is applied recursively (uniform owner)
+// and PostgreSQL gates startup on the data directory owner.
+func chownCloneCommand(dataDir, mountLocation, osUsername string) string {
+	return fmt.Sprintf("if %s; then chown '%s' '%s'; else chown -R '%s' '%s'; fi",
+		ownedByUserCondition(dataDir, osUsername), osUsername, mountLocation, osUsername, mountLocation)
+}
+
+// ensureOwnershipCommand builds a command that recursively assigns ownership of dataDir to osUsername
+// only when it is not already owned by that user.
+func ensureOwnershipCommand(dataDir, osUsername string) string {
+	return fmt.Sprintf("if ! %s; then chown -R '%s' '%s'; fi",
+		ownedByUserCondition(dataDir, osUsername), osUsername, dataDir)
+}
+
 // DestroyClone destroys a ZFS clone.
 func (m *Manager) DestroyClone(branchName, cloneName string, revision int) error {
-	cloneMountName := m.config.Pool.CloneName(branchName, cloneName, revision)
+	cloneMountName := m.Pool().CloneName(branchName, cloneName, revision)
 
 	log.Dbg(cloneMountName)
 
@@ -236,7 +299,7 @@ func (m *Manager) DestroyClone(branchName, cloneName string, revision int) error
 		return nil
 	}
 
-	cloneDataset := m.config.Pool.CloneDataset(branchName, cloneName)
+	cloneDataset := m.Pool().CloneDataset(branchName, cloneName)
 	cloneOrigins := m.GetDatasetOrigins(cloneDataset)
 
 	if m.hasDependentSnapshots(cloneOrigins, cloneMountName) {
@@ -284,7 +347,7 @@ func (m *Manager) GetDatasetOrigins(cloneDataset string) []string {
 }
 
 func (m *Manager) GetActiveDatasets(cloneDataset string) ([]string, error) {
-	listZfsClonesCmd := fmt.Sprintf("zfs list -t snapshot -H -o name -r %s | grep %s", m.config.Pool.Name, cloneDataset)
+	listZfsClonesCmd := fmt.Sprintf("zfs list -t snapshot -H -o name -r %s | grep %s", m.Pool().Name, cloneDataset)
 
 	out, err := m.runner.Run(listZfsClonesCmd, false)
 	if err != nil {
@@ -324,7 +387,7 @@ func (m *Manager) hasDependentSnapshots(origins []string, cloneMountName string)
 
 // cloneExists checks whether a ZFS clone exists.
 func (m *Manager) cloneExists(name string) (bool, error) {
-	listZfsClonesCmd := "zfs list -r " + m.config.Pool.Name
+	listZfsClonesCmd := "zfs list -r " + m.Pool().Name
 
 	out, err := m.runner.Run(listZfsClonesCmd, false)
 	if err != nil {
@@ -336,6 +399,22 @@ func (m *Manager) cloneExists(name string) (bool, error) {
 
 // ListClonesNames lists ZFS clones.
 func (m *Manager) ListClonesNames() ([]string, error) {
+	datasets, err := m.ListCloneDatasets()
+	if err != nil {
+		return nil, err
+	}
+
+	cloneNames := make([]string, 0, len(datasets))
+
+	for _, dataset := range datasets {
+		cloneNames = append(cloneNames, dataset.Name)
+	}
+
+	return util.Unique(cloneNames), nil
+}
+
+// ListCloneDatasets lists ZFS clone datasets of the pool with their branch and revision.
+func (m *Manager) ListCloneDatasets() ([]thinclones.CloneDataset, error) {
 	listZfsClonesCmd := "zfs list -o name -H"
 
 	cmdOutput, err := m.runner.Run(listZfsClonesCmd, false)
@@ -343,34 +422,53 @@ func (m *Manager) ListClonesNames() ([]string, error) {
 		return nil, errors.Wrap(err, "failed to list clones")
 	}
 
-	cloneNames := []string{}
-	branchPrefix := m.config.Pool.Name + "/branch/"
-	lines := strings.Split(strings.TrimSpace(cmdOutput), "\n")
+	datasets := []thinclones.CloneDataset{}
+	branchPrefix := m.Pool().Name + "/" + branching.BranchDir + "/"
 
-	for _, line := range lines {
-		bc, found := strings.CutPrefix(line, branchPrefix)
+	for _, line := range strings.Split(strings.TrimSpace(cmdOutput), "\n") {
+		bcr, found := strings.CutPrefix(line, branchPrefix)
 		if !found {
 			// It's a pool dataset, not a clone. Skip it.
 			continue
 		}
 
-		segments := strings.Split(bc, "/")
-
-		if len(segments) != numCloneSegments {
-			// It's a branch dataset, not a clone. Skip it.
+		dataset, ok := parseCloneDataset(bcr)
+		if !ok {
 			continue
 		}
 
-		cloneName := segments[1]
-
-		// TODO: check revision suffix.
-
-		if cloneName != "" && !strings.Contains(line, "_pre") {
-			cloneNames = append(cloneNames, cloneName)
-		}
+		datasets = append(datasets, dataset)
 	}
 
-	return util.Unique(cloneNames), nil
+	return datasets, nil
+}
+
+// parseCloneDataset parses the "branch/clone/rN" tail of a clone dataset name. Branch datasets,
+// pre-snapshot clones and datasets without a revision segment are not clones.
+func parseCloneDataset(bcr string) (thinclones.CloneDataset, bool) {
+	segments := strings.Split(bcr, "/")
+
+	if len(segments) != numCloneSegments {
+		return thinclones.CloneDataset{}, false
+	}
+
+	branchName, cloneName := segments[0], segments[1]
+
+	if cloneName == "" || strings.Contains(bcr, "_pre") {
+		return thinclones.CloneDataset{}, false
+	}
+
+	revisionSegment, found := strings.CutPrefix(segments[2], "r")
+	if !found {
+		return thinclones.CloneDataset{}, false
+	}
+
+	revision, err := strconv.Atoi(revisionSegment)
+	if err != nil {
+		return thinclones.CloneDataset{}, false
+	}
+
+	return thinclones.CloneDataset{Branch: branchName, Name: cloneName, Revision: revision}, true
 }
 
 // CreateDataset creates a new dataset.
@@ -388,10 +486,10 @@ func (m *Manager) CreateDataset(datasetName string) error {
 
 // CreateSnapshot creates a new snapshot.
 func (m *Manager) CreateSnapshot(poolSuffix, dataStateAt string) (string, error) {
-	poolName := m.config.Pool.Name
+	poolName := m.Pool().Name
 
 	if poolSuffix != "" {
-		poolName = util.GetPoolName(m.config.Pool.Name, poolSuffix)
+		poolName = util.GetPoolName(m.Pool().Name, poolSuffix)
 	}
 
 	originalDSA := dataStateAt
@@ -422,7 +520,9 @@ func (m *Manager) CreateSnapshot(poolSuffix, dataStateAt string) (string, error)
 		return "", errors.Wrap(err, "failed to create snapshot")
 	}
 
-	cmd = fmt.Sprintf("zfs set %s=%q %s", dataStateAtLabel, strings.TrimSuffix(dataStateAt, m.config.PreSnapshotSuffix), snapshotName)
+	preSnapshotSuffix := m.Config().PreSnapshotSuffix
+
+	cmd = fmt.Sprintf("zfs set %s=%q %s", dataStateAtLabel, strings.TrimSuffix(dataStateAt, preSnapshotSuffix), snapshotName)
 
 	if _, err := m.runner.Run(cmd, true); err != nil {
 		return "", errors.Wrap(err, "failed to set the dataStateAt option for snapshot")
@@ -436,7 +536,7 @@ func (m *Manager) CreateSnapshot(poolSuffix, dataStateAt string) (string, error)
 		}
 	}
 
-	dataStateTime, err := util.ParseCustomTime(strings.TrimSuffix(dataStateAt, m.config.PreSnapshotSuffix))
+	dataStateTime, err := util.ParseCustomTime(strings.TrimSuffix(dataStateAt, preSnapshotSuffix))
 	if err != nil {
 		return "", fmt.Errorf("failed to parse dataStateAt: %w", err)
 	}
@@ -450,11 +550,11 @@ func (m *Manager) CreateSnapshot(poolSuffix, dataStateAt string) (string, error)
 		ID:          snapshotName,
 		CreatedAt:   time.Now(),
 		DataStateAt: dataStateTime,
-		Pool:        m.config.Pool.Name,
+		Pool:        m.Pool().Name,
 		Branch:      branch,
 	}
 
-	if !strings.HasSuffix(snapshotName, m.config.PreSnapshotSuffix) {
+	if !strings.HasSuffix(snapshotName, preSnapshotSuffix) {
 		m.addSnapshotToList(newSnapshot)
 
 		log.Dbg("New snapshot:", newSnapshot)
@@ -509,6 +609,17 @@ func (m *Manager) DestroyDataset(dataset string) error {
 	}
 
 	return nil
+}
+
+// DestroyBranchDataset recursively destroys a branch dataset and everything nested under it:
+// its commit snapshots and the residual committed-snapshot clone datasets that DestroyClone
+// deliberately leaves behind (<pool>/branch/<name>/<clone>/r<n>). Those residuals belong to
+// the branch and must be swept. The recursive destroy has no ZFS backstop against removing a
+// live clone, so callers must run it under the clone-deletion lock (WithBranchDeletionLock),
+// which atomically guarantees no registered clone depends on the branch's snapshots before
+// the destroy proceeds.
+func (m *Manager) DestroyBranchDataset(branchDataset string) error {
+	return m.DestroyDataset(branchDataset)
 }
 
 type snapshotRelation struct {
@@ -579,7 +690,7 @@ func (m *Manager) checkDependentClones(snapshotName string) (string, error) {
 
 // CleanupSnapshots destroys old snapshots considering retention limit and related clones.
 func (m *Manager) CleanupSnapshots(retentionLimit int, mode models.RetrievalMode) ([]string, error) {
-	clonesCmd := fmt.Sprintf("zfs list -S clones -o name,origin -H -r %s", m.config.Pool.Name)
+	clonesCmd := fmt.Sprintf("zfs list -S clones -o name,origin -H -r %s", m.Pool().Name)
 
 	clonesOutput, err := m.runner.Run(clonesCmd)
 	if err != nil {
@@ -595,6 +706,13 @@ func (m *Manager) CleanupSnapshots(retentionLimit int, mode models.RetrievalMode
 
 	busySnapshots = append(busySnapshots, branchHeads...)
 
+	protectedSnapshots, err := m.getProtectedSnapshots()
+	if err != nil {
+		return nil, err
+	}
+
+	busySnapshots = append(busySnapshots, protectedSnapshots...)
+
 	modeFilter := ""
 
 	if mode == models.Physical {
@@ -604,7 +722,7 @@ func (m *Manager) CleanupSnapshots(retentionLimit int, mode models.RetrievalMode
 	cleanupCmd := fmt.Sprintf(
 		"zfs list -t snapshot -H -o name -s %s -s creation -r %s | grep -v clone %s | head -n -%d %s"+
 			"| xargs -n1 --no-run-if-empty zfs destroy -R ",
-		dataStateAtLabel, m.config.Pool.Name, modeFilter, retentionLimit, excludeBusySnapshots(busySnapshots))
+		dataStateAtLabel, m.Pool().Name, modeFilter, retentionLimit, excludeBusySnapshots(busySnapshots))
 
 	out, err := m.runner.Run(cleanupCmd)
 	if err != nil {
@@ -739,7 +857,7 @@ func (m *Manager) getBusySnapshotList(clonesOutput string) []string {
 	systemClones := make(map[string]string)
 	branchingSnapshotDatasets := []string{}
 
-	systemDatasetPrefix := fmt.Sprintf("%s/%s/%s/clone_pre_", m.config.Pool.Name, branching.BranchDir, branching.DefaultBranch)
+	systemDatasetPrefix := fmt.Sprintf("%s/%s/%s/clone_pre_", m.Pool().Name, branching.BranchDir, branching.DefaultBranch)
 
 	for _, line := range strings.Split(clonesOutput, "\n") {
 		cloneLine := strings.FieldsFunc(line, unicode.IsSpace)
@@ -812,25 +930,55 @@ func (m *Manager) getBranchHeadSnapshots() ([]string, error) {
 }
 
 // excludeBusySnapshots excludes snapshots that match a pattern by name.
-// The exclusion logic relies on the fact that snapshots have unique substrings (timestamps).
+// Names are regexp-quoted so metacharacters in a snapshot/dataset name (`.`, etc.) match
+// literally and a protected name cannot accidentally over- or under-match another.
+// regexp.QuoteMeta escapes regex metacharacters, not shell ones: the result is embedded in a
+// single-quoted grep argument run via bash, so a name containing a single quote would break
+// out of the quoting. This is safe only because ZFS rejects single quotes and shell
+// metacharacters in dataset/snapshot names; the patterns here always come from ZFS-listed names.
 func excludeBusySnapshots(busySnapshots []string) string {
 	if len(busySnapshots) == 0 {
 		return ""
 	}
 
-	return fmt.Sprintf("| grep -Ev '%s' ", strings.Join(busySnapshots, "|"))
+	quoted := make([]string, 0, len(busySnapshots))
+	for _, name := range busySnapshots {
+		quoted = append(quoted, regexp.QuoteMeta(name))
+	}
+
+	return fmt.Sprintf("| grep -Ev '%s' ", strings.Join(quoted, "|"))
+}
+
+// getProtectedSnapshots returns names of snapshots with a locally-set, currently-active
+// dle:protected_till. Only local values count (inherited branch-dataset protection must not
+// over-protect every snapshot under it), and an expired or malformed value does not protect.
+func (m *Manager) getProtectedSnapshots() ([]string, error) {
+	protection, err := m.ListProtection()
+	if err != nil {
+		return nil, fmt.Errorf("failed to list protected snapshots: %w", err)
+	}
+
+	protected := make([]string, 0, len(protection))
+
+	for name, props := range protection {
+		if models.ProtectedTillActive(props.ProtectedTill) {
+			protected = append(protected, name)
+		}
+	}
+
+	return protected, nil
 }
 
 // GetSessionState returns a state of a session.
 func (m *Manager) GetSessionState(branch, name string) (*resources.SessionState, error) {
-	entries, err := m.listFilesystems(m.config.Pool.Name)
+	entries, err := m.listFilesystems(m.Pool().Name)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to list filesystems")
 	}
 
 	var sEntry *ListEntry
 
-	entryName := branching.CloneDataset(m.config.Pool.Name, branch, name)
+	entryName := branching.CloneDataset(m.Pool().Name, branch, name)
 
 	for _, entry := range entries {
 		if entry.Name == entryName {
@@ -853,7 +1001,7 @@ func (m *Manager) GetSessionState(branch, name string) (*resources.SessionState,
 
 // GetBatchSessionState returns session states for multiple clones in a single ZFS query.
 func (m *Manager) GetBatchSessionState(requests []resources.SessionStateRequest) (map[string]resources.SessionState, error) {
-	entries, err := m.listFilesystems(m.config.Pool.Name)
+	entries, err := m.listFilesystems(m.Pool().Name)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list filesystems: %w", err)
 	}
@@ -866,7 +1014,7 @@ func (m *Manager) GetBatchSessionState(requests []resources.SessionStateRequest)
 	sessionStates := make(map[string]resources.SessionState, len(requests))
 
 	for _, req := range requests {
-		entryName := branching.CloneDataset(m.config.Pool.Name, req.Branch, req.CloneID)
+		entryName := branching.CloneDataset(m.Pool().Name, req.Branch, req.CloneID)
 
 		if entry, ok := entryMap[entryName]; ok {
 			sessionStates[req.CloneID] = resources.SessionState{
@@ -881,7 +1029,7 @@ func (m *Manager) GetBatchSessionState(requests []resources.SessionStateRequest)
 
 // GetFilesystemState returns a disk state.
 func (m *Manager) GetFilesystemState() (models.FileSystem, error) {
-	parts := strings.SplitN(m.config.Pool.Name, "/", 2)
+	parts := strings.SplitN(m.Pool().Name, "/", 2)
 	if len(parts) == 0 {
 		return models.FileSystem{}, errors.New("failed to get a storage pool name")
 	}
@@ -900,7 +1048,7 @@ func (m *Manager) GetFilesystemState() (models.FileSystem, error) {
 			parentPoolEntry = entry
 		}
 
-		if entry.Name == m.config.Pool.Name {
+		if entry.Name == m.Pool().Name {
 			poolEntry = entry
 		}
 
@@ -927,13 +1075,14 @@ func (m *Manager) GetFilesystemState() (models.FileSystem, error) {
 	return fileSystem, nil
 }
 
-// SnapshotList returns a list of snapshots.
+// SnapshotList returns a copy of the snapshot list. The copy matters: removeSnapshotFromList
+// shifts the internal slice in place under m.mu, so a caller iterating the internal slice would
+// race with a snapshot destruction.
 func (m *Manager) SnapshotList() []resources.Snapshot {
 	m.mu.Lock()
-	snapshots := m.snapshots
-	m.mu.Unlock()
+	defer m.mu.Unlock()
 
-	return snapshots
+	return slices.Clone(m.snapshots)
 }
 
 // RefreshSnapshotList updates the list of snapshots.
@@ -952,7 +1101,10 @@ func (m *Manager) RefreshSnapshotList() {
 }
 
 func (m *Manager) getSnapshots() ([]resources.Snapshot, error) {
-	entries, err := m.listSnapshots(m.config.Pool.Name)
+	cfg := m.Config()
+	poolName := cfg.Pool.Name
+
+	entries, err := m.listSnapshots(poolName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list snapshots: %w", err)
 	}
@@ -961,14 +1113,14 @@ func (m *Manager) getSnapshots() ([]resources.Snapshot, error) {
 
 	for _, entry := range entries {
 		// Filter pre-snapshots, they will not be allowed to be used for cloning.
-		if strings.HasSuffix(entry.Name, m.config.PreSnapshotSuffix) {
+		if strings.HasSuffix(entry.Name, cfg.PreSnapshotSuffix) {
 			continue
 		}
 
 		branch := entry.Branch
 
 		if branch == empty {
-			if parsedBranch := branching.ParseBranchNameFromSnapshot(entry.Name, m.config.Pool.Name); parsedBranch != "" {
+			if parsedBranch := branching.ParseBranchNameFromSnapshot(entry.Name, poolName); parsedBranch != "" {
 				branch = parsedBranch
 			} else {
 				branch = branching.DefaultBranch
@@ -981,7 +1133,7 @@ func (m *Manager) getSnapshots() ([]resources.Snapshot, error) {
 			DataStateAt:       entry.DataStateAt,
 			Used:              entry.Used,
 			LogicalReferenced: entry.LogicalReferenced,
-			Pool:              m.config.Pool.Name,
+			Pool:              poolName,
 			Branch:            branch,
 			Message:           entry.Message,
 		}

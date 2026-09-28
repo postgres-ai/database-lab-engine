@@ -9,13 +9,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util"
 )
 
-const sessionsFilename = "sessions.json"
+const (
+	sessionsFilename = "sessions.json"
+	sessionsFileMode = 0600
+)
 
 // RestoreClonesState restores clones data from disk.
 func (c *Base) RestoreClonesState() error {
@@ -44,8 +48,13 @@ func (c *Base) loadSessionState(sessionsPath string) error {
 		return fmt.Errorf("failed to read sessions data: %w", err)
 	}
 
-	return json.Unmarshal(data, &c.clones)
+	if err := json.Unmarshal(data, &c.clones); err != nil {
+		return fmt.Errorf("failed to decode sessions data: %w", err)
+	}
+
+	return nil
 }
+
 func (c *Base) restartCloneContainers(ctx context.Context) {
 	c.cloneMutex.Lock()
 	defer c.cloneMutex.Unlock()
@@ -102,7 +111,19 @@ func (c *Base) filterRunningClones(ctx context.Context) {
 			snapshotCache[snapshot.ID] = struct{}{}
 		}
 
-		if !c.provision.IsCloneRunning(ctx, wrapper.Clone.ID) {
+		// A clone whose upgrade has not settled keeps its place in the registry even without a
+		// container. RecoverInterruptedUpgrades runs just before this and normally brings such a
+		// clone back up, but it can fail - an unreachable registry when the target image is not
+		// local is enough - and dropping the clone here would put it outside keepClones, so
+		// cleanupInvalidClones would destroy a dataset holding a finished or still-recoverable
+		// upgrade. The state on disk outlives any number of failed recovery attempts; the clone
+		// must outlive them too.
+		//
+		// Only the removal is skipped, never the clone-count bookkeeping below: the origin
+		// snapshot is what a reprovision falls back on, so it has to keep counting this clone.
+		pendingUpgrade := c.provision.HasPendingUpgrade(wrapper.Session, wrapper.Clone)
+
+		if !pendingUpgrade && !c.provision.IsCloneRunning(ctx, wrapper.Clone.ID) {
 			delete(c.clones, cloneID)
 		}
 
@@ -132,5 +153,74 @@ func (c *Base) saveClonesState(sessionsPath string) error {
 		return fmt.Errorf("failed to encode session data: %w", err)
 	}
 
-	return os.WriteFile(sessionsPath, data, 0600)
+	return writeFileAtomic(sessionsPath, data, sessionsFileMode)
+}
+
+// writeFileAtomic writes data to a temporary file in the target directory, syncs it, and renames it
+// over the target path, so a crash at any point leaves either the old or the new file, never a
+// torn one. The directory is synced afterwards to make the rename durable.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary file: %w", err)
+	}
+
+	tmpPath := tmpFile.Name()
+
+	if err := writeAndSync(tmpFile, data, perm); err != nil {
+		_ = os.Remove(tmpPath)
+
+		return err
+	}
+
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+
+		return fmt.Errorf("failed to rename temporary file: %w", err)
+	}
+
+	return syncDir(dir)
+}
+
+func writeAndSync(f *os.File, data []byte, perm os.FileMode) error {
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+
+		return fmt.Errorf("failed to write temporary file: %w", err)
+	}
+
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+
+		return fmt.Errorf("failed to set temporary file permissions: %w", err)
+	}
+
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+
+		return fmt.Errorf("failed to sync temporary file: %w", err)
+	}
+
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("failed to close temporary file: %w", err)
+	}
+
+	return nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("failed to open directory %s: %w", dir, err)
+	}
+
+	defer func() { _ = d.Close() }()
+
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("failed to sync directory %s: %w", dir, err)
+	}
+
+	return nil
 }

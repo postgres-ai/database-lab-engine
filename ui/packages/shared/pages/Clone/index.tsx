@@ -29,6 +29,7 @@ import { PageSpinner } from '@postgres.ai/shared/components/PageSpinner'
 import { DestroyCloneRestrictionModal } from '@postgres.ai/shared/components/DestroyCloneRestrictionModal'
 import { DestroyCloneModal } from '@postgres.ai/shared/components/DestroyCloneModal'
 import { ResetCloneModal } from '@postgres.ai/shared/components/ResetCloneModal'
+import { UpgradeCloneModal } from '@postgres.ai/shared/components/UpgradeCloneModal'
 import { Spinner } from '@postgres.ai/shared/components/Spinner'
 import { round } from '@postgres.ai/shared/utils/numbers'
 import { Tooltip } from '@postgres.ai/shared/components/Tooltip'
@@ -125,7 +126,9 @@ const useStyles = makeStyles(
       rowGap: '16px',
       marginBottom: '20px',
     },
+    // the tooltip anchor around the upgrade button shares this class, so it lays out like a button
     actionButton: {
+      display: 'inline-flex',
       marginRight: '10px',
     },
     remark: {
@@ -199,21 +202,29 @@ export const Clone = observer((props: Props) => {
   const [isOpenRestrictionModal, setIsOpenRestrictionModal] = useState(false)
   const [isOpenDestroyModal, setIsOpenDestroyModal] = useState(false)
   const [isOpenResetModal, setIsOpenResetModal] = useState(false)
+  const [isOpenUpgradeModal, setIsOpenUpgradeModal] = useState(false)
 
   // Initial loading data.
   useEffect(() => {
     stores.main.load(props.instanceId, props.cloneId)
   }, [])
 
+  // Stop clone status polling on unmount.
+  useEffect(() => () => stores.main.stopPolling(), [])
+
   const {
     instance,
     snapshots,
     clone,
     isResettingClone,
+    isUpgradingClone,
     isDestroyingClone,
     isReloading,
     isUpdatingClone,
     isCloneStable,
+    isUpgradeSupported,
+    upgradeTargetVersion,
+    upgradeUnavailableReason,
   } = stores.main
 
   const headRendered = (
@@ -269,6 +280,12 @@ export const Clone = observer((props: Props) => {
   const requestResetClone = () => setIsOpenResetModal(true)
 
   const resetClone = (snapshotId: string) => stores.main.resetClone(snapshotId)
+
+  // Clone major upgrade.
+  const requestUpgradeClone = () => setIsOpenUpgradeModal(true)
+
+  const upgradeClone = (dockerImage?: string) =>
+    stores.main.upgradeClone(dockerImage)
 
   // Clone destroy.
   const requestDestroyClone = () => {
@@ -343,6 +360,7 @@ export const Clone = observer((props: Props) => {
   // Controls.
   const isDisabledControls =
     isResettingClone ||
+    isUpgradingClone ||
     isDestroyingClone ||
     isReloading ||
     isUpdatingClone ||
@@ -367,6 +385,31 @@ export const Clone = observer((props: Props) => {
                 <Spinner size="sm" className={classes.spinner} />
               )}
             </Button>
+            {isUpgradeSupported && (
+              <Tooltip
+                content={
+                  upgradeUnavailableReason ??
+                  'Upgrade clone to a newer PostgreSQL major version'
+                }
+              >
+                {/* a disabled button emits no pointer events, so the wrapper anchors the tooltip */}
+                <span className={classes.actionButton}>
+                  <Button
+                    variant="contained"
+                    color="primary"
+                    onClick={requestUpgradeClone}
+                    disabled={
+                      isDisabledControls || Boolean(upgradeUnavailableReason)
+                    }
+                  >
+                    Upgrade clone
+                    {isUpgradingClone && (
+                      <Spinner size="sm" className={classes.spinner} />
+                    )}
+                  </Button>
+                </span>
+              </Tooltip>
+            )}
             <Button
               variant="contained"
               color="primary"
@@ -413,6 +456,13 @@ export const Clone = observer((props: Props) => {
                 className={classes.errorStub}
               />
             ))}
+          {stores.main.upgradeCloneError && (
+            <ErrorStub
+              title={'Upgrade error'}
+              message={stores.main.upgradeCloneError}
+              className={classes.errorStub}
+            />
+          )}
           {!props.hideBranchingFeatures && <div>
             <p>
               <strong>Branch</strong>
@@ -451,6 +501,17 @@ export const Clone = observer((props: Props) => {
 
             <Status rawClone={clone} className={classes.status} />
           </div>
+          {clone.dbVersion && (
+            <>
+              <br />
+              <div>
+                <p>
+                  <strong>PostgreSQL version</strong>
+                </p>
+                <p className={classes.text}>{clone.dbVersion}</p>
+              </div>
+            </>
+          )}
           <br />
           <div>
             <p>
@@ -522,7 +583,7 @@ export const Clone = observer((props: Props) => {
                       className={classes.textField}
                       margin="normal"
                       fullWidth
-                      // @ts-ignore
+                      // @ts-expect-error TextField forwards readOnly to the input but does not declare it
                       readOnly
                       InputLabelProps={{
                         shrink: true,
@@ -554,7 +615,7 @@ export const Clone = observer((props: Props) => {
                       className={classes.textField}
                       margin="normal"
                       fullWidth
-                      // @ts-ignore
+                      // @ts-expect-error TextField forwards readOnly to the input but does not declare it
                       readOnly
                       InputLabelProps={{
                         shrink: true,
@@ -600,7 +661,7 @@ export const Clone = observer((props: Props) => {
                       className={classes.textField}
                       margin="normal"
                       fullWidth
-                      // @ts-ignore
+                      // @ts-expect-error TextField forwards readOnly to the input but does not declare it
                       readOnly
                       InputLabelProps={{
                         shrink: true,
@@ -749,6 +810,16 @@ export const Clone = observer((props: Props) => {
             onResetClone={resetClone}
             version={instance.state?.engine.version}
           />
+
+          {isUpgradeSupported && upgradeTargetVersion && (
+            <UpgradeCloneModal
+              isOpen={isOpenUpgradeModal}
+              onClose={() => setIsOpenUpgradeModal(false)}
+              clone={clone}
+              targetVersion={upgradeTargetVersion}
+              onUpgradeClone={upgradeClone}
+            />
+          )}
         </>
       </div>
     </>

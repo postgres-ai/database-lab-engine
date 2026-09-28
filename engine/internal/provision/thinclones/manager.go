@@ -30,6 +30,13 @@ func (e *SnapshotExistsError) Error() string {
 	return fmt.Sprintf(`snapshot %s already exists`, e.name)
 }
 
+// CloneDataset identifies a clone dataset by its branch, clone name, and revision.
+type CloneDataset struct {
+	Branch   string
+	Name     string
+	Revision int
+}
+
 // DestroyOptions provides options for destroy commands.
 type DestroyOptions struct {
 	Force bool
@@ -37,12 +44,20 @@ type DestroyOptions struct {
 
 // SnapshotProperties describe custom properties of the dataset.
 type SnapshotProperties struct {
-	Name        string
-	Parent      string
-	Child       string
-	Branch      string
-	Root        string
-	DataStateAt string
-	Message     string
-	Clones      string
+	Name          string
+	Parent        string
+	Child         string
+	Branch        string
+	Root          string
+	DataStateAt   string
+	Message       string
+	Clones        string
+	ProtectedTill string
+	DeleteAt      string
+}
+
+// ProtectionProperties describes the protection-related properties of an entity.
+type ProtectionProperties struct {
+	ProtectedTill string
+	DeleteAt      string
 }

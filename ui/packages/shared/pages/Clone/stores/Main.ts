@@ -10,6 +10,7 @@ import { makeAutoObservable } from 'mobx'
 import { GetInstance } from '@postgres.ai/shared/types/api/endpoints/getInstance'
 import { GetClone } from '@postgres.ai/shared/types/api/endpoints/getClone'
 import { ResetClone } from '@postgres.ai/shared/types/api/endpoints/resetClone'
+import { UpgradeClone } from '@postgres.ai/shared/types/api/endpoints/upgradeClone'
 import { DestroyClone } from '@postgres.ai/shared/types/api/endpoints/destroyClone'
 import { UpdateClone } from '@postgres.ai/shared/types/api/endpoints/updateClone'
 import {
@@ -19,15 +20,15 @@ import {
 import { Clone } from '@postgres.ai/shared/types/api/entities/clone'
 import { Instance } from '@postgres.ai/shared/types/api/entities/instance'
 import { checkIsCloneStable } from '@postgres.ai/shared/utils/clone'
+import { ClonePoller } from '@postgres.ai/shared/utils/clonePoller'
 import { getTextFromUnknownApiError } from '@postgres.ai/shared/utils/api'
 import { InitWS } from '@postgres.ai/shared/types/api/endpoints/initWS'
-
-const UNSTABLE_CLONE_UPDATE_TIMEOUT = 1000
 
 export type Api = SnapshotsApi & {
   getInstance: GetInstance
   getClone: GetClone
   resetClone: ResetClone
+  upgradeClone?: UpgradeClone
   destroyClone: DestroyClone
   updateClone: UpdateClone
   initWS?: InitWS
@@ -50,6 +51,9 @@ export class MainStore {
   isResettingClone = false
   resetCloneError: string | null = null
 
+  isUpgradingClone = false
+  upgradeCloneError: string | null = null
+
   isDestroyingClone = false
   destroyCloneError: string | null = null
 
@@ -58,7 +62,7 @@ export class MainStore {
 
   isReloading = false
 
-  private cloneUpdateTimeout?: number
+  private readonly poller = new ClonePoller()
 
   private readonly api: Api
 
@@ -69,12 +73,44 @@ export class MainStore {
     makeAutoObservable(this)
   }
 
+  // The closed Platform app implements the same Api and may not provide the endpoint, and an
+  // engine without the action does not report it on the instance state. In both cases there is
+  // nothing to show. An engine that reports the action as unavailable still gets the button, so
+  // an admin learns what to configure instead of wondering whether the feature exists.
+  get isUpgradeSupported() {
+    return (
+      Boolean(this.api.upgradeClone) &&
+      Boolean(this.instance?.state?.cloneUpgrade)
+    )
+  }
+
+  // The major an upgrade lands on. It follows from the instance's upgrade image, so the UI reads
+  // it instead of asking for one.
+  get upgradeTargetVersion() {
+    const cloneUpgrade = this.instance?.state?.cloneUpgrade
+
+    return cloneUpgrade?.available ? cloneUpgrade.targetVersion : undefined
+  }
+
+  // Why the engine refuses an upgrade right now. It is always an instance configuration matter,
+  // so it is shown on the disabled action rather than as a clone error.
+  get upgradeUnavailableReason() {
+    const cloneUpgrade = this.instance?.state?.cloneUpgrade
+    if (!cloneUpgrade || cloneUpgrade.available) return undefined
+
+    return (
+      cloneUpgrade.reason ?? 'Clone upgrade is not available on this instance'
+    )
+  }
+
   get isCloneStable() {
     if (!this.clone) return false
     return checkIsCloneStable(this.clone)
   }
 
   load = async (instanceId: string, cloneId: string) => {
+    this.poller.start()
+
     const [isInstanceOk, isCloneOk, isSnapshotsLoaded] = await Promise.all([
       this.loadInstance(instanceId),
       this.loadClone(instanceId, cloneId),
@@ -91,6 +127,8 @@ export class MainStore {
     this.isReloading = false
     return isSuccess
   }
+
+  stopPolling = () => this.poller.stop()
 
   private loadInstance = async (instanceId: string) => {
     const { response, error } = await this.api.getInstance({
@@ -116,7 +154,9 @@ export class MainStore {
   }
 
   private loadClone = async (instanceId: string, cloneId: string) => {
-    window.clearTimeout(this.cloneUpdateTimeout)
+    if (this.poller.isStopped) return false
+
+    this.poller.cancel()
 
     const { response, error } = await this.api.getClone({ instanceId, cloneId })
 
@@ -124,10 +164,7 @@ export class MainStore {
       this.clone = response
 
       if (!this.isCloneStable)
-        this.cloneUpdateTimeout = window.setTimeout(
-          () => this.loadClone(instanceId, cloneId),
-          UNSTABLE_CLONE_UPDATE_TIMEOUT,
-        )
+        this.poller.scheduleNext(() => this.loadClone(instanceId, cloneId))
     }
 
     if (error) {
@@ -162,6 +199,27 @@ export class MainStore {
     if (error) this.resetCloneError = await getTextFromUnknownApiError(error)
 
     this.isResettingClone = false
+
+    return Boolean(response)
+  }
+
+  upgradeClone = async (dockerImage?: string) => {
+    if (!this.instance || !this.clone || !this.api.upgradeClone) return false
+
+    this.isUpgradingClone = true
+    this.upgradeCloneError = null
+
+    const { response, error } = await this.api.upgradeClone({
+      instanceId: this.instance.id,
+      cloneId: this.clone.id,
+      dockerImage,
+    })
+
+    if (response) await this.loadClone(this.instance.id, this.clone.id)
+
+    if (error) this.upgradeCloneError = await getTextFromUnknownApiError(error)
+
+    this.isUpgradingClone = false
 
     return Boolean(response)
   }

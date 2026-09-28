@@ -30,6 +30,9 @@ type mockFSManager struct {
 func (m *mockFSManager) CreateClone(_, _, _ string, _ int) error { return nil }
 func (m *mockFSManager) DestroyClone(_, _ string, _ int) error   { return nil }
 func (m *mockFSManager) ListClonesNames() ([]string, error)      { return m.clones, m.clonesErr }
+func (m *mockFSManager) ListCloneDatasets() ([]thinclones.CloneDataset, error) {
+	return nil, m.clonesErr
+}
 func (m *mockFSManager) GetSessionState(_, _ string) (*resources.SessionState, error) {
 	return nil, nil
 }
@@ -37,6 +40,7 @@ func (m *mockFSManager) GetBatchSessionState(_ []resources.SessionStateRequest) 
 	return nil, nil
 }
 func (m *mockFSManager) GetFilesystemState() (models.FileSystem, error)              { return m.filesystem, m.fsErr }
+func (m *mockFSManager) EnsureDataOwnership(_ string) error                          { return nil }
 func (m *mockFSManager) CreateSnapshot(_, _ string) (string, error)                  { return "", nil }
 func (m *mockFSManager) DestroySnapshot(_ string, _ thinclones.DestroyOptions) error { return nil }
 func (m *mockFSManager) CleanupSnapshots(_ int, _ models.RetrievalMode) ([]string, error) {
@@ -76,6 +80,15 @@ func (m *mockFSManager) HasDependentEntity(_ string) ([]string, error)   { retur
 func (m *mockFSManager) KeepRelation(_ string) error                     { return nil }
 func (m *mockFSManager) GetDatasetOrigins(_ string) []string             { return nil }
 func (m *mockFSManager) GetActiveDatasets(_ string) ([]string, error)    { return nil, nil }
+func (m *mockFSManager) SetProtectedTill(_, _ string) error              { return nil }
+func (m *mockFSManager) SetDeleteAt(_, _ string) error                   { return nil }
+func (m *mockFSManager) GetProtection(_ string) (thinclones.ProtectionProperties, error) {
+	return thinclones.ProtectionProperties{}, nil
+}
+func (m *mockFSManager) ListProtection() (map[string]thinclones.ProtectionProperties, error) {
+	return nil, nil
+}
+func (m *mockFSManager) DestroyBranchDataset(_ string) error { return nil }
 
 func newTestManager(pools map[string]FSManager, poolList *list.List) *Manager {
 	return &Manager{

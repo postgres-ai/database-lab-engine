@@ -34,6 +34,7 @@ type Cloner interface {
 	CreateClone(branch, name, snapshotID string, revision int) error
 	DestroyClone(branch, name string, revision int) error
 	ListClonesNames() ([]string, error)
+	ListCloneDatasets() ([]thinclones.CloneDataset, error)
 }
 
 // StateReporter describes methods of state reporting.
@@ -45,6 +46,7 @@ type StateReporter interface {
 
 // Snapshotter describes methods of snapshot management.
 type Snapshotter interface {
+	EnsureDataOwnership(dataDir string) error
 	CreateSnapshot(poolSuffix, dataStateAt string) (snapshotName string, err error)
 	DestroySnapshot(snapshotName string, options thinclones.DestroyOptions) (err error)
 	CleanupSnapshots(retentionLimit int, mode models.RetrievalMode) ([]string, error)
@@ -59,6 +61,7 @@ type Branching interface {
 	CreateDataset(datasetName string) error
 	CreateBranch(branchName, snapshotID string) error
 	DestroyDataset(dataset string) (err error)
+	DestroyBranchDataset(branchDataset string) error
 	ListBranches() (map[string]string, error)
 	ListAllBranches(filterPools []string) ([]models.BranchEntity, error)
 	GetRepo() (*models.Repo, error)
@@ -81,6 +84,10 @@ type Branching interface {
 	KeepRelation(snapshotName string) error
 	GetDatasetOrigins(snapshotName string) []string
 	GetActiveDatasets(dataset string) ([]string, error)
+	SetProtectedTill(value, target string) error
+	SetDeleteAt(value, target string) error
+	GetProtection(target string) (thinclones.ProtectionProperties, error)
+	ListProtection() (map[string]thinclones.ProtectionProperties, error)
 }
 
 // Pooler describes methods for Pool providing.

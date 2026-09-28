@@ -8,10 +8,17 @@ import "time"
 
 // Clone defines a clone model.
 type Clone struct {
-	ID                    string        `json:"id"`
-	Snapshot              *Snapshot     `json:"snapshot"`
-	Branch                string        `json:"branch"`
-	Revision              int           `json:"revision"`
+	ID       string    `json:"id"`
+	Snapshot *Snapshot `json:"snapshot"`
+	Branch   string    `json:"branch"`
+	Revision int       `json:"revision"`
+	// DockerImage overrides the engine-wide provision image for this clone only. It is set
+	// by a major upgrade and cleared by a reset; empty means the clone runs the engine default.
+	DockerImage string `json:"dockerImage,omitempty"`
+	// DBVersion is the PostgreSQL major version the clone is currently running. It is
+	// reported as a string to match the instance-level version and to keep pre-10 values
+	// ("9.6") intact.
+	DBVersion             string        `json:"dbVersion,omitempty"`
 	Protected             bool          `json:"protected"`
 	ProtectedTill         *LocalTime    `json:"protectedTill,omitempty"`
 	ProtectionWarningSent bool          `json:"-"`
@@ -24,30 +31,13 @@ type Clone struct {
 
 // IsProtected returns true if the clone is currently protected.
 func (c *Clone) IsProtected() bool {
-	if !c.Protected {
-		return false
-	}
-
-	if c.ProtectedTill == nil {
-		return true
-	}
-
-	return c.ProtectedTill.After(time.Now())
+	return isProtected(c.Protected, c.ProtectedTill)
 }
 
 // ProtectionExpiresIn returns the duration until protection expires.
 // Returns 0 if not protected, protection has no expiry, or protection has already expired.
 func (c *Clone) ProtectionExpiresIn() time.Duration {
-	if !c.Protected || c.ProtectedTill == nil {
-		return 0
-	}
-
-	duration := time.Until(c.ProtectedTill.Time)
-	if duration < 0 {
-		return 0
-	}
-
-	return duration
+	return protectionExpiresIn(c.Protected, c.ProtectedTill)
 }
 
 // CloneMetadata contains fields describing a clone model.
@@ -72,4 +62,11 @@ type CloneMetadataView struct {
 	*CloneMetadata
 	CloneDiffSize Size `json:"cloneDiffSize"`
 	LogicalSize   Size `json:"logicalSize"`
+}
+
+// CloneUpgradePlan is what an accepted upgrade request will do. The engine derives both fields,
+// so this is the caller's only account of the version it is getting.
+type CloneUpgradePlan struct {
+	TargetVersion int    `json:"targetVersion"`
+	DockerImage   string `json:"dockerImage"`
 }

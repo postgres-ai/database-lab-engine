@@ -20,8 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 	"github.com/pkg/errors"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/databases/postgres"
@@ -30,6 +29,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools/fs"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
@@ -54,18 +54,32 @@ type PortPool struct {
 
 // Config defines configuration for provisioning.
 type Config struct {
-	PortPool             PortPool          `yaml:"portPool"`
-	DockerImage          string            `yaml:"dockerImage"`
-	UseSudo              bool              `yaml:"useSudo"`
-	KeepUserPasswords    bool              `yaml:"keepUserPasswords"`
-	ContainerConfig      map[string]string `yaml:"containerConfig"`
-	CloneAccessAddresses string            `yaml:"cloneAccessAddresses"`
+	PortPool    PortPool `yaml:"portPool"`
+	DockerImage string   `yaml:"dockerImage"`
+	// PgUpgradeImage runs pg_upgrade for the clone major upgrade action. An empty value is
+	// valid and means the feature is not configured: engine startup is unaffected and only
+	// the upgrade endpoint rejects requests.
+	PgUpgradeImage string `yaml:"pgUpgradeImage"`
+	// PgUpgradeTimeout bounds a single upgrade container run. Zero means defaultUpgradeTimeout.
+	PgUpgradeTimeout time.Duration `yaml:"pgUpgradeTimeout"`
+	// PgUpgradePullTimeout bounds a single image pull made for an upgrade. Zero means
+	// defaultUpgradePullTimeout.
+	PgUpgradePullTimeout time.Duration `yaml:"pgUpgradePullTimeout"`
+	// UpgradeImageAllowList restricts the repositories an upgrade request may name explicitly.
+	// Empty, the default, allows only the repository of the clone image; a single "*" entry
+	// allows any repository.
+	UpgradeImageAllowList []string          `yaml:"upgradeImageAllowList"`
+	UseSudo               bool              `yaml:"useSudo"`
+	KeepUserPasswords     bool              `yaml:"keepUserPasswords"`
+	ContainerConfig       map[string]string `yaml:"containerConfig"`
+	CloneAccessAddresses  string            `yaml:"cloneAccessAddresses"`
 }
 
 // Provisioner describes a struct for ports and clones management.
 type Provisioner struct {
-	config         *Config
-	dbCfg          *resources.DB
+	cfgMu          sync.RWMutex
+	config         Config
+	dbCfg          resources.DB
 	ctx            context.Context
 	dockerClient   *client.Client
 	runner         runners.Runner
@@ -77,9 +91,42 @@ type Provisioner struct {
 	networkID      string
 	instanceID     string
 	gateway        string
+
+	// upgradeTarget caches the major read out of the configured upgrade image itself. Only the
+	// image-inspect path fills it: reading the major out of a release tag costs nothing and needs
+	// no cache, while an inspect is a call to the daemon on every status poll.
+	upgradeTarget upgradeTargetCache
 }
 
-// New creates a new Provisioner instance.
+// upgradeTargetCache holds the major resolved for one upgrade image. The image is part of the
+// entry rather than assumed constant because Reload can repoint provision.pgUpgradeImage, and a
+// major resolved for the previous image must not be answered for the new one.
+type upgradeTargetCache struct {
+	mu    sync.Mutex
+	image string
+	major int
+}
+
+func (c *upgradeTargetCache) get(image string) (int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.image != image || c.major <= 0 {
+		return 0, false
+	}
+
+	return c.major, true
+}
+
+func (c *upgradeTargetCache) set(image string, major int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.image, c.major = image, major
+}
+
+// New creates a new Provisioner instance. The provisioner keeps its own copy of cfg and dbCfg, so
+// both must be non-nil.
 func New(ctx context.Context, cfg *Config, dbCfg *resources.DB, docker *client.Client, pm *pool.Manager,
 	instanceID, networkID, gateway string) (*Provisioner, error) {
 	if err := IsValidConfig(*cfg); err != nil {
@@ -90,8 +137,8 @@ func New(ctx context.Context, cfg *Config, dbCfg *resources.DB, docker *client.C
 		runner:       runners.NewLocalRunner(cfg.UseSudo),
 		mu:           &sync.Mutex{},
 		dockerClient: docker,
-		config:       cfg,
-		dbCfg:        dbCfg,
+		config:       *cfg,
+		dbCfg:        *dbCfg,
 		ctx:          ctx,
 		portChecker:  &localPortChecker{},
 		pm:           pm,
@@ -129,24 +176,51 @@ func isValidConfigModeLocal(config Config) error {
 
 // Init inits provision.
 func (p *Provisioner) Init() error {
-	if err := docker.PrepareImage(p.ctx, p.dockerClient, p.config.DockerImage); err != nil {
-		return fmt.Errorf("cannot prepare docker image %s: %w", p.config.DockerImage, err)
+	dockerImage := p.Config().DockerImage
+
+	if err := docker.PrepareImage(p.ctx, p.dockerClient, dockerImage); err != nil {
+		return fmt.Errorf("cannot prepare docker image %s: %w", dockerImage, err)
 	}
 
 	return nil
 }
 
-// Reload reloads provision configuration.
+// Reload reloads provision configuration. A repointed pgUpgradeImage needs its target resolved
+// again, and the fetch that may involve must not block the reload.
 func (p *Provisioner) Reload(cfg Config, dbCfg resources.DB) {
-	*p.config = cfg
-	*p.dbCfg = dbCfg
+	p.cfgMu.Lock()
+	p.config = cfg
+	p.dbCfg = dbCfg
+	p.cfgMu.Unlock()
+
+	go p.ResolveUpgradeTarget()
+}
+
+// Config returns a snapshot of the provisioning configuration. Reload swaps the whole value, and
+// neither the container config map nor the allow-list slice is ever mutated in place, so the copy
+// stays consistent after the lock is released.
+func (p *Provisioner) Config() Config {
+	p.cfgMu.RLock()
+	defer p.cfgMu.RUnlock()
+
+	return p.config
+}
+
+// DBConfig returns a snapshot of the default database configuration.
+func (p *Provisioner) DBConfig() resources.DB {
+	p.cfgMu.RLock()
+	defer p.cfgMu.RUnlock()
+
+	return p.dbCfg
 }
 
 // ContainerOptions returns provisioner configuration for running containers.
 func (p *Provisioner) ContainerOptions() models.ContainerOptions {
+	cfg := p.Config()
+
 	return models.ContainerOptions{
-		DockerImage:     p.config.DockerImage,
-		ContainerConfig: p.config.ContainerConfig,
+		DockerImage:     cfg.DockerImage,
+		ContainerConfig: cfg.ContainerConfig,
 	}
 }
 
@@ -187,6 +261,7 @@ func (p *Provisioner) StartSession(clone *models.Clone, user resources.Ephemeral
 	}
 
 	appConfig := p.getAppConfig(fsm.Pool(), clone.Branch, name, clone.Revision, port)
+	appConfig.DockerImage = resolveCloneImage(p.Config().DockerImage, clone.DockerImage)
 	appConfig.SetExtraConf(extraConfig)
 
 	if err := fs.CleanupLogsDir(appConfig.DataDir()); err != nil {
@@ -282,6 +357,9 @@ func (p *Provisioner) ResetSession(session *resources.Session, clone *models.Clo
 		return nil, errors.Wrap(err, "failed to create clone")
 	}
 
+	// Reset deliberately keeps the engine-wide image even when the clone carries an override:
+	// re-provisioning from the origin snapshot is what undoes a major upgrade, so the clone has
+	// to come back on the version the snapshot data belongs to.
 	appConfig := p.getAppConfig(newFSManager.Pool(), clone.Branch, name, clone.Revision, session.Port)
 	appConfig.SetExtraConf(session.ExtraConfig)
 
@@ -297,18 +375,33 @@ func (p *Provisioner) ResetSession(session *resources.Session, clone *models.Clo
 		return nil, errors.Wrap(err, "failed to prepare database")
 	}
 
-	snapshotModel := &models.Snapshot{
-		ID:           snapshot.ID,
-		CreatedAt:    models.NewLocalTime(snapshot.CreatedAt),
-		DataStateAt:  models.NewLocalTime(snapshot.DataStateAt),
-		PhysicalSize: snapshot.Used,
-		LogicalSize:  snapshot.LogicalReferenced,
-		Pool:         snapshot.Pool,
-		Branch:       snapshot.Branch,
-		Message:      snapshot.Message,
+	return models.NewSnapshot(*snapshot), nil
+}
+
+// ListProtection aggregates locally-set protection properties of all snapshots across
+// available pools, keyed by snapshot name. It backs the display-only protection cache
+// (refreshProtection); deletion safety never reads it. A failing pool is logged and skipped
+// so a single transient error does not blank protection display for the healthy pools. The
+// delete paths re-read protection live and fail safe instead: manual delete via
+// ensureNotProtected (GetProtection), the sweeper via isProtectedNow (GetProtection, a read
+// error counts as protected), and count-based retention via getProtectedSnapshots (a read
+// error aborts the cleanup for that pool).
+func (p *Provisioner) ListProtection() map[string]thinclones.ProtectionProperties {
+	protection := make(map[string]thinclones.ProtectionProperties)
+
+	for _, activeFSManager := range p.pm.GetAvailableFSManagers() {
+		poolProtection, err := activeFSManager.ListProtection()
+		if err != nil {
+			log.Err(fmt.Sprintf("failed to list protection for pool %s: %v", activeFSManager.Pool().Name, err))
+			continue
+		}
+
+		for name, props := range poolProtection {
+			protection[name] = props
+		}
 	}
 
-	return snapshotModel, nil
+	return protection
 }
 
 // GetSnapshots provides a snapshot list from active pools.
@@ -468,7 +561,9 @@ func getLatestSnapshot(snapshots []resources.Snapshot) (*resources.Snapshot, err
 
 // RevisePortPool checks and aligns availability of the port range.
 func (p *Provisioner) RevisePortPool() error {
-	log.Msg(fmt.Sprintf("Revising availability of the port range [%d - %d]", p.config.PortPool.From, p.config.PortPool.To))
+	portOpts := p.Config().PortPool
+
+	log.Msg(fmt.Sprintf("Revising availability of the port range [%d - %d]", portOpts.From, portOpts.To))
 
 	host, err := hostIP(p.gateway)
 	if err != nil {
@@ -480,7 +575,7 @@ func (p *Provisioner) RevisePortPool() error {
 
 	availablePorts := 0
 
-	for port := p.config.PortPool.From; port <= p.config.PortPool.To; port++ {
+	for port := portOpts.From; port <= portOpts.To; port++ {
 		if err := p.portChecker.checkPortAvailability(host, port); err != nil {
 			log.Msg(fmt.Sprintf("port %d is not available, marking as busy", port))
 
@@ -513,7 +608,7 @@ func hostIP(gateway string) (string, error) {
 
 // allocatePort tries to find a free port and occupy it.
 func (p *Provisioner) allocatePort() (uint, error) {
-	portOpts := p.config.PortPool
+	portOpts := p.Config().PortPool
 
 	attempts := 0
 
@@ -576,7 +671,7 @@ func (p *Provisioner) FreePort(port uint) error {
 // setPortStatus updates the port status.
 // It's not safe to invoke without ports mutex locking. Use allocatePort and FreePort methods.
 func (p *Provisioner) setPortStatus(port uint, bind bool) error {
-	portOpts := p.config.PortPool
+	portOpts := p.Config().PortPool
 
 	if port < portOpts.From || port > portOpts.To {
 		return errors.Errorf("port %d is out of bounds of the port pool", port)
@@ -663,7 +758,7 @@ func (p *Provisioner) stopPoolSessions(fsm pool.FSManager, exceptClones map[stri
 		}
 	}
 
-	clones, err := fsm.ListClonesNames()
+	clones, err := fsm.ListCloneDatasets()
 	if err != nil {
 		return err
 	}
@@ -671,14 +766,11 @@ func (p *Provisioner) stopPoolSessions(fsm pool.FSManager, exceptClones map[stri
 	log.Dbg("Clone list:", clones)
 
 	for _, clone := range clones {
-		if _, ok := exceptClones[clone]; ok {
+		if _, ok := exceptClones[clone.Name]; ok {
 			continue
 		}
 
-		branchName := branching.DefaultBranch // TODO: extract branch from name OR pass as an argument.
-		revision := branching.DefaultRevision // TODO: the same for the revision.
-
-		if err := fsm.DestroyClone(branchName, clone, revision); err != nil {
+		if err := fsm.DestroyClone(clone.Branch, clone.Name, clone.Revision); err != nil {
 			return err
 		}
 	}
@@ -688,17 +780,19 @@ func (p *Provisioner) stopPoolSessions(fsm pool.FSManager, exceptClones map[stri
 
 func (p *Provisioner) getAppConfig(pool *resources.Pool, branch, name string, rev int, port uint) *resources.AppConfig {
 	provisionHosts := p.getProvisionHosts()
+	cfg := p.Config()
+	dbCfg := p.DBConfig()
 
 	appConfig := &resources.AppConfig{
 		CloneName:      name,
 		Branch:         branch,
 		Revision:       rev,
-		DockerImage:    p.config.DockerImage,
+		DockerImage:    cfg.DockerImage,
 		Host:           pool.SocketCloneDir(name),
 		Port:           port,
-		DB:             p.dbCfg,
+		DB:             &dbCfg,
 		Pool:           pool,
-		ContainerConf:  p.config.ContainerConfig,
+		ContainerConf:  cfg.ContainerConfig,
 		NetworkID:      p.networkID,
 		ProvisionHosts: provisionHosts,
 	}
@@ -706,9 +800,27 @@ func (p *Provisioner) getAppConfig(pool *resources.Pool, branch, name string, re
 	return appConfig
 }
 
+// UpgradeImageAllowList returns the repositories an upgrade request may name explicitly, as
+// configured. An empty list stands for the repository of the clone image, which the upgrade
+// endpoint resolves per clone; a "*" entry allows any repository.
+func (p *Provisioner) UpgradeImageAllowList() []string {
+	return p.Config().UpgradeImageAllowList
+}
+
+// resolveCloneImage picks the image a clone container must run. A clone carries an override only
+// after a major upgrade; an empty override means the engine-wide image, which is how a reset
+// returns an upgraded clone to the default version.
+func resolveCloneImage(defaultImage, cloneImage string) string {
+	if cloneImage == "" {
+		return defaultImage
+	}
+
+	return cloneImage
+}
+
 // getProvisionHosts adds an internal Docker gateway to the hosts rule if the user restricts access to IP addresses.
 func (p *Provisioner) getProvisionHosts() string {
-	provisionHosts := p.config.CloneAccessAddresses
+	provisionHosts := p.Config().CloneAccessAddresses
 
 	if provisionHosts == "" || provisionHosts == wildcardIP {
 		return provisionHosts
@@ -846,8 +958,8 @@ func (p *Provisioner) scanCSVLogFile(ctx context.Context, filename string, avail
 }
 
 func (p *Provisioner) prepareDB(pgConf *resources.AppConfig, user resources.EphemeralUser) error {
-	if !p.config.KeepUserPasswords {
-		whitelist := []string{p.dbCfg.Username}
+	if !p.Config().KeepUserPasswords {
+		whitelist := []string{p.DBConfig().Username}
 
 		if err := postgres.ResetAllPasswords(pgConf, whitelist); err != nil {
 			return errors.Wrap(err, "failed to reset all passwords")
@@ -878,7 +990,9 @@ func (p *Provisioner) ReconnectClone(ctx context.Context, cloneName string) erro
 
 // StartCloneContainer starts clone container.
 func (p *Provisioner) StartCloneContainer(ctx context.Context, containerName string) error {
-	return p.dockerClient.ContainerStart(ctx, containerName, container.StartOptions{})
+	_, err := p.dockerClient.ContainerStart(ctx, containerName, client.ContainerStartOptions{})
+
+	return err
 }
 
 // DetectDBVersion detects version of the database.
@@ -890,13 +1004,18 @@ func (p *Provisioner) DetectDBVersion() string {
 
 	pgVersion, err := tools.DetectPGVersion(fsManager.Pool().DataDir())
 	if err != nil {
-		return parseImageVersion(p.config.DockerImage)
+		return parseImageVersion(p.Config().DockerImage)
 	}
 
 	return strconv.FormatFloat(pgVersion, 'g', -1, 64)
 }
 
-var regDockerImage = regexp.MustCompile(":([.0-9]+)")
+// regDockerImage captures the leading integer of an image tag (the part after
+// the final colon). This yields the Postgres major from both legacy dotted tags
+// (`:14.2` → 14, `:9.6` → 9) and the unified tag scheme
+// (`:16-0.7.0-glibc236` → 16), and matches the major returned by the primary
+// PG_VERSION-file detection path.
+var regDockerImage = regexp.MustCompile(`:(\d+)`)
 
 func parseImageVersion(image string) string {
 	allStringSubmatch := regDockerImage.FindAllStringSubmatch(image, -1)

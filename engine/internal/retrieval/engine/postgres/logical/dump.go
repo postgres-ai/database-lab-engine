@@ -13,11 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/api/types/mount"
-	"github.com/docker/docker/client"
 	"github.com/jackc/pgx/v5"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/client"
 	"github.com/pkg/errors"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/diagnostic"
@@ -28,10 +27,10 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools/activity"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools/cont"
-	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools/db"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools/defaults"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools/health"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/options"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/probe"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/config/global"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 )
@@ -93,9 +92,20 @@ type DumpOptions struct {
 
 // Source describes source of data to dump.
 type Source struct {
-	Type       string     `yaml:"type"`
-	Connection Connection `yaml:"connection"`
-	RDS        *RDSConfig `yaml:"rdsIam"`
+	Type string `yaml:"type"`
+	// ConnectionString is an optional libpq connection string (URI or
+	// keyword/value form) describing the source. When set it wins over the
+	// discrete Connection fields and preserves every libpq option (sslmode,
+	// connect_timeout, options, …) end-to-end into pg_dump and the engine's
+	// own pgx connections to the source. The password must never be embedded
+	// in it — it is supplied separately via Connection.Password / PGPASSWORD.
+	//
+	// It is intended for remote/managed sources: the connection target is used
+	// verbatim (including any explicit port), so the local-source reserve-port
+	// remapping in getEnvironmentVariables does not apply when it is set.
+	ConnectionString string     `yaml:"connectionString"`
+	Connection       Connection `yaml:"connection"`
+	RDS              *RDSConfig `yaml:"rdsIam"`
 }
 
 // DumpDefinition describes a database for dumping.
@@ -230,6 +240,10 @@ func (d *DumpJob) Reload(cfg map[string]interface{}) (err error) {
 		return errors.Wrap(err, "failed to unmarshal configuration options")
 	}
 
+	if err := d.applySourceConnectionString(); err != nil {
+		return errors.Wrap(err, "invalid source connection string")
+	}
+
 	if err := d.validate(); err != nil {
 		return errors.Wrap(err, "invalid logical dump job")
 	}
@@ -239,12 +253,40 @@ func (d *DumpJob) Reload(cfg map[string]interface{}) (err error) {
 	return nil
 }
 
+// applySourceConnectionString derives the discrete source connection fields
+// (host/port/username/dbname) from Source.ConnectionString when it is set. The
+// connection string wins over any YAML connection.* values, which then serve
+// only display and validation. The password is never taken from the string —
+// it is kept in Connection.Password (or supplied via PGPASSWORD) so it never
+// reaches logs, telemetry, or projection writes.
+func (d *DumpJob) applySourceConnectionString() error {
+	if d.DumpOptions.Source.ConnectionString == "" {
+		return nil
+	}
+
+	conn, err := probe.ParseConnectionString(d.DumpOptions.Source.ConnectionString)
+	if err != nil {
+		return err
+	}
+
+	password := d.DumpOptions.Source.Connection.Password
+	d.DumpOptions.Source.Connection = Connection{
+		Host:     conn.Host,
+		Port:     conn.Port,
+		DBName:   conn.DBName,
+		Username: conn.Username,
+		Password: password,
+	}
+
+	return nil
+}
+
 // ReportActivity reports the current job activity.
 func (d *DumpJob) ReportActivity(ctx context.Context) (*activity.Activity, error) {
 	dbConnection := d.config.db
 	dbConnection.Password = d.getPassword()
 
-	pgeList, err := dbSourceActivity(ctx, dbConnection)
+	pgeList, err := dbSourceActivity(ctx, d.DumpOptions.Source.ConnectionString, dbConnection)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get source activity: %w", err)
 	}
@@ -319,7 +361,7 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 
 	log.Msg(fmt.Sprintf("Running container: %s. ID: %v", d.dumpContainerName(), containerID))
 
-	if err := d.dockerClient.ContainerStart(ctx, containerID, container.StartOptions{}); err != nil {
+	if _, err := d.dockerClient.ContainerStart(ctx, containerID, client.ContainerStartOptions{}); err != nil {
 		collectDiagnostics(ctx, d.dockerClient, d.dumpContainerName(), dataDir)
 		return errors.Wrapf(err, "failed to start container %q", d.dumpContainerName())
 	}
@@ -389,7 +431,7 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 
 		log.Msg("Running analyze command: ", analyzeCmd)
 
-		if err := tools.ExecCommand(ctx, d.dockerClient, containerID, container.ExecOptions{
+		if err := tools.ExecCommand(ctx, d.dockerClient, containerID, client.ExecCreateOptions{
 			Cmd: analyzeCmd,
 			Env: []string{"PGAPPNAME=" + dleRetrieval},
 		}); err != nil {
@@ -408,12 +450,10 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 	return nil
 }
 
-func collectDiagnostics(ctx context.Context, client *client.Client, postgresName, dataDir string) {
-	filterArgs := filters.NewArgs(
-		filters.KeyValuePair{Key: "label",
-			Value: fmt.Sprintf("%s=%s", cont.DBLabControlLabel, cont.DBLabDumpLabel)})
+func collectDiagnostics(ctx context.Context, docker *client.Client, postgresName, dataDir string) {
+	filterArgs := make(client.Filters).Add("label", fmt.Sprintf("%s=%s", cont.DBLabControlLabel, cont.DBLabDumpLabel))
 
-	if err := diagnostic.CollectDiagnostics(ctx, client, filterArgs, postgresName, dataDir); err != nil {
+	if err := diagnostic.CollectDiagnostics(ctx, docker, filterArgs, postgresName, dataDir); err != nil {
 		log.Err("failed to collect container diagnostics", err)
 	}
 }
@@ -421,9 +461,15 @@ func collectDiagnostics(ctx context.Context, client *client.Client, postgresName
 func (d *DumpJob) getDBList(ctx context.Context) (map[string]DumpDefinition, error) {
 	dbList := make(map[string]DumpDefinition)
 
-	connStr := db.ConnectionString(d.config.db.Host, strconv.Itoa(d.config.db.Port), d.config.db.Username, d.config.db.DBName, d.getPassword())
+	conn := d.config.db
+	conn.Password = d.getPassword()
 
-	querier, err := pgx.Connect(ctx, connStr)
+	pgxCfg, err := sourcePgxConfig(d.DumpOptions.Source.ConnectionString, conn, d.config.db.DBName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build source connection config: %w", err)
+	}
+
+	querier, err := pgx.ConnectConfig(ctx, pgxCfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to DB: %w", err)
 	}
@@ -480,8 +526,8 @@ func (d *DumpJob) cleanupDumpLocation(ctx context.Context, dumpContID string, db
 
 	log.Msg("Running cleanup command: ", cleanupCmd)
 
-	if out, err := tools.ExecCommandWithOutput(ctx, d.dockerClient, dumpContID, container.ExecOptions{
-		Tty: true,
+	if out, err := tools.ExecCommandWithOutput(ctx, d.dockerClient, dumpContID, client.ExecCreateOptions{
+		TTY: true,
 		Cmd: cleanupCmd,
 	}); err != nil {
 		log.Err(out)
@@ -492,7 +538,10 @@ func (d *DumpJob) cleanupDumpLocation(ctx context.Context, dumpContID string, db
 }
 
 func (d *DumpJob) dumpDatabase(ctx context.Context, dumpContID, dbName string, dumpDefinition DumpDefinition) error {
-	dumpCommand := d.buildLogicalDumpCommand(dbName, dumpDefinition)
+	dumpCommand, err := d.buildLogicalDumpCommand(dbName, dumpDefinition)
+	if err != nil {
+		return fmt.Errorf("failed to build dump command: %w", err)
+	}
 
 	if len(dumpDefinition.Tables) > 0 ||
 		len(dumpDefinition.ExcludeTables) > 0 {
@@ -509,8 +558,8 @@ func (d *DumpJob) dumpDatabase(ctx context.Context, dumpContID, dbName string, d
 
 	log.Msg("Running dump command: ", dumpCommand)
 
-	if output, err := d.performDumpCommand(ctx, dumpContID, container.ExecOptions{
-		Tty: true,
+	if output, err := d.performDumpCommand(ctx, dumpContID, client.ExecCreateOptions{
+		TTY: true,
 		Cmd: dumpCommand,
 		Env: d.getExecEnvironmentVariables(),
 	}); err != nil {
@@ -535,7 +584,7 @@ func setupPGData(ctx context.Context, dockerClient *client.Client, dataDir, dump
 		return nil
 	}
 
-	if err := tools.ExecCommand(ctx, dockerClient, dumpContID, container.ExecOptions{
+	if err := tools.ExecCommand(ctx, dockerClient, dumpContID, client.ExecCreateOptions{
 		Cmd: []string{"chown", "-R", "postgres", dataDir},
 	}); err != nil {
 		return errors.Wrap(err, "failed to set permissions")
@@ -588,7 +637,7 @@ func (d *DumpJob) setupConnectionOptions(ctx context.Context) error {
 	return nil
 }
 
-func (d *DumpJob) performDumpCommand(ctx context.Context, contID string, commandCfg container.ExecOptions) (string, error) {
+func (d *DumpJob) performDumpCommand(ctx context.Context, contID string, commandCfg client.ExecCreateOptions) (string, error) {
 	if d.DumpOptions.Restore.Enabled {
 		d.dbMark.DataStateAt = time.Now().Format(tools.DataStateAtFormat)
 	}
@@ -683,36 +732,35 @@ func (d *DumpJob) getExecEnvironmentVariables() []string {
 	return execEnvs
 }
 
-func (d *DumpJob) buildLogicalDumpCommand(dbName string, dump DumpDefinition) []string {
+func (d *DumpJob) buildLogicalDumpCommand(dbName string, dump DumpDefinition) ([]string, error) {
 	// don't use map here, it creates inconsistency in the order of arguments
 	dumpCmd := []string{"pg_dump", "--create"}
 
-	if d.config.db.Host != "" {
-		dumpCmd = append(dumpCmd, "--host", d.config.db.Host)
+	// the immediate-restore branch joins dumpCmd into a single `sh -c` string, so
+	// every value that is not a literal of this function must be shell-quoted to
+	// keep its spaces and metacharacters from breaking argument boundaries or
+	// being interpreted. Custom options are joined verbatim in both paths: they
+	// are operator-written option strings, not values the engine derives.
+	forShell := d.DumpOptions.Restore.Enabled
+	quote := quoteFor(forShell)
+
+	connArgs, err := d.dumpConnectionArgs(dbName, forShell)
+	if err != nil {
+		return nil, err
 	}
 
-	if d.config.db.Port > 0 {
-		dumpCmd = append(dumpCmd, "--port", strconv.Itoa(d.config.db.Port))
-	}
-
-	if d.config.db.Username != "" {
-		dumpCmd = append(dumpCmd, "--username", d.config.db.Username)
-	}
-
-	if dbName != "" {
-		dumpCmd = append(dumpCmd, "--dbname", dbName)
-	}
+	dumpCmd = append(dumpCmd, connArgs...)
 
 	if d.DumpOptions.ParallelJobs > 0 {
 		dumpCmd = append(dumpCmd, "--jobs", strconv.Itoa(d.DumpOptions.ParallelJobs))
 	}
 
 	for _, table := range dump.Tables {
-		dumpCmd = append(dumpCmd, "--table", table)
+		dumpCmd = append(dumpCmd, "--table", quote(table))
 	}
 
 	for _, table := range dump.ExcludeTables {
-		dumpCmd = append(dumpCmd, "--exclude-table", table)
+		dumpCmd = append(dumpCmd, "--exclude-table", quote(table))
 	}
 
 	dumpCmd = append(dumpCmd, d.DumpOptions.CustomOptions...)
@@ -725,16 +773,78 @@ func (d *DumpJob) buildLogicalDumpCommand(dbName string, dump DumpDefinition) []
 
 		log.Dbg(cmd)
 
-		return []string{"sh", "-c", cmd}
+		return []string{"sh", "-c", cmd}, nil
 	}
 
 	dumpCmd = append(dumpCmd, "--format", directoryFormat, "--file", path.Join(d.DumpOptions.DumpLocation, dbName))
 
-	return dumpCmd
+	return dumpCmd, nil
 }
 
+// dumpConnectionArgs returns the pg_dump connection-target arguments for dbName.
+// When Source.ConnectionString is set it passes a single libpq conninfo via -d
+// (preserving sslmode and every other option), with the database overridden to
+// dbName through withDatabase; otherwise it emits the discrete
+// --host/--port/--username/--dbname flags. The two forms are mutually exclusive.
+// The password is never included here — it travels separately via PGPASSWORD
+// (see getExecEnvironmentVariables).
+//
+// When forShell is true every value is shell-quoted, because the
+// immediate-restore path joins the command into a single `sh -c` string where an
+// unquoted connection string (which legitimately contains spaces in the
+// keyword/value form, and may contain shell metacharacters), host, user, or
+// database name (which comes from pg_database of the source) would break
+// argument boundaries or be interpreted. The non-shell exec path takes the
+// values verbatim.
+func (d *DumpJob) dumpConnectionArgs(dbName string, forShell bool) ([]string, error) {
+	quote := quoteFor(forShell)
+
+	if d.DumpOptions.Source.ConnectionString != "" {
+		connStr, err := withDatabase(d.DumpOptions.Source.ConnectionString, dbName)
+		if err != nil {
+			return nil, err
+		}
+
+		return []string{"-d", quote(connStr)}, nil
+	}
+
+	var args []string
+
+	if d.config.db.Host != "" {
+		args = append(args, "--host", quote(d.config.db.Host))
+	}
+
+	if d.config.db.Port > 0 {
+		args = append(args, "--port", strconv.Itoa(d.config.db.Port))
+	}
+
+	if d.config.db.Username != "" {
+		args = append(args, "--username", quote(d.config.db.Username))
+	}
+
+	if dbName != "" {
+		args = append(args, "--dbname", quote(dbName))
+	}
+
+	return args, nil
+}
+
+// quoteFor returns shellQuote when the value is going to be joined into a
+// `sh -c` string, and the identity otherwise, so that the exec path passes the
+// value as its own argv element without literal quotes.
+func quoteFor(forShell bool) func(string) string {
+	if forShell {
+		return shellQuote
+	}
+
+	return func(s string) string { return s }
+}
+
+// buildLogicalRestoreCommand returns the pg_restore half of the dump-and-restore
+// pipeline. It is only ever joined into a `sh -c` string, so the user name is
+// shell-quoted; the target database is a literal of the engine.
 func (d *DumpJob) buildLogicalRestoreCommand(dbName string) []string {
-	restoreCmd := []string{"|", "pg_restore", "--username", d.globalCfg.Database.User(), "--dbname", defaults.DBName}
+	restoreCmd := []string{"|", "pg_restore", "--username", shellQuote(d.globalCfg.Database.User()), "--dbname", defaults.DBName}
 
 	if dbName != defaults.DBName {
 		// To avoid recreating of the default database.

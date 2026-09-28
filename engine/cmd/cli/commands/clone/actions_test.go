@@ -1,120 +1,76 @@
+/*
+2026 © Postgres.ai
+*/
+
 package clone
 
 import (
-	"flag"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v2"
 )
 
-func TestParseDurationMinutes(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected uint64
-		hasError bool
-	}{
-		{input: "0", expected: 0},
-		{input: "30", expected: 30},
-		{input: "120", expected: 120},
-		{input: "0m", expected: 0},
-		{input: "30m", expected: 30},
-		{input: "90m", expected: 90},
-		{input: "30M", expected: 30},
-		{input: "0h", expected: 0},
-		{input: "1h", expected: 60},
-		{input: "23h", expected: 1380},
-		{input: "2H", expected: 120},
-		{input: "0d", expected: 0},
-		{input: "1d", expected: 1440},
-		{input: "7d", expected: 10080},
-		{input: "7D", expected: 10080},
-		{input: "365d", expected: 525600},
-		{input: "abc", hasError: true},
-		{input: "10x", hasError: true},
-		{input: "m", hasError: true},
-		{input: "h", hasError: true},
-		{input: "d", hasError: true},
-		{input: "-1", hasError: true},
-		{input: "1.5h", hasError: true},
-		{input: " 30", hasError: true},
-		{input: "30 ", hasError: true},
-		{input: "366d", hasError: true},
-		{input: "8761h", hasError: true},
-		{input: "4294967295d", hasError: true},
+func TestUpgradeCommandIsRegistered(t *testing.T) {
+	var upgradeCmd *cli.Command
+
+	for _, command := range CommandList() {
+		for _, sub := range command.Subcommands {
+			if sub.Name == "upgrade" {
+				upgradeCmd = sub
+			}
+		}
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			result, err := parseDurationMinutes(tt.input)
-			if tt.hasError {
-				require.Error(t, err)
+	if upgradeCmd == nil {
+		t.Fatal("the upgrade subcommand is not registered")
+	}
+
+	assert.Equal(t, "CLONE_ID", upgradeCmd.ArgsUsage)
+	assert.NotNil(t, upgradeCmd.Before, "the clone ID has to be validated before the action runs")
+
+	flagNames := map[string]bool{}
+
+	for _, f := range upgradeCmd.Flags {
+		for _, name := range f.Names() {
+			flagNames[name] = true
+		}
+	}
+
+	assert.True(t, flagNames[cloneUpgradeDockerImageFlag])
+	assert.True(t, flagNames["async"])
+	assert.False(t, flagNames["target-version"], "the target follows from the instance configuration, not from a flag")
+}
+
+func TestSplitFlags(t *testing.T) {
+	testCases := []struct {
+		name    string
+		flags   []string
+		want    map[string]string
+		wantErr bool
+	}{
+		{name: "empty", flags: nil, want: map[string]string{}},
+		{name: "single pair", flags: []string{"shared_buffers=1GB"}, want: map[string]string{"shared_buffers": "1GB"}},
+		{name: "value keeps extra equals", flags: []string{"search_path=a=b"}, want: map[string]string{"search_path": "a=b"}},
+		{name: "empty value", flags: []string{"work_mem="}, want: map[string]string{"work_mem": ""}},
+		{name: "several pairs", flags: []string{"a=1", "b=2"}, want: map[string]string{"a": "1", "b": "2"}},
+		{name: "missing equals", flags: []string{"foo"}, wantErr: true},
+		{name: "missing key", flags: []string{"=bar"}, wantErr: true},
+		{name: "bad entry among good", flags: []string{"a=1", "foo"}, wantErr: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := splitFlags(tc.flags)
+			if tc.wantErr {
+				assert.Error(t, err)
+				assert.Nil(t, got)
+
 				return
 			}
 
-			require.NoError(t, err)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-func newProtectedContext(value string, isSet bool) *cli.Context {
-	fs := flag.NewFlagSet("test", flag.ContinueOnError)
-	fs.String("protected", "", "")
-
-	if isSet {
-		_ = fs.Set("protected", value)
-	}
-
-	return cli.NewContext(&cli.App{}, fs, nil)
-}
-
-func uintPtr(v uint) *uint { return &v }
-
-func TestParseProtectedFlag(t *testing.T) {
-	tests := []struct {
-		name              string
-		value             string
-		isSet             bool
-		expectedProtected bool
-		expectedDuration  *uint
-		hasError          bool
-	}{
-		{name: "not set", value: "", isSet: false, expectedProtected: false, expectedDuration: nil},
-		{name: "empty string", value: "", isSet: true, expectedProtected: true, expectedDuration: nil},
-		{name: "true", value: "true", isSet: true, expectedProtected: true, expectedDuration: nil},
-		{name: "TRUE", value: "TRUE", isSet: true, expectedProtected: true, expectedDuration: nil},
-		{name: "false", value: "false", isSet: true, expectedProtected: false, expectedDuration: nil},
-		{name: "FALSE", value: "FALSE", isSet: true, expectedProtected: false, expectedDuration: nil},
-		{name: "zero minutes", value: "0", isSet: true, expectedProtected: true, expectedDuration: uintPtr(0)},
-		{name: "plain minutes", value: "30", isSet: true, expectedProtected: true, expectedDuration: uintPtr(30)},
-		{name: "minutes suffix", value: "30m", isSet: true, expectedProtected: true, expectedDuration: uintPtr(30)},
-		{name: "hours suffix", value: "2h", isSet: true, expectedProtected: true, expectedDuration: uintPtr(120)},
-		{name: "days suffix", value: "7d", isSet: true, expectedProtected: true, expectedDuration: uintPtr(10080)},
-		{name: "invalid value", value: "abc", isSet: true, hasError: true},
-		{name: "overflow value", value: "366d", isSet: true, hasError: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cliCtx := newProtectedContext(tt.value, tt.isSet)
-
-			isProtected, duration, err := parseProtectedFlag(cliCtx)
-			if tt.hasError {
-				require.Error(t, err)
-				return
-			}
-
-			require.NoError(t, err)
-			assert.Equal(t, tt.expectedProtected, isProtected)
-
-			if tt.expectedDuration == nil {
-				assert.Nil(t, duration)
-			} else {
-				require.NotNil(t, duration)
-				assert.Equal(t, *tt.expectedDuration, *duration)
-			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }

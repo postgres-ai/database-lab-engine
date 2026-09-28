@@ -13,6 +13,7 @@ import { Config } from '@postgres.ai/shared/types/api/entities/config'
 import { GetConfig } from '@postgres.ai/shared/types/api/endpoints/getConfig'
 import { UpdateConfig } from '@postgres.ai/shared/types/api/endpoints/updateConfig'
 import { TestDbSource } from '@postgres.ai/shared/types/api/endpoints/testDbSource'
+import { ProbeSource } from '@postgres.ai/shared/types/api/endpoints/probeSource'
 import { RefreshInstance } from '@postgres.ai/shared/types/api/endpoints/refreshInstance'
 import { DestroyClone } from '@postgres.ai/shared/types/api/endpoints/destroyClone'
 import { ResetClone } from '@postgres.ai/shared/types/api/endpoints/resetClone'
@@ -47,6 +48,7 @@ export type Api = {
   getConfig?: GetConfig
   updateConfig?: UpdateConfig
   testDbSource?: TestDbSource
+  probeSource?: ProbeSource
   getFullConfig?: GetFullConfig
   getSeImages?: GetSeImages
   getEngine?: GetEngine
@@ -169,9 +171,9 @@ export class MainStore {
     })
   }
 
-  reloadSnapshots = async (branchName?: string) => {
+  reloadSnapshots = async (branchName?: string, silent?: boolean) => {
     if (!this.instance) return
-    await this.snapshots.reload(this.instance.id, branchName)
+    await this.snapshots.reload(this.instance.id, branchName, silent)
   }
 
   reloadInstanceRetrieval = async () => {
@@ -291,17 +293,22 @@ export class MainStore {
       this.fullConfig = response
 
       const splitYML = this.fullConfig.split('---')
-      this.platformUrl = splitYML[0]?.split('url: ')[1]?.split('\n')[0]
+      const platformSection = splitYML[0]?.split('\nplatform:')[1] ?? ''
+      const rawPlatformUrl = platformSection.split('url: ')[1]?.split('\n')[0]
+      this.platformUrl = rawPlatformUrl
+        ?.replace(/['"]+/g, '')
+        .trim()
+        .split(/\s+/)[0]
       this.uiVersion = splitYML[0]
         ?.split('dockerImage: "postgresai/ce-ui:')[2]
         ?.split('\n')[0]
         ?.replace(/['"]+/g, '')
     }
 
-    if (error)
-      this.getFullConfigError = await error
-        .json()
-        .then((err: Error) => err.message)
+    if (error) {
+      const failure = (await error.json()) as { message?: string }
+      this.getFullConfigError = failure.message ?? null
+    }
 
     return response
   }
@@ -344,6 +351,17 @@ export class MainStore {
     if (!this.api.testDbSource) return
 
     const { response, error } = await this.api.testDbSource(values)
+
+    return {
+      response,
+      error,
+    }
+  }
+
+  probeSource = async (values: { url: string; password: string }) => {
+    if (!this.api.probeSource) return
+
+    const { response, error } = await this.api.probeSource(values)
 
     return {
       response,
@@ -402,15 +420,19 @@ export class MainStore {
     this.isReloadingClones = false
   }
 
-  getBranches = async (instanceId: string) => {
+  getBranches = async (instanceId: string, silent?: boolean) => {
     if (!this.api.getBranches) return
-    this.isBranchesLoading = true
+    if (!silent) this.isBranchesLoading = true
 
     const { response, error } = await this.api.getBranches(instanceId)
 
-    this.isBranchesLoading = false
+    if (!silent) this.isBranchesLoading = false
 
-    if (error) this.getBranchesError = await error.json().then((err) => err)
+    if (response) this.getBranchesError = null
+
+    // a silent background refresh must not replace the rendered list with an error stub on a
+    // transient failure; errors surface only on a foreground load.
+    if (error && !silent) this.getBranchesError = await error.json().then((err) => err)
 
     return response
   }

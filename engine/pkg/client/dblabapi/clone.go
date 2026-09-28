@@ -18,6 +18,7 @@ import (
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/observer"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi/types"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -187,14 +188,18 @@ func (c *Client) CreateCloneAsync(ctx context.Context, cloneRequest types.CloneC
 
 // UpdateClone updates an existing Database Lab clone.
 func (c *Client) UpdateClone(ctx context.Context, cloneID string, updateRequest types.CloneUpdateRequest) (*models.Clone, error) {
-	u := c.URL(fmt.Sprintf("/clone/%s", cloneID))
+	return patchJSON[models.Clone](ctx, c, fmt.Sprintf("/clone/%s", cloneID), updateRequest)
+}
 
+// patchJSON encodes payload, sends it as a PATCH request to path, and decodes the
+// response body into a new value of T. Shared by the Update* client methods.
+func patchJSON[T any](ctx context.Context, c *Client, path string, payload any) (*T, error) {
 	body := bytes.NewBuffer(nil)
-	if err := json.NewEncoder(body).Encode(updateRequest); err != nil {
-		return nil, errors.Wrap(err, "failed to encode CloneUpdateRequest")
+	if err := json.NewEncoder(body).Encode(payload); err != nil {
+		return nil, errors.Wrap(err, "failed to encode request")
 	}
 
-	request, err := http.NewRequest(http.MethodPatch, u.String(), body)
+	request, err := http.NewRequest(http.MethodPatch, c.URL(path).String(), body)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to make a request")
 	}
@@ -206,35 +211,56 @@ func (c *Client) UpdateClone(ctx context.Context, cloneID string, updateRequest 
 
 	defer func() { _ = response.Body.Close() }()
 
-	var clone models.Clone
+	var result T
 
-	if err := json.NewDecoder(response.Body).Decode(&clone); err != nil {
+	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
 		return nil, errors.Wrap(err, "failed to decode a response body")
 	}
 
-	return &clone, nil
+	return &result, nil
 }
 
-// ResetClone resets a Database Lab clone session.
-func (c *Client) ResetClone(ctx context.Context, cloneID string, params types.ResetCloneRequest) error {
-	u := c.URL(fmt.Sprintf("/clone/%s/reset", cloneID))
+// postCloneAction posts a JSON body to a clone sub-resource and discards the response. The engine
+// answers these actions with an empty 200 and reports progress through the clone status.
+func (c *Client) postCloneAction(ctx context.Context, cloneID, action string, params any) error {
+	response, err := c.doCloneAction(ctx, cloneID, action, params)
+	if err != nil {
+		return err
+	}
+
+	_ = response.Body.Close()
+
+	return nil
+}
+
+// doCloneAction posts a JSON body to a clone sub-resource and hands the response to the caller,
+// which then owns its body. Actions that answer with one use it; postCloneAction covers the rest.
+func (c *Client) doCloneAction(ctx context.Context, cloneID, action string, params any) (*http.Response, error) {
+	u := c.URL(fmt.Sprintf("/clone/%s/%s", cloneID, action))
 
 	body := bytes.NewBuffer(nil)
 	if err := json.NewEncoder(body).Encode(params); err != nil {
-		return errors.Wrap(err, "failed to encode ResetClone parameters to JSON")
+		return nil, errors.Wrapf(err, "failed to encode %s parameters to JSON", action)
 	}
 
 	request, err := http.NewRequest(http.MethodPost, u.String(), body)
 	if err != nil {
-		return errors.Wrap(err, "failed to make a request")
+		return nil, errors.Wrap(err, "failed to make a request")
 	}
 
 	response, err := c.Do(ctx, request)
 	if err != nil {
-		return errors.Wrap(err, "failed to get response")
+		return nil, errors.Wrap(err, "failed to get response")
 	}
 
-	defer func() { _ = response.Body.Close() }()
+	return response, nil
+}
+
+// ResetClone resets a Database Lab clone session.
+func (c *Client) ResetClone(ctx context.Context, cloneID string, params types.ResetCloneRequest) error {
+	if err := c.ResetCloneAsync(ctx, cloneID, params); err != nil {
+		return err
+	}
 
 	clone, err := c.watchCloneStatus(ctx, cloneID, models.StatusResetting)
 	if err != nil {
@@ -250,26 +276,55 @@ func (c *Client) ResetClone(ctx context.Context, cloneID string, params types.Re
 
 // ResetCloneAsync asynchronously resets a Database Lab clone session.
 func (c *Client) ResetCloneAsync(ctx context.Context, cloneID string, params types.ResetCloneRequest) error {
-	u := c.URL(fmt.Sprintf("/clone/%s/reset", cloneID))
+	return c.postCloneAction(ctx, cloneID, "reset", params)
+}
 
-	body := bytes.NewBuffer(nil)
-	if err := json.NewEncoder(body).Encode(params); err != nil {
-		return errors.Wrap(err, "failed to encode ResetClone parameters to JSON")
+// UpgradeClone starts a major upgrade of a clone and waits for it to finish. It returns the plan
+// the engine accepted, which is what names the version the clone ends up on.
+//
+// Pass a context with a deadline: watchCloneStatus only falls back to the client request timeout
+// when the caller has not set one, and an upgrade routinely outlives that default.
+func (c *Client) UpgradeClone(
+	ctx context.Context, cloneID string, params types.CloneUpgradeRequest) (models.CloneUpgradePlan, error) {
+	plan, err := c.UpgradeCloneAsync(ctx, cloneID, params)
+	if err != nil {
+		return plan, err
 	}
 
-	request, err := http.NewRequest(http.MethodPost, u.String(), body)
+	clone, err := c.watchCloneStatus(ctx, cloneID, models.StatusUpgrading)
 	if err != nil {
-		return errors.Wrap(err, "failed to make a request")
+		return plan, errors.Wrap(err, "failed to watch the clone status")
 	}
 
-	response, err := c.Do(ctx, request)
+	if clone.Status.Code == models.StatusOK {
+		return plan, nil
+	}
+
+	// A warning means the clone is running but not on the target version, which is a failed
+	// upgrade from the caller's point of view.
+	return plan, errors.Errorf("clone has not been upgraded: %s", clone.Status.Message)
+}
+
+// UpgradeCloneAsync starts a major upgrade of a clone and returns without waiting. The engine
+// derives the target version and image, and reports both in the returned plan.
+func (c *Client) UpgradeCloneAsync(
+	ctx context.Context, cloneID string, params types.CloneUpgradeRequest) (models.CloneUpgradePlan, error) {
+	response, err := c.doCloneAction(ctx, cloneID, "upgrade", params)
 	if err != nil {
-		return errors.Wrap(err, "failed to get response")
+		return models.CloneUpgradePlan{}, err
 	}
 
 	defer func() { _ = response.Body.Close() }()
 
-	return nil
+	var plan models.CloneUpgradePlan
+
+	// The upgrade was accepted the moment the engine answered 2xx, so a body that cannot be read
+	// costs the caller the version it would have printed, never the upgrade itself.
+	if err := json.NewDecoder(response.Body).Decode(&plan); err != nil {
+		log.Dbg(fmt.Sprintf("failed to decode the upgrade plan: %s", err))
+	}
+
+	return plan, nil
 }
 
 // DestroyClone destroys a Database Lab clone.
@@ -370,7 +425,8 @@ func (c *Client) SummaryObservation(ctx context.Context, cloneID, sessionID stri
 	return &observationSummary, err
 }
 
-// DownloadArtifact downloads clone observation artifacts.
+// DownloadArtifact downloads clone observation artifacts. The returned body streams the artifact
+// and is not subject to the request timeout; only the wait for the response headers is.
 func (c *Client) DownloadArtifact(ctx context.Context, cloneID, sessionID, artifactType string) (io.ReadCloser, error) {
 	u := c.URL("/observation/download")
 
@@ -385,7 +441,7 @@ func (c *Client) DownloadArtifact(ctx context.Context, cloneID, sessionID, artif
 		return nil, errors.Wrap(err, "failed to make a request")
 	}
 
-	response, err := c.Do(ctx, request)
+	response, err := c.doStream(ctx, request)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to get response")
 	}

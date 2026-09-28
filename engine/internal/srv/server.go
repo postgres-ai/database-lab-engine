@@ -10,12 +10,13 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AlekSi/pointer"
-	"github.com/docker/docker/client"
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
+	"github.com/moby/moby/client"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -28,6 +29,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/probe"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
 	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/metrics"
@@ -40,6 +42,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/goroutine"
 	"gitlab.com/postgres-ai/database-lab/v3/version"
 )
 
@@ -51,7 +54,11 @@ type Server struct {
 	Cloning          *cloning.Base
 	provisioner      *provision.Provisioner
 	Config           *srvCfg.Config
-	Global           *global.Config
+	configMu         sync.RWMutex
+	retention        srvCfg.Retention
+	retentionMu      sync.RWMutex
+	globalCfg        global.Config
+	globalMu         sync.RWMutex
 	engProps         *global.EngineProps
 	Retrieval        *retrieval.Retrieval
 	Platform         *platform.Service
@@ -69,6 +76,7 @@ type Server struct {
 	metricsRegistry  *prometheus.Registry
 	metricsCollector *metrics.Collector
 	metricsCancel    context.CancelFunc
+	imageRegistry    *probe.Registry
 }
 
 // WSService defines a service to manage web-sockets.
@@ -96,7 +104,7 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 
 	server := &Server{
 		Config:      cfg,
-		Global:      globalCfg,
+		globalCfg:   *globalCfg,
 		engProps:    engineProps,
 		Cloning:     cloning,
 		provisioner: provisioner,
@@ -117,6 +125,7 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 		reloadFn:        reloadConfigFn,
 		webhookCh:       webhookCh,
 		metricsRegistry: metricsRegistry,
+		imageRegistry:   probe.NewRegistry(),
 	}
 
 	collector, err := metrics.NewCollector(m, cloning, retrievalSvc, pm, engineProps, dockerClient, startedAt)
@@ -130,7 +139,9 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 		metricsCtx, metricsCancel := context.WithCancel(context.Background())
 		server.metricsCancel = metricsCancel
 
-		go collector.StartBackgroundCollection(metricsCtx, metricsCollectionInterval)
+		goroutine.Loop(metricsCtx, "metrics collection", func() {
+			collector.StartBackgroundCollection(metricsCtx, metricsCollectionInterval)
+		})
 	}
 
 	return server
@@ -149,21 +160,22 @@ func (s *Server) instanceStatus() *models.InstanceStatus {
 			BillingActive:             pointer.ToBool(s.engProps.BillingActive),
 			StartedAt:                 s.startedAt,
 			Telemetry:                 pointer.ToBool(s.Platform.IsTelemetryEnabled()),
-			DisableConfigModification: pointer.ToBool(s.Config.DisableConfigModification),
+			DisableConfigModification: pointer.ToBool(s.configModificationDisabled()),
 		},
-		Pools:       s.provisioner.GetPoolEntryList(),
-		Cloning:     s.Cloning.GetCloningState(),
-		Provisioner: s.provisioner.ContainerOptions(),
+		Pools:        s.provisioner.GetPoolEntryList(),
+		Cloning:      s.Cloning.GetCloningState(),
+		Provisioner:  s.provisioner.ContainerOptions(),
+		CloneUpgrade: s.cloneUpgradeStatus(),
 		Retrieving: models.Retrieving{
-			Mode:        s.Retrieval.State.Mode,
-			Status:      s.Retrieval.State.Status,
+			Mode:        s.Retrieval.State.Mode(),
+			Status:      s.Retrieval.State.Status(),
 			Alerts:      s.Retrieval.State.Alerts(),
-			LastRefresh: s.Retrieval.State.LastRefresh,
+			LastRefresh: s.Retrieval.State.LastRefresh(),
 		},
 	}
 
-	if s.Retrieval.Scheduler.Spec != nil {
-		instanceStatus.Retrieving.NextRefresh = models.NewLocalTime(s.Retrieval.Scheduler.Spec.Next(time.Now()))
+	if spec := s.Retrieval.ScheduleSpec(); spec != nil {
+		instanceStatus.Retrieving.NextRefresh = models.NewLocalTime(spec.Next(time.Now()))
 	}
 
 	s.summarizeStatus(instanceStatus)
@@ -218,20 +230,85 @@ func attachAPI(r *mux.Router) error {
 
 // Reload reloads server configuration.
 func (s *Server) Reload(cfg srvCfg.Config) {
+	s.configMu.Lock()
 	*s.Config = cfg
+	s.configMu.Unlock()
+}
+
+// verificationToken returns the current verification token under the config lock so a token
+// rotated by Reload is enforced on the next request.
+func (s *Server) verificationToken() string {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+
+	return s.Config.VerificationToken
+}
+
+// configModificationDisabled reports whether the config-modification endpoints are disabled,
+// reading under the config lock so a concurrent Reload (which replaces the whole struct) cannot
+// tear the read.
+func (s *Server) configModificationDisabled() bool {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+
+	return s.Config.DisableConfigModification
+}
+
+// Retention returns a copy of the current retention config. The copy is safe to read after
+// the lock is released because srvCfg.Retention holds only value-type fields; this lets the
+// background sweeper and request handlers read it concurrently with SetRetention on reload.
+func (s *Server) Retention() srvCfg.Retention {
+	s.retentionMu.RLock()
+	defer s.retentionMu.RUnlock()
+
+	return s.retention
+}
+
+// GlobalConfig returns a copy of the global config. The copy is safe to read after the lock is
+// released because global.Config holds only value-type fields.
+func (s *Server) GlobalConfig() global.Config {
+	s.globalMu.RLock()
+	defer s.globalMu.RUnlock()
+
+	return s.globalCfg
+}
+
+// SetGlobal replaces the global config under the write lock; called on config reload.
+func (s *Server) SetGlobal(g global.Config) {
+	s.globalMu.Lock()
+	s.globalCfg = g
+	s.globalMu.Unlock()
+}
+
+// SetRetention replaces the retention config under the write lock; called on config reload.
+func (s *Server) SetRetention(r srvCfg.Retention) {
+	s.retentionMu.Lock()
+	s.retention = r
+	s.retentionMu.Unlock()
 }
 
 // InitHandlers initializes handler functions of the HTTP server.
 func (s *Server) InitHandlers() {
-	r := mux.NewRouter().StrictSlash(true).UseEncodedPath()
+	r := s.newRouter()
 
-	authMW := mw.NewAuth(s.Config.VerificationToken, s.Platform)
+	s.httpSrv = api.NewServer(fmt.Sprintf("%s:%d", s.Config.Host, s.Config.Port), mw.Logging(mw.Recover(r)))
+}
+
+// newRouter builds the API router with every route registered.
+func (s *Server) newRouter() *mux.Router {
+	// path variables are decoded by the router, so percent-encoded snapshot ids (as sent by
+	// Swagger UI) reach the handlers in their raw form. Ids that must not contain a slash are
+	// guarded by their own validators, not by the encoding.
+	r := mux.NewRouter().StrictSlash(true)
+
+	authMW := mw.NewAuth(s.verificationToken, s.Platform)
 
 	r.HandleFunc("/status", authMW.Authorized(s.getInstanceStatus)).Methods(http.MethodGet)
 	r.HandleFunc("/snapshots", authMW.Authorized(s.getSnapshots)).Methods(http.MethodGet)
 	r.HandleFunc("/snapshot/{id:.*}", authMW.Authorized(s.getSnapshot)).Methods(http.MethodGet)
 	r.HandleFunc("/snapshot", authMW.Authorized(s.createSnapshot)).Methods(http.MethodPost)
 	r.HandleFunc("/snapshot/{id:.*}", authMW.Authorized(s.deleteSnapshot)).Methods(http.MethodDelete)
+	r.HandleFunc("/snapshot/{id:.*}", authMW.Authorized(s.patchSnapshot)).Methods(http.MethodPatch)
 	r.HandleFunc("/snapshot/clone", authMW.Authorized(s.createSnapshotClone)).Methods(http.MethodPost)
 	r.HandleFunc("/clones", authMW.Authorized(s.clones)).Methods(http.MethodGet)
 	r.HandleFunc("/clone", authMW.Authorized(s.createClone)).Methods(http.MethodPost)
@@ -239,6 +316,7 @@ func (s *Server) InitHandlers() {
 	r.HandleFunc("/clone/{id}", authMW.Authorized(s.patchClone)).Methods(http.MethodPatch)
 	r.HandleFunc("/clone/{id}", authMW.Authorized(s.getClone)).Methods(http.MethodGet)
 	r.HandleFunc("/clone/{id}/reset", authMW.Authorized(s.resetClone)).Methods(http.MethodPost)
+	r.HandleFunc("/clone/{id}/upgrade", authMW.Authorized(s.upgradeClone)).Methods(http.MethodPost)
 	r.HandleFunc("/observation/start", authMW.Authorized(s.startObservation)).Methods(http.MethodPost)
 	r.HandleFunc("/observation/stop", authMW.Authorized(s.stopObservation)).Methods(http.MethodPost)
 	r.HandleFunc("/observation/summary/{clone_id}/{session_id}", authMW.Authorized(s.sessionSummaryObservation)).Methods(http.MethodGet)
@@ -246,11 +324,13 @@ func (s *Server) InitHandlers() {
 	r.HandleFunc("/instance/retrieval", authMW.Authorized(s.retrievalState)).Methods(http.MethodGet)
 
 	r.HandleFunc("/branches", authMW.Authorized(s.listBranches)).Methods(http.MethodGet)
-	r.HandleFunc("/branch/snapshot/{id:.*}", authMW.Authorized(s.getCommit)).Methods(http.MethodGet)
 	r.HandleFunc("/branch", authMW.Authorized(s.createBranch)).Methods(http.MethodPost)
 	r.HandleFunc("/branch/snapshot", authMW.Authorized(s.snapshot)).Methods(http.MethodPost)
+	// the log route is registered before the commit route so a branch named "snapshot" stays reachable.
 	r.HandleFunc("/branch/{branchName}/log", authMW.Authorized(s.log)).Methods(http.MethodGet)
+	r.HandleFunc("/branch/snapshot/{id:.*}", authMW.Authorized(s.getCommit)).Methods(http.MethodGet)
 	r.HandleFunc("/branch/{branchName}", authMW.Authorized(s.deleteBranch)).Methods(http.MethodDelete)
+	r.HandleFunc("/branch/{branchName}", authMW.Authorized(s.patchBranch)).Methods(http.MethodPatch)
 
 	// Sub-route /admin
 	adminR := r.PathPrefix("/admin").Subrouter()
@@ -260,6 +340,7 @@ func (s *Server) InitHandlers() {
 	adminR.HandleFunc("/config.yaml", s.getAdminConfigYaml).Methods(http.MethodGet)
 	adminR.HandleFunc("/config", s.setProjectedAdminConfig).Methods(http.MethodPost)
 	adminR.HandleFunc("/test-db-source", s.testDBSource).Methods(http.MethodPost)
+	adminR.HandleFunc("/probe-source", s.probeSource).Methods(http.MethodPost)
 	adminR.HandleFunc("/billing-status", s.billingStatus).Methods(http.MethodGet)
 	adminR.HandleFunc("/activate", s.activate).Methods(http.MethodPost)
 
@@ -287,12 +368,16 @@ func (s *Server) InitHandlers() {
 	// Show not found error for all other possible routes.
 	r.NotFoundHandler = http.HandlerFunc(api.SendNotFoundError)
 
-	s.httpSrv = &http.Server{Addr: fmt.Sprintf("%s:%d", s.Config.Host, s.Config.Port), Handler: mw.Logging(r)}
+	return r
 }
 
-// Run starts HTTP server on specified port in configuration.
-func (s *Server) Run() error {
+// Run starts HTTP server on specified port in configuration. The provided context governs the
+// background auto-deletion sweeper, which stops when the context is cancelled.
+func (s *Server) Run(ctx context.Context) error {
 	reportLaunching(s.Config)
+
+	goroutine.Loop(ctx, "auto-deletion sweeper", func() { s.runAutoDeletion(ctx) })
+
 	return s.httpSrv.ListenAndServe()
 }
 

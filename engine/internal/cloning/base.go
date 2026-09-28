@@ -30,6 +30,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/goroutine"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/pglog"
 )
 
@@ -50,8 +51,9 @@ type Config struct {
 
 // Base provides cloning service.
 type Base struct {
-	config      *Config
-	global      *global.Config
+	cfgMu       sync.RWMutex
+	config      Config
+	global      global.Config
 	cloneMutex  sync.RWMutex
 	clones      map[string]*CloneWrapper
 	snapshotBox SnapshotBox
@@ -62,11 +64,12 @@ type Base struct {
 }
 
 // NewBase instances a new Base service.
+// The service keeps its own copy of cfg and global, so both must be non-nil.
 func NewBase(cfg *Config, global *global.Config, provision *provision.Provisioner, tm *telemetry.Agent,
 	observingCh chan string, whCh chan webhooks.EventTyper) *Base {
 	return &Base{
-		config:      cfg,
-		global:      global,
+		config:      *cfg,
+		global:      *global,
 		clones:      make(map[string]*CloneWrapper),
 		provision:   provision,
 		tm:          tm,
@@ -80,8 +83,27 @@ func NewBase(cfg *Config, global *global.Config, provision *provision.Provisione
 
 // Reload reloads base cloning configuration.
 func (c *Base) Reload(cfg Config, global global.Config) {
-	*c.config = cfg
-	*c.global = global
+	c.cfgMu.Lock()
+	c.config = cfg
+	c.global = global
+	c.cfgMu.Unlock()
+}
+
+// Config returns a snapshot of the cloning configuration. Reload swaps the whole value, so the
+// copy stays consistent after the lock is released.
+func (c *Base) Config() Config {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+
+	return c.config
+}
+
+// GlobalConfig returns a snapshot of the global configuration the service was reloaded with.
+func (c *Base) GlobalConfig() global.Config {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+
+	return c.global
 }
 
 // Run initializes and runs cloning component.
@@ -94,9 +116,15 @@ func (c *Base) Run(ctx context.Context) error {
 		log.Err("no available snapshots:", err)
 	}
 
+	// A sessions file that exists but cannot be read must stop the startup: an empty clone map
+	// would make cleanupInvalidClones destroy every clone dataset of the pool.
 	if err := c.RestoreClonesState(); err != nil {
-		log.Err("failed to load stored sessions:", err)
+		return fmt.Errorf("failed to load stored sessions: %w", err)
 	}
+
+	// Must precede filterRunningClones: an interrupted upgrade has no container, and the filter
+	// drops container-less clones straight into dataset destruction.
+	c.RecoverInterruptedUpgrades()
 
 	c.restartCloneContainers(ctx)
 
@@ -110,8 +138,8 @@ func (c *Base) Run(ctx context.Context) error {
 		return fmt.Errorf("failed to revise port pool: %w", err)
 	}
 
-	go c.runIdleCheck(ctx)
-	go c.runProtectionLeaseCheck(ctx)
+	goroutine.Loop(ctx, "idle clones check", func() { c.runIdleCheck(ctx) })
+	goroutine.Loop(ctx, "protection lease check", func() { c.runProtectionLeaseCheck(ctx) })
 
 	return nil
 }
@@ -193,13 +221,17 @@ func (c *Base) CreateClone(cloneRequest *types.CloneCreateRequest) (*models.Clon
 		Protected:     cloneRequest.Protected,
 		ProtectedTill: protectedTill,
 		CreatedAt:     models.NewLocalTime(createdAt),
+		// A fresh clone runs the engine-wide image, so the instance version is its version.
+		// Recording it here is what lets the API report a per-clone major at all.
+		DBVersion: c.provision.DetectDBVersion(),
 		Status: models.Status{
 			Code:    models.StatusCreating,
 			Message: models.CloneMessageCreating,
 		},
 		DB: models.Database{
-			Username: cloneRequest.DB.Username,
-			DBName:   cloneRequest.DB.DBName,
+			Username:  cloneRequest.DB.Username,
+			DBName:    cloneRequest.DB.DBName,
+			OwnerUser: cloneRequest.DB.OwnerUser,
 		},
 		Revision: cloneRequest.Revision,
 	}
@@ -242,10 +274,11 @@ func (c *Base) CreateClone(cloneRequest *types.CloneCreateRequest) (*models.Clon
 				EventType: webhooks.CloneCreatedEvent,
 				EntityID:  cloneID,
 			},
-			Host:          c.config.AccessHost,
+			Host:          c.Config().AccessHost,
 			Port:          session.Port,
 			Username:      clone.DB.Username,
 			DBName:        clone.DB.DBName,
+			OwnerUser:     clone.DB.OwnerUser,
 			ContainerName: cloneID,
 		}
 	}()
@@ -254,6 +287,9 @@ func (c *Base) CreateClone(cloneRequest *types.CloneCreateRequest) (*models.Clon
 }
 
 func (c *Base) fillCloneSession(cloneID string, session *resources.Session) {
+	cfg := c.Config()
+	globalCfg := c.GlobalConfig()
+
 	c.cloneMutex.Lock()
 	defer c.cloneMutex.Unlock()
 
@@ -273,19 +309,19 @@ func (c *Base) fillCloneSession(cloneID string, session *resources.Session) {
 	}
 
 	if dbName := clone.DB.DBName; dbName == "" {
-		clone.DB.DBName = c.global.Database.Name()
+		clone.DB.DBName = globalCfg.Database.Name()
 	}
 
 	clone.DB.Port = strconv.FormatUint(uint64(session.Port), 10)
-	clone.DB.Host = c.config.AccessHost
+	clone.DB.Host = cfg.AccessHost
 	clone.DB.ConnStr = fmt.Sprintf("host=%s port=%s user=%s dbname=%s",
 		clone.DB.Host, clone.DB.Port, clone.DB.Username, clone.DB.DBName)
 
 	clone.Metadata = models.CloneMetadata{
 		CloningTime:                    w.TimeStartedAt.Sub(w.TimeCreatedAt).Seconds(),
-		MaxIdleMinutes:                 c.config.MaxIdleMinutes,
-		ProtectionLeaseDurationMinutes: c.config.ProtectionLeaseDurationMinutes,
-		ProtectionMaxDurationMinutes:   c.config.ProtectionMaxDurationMinutes,
+		MaxIdleMinutes:                 cfg.MaxIdleMinutes,
+		ProtectionLeaseDurationMinutes: cfg.ProtectionLeaseDurationMinutes,
+		ProtectionMaxDurationMinutes:   cfg.ProtectionMaxDurationMinutes,
 	}
 }
 
@@ -339,6 +375,12 @@ var errNoSession = errors.New("no clone session")
 func (c *Base) destroyPreChecks(cloneID string, w *CloneWrapper) error {
 	if w.Clone.IsProtected() && w.Clone.Status.Code != models.StatusFatal {
 		return models.New(models.ErrCodeBadRequest, "clone is protected")
+	}
+
+	// A destroy in the middle of pg_upgrade would pull the dataset out from under the running
+	// upgrade container.
+	if w.Clone.Status.Code == models.StatusUpgrading {
+		return models.New(models.ErrCodeBadRequest, "clone is being upgraded")
 	}
 
 	if c.hasDependentSnapshots(w) {
@@ -417,7 +459,7 @@ func (c *Base) destroyClone(cloneID string, w *CloneWrapper) {
 			EventType: webhooks.CloneDeleteEvent,
 			EntityID:  cloneID,
 		},
-		Host:          c.config.AccessHost,
+		Host:          c.Config().AccessHost,
 		Port:          w.Session.Port,
 		Username:      w.Clone.DB.Username,
 		DBName:        w.Clone.DB.DBName,
@@ -486,36 +528,13 @@ func (c *Base) UpdateClone(id string, patch types.CloneUpdateRequest) (*models.C
 	return clone, nil
 }
 
-// calculateProtectionTime calculates the protection expiry time based on the requested duration.
-// If durationMinutes is nil, uses the default from config.
-// If durationMinutes is 0, returns nil (infinite protection) unless max duration is configured.
-// If max duration is configured, the duration is capped at the max.
+// calculateProtectionTime calculates the protection expiry time based on the requested
+// duration, using the clone protection lease as the default and the configured maximum as
+// the cap. The shared logic lives in models.CalculateProtectionTime.
 func (c *Base) calculateProtectionTime(durationMinutes *uint) *models.LocalTime {
-	var minutes uint
+	cfg := c.Config()
 
-	if durationMinutes != nil {
-		minutes = *durationMinutes
-	} else {
-		minutes = c.config.ProtectionLeaseDurationMinutes
-	}
-
-	maxMinutes := c.config.ProtectionMaxDurationMinutes
-
-	if minutes == 0 {
-		if maxMinutes == 0 {
-			return nil
-		}
-
-		minutes = maxMinutes
-	}
-
-	if maxMinutes > 0 && minutes > maxMinutes {
-		minutes = maxMinutes
-	}
-
-	expiry := time.Now().Add(time.Duration(minutes) * time.Minute)
-
-	return models.NewLocalTime(expiry)
+	return models.CalculateProtectionTime(durationMinutes, cfg.ProtectionLeaseDurationMinutes, cfg.ProtectionMaxDurationMinutes)
 }
 
 // UpdateCloneStatus updates the clone status.
@@ -556,7 +575,11 @@ func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) 
 	}
 
 	if w.Session == nil || w.Clone == nil {
-		return models.New(models.ErrCodeNotFound, "clone is not started yet")
+		return models.New(models.ErrCodeBadRequest, "clone is not started yet")
+	}
+
+	if w.Clone.Status.Code == models.StatusUpgrading {
+		return models.New(models.ErrCodeBadRequest, "clone is being upgraded")
 	}
 
 	var snapshotID string
@@ -610,8 +633,15 @@ func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) 
 			return
 		}
 
+		// Reset re-provisions from the snapshot on the engine default image, which is exactly
+		// what undoes a major upgrade, so the per-clone override goes with it and the version
+		// is the instance one again, as on a fresh clone.
+		dbVersion := c.provision.DetectDBVersion()
+
 		c.cloneMutex.Lock()
 		w.Clone.Snapshot = snapshot
+		w.Clone.DockerImage = ""
+		w.Clone.DBVersion = dbVersion
 		c.cloneMutex.Unlock()
 		c.decrementCloneNumber(originalSnapshotID)
 		c.IncrementCloneNumber(snapshot.ID)
@@ -630,7 +660,7 @@ func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) 
 				EventType: webhooks.CloneResetEvent,
 				EntityID:  cloneID,
 			},
-			Host:          c.config.AccessHost,
+			Host:          c.Config().AccessHost,
 			Port:          w.Session.Port,
 			Username:      w.Clone.DB.Username,
 			DBName:        w.Clone.DB.DBName,
@@ -650,12 +680,13 @@ func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) 
 // GetCloningState returns the current state of instance.
 func (c *Base) GetCloningState() models.Cloning {
 	clones := c.GetClones()
+	cfg := c.Config()
 	cloning := models.Cloning{
 		ExpectedCloningTime:            c.getExpectedCloningTime(),
 		Clones:                         clones,
 		NumClones:                      uint64(len(clones)),
-		ProtectionLeaseDurationMinutes: c.config.ProtectionLeaseDurationMinutes,
-		ProtectionMaxDurationMinutes:   c.config.ProtectionMaxDurationMinutes,
+		ProtectionLeaseDurationMinutes: cfg.ProtectionLeaseDurationMinutes,
+		ProtectionMaxDurationMinutes:   cfg.ProtectionMaxDurationMinutes,
 	}
 
 	return cloning
@@ -676,9 +707,74 @@ func (c *Base) GetSnapshotByID(snapshotID string) (*models.Snapshot, error) {
 	return c.getSnapshotByID(snapshotID)
 }
 
-// ReloadSnapshots reloads snapshot list.
+// ReloadSnapshots reloads snapshot list and refreshes cached protection state.
 func (c *Base) ReloadSnapshots() error {
+	c.refreshProtection()
+
 	return c.fetchSnapshots()
+}
+
+// WithBranchDeletionLock runs a branch-destroy closure atomically with respect to clone
+// creation. It holds cloneMutex while checking that none of the given snapshots has a
+// registered clone and then invoking destroy. CreateClone registers a clone in the clones
+// map (under cloneMutex) before it provisions the dataset, so a concurrent creation is
+// either already registered here (the destroy is refused) or blocked on cloneMutex until
+// the destroy completes (its later zfs clone cannot land in a dataset being removed). The
+// map is checked rather than the snapshot clone counter because the counter is bumped under
+// a different lock at a slightly later point than registration.
+func (c *Base) WithBranchDeletionLock(snapshotIDs []string, destroy func() error) error {
+	c.cloneMutex.Lock()
+	defer c.cloneMutex.Unlock()
+
+	if snapshotID := c.cloneDependentSnapshotLocked(snapshotIDs); snapshotID != "" {
+		return fmt.Errorf("snapshot %s has a dependent clone", snapshotID)
+	}
+
+	return destroy()
+}
+
+// cloneDependentSnapshotLocked returns the first of the given snapshots that has a
+// registered clone, or an empty string if none do. It assumes cloneMutex is held.
+func (c *Base) cloneDependentSnapshotLocked(snapshotIDs []string) string {
+	wanted := make(map[string]struct{}, len(snapshotIDs))
+	for _, id := range snapshotIDs {
+		wanted[id] = struct{}{}
+	}
+
+	for _, w := range c.clones {
+		if w == nil || w.Clone.Snapshot == nil {
+			continue
+		}
+
+		if _, ok := wanted[w.Clone.Snapshot.ID]; ok {
+			return w.Clone.Snapshot.ID
+		}
+	}
+
+	return ""
+}
+
+// ClonedSnapshots returns the set of snapshot IDs that currently back at least one registered
+// clone. The auto-deletion sweeper consults it to decide whether a branch still has a live clone
+// dependent, using the same registry that WithBranchDeletionLock checks before a destroy so the
+// deletion clock and the destroy guard cannot disagree. A branch's own residual committed-snapshot
+// datasets (<pool>/branch/<name>/<clone>/r<n>), left behind by DestroyClone and destroyed
+// recursively together with the branch, are not registered clones and so are absent from the set.
+func (c *Base) ClonedSnapshots() map[string]struct{} {
+	c.cloneMutex.RLock()
+	defer c.cloneMutex.RUnlock()
+
+	ids := make(map[string]struct{}, len(c.clones))
+
+	for _, w := range c.clones {
+		if w == nil || w.Clone == nil || w.Clone.Snapshot == nil {
+			continue
+		}
+
+		ids[w.Clone.Snapshot.ID] = struct{}{}
+	}
+
+	return ids
 }
 
 // GetClones returns the list of clones descend ordered by creation time.
@@ -788,7 +884,7 @@ func (c *Base) getExpectedCloningTime() float64 {
 }
 
 func (c *Base) runIdleCheck(ctx context.Context) {
-	if c.config.MaxIdleMinutes == 0 {
+	if c.Config().MaxIdleMinutes == 0 {
 		return
 	}
 
@@ -836,10 +932,11 @@ func (c *Base) destroyIdleClones(ctx context.Context) {
 func (c *Base) isIdleClone(wrapper *CloneWrapper) (bool, error) {
 	currentTime := time.Now()
 
-	idleDuration := time.Duration(c.config.MaxIdleMinutes) * time.Minute
+	idleDuration := time.Duration(c.Config().MaxIdleMinutes) * time.Minute
 	minimumTime := currentTime.Add(-idleDuration)
 
-	if wrapper.Clone.IsProtected() || wrapper.Clone.Status.Code == models.StatusExporting || wrapper.TimeStartedAt.After(minimumTime) ||
+	if wrapper.Clone.IsProtected() || wrapper.Clone.Status.Code == models.StatusExporting ||
+		wrapper.Clone.Status.Code == models.StatusUpgrading || wrapper.TimeStartedAt.After(minimumTime) ||
 		c.hasDependentSnapshots(wrapper) {
 		return false, nil
 	}
@@ -908,7 +1005,8 @@ func checkActiveQueryNotExists(db *sql.DB) (bool, error) {
 }
 
 func (c *Base) runProtectionLeaseCheck(ctx context.Context) {
-	if c.config.ProtectionLeaseDurationMinutes == 0 && c.config.ProtectionMaxDurationMinutes == 0 {
+	cfg := c.Config()
+	if cfg.ProtectionLeaseDurationMinutes == 0 && cfg.ProtectionMaxDurationMinutes == 0 {
 		return
 	}
 
@@ -928,7 +1026,7 @@ func (c *Base) runProtectionLeaseCheck(ctx context.Context) {
 }
 
 func (c *Base) checkProtectionLeases(ctx context.Context) {
-	warningMinutes := c.config.ProtectionExpiryWarningMinutes
+	warningMinutes := c.Config().ProtectionExpiryWarningMinutes
 	if warningMinutes == 0 {
 		warningMinutes = defaultWarningMinutes
 	}
@@ -994,7 +1092,7 @@ func (c *Base) handleExpiredProtection(wrapper *CloneWrapper) {
 			EventType: webhooks.CloneProtectionExpiredEvent,
 			EntityID:  clone.ID,
 		},
-		Host:          c.config.AccessHost,
+		Host:          c.Config().AccessHost,
 		Port:          wrapper.Session.Port,
 		Username:      clone.DB.Username,
 		DBName:        clone.DB.DBName,
@@ -1035,7 +1133,7 @@ func (c *Base) sendProtectionExpiryWarning(wrapper *CloneWrapper, expiresIn time
 			EventType: webhooks.CloneProtectionExpiringEvent,
 			EntityID:  clone.ID,
 		},
-		Host:           c.config.AccessHost,
+		Host:           c.Config().AccessHost,
 		Port:           wrapper.Session.Port,
 		Username:       clone.DB.Username,
 		DBName:         clone.DB.DBName,

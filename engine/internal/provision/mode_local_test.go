@@ -2,21 +2,25 @@ package provision
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v2"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/branching"
 )
 
 type mockPortChecker struct{}
@@ -42,8 +46,8 @@ func TestPortAllocation(t *testing.T) {
 	port, err := p.allocatePort()
 	require.NoError(t, err)
 
-	assert.GreaterOrEqual(t, port, p.config.PortPool.From)
-	assert.LessOrEqual(t, port, p.config.PortPool.To)
+	assert.GreaterOrEqual(t, port, p.Config().PortPool.From)
+	assert.LessOrEqual(t, port, p.Config().PortPool.To)
 
 	// Allocate one more port.
 	_, err = p.allocatePort()
@@ -62,8 +66,8 @@ func TestPortAllocation(t *testing.T) {
 	require.NoError(t, p.FreePort(port))
 	port, err = p.allocatePort()
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, port, p.config.PortPool.From)
-	assert.LessOrEqual(t, port, p.config.PortPool.To)
+	assert.GreaterOrEqual(t, port, p.Config().PortPool.From)
+	assert.LessOrEqual(t, port, p.Config().PortPool.To)
 
 	// Try to free a non-existing port.
 	err = p.FreePort(1)
@@ -73,18 +77,32 @@ func TestPortAllocation(t *testing.T) {
 type mockFSManager struct {
 	pool      *resources.Pool
 	cloneList []string
+	datasets  []thinclones.CloneDataset
+	destroyed *[]thinclones.CloneDataset
 }
 
 func (m mockFSManager) CreateClone(_, _, _ string, _ int) error {
 	return nil
 }
 
-func (m mockFSManager) DestroyClone(_, _ string, _ int) error {
+func (m mockFSManager) DestroyClone(branch, name string, revision int) error {
+	if m.destroyed != nil {
+		*m.destroyed = append(*m.destroyed, thinclones.CloneDataset{Branch: branch, Name: name, Revision: revision})
+	}
+
 	return nil
 }
 
 func (m mockFSManager) ListClonesNames() ([]string, error) {
 	return m.cloneList, nil
+}
+
+func (m mockFSManager) ListCloneDatasets() ([]thinclones.CloneDataset, error) {
+	return m.datasets, nil
+}
+
+func (m mockFSManager) EnsureDataOwnership(_ string) error {
+	return nil
 }
 
 func (m mockFSManager) CreateSnapshot(_, _ string) (snapshotName string, err error) {
@@ -162,6 +180,20 @@ func (m mockFSManager) GetSnapshotProperties(_ string) (thinclones.SnapshotPrope
 	return thinclones.SnapshotProperties{}, nil
 }
 
+func (m mockFSManager) SetProtectedTill(_, _ string) error { return nil }
+
+func (m mockFSManager) SetDeleteAt(_, _ string) error { return nil }
+
+func (m mockFSManager) GetProtection(_ string) (thinclones.ProtectionProperties, error) {
+	return thinclones.ProtectionProperties{}, nil
+}
+
+func (m mockFSManager) ListProtection() (map[string]thinclones.ProtectionProperties, error) {
+	return nil, nil
+}
+
+func (m mockFSManager) DestroyBranchDataset(_ string) error { return nil }
+
 func (m mockFSManager) AddBranchProp(_, _ string) error {
 	return nil
 }
@@ -232,6 +264,35 @@ func (m mockFSManager) GetDatasetOrigins(_ string) []string {
 
 func (m mockFSManager) GetActiveDatasets(_ string) ([]string, error) {
 	return nil, nil
+}
+
+type noopRunner struct{}
+
+func (noopRunner) Run(string, ...bool) (string, error) {
+	return "", nil
+}
+
+func TestStopPoolSessionsDestroysClonesByDataset(t *testing.T) {
+	destroyed := []thinclones.CloneDataset{}
+	fsm := mockFSManager{
+		pool: &resources.Pool{Name: "test_pool"},
+		datasets: []thinclones.CloneDataset{
+			{Branch: "main", Name: "clone_main", Revision: 0},
+			{Branch: "dev", Name: "clone_dev", Revision: 2},
+			{Branch: "dev", Name: "clone_kept", Revision: 0},
+		},
+		destroyed: &destroyed,
+	}
+
+	p := &Provisioner{runner: noopRunner{}}
+
+	err := p.stopPoolSessions(fsm, map[string]struct{}{"clone_kept": {}})
+	require.NoError(t, err)
+
+	assert.Equal(t, []thinclones.CloneDataset{
+		{Branch: "main", Name: "clone_main", Revision: 0},
+		{Branch: "dev", Name: "clone_dev", Revision: 2},
+	}, destroyed)
 }
 
 func TestBuildPoolEntry(t *testing.T) {
@@ -311,7 +372,23 @@ func TestParsingDockerImage(t *testing.T) {
 			},
 			{
 				image:           "internal.example.com:5000/pg:9.6-ext",
-				expectedVersion: "9.6",
+				expectedVersion: "9",
+			},
+			{
+				image:           "postgresai/extended-postgres:14.2",
+				expectedVersion: "14",
+			},
+			{
+				image:           "postgresai/extended-postgres:16-0.7.0-glibc236",
+				expectedVersion: "16",
+			},
+			{
+				image:           "registry.gitlab.com/postgres-ai/se-images/rds:15-0.8.0",
+				expectedVersion: "15",
+			},
+			{
+				image:           "internal.example.com:5000/postgres:16-0.7.0-glibc236",
+				expectedVersion: "16",
 			},
 		}
 
@@ -499,13 +576,120 @@ func TestProvisionHosts(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			p := Provisioner{
-				config: &Config{
-					CloneAccessAddresses: tt.udAddresses,
-				},
+				config:  Config{CloneAccessAddresses: tt.udAddresses},
 				gateway: tt.gateway,
 			}
 
 			assert.Equal(t, tt.expectedHosts, p.getProvisionHosts())
 		})
 	}
+}
+
+func TestResolveCloneImage(t *testing.T) {
+	const defaultImage = "postgresai/extended-postgres:16-0.8.0"
+
+	tests := []struct {
+		name       string
+		cloneImage string
+		expected   string
+	}{
+		{name: "no override keeps the engine image", cloneImage: "", expected: defaultImage},
+		{name: "override wins", cloneImage: "postgresai/extended-postgres:17-0.8.0", expected: "postgresai/extended-postgres:17-0.8.0"},
+		{name: "override equal to default", cloneImage: defaultImage, expected: defaultImage},
+		{name: "override with registry path", cloneImage: "registry.gitlab.com/postgres-ai/se-images/rds:17-0.8.0", expected: "registry.gitlab.com/postgres-ai/se-images/rds:17-0.8.0"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, resolveCloneImage(defaultImage, tt.cloneImage))
+		})
+	}
+}
+
+func TestConfigPgUpgradeImage(t *testing.T) {
+	tests := []struct {
+		name     string
+		yamlCfg  string
+		expected string
+	}{
+		{name: "configured", yamlCfg: "dockerImage: \"img:16\"\npgUpgradeImage: \"postgresai/pg-upgrade:17\"\n", expected: "postgresai/pg-upgrade:17"},
+		{name: "absent means feature unconfigured", yamlCfg: "dockerImage: \"img:16\"\n", expected: ""},
+		{name: "explicitly empty", yamlCfg: "dockerImage: \"img:16\"\npgUpgradeImage: \"\"\n", expected: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{}
+			require.NoError(t, yaml.Unmarshal([]byte(tt.yamlCfg), &cfg))
+			assert.Equal(t, tt.expected, cfg.PgUpgradeImage)
+			assert.Equal(t, "img:16", cfg.DockerImage)
+		})
+	}
+}
+
+func TestConfigPgUpgradeImageIsNotRequired(t *testing.T) {
+	cfg := Config{PortPool: PortPool{From: 6000, To: 6100}}
+
+	require.NoError(t, IsValidConfig(cfg), "an unconfigured upgrade image must not block engine startup")
+}
+
+func TestReloadRacesWithTheCloneCreatePath(t *testing.T) {
+	t.Parallel()
+
+	p := &Provisioner{
+		config:  Config{DockerImage: "postgresai/extended-postgres:16", PortPool: PortPool{From: 6000, To: 6100}},
+		dbCfg:   resources.DB{Username: "postgres", DBName: "postgres"},
+		gateway: "172.17.0.1",
+		mu:      &sync.Mutex{},
+		ports:   make([]bool, 101),
+	}
+
+	const iterations = 200
+
+	var wg sync.WaitGroup
+
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+
+		for i := 0; i < iterations; i++ {
+			p.Reload(Config{
+				DockerImage:           fmt.Sprintf("postgresai/extended-postgres:%d", i),
+				PortPool:              PortPool{From: 6000, To: 6100},
+				ContainerConfig:       map[string]string{"shared_buffers": "1GB"},
+				UpgradeImageAllowList: []string{"postgresai/pg-upgrade"},
+				CloneAccessAddresses:  "10.0.0.1",
+			}, resources.DB{Username: "postgres", DBName: "postgres"})
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+
+		pool := resources.NewPool("dblab_pool")
+
+		for i := 0; i < iterations; i++ {
+			_ = p.ContainerOptions()
+			_ = p.UpgradeImageAllowList()
+			_ = p.getProvisionHosts()
+			_ = p.getAppConfig(pool, branching.DefaultBranch, "clone", branching.DefaultRevision, 6000)
+		}
+	}()
+
+	wg.Wait()
+}
+
+func TestAppConfigKeepsItsDatabaseSnapshot(t *testing.T) {
+	p := &Provisioner{
+		config: Config{DockerImage: "postgresai/extended-postgres:16"},
+		dbCfg:  resources.DB{Username: "postgres", DBName: "postgres"},
+	}
+
+	appConfig := p.getAppConfig(resources.NewPool("dblab_pool"), branching.DefaultBranch, "clone", branching.DefaultRevision, 6000)
+
+	p.Reload(Config{DockerImage: "postgresai/extended-postgres:17"}, resources.DB{Username: "reloaded", DBName: "reloaded"})
+
+	assert.Equal(t, "postgres", appConfig.DB.Username, "a reload must not rewrite a config handed to a running clone")
+	assert.Equal(t, "reloaded", p.DBConfig().Username)
 }

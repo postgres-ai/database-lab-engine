@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sync"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/platform"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
@@ -19,6 +20,12 @@ import (
 type PersonalTokenVerifier interface {
 	IsAllowedToken(ctx context.Context, token string) bool
 	IsPersonalTokenEnabled() bool
+	AuthenticatePersonalToken(ctx context.Context, token string) (UserIdentity, bool)
+}
+
+// UserIdentity holds the identity behind a verified personal token.
+type UserIdentity struct {
+	Email string
 }
 
 // Config provides configuration for the Platform service.
@@ -29,11 +36,14 @@ type Config struct {
 	AccessToken         string `yaml:"accessToken"`
 	EnablePersonalToken bool   `yaml:"enablePersonalTokens"`
 	EnableTelemetry     bool   `yaml:"enableTelemetry"`
+	BindClonesToUser    bool   `yaml:"bindClonesToUser"`
 }
 
-// Service defines a Platform service.
+// Service defines a Platform service. Reload replaces the config, the verified token and the
+// API client while request handlers read them, so mu guards all three.
 type Service struct {
-	Client *platform.Client
+	mu     sync.RWMutex
+	client *platform.Client
 	cfg    Config
 	token  Token
 }
@@ -59,7 +69,7 @@ func New(ctx context.Context, cfg Config, instanceID string) (*Service, error) {
 		if errors.As(err, &cvWarning) {
 			log.Warn(err)
 
-			s.Client = client
+			s.client = client
 
 			return s, nil
 		}
@@ -67,7 +77,7 @@ func New(ctx context.Context, cfg Config, instanceID string) (*Service, error) {
 		return nil, fmt.Errorf("failed to create new Platform Client: %w", err)
 	}
 
-	s.Client = client
+	s.client = client
 
 	if s.cfg.AccessToken != "" {
 		platformToken, err := client.CheckPlatformToken(ctx, platform.TokenCheckRequest{Token: s.cfg.AccessToken})
@@ -87,49 +97,105 @@ func New(ctx context.Context, cfg Config, instanceID string) (*Service, error) {
 	return s, nil
 }
 
-// Reload reloads service configuration.
+// Reload reloads service configuration. It copies the fields one by one rather than replacing
+// the whole struct, because the struct carries a mutex and must not be copied.
 func (s *Service) Reload(newService *Service) {
-	*s = *newService
+	cfg, token, client := newService.snapshot()
+
+	s.mu.Lock()
+	s.cfg = cfg
+	s.token = token
+	s.client = client
+	s.mu.Unlock()
+}
+
+func (s *Service) snapshot() (Config, Token, *platform.Client) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return s.cfg, s.token, s.client
+}
+
+// Client returns the Platform API client the service is configured with.
+func (s *Service) Client() *platform.Client {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return s.client
 }
 
 // IsAllowedToken checks if the Platform Personal Token is allowed.
 func (s *Service) IsAllowedToken(ctx context.Context, personalToken string) bool {
+	_, ok := s.AuthenticatePersonalToken(ctx, personalToken)
+
+	return ok
+}
+
+// AuthenticatePersonalToken verifies a personal token and returns the user identity behind it.
+func (s *Service) AuthenticatePersonalToken(ctx context.Context, personalToken string) (UserIdentity, bool) {
 	if !s.IsPersonalTokenEnabled() {
-		return false
+		return UserIdentity{}, false
 	}
 
-	platformToken, err := s.Client.CheckPlatformToken(ctx, platform.TokenCheckRequest{Token: personalToken})
+	platformToken, err := s.Client().CheckPlatformToken(ctx, platform.TokenCheckRequest{Token: personalToken})
 	if err != nil {
-		return false
+		return UserIdentity{}, false
 	}
 
 	if !platformToken.Personal {
 		log.Dbg("Non-personal token given")
 
-		return false
+		return UserIdentity{}, false
 	}
 
-	return s.isAllowedOrganization(platformToken.OrganizationID)
+	if !s.isAllowedOrganization(platformToken.OrganizationID) {
+		return UserIdentity{}, false
+	}
+
+	return UserIdentity{Email: platformToken.Email}, true
+}
+
+// BindClonesToUser reports whether each clone must be labeled with a trusted dblab_user
+// value derived from the authenticated user identity; the clone's Postgres username is
+// left unchanged.
+func (s *Service) BindClonesToUser() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return s.cfg.BindClonesToUser
 }
 
 // IsPersonalTokenEnabled checks if the Platform Personal Token is enabled.
 func (s *Service) IsPersonalTokenEnabled() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	return s.cfg.EnablePersonalToken
 }
 
 // isAllowedOrganization checks if organization is associated to the current Platform service.
 func (s *Service) isAllowedOrganization(organizationID uint) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	return organizationID != 0 && organizationID == s.token.OrganizationID
 }
 
 // IsTelemetryEnabled checks if the Platform Telemetry is enabled.
 func (s *Service) IsTelemetryEnabled() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	return s.cfg.EnableTelemetry
 }
 
 // OriginURL reports the origin Platform hostname.
 func (s *Service) OriginURL() string {
-	parsedURL, err := url.Parse(s.cfg.URL)
+	s.mu.RLock()
+	configuredURL := s.cfg.URL
+	s.mu.RUnlock()
+
+	parsedURL, err := url.Parse(configuredURL)
 	if err != nil {
 		log.Dbg("Cannot parse Platform URL")
 	}
@@ -141,15 +207,24 @@ func (s *Service) OriginURL() string {
 
 // AccessToken returns Platform AccessToken.
 func (s *Service) AccessToken() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	return s.cfg.AccessToken
 }
 
 // Token returns verified Platform Token.
 func (s *Service) Token() Token {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	return s.token
 }
 
 // OrgKey returns the organization key of the instance.
 func (s *Service) OrgKey() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	return s.cfg.OrgKey
 }

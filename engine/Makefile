@@ -36,7 +36,7 @@ help: ## Display the help message
 all: clean build ## Build all binary components of the project
 
 install-lint: ## Install the linter to $GOPATH/bin which is expected to be in $PATH
-	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(go env GOPATH)/bin v2.11.4
+	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $$(go env GOPATH)/bin v2.11.4
 
 run-lint: ## Run linters
 	golangci-lint run
@@ -85,7 +85,10 @@ test-coverage: ## Run unit tests with coverage report
 	@go tool cover -func=coverage.out
 
 test-ci-integration: ## Run integration tests
-	GO111MODULE=on go test -race  -tags=integration ./...
+	# -v so that a skipped test is visible in the job trace. Without it a suite that skipped itself
+	# entirely - an unreachable image, a daemon that does not share the filesystem - is
+	# indistinguishable from one that ran and passed.
+	GO111MODULE=on go test -race -v -tags=integration ./...
 
 fmt: ## Format code
 	go fmt $$(go list ./... | grep -v /vendor/)
@@ -99,13 +102,11 @@ run-dle: build-dle
 	--volume /tmp:/tmp \
 	--volume /var/run/docker.sock:/var/run/docker.sock \
 	--volume /var/lib/dblab:/var/lib/dblab/:rshared \
-	--volume /var/lib/dblab/dblab_pool/dump:/var/lib/dblab/dblab_pool/dump \
 	--volume /sys/kernel/debug:/sys/kernel/debug:rw \
 	--volume /lib/modules:/lib/modules:ro \
     --volume $(PWD)/configs:/home/dblab/configs:ro \
     --volume $(PWD)/meta:/home/dblab/meta \
 	--volume /proc:/host_proc:ro \
-	--env DOCKER_API_VERSION=1.39 \
 	-p "2345:2345" \
 	dblab_server:local
 

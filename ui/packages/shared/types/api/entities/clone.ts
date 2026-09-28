@@ -15,15 +15,33 @@ export type CloneDto = {
   createdAt: string
   id: string
   branch: string
+  // Bumped by every reset; identifies which generation of the branch the clone runs.
+  revision: number
+  // Set when the clone is scheduled for automatic deletion; null when it is not.
+  deleteAt: string | null
   status: {
-    code: 'OK' | 'CREATING' | 'DELETING' | 'RESETTING' | 'FATAL'
+    code:
+      | 'OK'
+      | 'CREATING'
+      | 'DELETING'
+      | 'RESETTING'
+      | 'UPGRADING'
+      | 'WARNING'
+      | 'FATAL'
     message: string
   }
+  // Set once a clone has been upgraded to another major version; empty means the clone runs
+  // the engine-wide image.
+  dockerImage?: string
+  // PostgreSQL major version the clone is currently running.
+  dbVersion?: string
   protected: boolean
   protectedTill?: string
   metadata: {
     cloneDiffSize: number
+    logicalSize: number
     cloningTime: number
+    maxIdleMinutes: number
     protectionLeaseDurationMinutes?: number
     protectionMaxDurationMinutes?: number
   }
@@ -41,6 +59,7 @@ export const formatCloneDto = (dto: CloneDto) => ({
   createdAt: dto.createdAt,
   createdAtDate: parseDate(dto.createdAt),
   protectedTillDate: dto.protectedTill ? parseDate(dto.protectedTill) : null,
+  deleteAtDate: dto.deleteAt ? parseDate(dto.deleteAt) : null,
   snapshot: dto.snapshot ? formatSnapshotDto(dto.snapshot) : null,
 })
 

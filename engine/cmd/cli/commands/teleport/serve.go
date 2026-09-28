@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -45,6 +46,7 @@ type Config struct {
 	DblabURL         string
 	DblabToken       string
 	WebhookSecret    string
+	Labels           map[string]string
 }
 
 // service holds runtime state for the teleport sidecar.
@@ -64,6 +66,7 @@ type WebhookPayload struct {
 	Port          uint   `json:"port,omitempty"`
 	Username      string `json:"username,omitempty"`
 	DBName        string `json:"dbname,omitempty"`
+	OwnerUser     string `json:"owner_user,omitempty"`
 	ContainerName string `json:"container_name,omitempty"`
 }
 
@@ -120,13 +123,80 @@ func CommandList() []*cli.Command {
 						Required: true,
 						EnvVars:  []string{"WEBHOOK_SECRET"},
 					},
+					&cli.StringSliceFlag{
+						Name:    "label",
+						Usage:   "additional Teleport resource label in key=value form (repeatable)",
+						EnvVars: []string{"TELEPORT_LABELS"},
+					},
 				},
 			},
 		},
 	}}
 }
 
+// parseLabels converts repeated key=value flag entries into a label map,
+// rejecting malformed entries and keys reserved by the sidecar.
+func parseLabels(entries []string) (map[string]string, error) {
+	labels := make(map[string]string, len(entries))
+
+	for _, entry := range entries {
+		key, value, found := strings.Cut(entry, "=")
+		if !found || key == "" || value == "" {
+			return nil, fmt.Errorf("invalid label %q: expected non-empty key=value", entry)
+		}
+
+		if _, dup := labels[key]; dup {
+			return nil, fmt.Errorf("duplicate label %q", key)
+		}
+
+		if reservedLabels[key] {
+			return nil, fmt.Errorf("label %q is reserved and managed by the sidecar", key)
+		}
+
+		if _, err := sanitizeLabelKey(key); err != nil {
+			return nil, err
+		}
+
+		if _, err := sanitizeYAMLValue(value, key); err != nil {
+			return nil, err
+		}
+
+		labels[key] = value
+	}
+
+	return labels, nil
+}
+
+// validateEnvironmentID rejects an environment ID that cannot produce a working
+// Teleport resource at all, and warns about the ones it can serve only in part.
+// Both cases would otherwise surface as a create failure repeated by every
+// reconcile tick, with the sidecar reporting itself as healthy.
+func validateEnvironmentID(envID string) error {
+	// The ID is rendered into the dblab_instance and environment labels of every
+	// resource the sidecar creates, so an ID that is not a safe YAML value fails
+	// every create, for clones and for the API app alike.
+	if _, err := sanitizeYAMLValue(envID, "environment-id"); err != nil {
+		return err
+	}
+
+	if _, err := sanitizeAppName(APIServiceName(envID)); err != nil {
+		log.Warn(fmt.Sprintf("clones are registered, but the DBLab API app is not: %v", err))
+	}
+
+	if safeEnvID := nameFragment(envID); safeEnvID != envID {
+		log.Warn(fmt.Sprintf("environment ID %q is mapped to %q in clone resource names; "+
+			"environment IDs of different instances must stay distinct after mapping", envID, safeEnvID))
+	}
+
+	return nil
+}
+
 func serveAction(c *cli.Context) error {
+	labels, err := parseLabels(c.StringSlice("label"))
+	if err != nil {
+		return err
+	}
+
 	cfg := &Config{
 		ListenAddr:       c.String("listen-addr"),
 		EnvironmentID:    c.String("environment-id"),
@@ -136,10 +206,15 @@ func serveAction(c *cli.Context) error {
 		DblabURL:         c.String("dblab-url"),
 		DblabToken:       c.String("dblab-token"),
 		WebhookSecret:    c.String("webhook-secret"),
+		Labels:           labels,
 	}
 
 	if cfg.WebhookSecret == "" {
 		return fmt.Errorf("webhook secret must not be empty")
+	}
+
+	if err := validateEnvironmentID(cfg.EnvironmentID); err != nil {
+		return err
 	}
 
 	dbClient, err := newDblabClient(cfg)
@@ -258,7 +333,7 @@ func (s *service) handleCloneCreate(ctx context.Context, p *WebhookPayload) erro
 
 	name := CloneServiceName(s.cfg.EnvironmentID, p.EntityID, int(p.Port))
 
-	res := dbResource{Name: name, Port: int(p.Port), EnvID: s.cfg.EnvironmentID, CloneID: p.EntityID, Username: p.Username}
+	res := dbResource{Name: name, Port: int(p.Port), EnvID: s.cfg.EnvironmentID, CloneID: p.EntityID, OwnerUser: p.OwnerUser}
 
 	s.mu.Lock()
 	err := createDB(ctx, s.cfg, res)

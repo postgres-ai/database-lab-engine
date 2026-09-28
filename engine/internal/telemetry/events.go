@@ -42,11 +42,29 @@ type EngineStopped struct {
 // SnapshotCreated describes a snapshot creation event.
 type SnapshotCreated struct{}
 
+// SnapshotUpdated describes a snapshot protection update event.
+type SnapshotUpdated struct {
+	ID        string `json:"id"`
+	Protected bool   `json:"protected"`
+}
+
+// SnapshotDestroyed describes a snapshot destruction event.
+type SnapshotDestroyed struct {
+	ID string `json:"id"`
+}
+
 // CloneCreated describes the clone creation and clone reset events.
 type CloneCreated struct {
 	ID          string   `json:"id"`
 	CloningTime float64  `json:"cloning_time"`
 	DSADiff     *float64 `json:"dsa_diff,omitempty"`
+}
+
+// CloneUpgraded describes the clone major upgrade event.
+type CloneUpgraded struct {
+	ID              string `json:"id"`
+	PreviousVersion string `json:"previous_version"`
+	NewVersion      string `json:"new_version"`
 }
 
 // CloneUpdated describes the clone updates.
@@ -65,6 +83,12 @@ type BranchCreated struct {
 	Name string `json:"name"`
 }
 
+// BranchUpdated describes a branch protection update event.
+type BranchUpdated struct {
+	Name      string `json:"name"`
+	Protected bool   `json:"protected"`
+}
+
 // BranchDestroyed describes a branch destruction event.
 type BranchDestroyed struct {
 	Name string `json:"name"`
@@ -72,6 +96,14 @@ type BranchDestroyed struct {
 
 // ConfigUpdated describes the config updates.
 type ConfigUpdated struct{}
+
+// ConfigProbed describes a successful Simple-mode source probe. The payload
+// carries the detected provider key only — URL, host, dbname, and username
+// are deliberately omitted because private DNS names and internal hostnames
+// can be sensitive.
+type ConfigProbed struct {
+	Provider string `json:"provider"`
+}
 
 // Alert describes alert events.
 type Alert struct {
