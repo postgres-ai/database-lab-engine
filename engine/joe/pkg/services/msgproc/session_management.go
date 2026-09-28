@@ -47,7 +47,8 @@ func (s *ProcessingService) CheckIdleSessions(ctx context.Context) {
 			continue
 		}
 
-		log.Dbg("Session idle: ", user, user.Session)
+		log.Dbg("session idle: user", user.UserInfo.ID, "channel", user.Session.ChannelID,
+			"session", getSessionID(user), "clone", user.Session.Clone.ID)
 
 		if user.Session.Direct {
 			directToNotify = append(directToNotify, getSessionID(user))
