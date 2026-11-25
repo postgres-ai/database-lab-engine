@@ -4,7 +4,6 @@ set -euxo pipefail
 TAG=${TAG:-${CI_COMMIT_REF_SLUG:-"master"}}
 IMAGE2TEST="registry.gitlab.com/postgres-ai/database-lab/dblab-server:${TAG}"
 DLE_SERVER_NAME="dblab_server_test"
-export EXTENDED_IMAGE_TAG="-minor-update" # -0.5.3
 
 # Environment variables for replacement rules
 export SOURCE_DBNAME="${SOURCE_DBNAME:-test}"
@@ -13,15 +12,17 @@ export SOURCE_PORT="${SOURCE_PORT:-7432}"
 export SOURCE_USERNAME="${SOURCE_USERNAME:-postgres}"
 export SOURCE_PASSWORD="${SOURCE_PASSWORD:-secretpassword}"
 export POSTGRES_VERSION="${POSTGRES_VERSION:-13}"
+export EXTENDED_IMAGE="postgresai/extended-postgres:${POSTGRES_VERSION}-0.8.3"
+
+# PostgreSQL 12 and older are no longer built, so their last images stay in the project registry.
+case "${POSTGRES_VERSION}" in
+  10|11|12) EXTENDED_IMAGE="registry.gitlab.com/postgres-ai/custom-images/extended-postgres:${POSTGRES_VERSION}-minor-update" ;;
+esac
 export DLE_TEST_MOUNT_DIR="/var/lib/test/dblab_mount"
 export DLE_TEST_POOL_NAME="test_dblab_pool"
 export DLE_SERVER_PORT=${DLE_SERVER_PORT:-12345}
 export DLE_PORT_POOL_FROM=${DLE_PORT_POOL_FROM:-9000}
 export DLE_PORT_POOL_TO=${DLE_PORT_POOL_TO:-9099}
-
-if [ "${POSTGRES_VERSION}" = "18" ]; then
-  EXTENDED_IMAGE_TAG=""
-fi
 
 DIR=${0%/*}
 
@@ -71,6 +72,28 @@ if [[ "${SOURCE_HOST}" = "172.17.0.1" ]]; then
   # 1,000,000 accounts, ~0.14 GiB of data.
   sudo docker exec postgres"${POSTGRES_VERSION}" pgbench -U postgres -i -s 10 "${SOURCE_DBNAME}"
 
+  # Objects for the restricted clone check. The partitioned table (2,500 partitions with 4 indexes
+  # each, about 17,500 relations with TOAST) needs more locks than the lock table of a clone with
+  # default settings can hold: max_locks_per_transaction = 64 multiplied by about 120 backends gives
+  # roughly 7,800 slots. The types and functions make the types and functions loops cross a commit
+  # batch too. PostgreSQL 10 cannot index a partitioned table, and the ownership template reads
+  # pg_proc.prokind, which appeared in PostgreSQL 11.
+  if [[ "${POSTGRES_VERSION}" -ge 11 ]]; then
+    sudo docker exec -i postgres"${POSTGRES_VERSION}" psql -U postgres -d "${SOURCE_DBNAME}" -q -v ON_ERROR_STOP=1 <<'SQL'
+create table many_parts (id bigint, a int, b int, c text) partition by range (id);
+create index on many_parts (id);
+create index on many_parts (a);
+create index on many_parts (b);
+create index on many_parts (c);
+select format('create table many_parts_%s partition of many_parts for values from (%s) to (%s)', i, i * 10, i * 10 + 10)
+from generate_series(1, 2500) as i \gexec
+select format('create type many_enums_%s as enum (''a'', ''b'')', i)
+from generate_series(1, 150) as i \gexec
+select format('create function many_funcs_%s() returns int language sql as ''select 1''', i)
+from generate_series(1, 150) as i \gexec
+SQL
+  fi
+
   # Database info
   sudo docker exec postgres"${POSTGRES_VERSION}" psql -U postgres -c "\l+ ${SOURCE_DBNAME}"
 fi
@@ -109,7 +132,7 @@ yq eval -i '
   .provision.portPool.to = env(DLE_PORT_POOL_TO) |
   .retrieval.spec.logicalDump.options.dumpLocation = env(DLE_TEST_MOUNT_DIR) + "/" + env(DLE_TEST_POOL_NAME) + "/dump" |
   .retrieval.spec.logicalRestore.options.dumpLocation = env(DLE_TEST_MOUNT_DIR) + "/" + env(DLE_TEST_POOL_NAME) + "/dump" |
-  .databaseContainer.dockerImage = "registry.gitlab.com/postgres-ai/custom-images/extended-postgres:" + strenv(POSTGRES_VERSION) + strenv(EXTENDED_IMAGE_TAG)
+  .databaseContainer.dockerImage = strenv(EXTENDED_IMAGE)
 ' "${configDir}/server.yml"
 
 SHARED_PRELOAD_LIBRARIES="pg_stat_statements, auto_explain, pgaudit, logerrors, pg_stat_kcache"
@@ -181,7 +204,7 @@ PATCH_CONFIG_DATA=$(jq -n -c \
   --arg username "$SOURCE_USERNAME" \
   --arg password "$SOURCE_PASSWORD" \
   --arg spl "$SHARED_PRELOAD_LIBRARIES" \
-  --arg dockerImage "registry.gitlab.com/postgres-ai/custom-images/extended-postgres:${POSTGRES_VERSION}${EXTENDED_IMAGE_TAG}" \
+  --arg dockerImage "${EXTENDED_IMAGE}" \
 '{
   "global": {
     "debug": true
@@ -255,7 +278,7 @@ if [[ $(yq eval '.retrieval.spec.logicalDump.options.source.connection.dbname' $
       $(yq eval '.retrieval.spec.logicalDump.options.source.connection.username' ${configDir}/server.yml) != "$SOURCE_USERNAME" ||
       $(yq eval '.retrieval.spec.logicalDump.options.source.connection.password' ${configDir}/server.yml) != "$SOURCE_PASSWORD" ||
       $(yq eval '.retrieval.refresh.timetable' ${configDir}/server.yml) != "5 0 * * 1" ||
-      $(yq eval '.databaseContainer.dockerImage' ${configDir}/server.yml) != "registry.gitlab.com/postgres-ai/custom-images/extended-postgres:${POSTGRES_VERSION}${EXTENDED_IMAGE_TAG}" ||
+      $(yq eval '.databaseContainer.dockerImage' ${configDir}/server.yml) != "${EXTENDED_IMAGE}" ||
       $(yq eval '.databaseConfigs.configs.shared_buffers' ${configDir}/server.yml) != "256MB" ]] ; then
   echo "Configuration has not been updated properly"
   exit 1
@@ -344,6 +367,46 @@ PGPASSWORD=secret_password psql \
 ### Step 4. Destroy clone
 dblab clone destroy testclone
 dblab clone list
+
+### Step 5. Create a clone for a restricted user: every relation, type and function must change its owner
+if [[ "${POSTGRES_VERSION}" -ge 11 ]]; then
+  RESTRICTED_CLONE_ID="testclone-restricted"
+
+  dblab clone create \
+    --username dblab_user_2 \
+    --password secret_password \
+    --restricted \
+    --id "${RESTRICTED_CLONE_ID}"
+
+  RESTRICTED_CLONE_PORT=$(dblab clone status "${RESTRICTED_CLONE_ID}" | jq -r .db.port)
+
+  OBJECT_COUNTS=$(PGPASSWORD=secret_password psql \
+    "host=localhost port=${RESTRICTED_CLONE_PORT} user=dblab_user_2 dbname=${SOURCE_DBNAME}" -XAt -F ' ' -c "
+      select
+        (select count(*) from pg_class as c where c.relnamespace = 'public'::regnamespace and c.relowner <> current_user::regrole)
+        + (select count(*) from pg_type as t where t.typname like 'many_enums_%' and t.typowner <> current_user::regrole)
+        + (select count(*) from pg_proc as p where p.proname like 'many_funcs_%' and p.proowner <> current_user::regrole),
+        (select count(*) from pg_class as c where c.relkind = 'r' and c.relname like 'many\_parts\_%'),
+        (select count(*) from pg_type as t where t.typtype = 'e' and t.typname like 'many\_enums\_%'),
+        (select count(*) from pg_proc as p where p.proname like 'many\_funcs\_%')")
+
+  read -r FOREIGN_OBJECTS SEEDED_PARTITIONS SEEDED_ENUMS SEEDED_FUNCTIONS <<< "${OBJECT_COUNTS}"
+
+  if [[ "${FOREIGN_OBJECTS}" != "0" ]]; then
+    echo "ERROR: ${FOREIGN_OBJECTS} objects are not owned by the restricted user" >&2
+    exit 1
+  fi
+
+  # A zero count above proves nothing if the seeded objects did not reach the clone.
+  if [[ "${SOURCE_HOST}" = "172.17.0.1" ]] \
+    && [[ "${SEEDED_PARTITIONS}/${SEEDED_ENUMS}/${SEEDED_FUNCTIONS}" != "2500/150/150" ]]; then
+    echo "ERROR: the clone has ${SEEDED_PARTITIONS} partitions, ${SEEDED_ENUMS} enums and ${SEEDED_FUNCTIONS} functions of the seed (expected 2500, 150, 150)" >&2
+    exit 1
+  fi
+
+  dblab clone destroy "${RESTRICTED_CLONE_ID}"
+  dblab clone list
+fi
 
 ## Stop DLE.
 sudo docker stop ${DLE_SERVER_NAME}

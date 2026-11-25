@@ -179,6 +179,14 @@ func TestRestrictedObjectsQuery_FinalizesPendingDetach(t *testing.T) {
 	assert.Less(t, finalize, changeOwner, "the detach must be completed before relation ownership is changed")
 }
 
+func TestRestrictedObjectsQuery_CommitsInBatches(t *testing.T) {
+	query := restrictedObjectsQuery("testuser")
+
+	assert.NotContains(t, query, "@commitBatch")
+	assert.Contains(t, query, "can_commit boolean := current_setting('server_version_num')::int >= 110000")
+	assert.Equal(t, 3, strings.Count(query, "if can_commit and changed % 100 = 0 then"), "types, relations and functions commit in batches")
+}
+
 func TestRestrictedUserOwnershipQuery_ContainsDatabaseIteration(t *testing.T) {
 	query := restrictedUserOwnershipQuery("user1", "pwd")
 	assert.Contains(t, query, "pg_catalog.pg_database")
