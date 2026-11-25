@@ -6,6 +6,7 @@ package postgres
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/lib/pq"
@@ -191,12 +192,17 @@ end
 $$;
 `
 
+// ownershipCommitBatch defines the number of ownership changes applied to a database before the transaction is committed.
+const ownershipCommitBatch = 100
+
 const restrictionTemplate = `
 do $$
 declare
   new_owner text;
   object_type record;
   r record;
+  changed int := 0;
+  can_commit boolean := current_setting('server_version_num')::int >= 110000;
 begin
   new_owner := @usernameStr;
 
@@ -234,6 +240,11 @@ begin
         r.typname,
         new_owner
       );
+
+      changed := changed + 1;
+      if can_commit and changed % @commitBatch = 0 then
+        commit;
+      end if;
   end loop;
 
   -- Partitions with an incomplete detach (PG14+)
@@ -269,9 +280,11 @@ begin
   end if;
 
   -- Relations
+  -- Every ALTER ... OWNER holds an AccessExclusiveLock until the transaction ends, and for a table
+  -- it also locks each index, the TOAST relation and the owned sequences. Committing in batches
+  -- keeps the number of locks held bounded instead of growing with the size of the schema.
   -- c: composite type
   -- p: partitioned table
-  -- i: index
   -- r: table
   -- v: view
   -- m: materialized view
@@ -304,6 +317,11 @@ begin
         r.relname,
         new_owner
       );
+
+      changed := changed + 1;
+      if can_commit and changed % @commitBatch = 0 then
+        commit;
+      end if;
     end loop;
   end loop;
 
@@ -336,6 +354,11 @@ begin
       r.args,
       new_owner
     );
+
+    changed := changed + 1;
+    if can_commit and changed % @commitBatch = 0 then
+      commit;
+    end if;
   end loop;
 
   -- full text search dictionary
@@ -392,6 +415,7 @@ func restrictedObjectsQuery(username string) string {
 	repl := strings.NewReplacer(
 		"@usernameStr", pq.QuoteLiteral(username),
 		"@username", pq.QuoteIdentifier(username),
+		"@commitBatch", strconv.Itoa(ownershipCommitBatch),
 	)
 
 	return repl.Replace(restrictionTemplate)
