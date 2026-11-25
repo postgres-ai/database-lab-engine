@@ -592,7 +592,8 @@ func (r *RestoreJob) restoreDB(ctx context.Context, contID, dbName string, dbDef
 	if err != nil && !r.RestoreOptions.IgnoreErrors {
 		log.Err("restore command failed: ", output)
 
-		return fmt.Errorf("failed to exec restore command: %w. Output: %s", err, output)
+		return withHint(fmt.Errorf("failed to exec restore command: %w. Output: %s", err, output),
+			r.dumpVersionHint(ctx, contID, dbName, dbDefinition))
 	}
 
 	if output != "" {
@@ -608,6 +609,36 @@ func (r *RestoreJob) restoreDB(ctx context.Context, contID, dbName string, dbDef
 	}
 
 	return nil
+}
+
+// dumpVersionHint compares the server an archive was dumped from with pg_restore of the restore image and returns
+// advice when the archive comes from a newer minor release. A plain-text dump has no archive header to read.
+func (r *RestoreJob) dumpVersionHint(ctx context.Context, contID, dbName string, dbDefinition DumpDefinition) string {
+	if dbDefinition.Format == plainFormat {
+		return ""
+	}
+
+	header, err := tools.ExecCommandWithOutput(ctx, r.dockerClient, contID, client.ExecCreateOptions{
+		Cmd: buildDumpSourceVersionCommand(r.getDumpLocation(dbDefinition.Format, dbName)),
+	})
+	if err != nil {
+		log.Dbg("skip the dump version check:", err)
+		return ""
+	}
+
+	dataVersionNum, err := parseVersionNum(header)
+	if err != nil {
+		log.Dbg("skip the dump version check:", err)
+		return ""
+	}
+
+	restoreVersionNum, err := toolVersionNum(ctx, r.dockerClient, contID, "pg_restore")
+	if err != nil {
+		log.Dbg("skip the dump version check:", err)
+		return ""
+	}
+
+	return minorVersionHint(dataVersionNum, restoreVersionNum, r.DockerImage)
 }
 
 // createPolicyListFile writes a pg_restore list of the archive with POLICY entries removed.

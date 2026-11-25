@@ -400,6 +400,11 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 		}
 	}
 
+	versionHint := d.sourceVersionHint(ctx, containerID)
+	if versionHint != "" {
+		log.Warn(versionHint)
+	}
+
 	dbList := d.Databases
 
 	if len(dbList) == 0 {
@@ -415,7 +420,7 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 
 	for dbName, dbDetails := range dbList {
 		if err := d.dumpDatabase(ctx, containerID, dbName, dbDetails); err != nil {
-			return errors.Wrapf(err, "failed to dump the database %s", dbName)
+			return withHint(errors.Wrapf(err, "failed to dump the database %s", dbName), versionHint)
 		}
 	}
 
@@ -461,17 +466,9 @@ func collectDiagnostics(ctx context.Context, docker *client.Client, postgresName
 func (d *DumpJob) getDBList(ctx context.Context) (map[string]DumpDefinition, error) {
 	dbList := make(map[string]DumpDefinition)
 
-	conn := d.config.db
-	conn.Password = d.getPassword()
-
-	pgxCfg, err := sourcePgxConfig(d.DumpOptions.Source.ConnectionString, conn, d.config.db.DBName)
+	querier, err := d.connectSource(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build source connection config: %w", err)
-	}
-
-	querier, err := pgx.ConnectConfig(ctx, pgxCfg)
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to DB: %w", err)
+		return nil, err
 	}
 
 	defer func() { _ = querier.Close(context.Background()) }()
@@ -497,6 +494,55 @@ func (d *DumpJob) getDBList(ctx context.Context) (map[string]DumpDefinition, err
 	}
 
 	return dbList, nil
+}
+
+// connectSource opens a connection to the source database.
+func (d *DumpJob) connectSource(ctx context.Context) (*pgx.Conn, error) {
+	conn := d.config.db
+	conn.Password = d.getPassword()
+
+	pgxCfg, err := sourcePgxConfig(d.DumpOptions.Source.ConnectionString, conn, d.config.db.DBName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build source connection config: %w", err)
+	}
+
+	querier, err := pgx.ConnectConfig(ctx, pgxCfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to DB: %w", err)
+	}
+
+	return querier, nil
+}
+
+// sourceVersionHint compares the source server with pg_dump of the dump image and returns advice when the source
+// runs a newer minor release. The check is advisory, so a failure to perform it never stops the dump,
+// and its time is bounded so an unresponsive source cannot hold the dump back.
+func (d *DumpJob) sourceVersionHint(ctx context.Context, contID string) string {
+	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+
+	querier, err := d.connectSource(ctx)
+	if err != nil {
+		log.Dbg("skip the source version check:", err)
+		return ""
+	}
+
+	defer func() { _ = querier.Close(context.Background()) }()
+
+	var sourceVersionNum int
+
+	if err := querier.QueryRow(ctx, versionNumQuery).Scan(&sourceVersionNum); err != nil {
+		log.Dbg("skip the source version check:", err)
+		return ""
+	}
+
+	dumpVersionNum, err := toolVersionNum(ctx, d.dockerClient, contID, "pg_dump")
+	if err != nil {
+		log.Dbg("skip the source version check:", err)
+		return ""
+	}
+
+	return minorVersionHint(sourceVersionNum, dumpVersionNum, d.DockerImage)
 }
 
 func (d *DumpJob) getPassword() string {
