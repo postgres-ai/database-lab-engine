@@ -1854,6 +1854,285 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /clone/{id}/checkpoint:
+    post:
+      tags:
+      - Clones
+      summary: Create a checkpoint of a clone
+      description: "Take a crash-consistent ZFS snapshot of the clone's dataset while the clone keeps
+        running. PGDATA and pg_wal live on the same dataset, so the snapshot is atomic and Postgres
+        recovers from it like after a power loss. Checkpoints belong to the clone: they are not
+        listed as snapshots, are never removed by snapshot retention, and are destroyed with the
+        clone. Supported on ZFS pools only."
+      operationId: createCheckpoint
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
+        description: Clone ID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckpointCreateRequest'
+      responses:
+        201:
+          description: Checkpoint created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Checkpoint'
+        400:
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        500:
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    get:
+      tags:
+      - Clones
+      summary: List checkpoints of a clone (alias)
+      description: Alias of GET /clone/{id}/checkpoints. Lists the checkpoints of the clone, oldest first.
+      operationId: listCheckpointsAlias
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
+        description: Clone ID
+      responses:
+        200:
+          description: Checkpoints of the clone
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Checkpoint'
+        400:
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        500:
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /clone/{id}/checkpoints:
+    get:
+      tags:
+      - Clones
+      summary: List checkpoints of a clone
+      description: List the checkpoints of the clone, oldest first.
+      operationId: listCheckpoints
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
+        description: Clone ID
+      responses:
+        200:
+          description: Checkpoints of the clone
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Checkpoint'
+        400:
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        500:
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /clone/{id}/checkpoint/{name}/rewind:
+    post:
+      tags:
+      - Clones
+      summary: Rewind a clone to a checkpoint
+      description: "Stop the clone's Postgres in fast mode, roll its dataset back to the checkpoint
+        and start it again on the same host, port and credentials, so the connection string clients
+        hold keeps working. Checkpoints newer than the target are destroyed by the rewind. The rewind
+        is refused before the clone is stopped when the checkpoint does not exist or when a newer
+        snapshot that is not a checkpoint (such as a commit) would be lost. The request is
+        synchronous and returns the stable DSN and the rewind duration. If the rewind fails after
+        the clone was stopped, the clone is started again where possible and its status becomes
+        WARNING."
+      operationId: rewindCheckpoint
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
+        description: Clone ID
+      - in: path
+        required: true
+        name: name
+        schema:
+          type: string
+          pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$'
+        description: Checkpoint name
+      responses:
+        200:
+          description: Clone rewound
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckpointRewindResponse'
+        400:
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        500:
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /clone/{id}/checkpoint/{name}:
+    delete:
+      tags:
+      - Clones
+      summary: Delete a checkpoint of a clone
+      operationId: deleteCheckpoint
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
+        description: Clone ID
+      - in: path
+        required: true
+        name: name
+        schema:
+          type: string
+          pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$'
+        description: Checkpoint name
+      responses:
+        204:
+          description: Checkpoint deleted
+        400:
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        500:
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /observation/start:
     post:
       tags:
@@ -2701,6 +2980,63 @@ components:
           type: array
           items:
             type: string
+    Checkpoint:
+      type: object
+      properties:
+        name:
+          type: string
+        snapshotId:
+          type: string
+        cloneId:
+          type: string
+        dataset:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        message:
+          type: string
+        auto:
+          type: boolean
+        pgMajor:
+          type: string
+        dataStateAt:
+          type: string
+          format: date-time
+        durationMs:
+          type: integer
+          format: int64
+    CheckpointCreateRequest:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$'
+        message:
+          type: string
+          maxLength: 1024
+        auto:
+          type: boolean
+    CheckpointRewindResponse:
+      type: object
+      properties:
+        cloneId:
+          type: string
+        checkpoint:
+          $ref: '#/components/schemas/Checkpoint'
+        rewindDurationMs:
+          type: integer
+          format: int64
+        dsn:
+          type: string
+        host:
+          type: string
+        port:
+          type: string
+        status:
+          $ref: '#/components/schemas/Status'
     Error:
       type: object
       properties:

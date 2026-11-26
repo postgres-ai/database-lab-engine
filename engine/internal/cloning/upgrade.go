@@ -82,6 +82,10 @@ func (c *Base) UpgradeClone(cloneID string, req UpgradeRequest) error {
 		return models.New(models.ErrCodeBadRequest, "clone has no origin snapshot to fall back on")
 	}
 
+	if c.hasPendingRewind(w.Session, w.Clone) {
+		return models.New(models.ErrCodeBadRequest, "clone has an unsettled rewind")
+	}
+
 	// Claiming the clone and checking its state have to happen together: two upgrades that both
 	// observed OK would stop the same clone twice and race over one working directory.
 	if err := c.markUpgrading(cloneID); err != nil {

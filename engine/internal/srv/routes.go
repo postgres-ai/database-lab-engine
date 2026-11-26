@@ -588,6 +588,11 @@ func (s *Server) createSnapshotClone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.Cloning.HasUnsettledRewind(createRequest.CloneID) {
+		api.SendBadRequestError(w, r, "clone is being rewound")
+		return
+	}
+
 	fsm, err := s.pm.GetFSManager(clone.Snapshot.Pool)
 	if err != nil {
 		api.SendBadRequestError(w, r, fmt.Sprintf("failed to find filesystem manager: %s", err.Error()))

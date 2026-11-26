@@ -121,11 +121,32 @@ Read more:
     - Persistent clones withstand DBLab restarts
     - "Reset" command for data version switching
     - "Upgrade" command to move a single clone to a newer PostgreSQL major version in place
+    - Checkpoints: sub-second ZFS snapshots of a running clone and rewind to them with a stable DSN
     - Resource quotas: CPU, RAM
 - Monitoring & security
     - `/healthz` API endpoint (no auth), extended `/status` endpoint ([API docs](https://api.dblab.dev))
     - Prometheus metrics endpoint (`/metrics`) for monitoring
     - Netdata module for insights
+
+## Clone checkpoints and rewind
+
+A checkpoint is a crash-consistent ZFS snapshot of one clone, taken while the clone keeps serving
+connections. Rewinding stops the clone's Postgres in fast mode, rolls its dataset back, and starts
+it again on the same host, port and credentials, so the connection string clients hold keeps
+working. This makes it cheap to try a migration, look at the result, and go back:
+
+```bash
+curl -X POST -H "Verification-Token: $TOKEN" -d '{"name":"before-migration"}' $DBLAB/clone/$CLONE/checkpoint
+psql "$CLONE_DSN" -c 'alter table orders drop column legacy_flag'
+curl -X POST -H "Verification-Token: $TOKEN" $DBLAB/clone/$CLONE/checkpoint/before-migration/rewind
+```
+
+`GET /clone/{id}/checkpoints` lists the checkpoints, oldest first, and
+`DELETE /clone/{id}/checkpoint/{name}` removes one. Names are 1-64 characters from
+`[a-zA-Z0-9._-]` and start with a letter or a digit. Rewinding destroys the checkpoints newer than
+the target, and is refused before the clone goes down if a newer snapshot that is not a checkpoint,
+such as a commit, would be lost. Checkpoints are not listed as snapshots, are not subject to
+snapshot retention, and are destroyed together with the clone. They require a ZFS pool.
 
 ## Clone major upgrade
 

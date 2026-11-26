@@ -555,6 +555,10 @@ func (m *Manager) getRepo(cmdCfg cmdCfg) (*models.Repo, error) {
 			continue
 		}
 
+		if IsCheckpointSnapshot(fields[0]) {
+			continue
+		}
+
 		dataset, _, _ := strings.Cut(fields[0], "@")
 
 		protected, protectedTill, err := models.ParseProtectedTill(strings.Trim(fields[8], empty))

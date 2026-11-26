@@ -97,6 +97,9 @@ type Provisioner struct {
 	// image-inspect path fills it: reading the major out of a release tag costs nothing and needs
 	// no cache, while an inspect is a call to the daemon on every status poll.
 	upgradeTarget upgradeTargetCache
+
+	// checkpointOps overrides Docker/Postgres calls for unit tests; nil uses production defaults.
+	checkpointOps *checkpointOps
 }
 
 // upgradeTargetCache holds the major resolved for one upgrade image. The image is part of the
