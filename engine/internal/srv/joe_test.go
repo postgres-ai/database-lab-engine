@@ -363,3 +363,15 @@ func TestJoeHTTPRoutes_ExplainPlanExecResetFormatHistory(t *testing.T) {
 	// Ensure body bytes are valid JSON.
 	assert.True(t, json.Valid(bytes.TrimSpace(recHist.Body.Bytes())))
 }
+
+func TestRequestContextWithCaller_NormalizesEmailViaOwnerFromEmail(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/joe/history", nil)
+	req = req.WithContext(mw.WithUserIdentity(req.Context(), platform.UserIdentity{
+		Email: "  Nik Samokhvalov <nik@example.com>  ",
+	}))
+
+	ctx := requestContextWithCaller(req)
+	caller, ok := joe.CallerFromContext(ctx)
+	require.True(t, ok)
+	assert.Equal(t, "nik@example.com", caller)
+}

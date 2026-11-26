@@ -343,6 +343,7 @@ func MacroMetricsFromPGSS(prev, curr PGSSSnapshot) (map[string]models.Monitoring
 // RecordInput is one before/after plan pair to store.
 type RecordInput struct {
 	Query      string                         `json:"query"`
+	Owner      string                         `json:"owner,omitempty"`
 	BeforePlan json.RawMessage                `json:"beforePlan,omitempty"`
 	AfterPlan  json.RawMessage                `json:"afterPlan,omitempty"`
 	Label      string                         `json:"label,omitempty"`
@@ -413,7 +414,7 @@ func (s *PlanHistoryStore) TotalBytes() int {
 }
 
 func entrySizeBytes(e models.LinkedPlanEntry) int {
-	n := len(e.Fingerprint) + len(e.NormalizedSQL) + len(e.BeforePlan) + len(e.AfterPlan) + len(e.Label)
+	n := len(e.Fingerprint) + len(e.NormalizedSQL) + len(e.Owner) + len(e.BeforePlan) + len(e.AfterPlan) + len(e.Label)
 	if e.Metrics != nil {
 		n += len(e.Metrics.TopWaitEvent)
 	}
@@ -453,7 +454,9 @@ func (s *PlanHistoryStore) Record(in RecordInput) (models.LinkedPlanEntry, error
 	maxBytes := s.maxBytes
 	s.mu.RUnlock()
 
-	rawSize := len(in.Query) + len(in.BeforePlan) + len(in.AfterPlan) + len(in.Label)
+	owner := strings.TrimSpace(in.Owner)
+
+	rawSize := len(in.Query) + len(owner) + len(in.BeforePlan) + len(in.AfterPlan) + len(in.Label)
 	if rawSize > maxBytes {
 		return models.LinkedPlanEntry{}, fmt.Errorf("plan entry exceeds maximum store size of %d bytes", maxBytes)
 	}
@@ -465,8 +468,8 @@ func (s *PlanHistoryStore) Record(in RecordInput) (models.LinkedPlanEntry, error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	entry := models.LinkedPlanEntry{Fingerprint: fp, NormalizedSQL: normalized, BeforePlan: in.BeforePlan, AfterPlan: in.AfterPlan,
-		Label: in.Label, CapturedAt: s.now().UTC(), Metrics: in.Metrics}
+	entry := models.LinkedPlanEntry{Fingerprint: fp, NormalizedSQL: normalized, Owner: owner, BeforePlan: in.BeforePlan,
+		AfterPlan: in.AfterPlan, Label: in.Label, CapturedAt: s.now().UTC(), Metrics: in.Metrics}
 
 	if entry.Metrics == nil {
 		if m, ok := s.metrics[fp]; ok {
@@ -539,6 +542,7 @@ func (s *PlanHistoryStore) evictLocked() {
 type HistoryFilter struct {
 	Fingerprint string
 	Query       string
+	Owner       string
 	Limit       int
 }
 
@@ -547,6 +551,8 @@ func (s *PlanHistoryStore) List(f HistoryFilter) []models.LinkedPlanEntry {
 	if f.Query != "" {
 		f.Fingerprint = Fingerprint(f.Query)
 	}
+
+	ownerFilter := strings.TrimSpace(f.Owner)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -558,7 +564,13 @@ func (s *PlanHistoryStore) List(f HistoryFilter) []models.LinkedPlanEntry {
 			continue
 		}
 
-		out = append(out, list...)
+		for _, entry := range list {
+			if ownerFilter != "" && !strings.EqualFold(entry.Owner, ownerFilter) {
+				continue
+			}
+
+			out = append(out, entry)
+		}
 	}
 
 	sort.SliceStable(out, func(i, j int) bool {

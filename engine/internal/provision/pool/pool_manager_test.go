@@ -702,6 +702,52 @@ func TestManager_ReloadPools_RejectsLVMAndAcceptsZFS(t *testing.T) {
 		require.ErrorIs(t, err, ErrLVMRemoved)
 	})
 
+	t.Run("detects /dev/mapper/vg-lv ext4 mount and /dev/dm-0 xfs mount as ErrLVMRemoved", func(t *testing.T) {
+		mountDir := t.TempDir()
+		ext4PoolDir := filepath.Join(mountDir, "lvm_ext4_pool")
+		require.NoError(t, os.MkdirAll(filepath.Join(ext4PoolDir, "data"), 0700))
+
+		mounts := fmt.Sprintf(
+			"/dev/mapper/ubuntu--vg-root / ext4 rw,relatime 0 0\n"+
+				"/dev/mapper/vg-lv %s ext4 rw,relatime 0 0\n",
+			ext4PoolDir,
+		)
+
+		pm := NewPoolManager(&Config{MountDir: mountDir, DataSubDir: "data"}, nil,
+			WithFSInfo(func(p string) (string, error) {
+				return detectFSInfoFromMounts(p, ext4, mounts), nil
+			}),
+			WithLVMDetector(func(p string) bool {
+				return isLVMMountFromTable(p, mounts)
+			}),
+		)
+
+		err := pm.ReloadPools()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrLVMRemoved)
+		assert.NotErrorIs(t, err, ErrNoPools)
+
+		// Also verify /dev/dm-0 with xfs via pool_manager lvmCheck even when fsInfo returns raw "xfs".
+		xfsMounts := fmt.Sprintf("/dev/dm-0 %s xfs rw,relatime 0 0\n", ext4PoolDir)
+		pmXFS := NewPoolManager(&Config{MountDir: mountDir, DataSubDir: "data"}, nil,
+			WithFSInfo(func(string) (string, error) { return xfs, nil }),
+			WithLVMDetector(func(p string) bool { return isLVMMountFromTable(p, xfsMounts) }),
+		)
+
+		err = pmXFS.ReloadPools()
+		require.ErrorIs(t, err, ErrLVMRemoved)
+
+		// Unmounted directory sitting on an LVM root filesystem "/" must NOT falsely report ErrLVMRemoved.
+		rootOnlyMounts := "/dev/mapper/ubuntu--vg-root / ext4 rw,relatime 0 0\n"
+		pmRootOnly := NewPoolManager(&Config{MountDir: mountDir, DataSubDir: "data"}, nil,
+			WithFSInfo(func(p string) (string, error) { return detectFSInfoFromMounts(p, ext4, rootOnlyMounts), nil }),
+			WithLVMDetector(func(p string) bool { return isLVMMountFromTable(p, rootOnlyMounts) }),
+		)
+
+		err = pmRootOnly.ReloadPools()
+		require.ErrorIs(t, err, ErrNoPools)
+	})
+
 	t.Run("loads ZFS pools cleanly", func(t *testing.T) {
 		pm := newReloadTestManager(t, "dblab_pool")
 		require.NoError(t, pm.ReloadPools())

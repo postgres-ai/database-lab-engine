@@ -181,7 +181,7 @@ func TestReceiveStream(t *testing.T) {
 		assert.NotContains(t, joinedSets, "evil_pool/foreign")
 	})
 
-	t.Run("rejects unauthorized resume token targeting another dataset before zfs receive", func(t *testing.T) {
+	t.Run("rejects unauthorized resume token not matching receiver pending token before zfs receive", func(t *testing.T) {
 		evilTok, err := EncodeResumeToken(ResumeTokenInfo{
 			ToName: "other_pool/dataset_1@snap_1",
 			ToGUID: "1234",
@@ -197,7 +197,48 @@ func TestReceiveStream(t *testing.T) {
 			ServerEnv:     serverEnv,
 		})
 		require.ErrorIs(t, err, ErrResumeTokenUnauthorized)
-		assert.Empty(t, stub.calls)
+		for _, c := range stub.calls {
+			assert.NotEqual(t, "receive", c[1], "zfs receive must not run for unauthorized resume token")
+		}
+	})
+
+	t.Run("resumes cross-pool push when token matches receiver pending receive_resume_token", func(t *testing.T) {
+		// OpenZFS encodes sender's source dataset ("laptop_pool/branch/main@snap1") in toname,
+		// while the receiver stores it on "cloud_pool/branch/main".
+		crossPoolTok, err := EncodeResumeToken(ResumeTokenInfo{
+			ToName: "laptop_pool/branch/main@snap1",
+			ToGUID: "77777",
+		})
+		require.NoError(t, err)
+
+		var receivedPayload string
+		stub := &stubReceiveRunner{
+			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
+					assert.Equal(t, "cloud_pool/branch/main", args[5])
+					_, _ = io.WriteString(opts.Stdout, crossPoolTok+"\n")
+					return &runners.StreamResult{}, nil
+				}
+				if len(args) >= 1 && args[0] == "receive" {
+					data, readErr := io.ReadAll(opts.Stdin)
+					receivedPayload = string(data)
+					return &runners.StreamResult{BytesIn: int64(len(data))}, readErr
+				}
+				return &runners.StreamResult{}, nil
+			},
+		}
+
+		res, err := ReceiveStream(context.Background(), stub, strings.NewReader("RESUMED-DELTA"), ReceiveOptions{
+			Branch:        "main",
+			TargetDataset: "cloud_pool/branch/main",
+			ResumeToken:   crossPoolTok,
+			Manifest:      validManifest,
+			ServerEnv:     serverEnv,
+		})
+		require.NoError(t, err)
+		assert.True(t, res.Resumed)
+		assert.Equal(t, "RESUMED-DELTA", receivedPayload)
+		assert.Equal(t, "cloud_pool/branch/main@agent_01", res.Snapshot)
 	})
 
 	t.Run("reports resume token when interrupted stream fails", func(t *testing.T) {

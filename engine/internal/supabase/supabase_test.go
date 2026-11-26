@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1390,9 +1391,27 @@ func TestSupabasePIIIsolation_RecreatesDriftedExistingContainers(t *testing.T) {
 		Labels: map[string]string{
 			LabelContainerNetwork:     expectedInternalNet,
 			LabelContainerPIIIsolated: strTrue,
+			LabelContainerSpecHash:    ComputeContainerSpecHash(baseSpec),
 		},
 	}
 	assert.True(t, containerMatchesSpec(matchingInfo, baseSpec))
+
+	// Env, port, mount, or memory drift must invalidate spec hash and trigger recreation.
+	driftedEnvSpec := baseSpec
+	driftedEnvSpec.Env = map[string]string{"PGRST_DB_POOL": "10"}
+	assert.False(t, containerMatchesSpec(matchingInfo, driftedEnvSpec))
+
+	driftedPortSpec := baseSpec
+	driftedPortSpec.HostPort = 18123
+	assert.False(t, containerMatchesSpec(matchingInfo, driftedPortSpec))
+
+	driftedMountSpec := baseSpec
+	driftedMountSpec.Mounts = []MountSpec{{Source: "/tmp/kong.yml", Target: KongDeclarativeConfigPath, ReadOnly: true}}
+	assert.False(t, containerMatchesSpec(matchingInfo, driftedMountSpec))
+
+	driftedMemSpec := baseSpec
+	driftedMemSpec.MemoryLimitBytes = 256 * bytesPerMiB
+	assert.False(t, containerMatchesSpec(matchingInfo, driftedMemSpec))
 
 	// Wrong network (attached to dblab-supabase-net) -> mismatch.
 	wrongNet := matchingInfo
@@ -1606,4 +1625,147 @@ func TestSupabasePIIIsolation_CloneContainerNetworkAttachAndDetach(t *testing.T)
 	assert.True(t, isAlreadyConnectedToNetworkErr(errors.New("endpoint with name dblab_clone_6011 already exists in network dblab-pii-x-internal")))
 	assert.True(t, isNotConnectedToNetworkErr(errors.New("container dblab_clone_6011 is not connected to network dblab-pii-x-internal")))
 	assert.Equal(t, "host=dblab-clone-s port=5432 user=postgres dbname=test", rewriteIsolatedDBConnStr("host=127.0.0.1 port=6011 user=postgres dbname=test", "dblab-clone-s"))
+}
+
+func TestSupabasePIIIsolation_StudioPortsFailClosedRollbackReloadAndSinks(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("allocates non-colliding loopback Studio and Kong ports and releases on Down", func(t *testing.T) {
+		kongDir := t.TempDir()
+		rt := NewMemoryRuntime()
+		var lastSQL string
+		sqlExec := sqlExecFunc(func(_ context.Context, _, sql string) error {
+			lastSQL = sql
+			return nil
+		})
+		orch := NewOrchestrator(
+			rt,
+			WithKongConfigDir(kongDir),
+			WithStorageBaseDir(t.TempDir()),
+			WithSQLExecutor(sqlExec),
+		)
+
+		st1, err := orch.UpWithOptions(ctx, "pii-full-a", models.SupabaseBranchRequest{
+			Profile:     models.SupabaseProfileFull,
+			PIIIsolated: true,
+			DBConnStr:   "postgres://postgres:pw@127.0.0.1:6011/postgres?sslmode=disable",
+		}, StartOptions{CloneContainerName: "clone-a"})
+		require.NoError(t, err)
+		assert.True(t, st1.SinksApplied, "safe sinks should auto-apply on PII-isolated startup when DB executor succeeds")
+		assert.Contains(t, lastSQL, "dblab_sinks")
+
+		st2, err := orch.UpWithOptions(ctx, "pii-full-b", models.SupabaseBranchRequest{
+			Profile:     models.SupabaseProfileFull,
+			PIIIsolated: true,
+			DBConnStr:   "postgres://postgres:pw@127.0.0.1:6012/postgres?sslmode=disable",
+		}, StartOptions{CloneContainerName: "clone-b"})
+		require.NoError(t, err)
+		assert.True(t, st2.SinksApplied)
+
+		studioA, ok := rt.SpecFor("dblab-sb-pii-full-a-studio")
+		require.True(t, ok)
+		studioB, ok := rt.SpecFor("dblab-sb-pii-full-b-studio")
+		require.True(t, ok)
+
+		assert.NotEqual(t, PortStudioHost, studioA.HostPort)
+		assert.NotEqual(t, PortStudioHost, studioB.HostPort)
+		assert.NotEqual(t, studioA.HostPort, studioB.HostPort)
+		assert.GreaterOrEqual(t, studioA.HostPort, IsolatedStudioPortBase)
+		assert.Less(t, studioA.HostPort, IsolatedStudioPortBase+IsolatedStudioPortRange)
+		assert.Equal(t, LoopbackHostIP, studioA.HostIP)
+		assert.Contains(t, st1.URLs.Studio, fmt.Sprintf("http://%s:%d?branch=", LoopbackHostIP, studioA.HostPort))
+		assert.Len(t, orch.AllocatedPorts(), 4) // 2 Kong + 2 Studio
+
+		kongFileA := filepath.Join(kongDir, "kong-pii-full-a.yml")
+		_, statErr := os.Stat(kongFileA)
+		require.NoError(t, statErr, "isolated kong config file should exist while stack is running")
+
+		require.NoError(t, orch.Down(ctx, "pii-full-a"))
+		_, statErr = os.Stat(kongFileA)
+		assert.True(t, os.IsNotExist(statErr), "isolated kong-<slug>.yml must be cleaned up on Down")
+		assert.Len(t, orch.AllocatedPorts(), 2, "Kong and Studio ports for torn-down branch must be released")
+	})
+
+	t.Run("fails closed if internal network already exists with internal=false", func(t *testing.T) {
+		rt := NewMemoryRuntime()
+		require.NoError(t, rt.EnsureNetwork(ctx, InternalNetworkName("preexisting")))
+
+		orch := NewOrchestrator(rt, WithKongConfigDir(t.TempDir()), WithStorageBaseDir(t.TempDir()))
+		_, err := orch.Up(ctx, "preexisting", models.SupabaseBranchRequest{
+			Profile:     models.SupabaseProfileAPI,
+			PIIIsolated: true,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "internal=false")
+		assert.Empty(t, orch.AllocatedPorts())
+	})
+
+	t.Run("cleans up internal network, clone attachment, isolated kong file, and ports on mid-startup error", func(t *testing.T) {
+		kongDir := t.TempDir()
+		rt := NewMemoryRuntime()
+		rt.FailOnStart["auth"] = errors.New("boom")
+
+		orch := NewOrchestrator(rt, WithKongConfigDir(kongDir), WithStorageBaseDir(t.TempDir()))
+		_, err := orch.UpWithOptions(ctx, "fail-mid", models.SupabaseBranchRequest{
+			Profile:     models.SupabaseProfileFull,
+			PIIIsolated: true,
+		}, StartOptions{CloneContainerName: "clone-fail"})
+		require.Error(t, err)
+
+		expectedNet := InternalNetworkName("fail-mid")
+		assert.False(t, rt.HasNetwork(expectedNet), "newly created internal network must be removed on mid-startup failure")
+		_, attached := rt.NetworkAliasesFor(expectedNet, "clone-fail")
+		assert.False(t, attached, "clone attachment must be removed on mid-startup failure")
+		_, statErr := os.Stat(filepath.Join(kongDir, "kong-fail-mid.yml"))
+		assert.True(t, os.IsNotExist(statErr), "isolated kong config must be removed on mid-startup failure")
+		assert.Empty(t, orch.AllocatedPorts(), "allocated ports must be released on mid-startup failure")
+	})
+
+	t.Run("exposes cloneEgressWarning when clone stays attached to external bridge and marks sinksApplied accurately", func(t *testing.T) {
+		rt := NewMemoryRuntime()
+		// Simulate an existing Postgres clone container already on the default Docker bridge.
+		_, err := rt.EnsureRunning(ctx, ContainerSpec{
+			Service: "postgres",
+			Name:    "dblab_clone_6099",
+			Image:   "postgres:18",
+			Network: "bridge",
+		})
+		require.NoError(t, err)
+
+		failingSQL := sqlExecFunc(func(_ context.Context, _, _ string) error {
+			return errors.New("connection refused")
+		})
+		orch := NewOrchestrator(
+			rt,
+			WithKongConfigDir(t.TempDir()),
+			WithStorageBaseDir(t.TempDir()),
+			WithSQLExecutor(failingSQL),
+		)
+
+		status, err := orch.UpWithOptions(ctx, "dual-homed-clone", models.SupabaseBranchRequest{
+			Profile:     models.SupabaseProfileAPI,
+			PIIIsolated: true,
+			DBConnStr:   "postgres://postgres:pw@127.0.0.1:6099/postgres?sslmode=disable",
+		}, StartOptions{CloneContainerName: "dblab_clone_6099"})
+		require.NoError(t, err)
+		assert.False(t, status.SinksApplied, "sinksApplied must remain false when auto-apply SQL fails")
+		assert.Contains(t, status.CloneEgressWarning, "bridge")
+		assert.Contains(t, status.CloneEgressWarning, "safe database egress sinks have not been applied")
+	})
+
+	t.Run("reloads shared Kong after writeMergedKongConfigLocked updates kong.yml", func(t *testing.T) {
+		rt := NewMemoryRuntime()
+		orch := NewOrchestrator(rt, WithKongConfigDir(t.TempDir()), WithStorageBaseDir(t.TempDir()))
+
+		_, err := orch.Up(ctx, "shared-a", models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI})
+		require.NoError(t, err)
+		assert.Equal(t, 0, rt.KongReloadCount(SharedKongContainerName), "initial Kong startup reads kong.yml directly")
+
+		_, err = orch.Up(ctx, "shared-b", models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI})
+		require.NoError(t, err)
+		assert.Equal(t, 1, rt.KongReloadCount(SharedKongContainerName), "adding 2nd branch must trigger ReloadSharedKong")
+
+		require.NoError(t, orch.Down(ctx, "shared-b"))
+		assert.Equal(t, 2, rt.KongReloadCount(SharedKongContainerName), "tearing down 2nd branch while 1st remains must trigger ReloadSharedKong")
+	})
 }

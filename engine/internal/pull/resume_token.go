@@ -7,6 +7,8 @@ package pull
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -17,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -172,6 +175,46 @@ func ValidateResumeTokenForBranch(
 			"%w: snapshot %q is not in authorized branch snapshots",
 			ErrResumeTokenUnauthorized,
 			info.ToName,
+		)
+	}
+
+	return info, nil
+}
+
+// ValidateReceiveResumeToken verifies that resumeToken is structurally valid (decodable XDR nvlist)
+// and exactly matches the receiver's pending `zfs get -H -o value receive_resume_token <targetDataset>`.
+// Because OpenZFS encodes the sender's source dataset in `toname`, cross-pool resumes have a different
+// pool/dataset prefix in `toname` than targetDataset; matching the receiver's stored token authorizes
+// the resume safely across pools.
+func ValidateReceiveResumeToken(
+	ctx context.Context,
+	runner runners.StreamRunner,
+	targetDataset string,
+	resumeToken string,
+) (ResumeTokenInfo, error) {
+	info, err := DecodeResumeToken(resumeToken)
+	if err != nil {
+		return ResumeTokenInfo{}, err
+	}
+
+	if runner == nil {
+		return info, fmt.Errorf(
+			"%w: cannot verify pending receive_resume_token on %q without stream runner",
+			ErrResumeTokenUnauthorized,
+			targetDataset,
+		)
+	}
+
+	pendingToken, err := GetReceiveResumeToken(ctx, runner, targetDataset)
+	if err != nil {
+		return info, fmt.Errorf("failed to inspect pending receive_resume_token on %q: %w", targetDataset, err)
+	}
+
+	if pendingToken == "" || subtle.ConstantTimeCompare([]byte(pendingToken), []byte(resumeToken)) != 1 {
+		return info, fmt.Errorf(
+			"%w: resume token does not match pending receive_resume_token on %q",
+			ErrResumeTokenUnauthorized,
+			targetDataset,
 		)
 	}
 

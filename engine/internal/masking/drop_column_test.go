@@ -200,4 +200,55 @@ rules:
 		assert.Contains(t, codesByCol["public.orders.tenant_id"], "DROP_PK_COLUMN")
 		assert.Contains(t, codesByCol["public.orders.user_id"], "DROP_FK_COLUMN")
 	})
+
+	t.Run("rejects drop_column referenced by CHECK, multi-column UNIQUE, and expression index as errors", func(t *testing.T) {
+		depSchema := &models.DatabaseSchema{
+			Tables: []models.TableSchema{
+				{
+					Schema:     "public",
+					Name:       "customers",
+					PrimaryKey: []string{"id"},
+					Columns: []models.ColumnSchema{
+						{Name: "id", DataType: "bigint", Nullable: false},
+						{Name: "tenant_id", DataType: "bigint", Nullable: false},
+						{Name: "external_code", DataType: "text", Nullable: false},
+						{Name: "status", DataType: "text", Nullable: false},
+						{Name: "email", DataType: "text", Nullable: false},
+					},
+					UniqueConstraints: []models.UniqueConstraint{
+						{Name: "customers_tenant_external_code_key", Columns: []string{"tenant_id", "external_code"}},
+					},
+					CheckConstraints: []models.CheckConstraint{
+						{Name: "customers_status_chk", Columns: []string{"status"}, Expression: "status IN ('active', 'inactive')"},
+					},
+					FunctionalIndexes: []models.FunctionalIndex{
+						{Name: "idx_customers_lower_email", Columns: []string{"email"}, Expression: "lower(email)", Unique: false},
+					},
+				},
+			},
+		}
+
+		cfg := &models.MaskingConfig{
+			Version: "1",
+			SaltEnv: "DBLAB_MASKING_SALT",
+			Rules: []models.MaskingRule{
+				{Table: "public.customers", Column: "external_code", Transform: models.TransformDropColumn},
+				{Table: "public.customers", Column: "status", Transform: models.TransformDropColumn},
+				{Table: "public.customers", Column: "email", Transform: models.TransformDropColumn},
+			},
+		}
+
+		issues := ValidateConfigAgainstSchema(cfg, depSchema)
+		require.Len(t, issues, 3)
+
+		codeByCol := make(map[string]string, len(issues))
+		for _, iss := range issues {
+			assert.Equal(t, SeverityError, iss.Severity, "expected SeverityError for %s.%s (%s)", iss.Table, iss.Column, iss.Code)
+			codeByCol[iss.Column] = iss.Code
+		}
+
+		assert.Equal(t, "DROP_UNIQUE_COLUMN", codeByCol["external_code"])
+		assert.Equal(t, "DROP_CHECK_COLUMN", codeByCol["status"])
+		assert.Equal(t, "DROP_INDEX_COLUMN", codeByCol["email"])
+	})
 }

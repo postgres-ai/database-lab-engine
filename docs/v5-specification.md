@@ -69,7 +69,7 @@ From the 2026-11-26 sync, agents need to pull a large snapshot (for example, a 5
 Endpoints under `/pull/*` (all protected by `AdminMW`, accepting the shared verification token only and rejecting personal tokens):
 
 - **Cloud-to-local pull**: `GET /pull/manifest/{branch}`, `GET /pull/stream`, `POST/GET/DELETE /pull/remotes`, `POST /pull/sync`.
-- **Local-to-cloud push**: `POST /pull/push-plan` (dry-run compatibility check) and `POST /pull/receive` (streaming `zfs receive -s -u`, or `?dry_run=true`).
+- **Local-to-cloud push**: `POST /pull/push` (initiates streaming push from local to a configured remote), `POST /pull/push-plan` (dry-run compatibility check), and `POST /pull/receive` (streaming `zfs receive -s -u`, or `?dry_run=true`).
 
 Safety controls on push (updating [ADR-0002](adr/ADR-0002-v5-security-and-isolation.md) Rule 5 to allow authenticated admin push):
 

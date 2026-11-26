@@ -67,6 +67,11 @@ const (
 	IsolatedKongPortBase  = 18000
 	IsolatedKongPortRange = 1000
 
+	// IsolatedStudioPortBase and IsolatedStudioPortRange define the loopback host-port range (19000..19999)
+	// allocated to per-branch Studio containers when piiIsolated is enabled, avoiding PortStudioHost (3001).
+	IsolatedStudioPortBase  = 19000
+	IsolatedStudioPortRange = 1000
+
 	// CloneAliasPrefix prefixes the per-branch Postgres DNS alias inside a PII-isolated network.
 	CloneAliasPrefix = "dblab-clone-"
 
@@ -102,9 +107,10 @@ const (
 	SharedKongContainerName   = "dblab-sb-shared-kong"
 	SharedStudioContainerName = "dblab-sb-shared-studio"
 
-	// Container labels recording the effective network and PII-isolation state for drift detection.
+	// Container labels recording the effective network, PII-isolation state, and spec hash for drift detection.
 	LabelContainerNetwork     = "dblab.supabase.network"
 	LabelContainerPIIIsolated = "dblab.supabase.pii_isolated"
+	LabelContainerSpecHash    = "dblab.supabase.spec_hash"
 
 	bytesPerMiB                int64 = 1024 * 1024
 	maxBranchSlugLen                 = 40
@@ -116,6 +122,7 @@ const (
 	strTrue                          = "true"
 	strFalse                         = "false"
 	serviceKong                      = "kong"
+	serviceStudio                    = "studio"
 	outboundEgressBlocked            = "blocked"
 	outboundEgressAllowed            = "allowed"
 )
@@ -149,6 +156,77 @@ func IsolatedKongPort(slug string) int {
 	offset := int(binary.BigEndian.Uint32(sum[:]) % IsolatedKongPortRange)
 
 	return IsolatedKongPortBase + offset
+}
+
+// IsolatedStudioPort returns a deterministic loopback host port in 19000..19999 for a PII-isolated
+// branch's dedicated Studio container, avoiding collisions with shared Studio on PortStudioHost (3001).
+func IsolatedStudioPort(slug string) int {
+	sum := sha256.Sum256([]byte("studio:" + strings.TrimSpace(slug)))
+	offset := int(binary.BigEndian.Uint32(sum[:]) % IsolatedStudioPortRange)
+
+	return IsolatedStudioPortBase + offset
+}
+
+// ComputeContainerSpecHash produces a deterministic SHA-256 digest of all runtime-affecting fields
+// of spec (image, network, aliases, internal flag, memory limit, ports, env, cmd, mounts, extra hosts)
+// so containerMatchesSpec detects any spec drift and recreates the container.
+func ComputeContainerSpecHash(spec ContainerSpec) string {
+	h := sha256.New()
+	writeField := func(k, v string) {
+		_, _ = fmt.Fprintf(h, "%s=%s\x00", k, v)
+	}
+
+	writeField("image", strings.TrimSpace(spec.Image))
+	writeField("network", strings.TrimSpace(spec.Network))
+	writeField("internal", strconv.FormatBool(spec.Internal))
+	writeField("mem_mb", strconv.FormatInt(spec.MemoryLimitMB, 10))
+	writeField("mem_bytes", strconv.FormatInt(spec.MemoryLimitBytes, 10))
+	writeField("exposed_port", strconv.Itoa(spec.ExposedPort))
+	writeField("host_port", strconv.Itoa(spec.HostPort))
+	writeField("host_ip", strings.TrimSpace(spec.HostIP))
+
+	aliases := append([]string(nil), spec.NetworkAliases...)
+	sort.Strings(aliases)
+
+	for _, a := range aliases {
+		writeField("alias", a)
+	}
+
+	for _, kv := range sortedEnvSlice(spec.Env) {
+		writeField("env", kv)
+	}
+
+	for _, arg := range spec.Cmd {
+		writeField("cmd", arg)
+	}
+
+	mounts := append([]MountSpec(nil), spec.Mounts...)
+	sort.Slice(mounts, func(i, j int) bool {
+		if mounts[i].Target != mounts[j].Target {
+			return mounts[i].Target < mounts[j].Target
+		}
+
+		if mounts[i].Source != mounts[j].Source {
+			return mounts[i].Source < mounts[j].Source
+		}
+
+		return !mounts[i].ReadOnly && mounts[j].ReadOnly
+	})
+
+	for _, m := range mounts {
+		writeField("mount", fmt.Sprintf("%s:%s:%t", m.Source, m.Target, m.ReadOnly))
+	}
+
+	if !spec.Internal {
+		extraHosts := append([]string(nil), spec.ExtraHosts...)
+		sort.Strings(extraHosts)
+
+		for _, eh := range extraHosts {
+			writeField("extra_host", eh)
+		}
+	}
+
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // rewriteIsolatedDBConnStr rewrites a Postgres connection string so isolated containers connect
@@ -369,6 +447,7 @@ type StackBuildOptions struct {
 	EnginePort         int
 	KongConfigFile     string
 	IsolatedKongPort   int
+	IsolatedStudioPort int
 	CloneContainerName string
 }
 
@@ -532,6 +611,7 @@ func BuildStackSpecWithOptions(
 
 	internalNet := ""
 	isolatedKongPort := 0
+	isolatedStudioPort := 0
 
 	if piiIsolated {
 		internalNet = InternalNetworkName(slug)
@@ -540,6 +620,11 @@ func BuildStackSpecWithOptions(
 
 		if isolatedKongPort <= 0 || isolatedKongPort > maxPortNumber {
 			isolatedKongPort = IsolatedKongPort(slug)
+		}
+
+		isolatedStudioPort = opts.IsolatedStudioPort
+		if isolatedStudioPort <= 0 || isolatedStudioPort > maxPortNumber {
+			isolatedStudioPort = IsolatedStudioPort(slug)
 		}
 	}
 
@@ -876,6 +961,7 @@ func BuildStackSpecWithOptions(
 			jwtSecret,
 			postgrestName,
 			enginePort,
+			isolatedStudioPort,
 			blockWebhooks,
 			piiIsolated,
 			baseLabels,
@@ -1001,7 +1087,7 @@ func buildPreviewAppContainerSpec(
 func appendFullProfileServices(
 	spec *StackSpec,
 	branchID, slug, branchPrefix, routePrefix, network, kongBase, dbConnStr, jwtSecret, postgrestName string,
-	enginePort int,
+	enginePort, isolatedStudioPort int,
 	blockWebhooks bool,
 	piiIsolated bool,
 	baseLabels func(service string, shared bool) map[string]string,
@@ -1122,27 +1208,33 @@ func appendFullProfileServices(
 	studioName := SharedStudioContainerName
 	studioShared := true
 	studioHostIP := ""
+	studioHostPort := PortStudioHost
 
 	if piiIsolated {
 		studioName = branchPrefix + "-studio"
 		studioShared = false
 		studioHostIP = LoopbackHostIP
+		studioHostPort = isolatedStudioPort
+
+		if studioHostPort <= 0 || studioHostPort > maxPortNumber {
+			studioHostPort = IsolatedStudioPort(slug)
+		}
 	}
 
 	studioSpec := ContainerSpec{
-		Service:          "studio",
+		Service:          serviceStudio,
 		Name:             studioName,
 		Image:            ImageStudio,
 		Shared:           studioShared,
 		MemoryLimitMB:    MemLimitStudioSharedMB,
 		MemoryLimitBytes: MemLimitStudioSharedMB * bytesPerMiB,
 		ExposedPort:      PortStudio,
-		HostPort:         PortStudioHost,
+		HostPort:         studioHostPort,
 		HostIP:           studioHostIP,
 		Network:          network,
-		NetworkAliases:   []string{"studio"},
+		NetworkAliases:   []string{serviceStudio},
 		Internal:         piiIsolated,
-		Labels:           baseLabels("studio", studioShared),
+		Labels:           baseLabels(serviceStudio, studioShared),
 		Env: map[string]string{
 			"STUDIO_PG_META_URL":             kongBase + routePrefix + "/pg",
 			"SUPABASE_URL":                   kongBase + routePrefix,
@@ -1181,7 +1273,12 @@ func appendFullProfileServices(
 	spec.URLs.Realtime = kongBase + routePrefix + "/realtime/v1"
 	spec.URLs.Storage = kongBase + routePrefix + "/storage/v1"
 	spec.URLs.EdgeFunctions = kongBase + routePrefix + "/functions/v1"
-	spec.URLs.Studio = fmt.Sprintf("http://localhost:%d?branch=%s", PortStudioHost, slug)
+
+	if piiIsolated {
+		spec.URLs.Studio = fmt.Sprintf("http://%s:%d?branch=%s", LoopbackHostIP, studioHostPort, slug)
+	} else {
+		spec.URLs.Studio = fmt.Sprintf("http://localhost:%d?branch=%s", studioHostPort, slug)
+	}
 }
 
 // MergeKongRoutes merges routes from multiple active branch StackSpecs in deterministic order.

@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -58,39 +57,34 @@ type PullService struct {
 	ManifestProvider         PullManifestProvider
 }
 
-var (
-	pullServicesMu sync.RWMutex
-	pullServices   = make(map[*Server]*PullService)
-)
-
 // SetPullService attaches a PullService to this Server instance.
 func (s *Server) SetPullService(svc *PullService) {
-	pullServicesMu.Lock()
-	pullServices[s] = svc
-	pullServicesMu.Unlock()
+	s.pullServiceMu.Lock()
+	s.pullService = svc
+	s.pullServiceMu.Unlock()
 }
 
 // ClearPullService removes any attached PullService for this Server instance.
 func (s *Server) ClearPullService() {
-	pullServicesMu.Lock()
-	delete(pullServices, s)
-	pullServicesMu.Unlock()
+	s.pullServiceMu.Lock()
+	s.pullService = nil
+	s.pullServiceMu.Unlock()
 }
 
 func (s *Server) getPullService() *PullService {
-	pullServicesMu.RLock()
-	svc, ok := pullServices[s]
-	pullServicesMu.RUnlock()
+	s.pullServiceMu.RLock()
+	svc := s.pullService
+	s.pullServiceMu.RUnlock()
 
-	if ok && svc != nil {
+	if svc != nil {
 		return svc
 	}
 
-	pullServicesMu.Lock()
-	defer pullServicesMu.Unlock()
+	s.pullServiceMu.Lock()
+	defer s.pullServiceMu.Unlock()
 
-	if existing, exists := pullServices[s]; exists && existing != nil {
-		return existing
+	if s.pullService != nil {
+		return s.pullService
 	}
 
 	streamRunner := runners.NewLocalStreamRunner(false)
@@ -120,7 +114,7 @@ func (s *Server) getPullService() *PullService {
 		HoldTTL:             pull.DefaultHoldTTL,
 		HoldCleanupInterval: defaultPullHoldCleanupInterval,
 	}
-	pullServices[s] = svc
+	s.pullService = svc
 
 	return svc
 }
@@ -207,11 +201,11 @@ func (s *Server) registerPullRoutes(r *mux.Router, authMW *mw.Auth) {
 func (s *Server) runPullHoldCleanup(ctx context.Context) {
 	interval := defaultPullHoldCleanupInterval
 
-	pullServicesMu.RLock()
-	if svc := pullServices[s]; svc != nil && svc.HoldCleanupInterval > 0 {
-		interval = svc.HoldCleanupInterval
+	s.pullServiceMu.RLock()
+	if s.pullService != nil && s.pullService.HoldCleanupInterval > 0 {
+		interval = s.pullService.HoldCleanupInterval
 	}
-	pullServicesMu.RUnlock()
+	s.pullServiceMu.RUnlock()
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -227,9 +221,9 @@ func (s *Server) runPullHoldCleanup(ctx context.Context) {
 }
 
 func (s *Server) cleanupExpiredPullHolds(ctx context.Context) {
-	pullServicesMu.RLock()
-	svc := pullServices[s]
-	pullServicesMu.RUnlock()
+	s.pullServiceMu.RLock()
+	svc := s.pullService
+	s.pullServiceMu.RUnlock()
 
 	if svc == nil || svc.StreamRunner == nil {
 		return
@@ -837,7 +831,7 @@ func (s *Server) executePushReceive(
 			return
 		}
 
-		if _, tokErr := pull.ValidateResumeTokenForBranch(resumeToken, targetDataset, nil, ""); tokErr != nil {
+		if _, tokErr := pull.ValidateReceiveResumeToken(r.Context(), svc.StreamRunner, targetDataset, resumeToken); tokErr != nil {
 			if errors.Is(tokErr, pull.ErrResumeTokenUnauthorized) {
 				_ = api.WriteJSON(w, http.StatusForbidden, models.New(models.ErrCodeBadRequest, tokErr.Error()))
 				return
@@ -909,6 +903,10 @@ func (s *Server) executePushReceive(
 		api.SendBadRequestError(w, r, err.Error())
 
 		return
+	}
+
+	if !dryRun && result != nil && result.Snapshot != "" {
+		s.getGovernance().stampReceivedSnapshot(result.Snapshot, branch, manifest)
 	}
 
 	if err := api.WriteJSON(w, http.StatusOK, result); err != nil {
@@ -987,11 +985,12 @@ func (s *Server) evaluatePushGovernance(r *http.Request, manifest models.Snapsho
 		Agent: r.Header.Get(AgentHeader),
 	}
 
+	normSHA := models.NormalizeMaskingPolicySHA(manifest.MaskingPolicySHA)
 	prov := models.Provenance{
 		SnapshotID:       manifest.SnapshotName,
 		ParentBranch:     manifest.Branch,
-		Masked:           manifest.MaskedOnly && pull.IsValidMaskingPolicySHA(manifest.MaskingPolicySHA),
-		MaskingPolicySHA: manifest.MaskingPolicySHA,
+		Masked:           manifest.MaskedOnly && models.IsValidMaskingPolicySHA(normSHA),
+		MaskingPolicySHA: normSHA,
 	}
 
 	return governance.Evaluate(

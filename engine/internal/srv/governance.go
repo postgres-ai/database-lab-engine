@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -443,6 +444,52 @@ func (g *governanceAPI) stampSnapshot(snapshot *models.Snapshot) {
 	if _, err := g.stamper.Stamp(governance.KindSnapshot, snapshot.ID, snapshot.ID, p); err != nil &&
 		!errors.Is(err, governance.ErrAlreadyStamped) {
 		log.Warn(fmt.Sprintf("failed to stamp snapshot provenance for %s: %v", snapshot.ID, err))
+	}
+}
+
+func (g *governanceAPI) stampReceivedSnapshot(snapshotID, branch string, manifest models.SnapshotManifest) {
+	snapshotID = strings.TrimSpace(snapshotID)
+	if snapshotID == "" {
+		return
+	}
+
+	var pgVersion string
+
+	if manifest.PGMajor > 0 {
+		if manifest.PGMinor > 0 {
+			pgVersion = fmt.Sprintf("%d.%d", manifest.PGMajor, manifest.PGMinor)
+		} else {
+			pgVersion = strconv.Itoa(manifest.PGMajor)
+		}
+	}
+
+	normSHA := models.NormalizeMaskingPolicySHA(manifest.MaskingPolicySHA)
+	masked := manifest.MaskedOnly && models.IsValidMaskingPolicySHA(normSHA)
+
+	var dataStateAt *models.LocalTime
+
+	if dsa := strings.TrimSpace(manifest.DataStateAt); dsa != "" {
+		if parsed, err := time.Parse("20060102150405", dsa); err == nil {
+			dataStateAt = models.NewLocalTime(parsed.UTC())
+		} else if parsed, err := time.Parse(time.RFC3339, dsa); err == nil {
+			dataStateAt = models.NewLocalTime(parsed.UTC())
+		}
+	}
+
+	p := models.Provenance{
+		SnapshotID:        snapshotID,
+		SourceDataStateAt: dataStateAt,
+		Masked:            masked,
+		MaskingPolicySHA:  normSHA,
+		PGVersion:         pgVersion,
+		GlibcVersion:      strings.TrimSpace(manifest.GlibcVersion),
+		CollationVersion:  strings.TrimSpace(manifest.CollationVersion),
+		ParentBranch:      strings.TrimSpace(branch),
+	}
+
+	if _, err := g.stamper.Stamp(governance.KindSnapshot, snapshotID, "", p); err != nil &&
+		!errors.Is(err, governance.ErrAlreadyStamped) {
+		log.Warn(fmt.Sprintf("failed to stamp received snapshot provenance for %s: %v", snapshotID, err))
 	}
 }
 

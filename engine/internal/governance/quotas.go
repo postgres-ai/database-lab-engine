@@ -5,10 +5,8 @@
 package governance
 
 import (
-	"encoding/hex"
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -32,7 +30,7 @@ const (
 	RuleStoragePerUser         = "maxStorageBytesPerUser"
 )
 
-const maskingSHALength = 64
+const maskingSHALength = models.MaskingPolicySHALength
 
 // Action is the operation a policy decision is made for.
 type Action string
@@ -162,9 +160,9 @@ func maskedSnapshot(policy models.QuotaPolicy, p *models.Provenance) (bool, stri
 		return true, ""
 	}
 
-	sha := strings.ToLower(p.MaskingPolicySHA)
+	sha := models.NormalizeMaskingPolicySHA(p.MaskingPolicySHA)
 	for _, allowed := range policy.AllowedMaskingSHAs {
-		if strings.ToLower(allowed) == sha {
+		if models.NormalizeMaskingPolicySHA(allowed) == sha {
 			return true, ""
 		}
 	}
@@ -262,13 +260,11 @@ func ValidatePolicy(policy models.QuotaPolicy) (models.QuotaPolicy, error) {
 	shas := make([]string, 0, len(policy.AllowedMaskingSHAs))
 
 	for _, sha := range policy.AllowedMaskingSHAs {
-		normalized := strings.ToLower(strings.TrimSpace(sha))
-
-		if _, err := hex.DecodeString(normalized); err != nil || len(normalized) != maskingSHALength {
+		if !models.IsValidMaskingPolicySHA(sha) {
 			return policy, fmt.Errorf("allowed masking sha %q must be a %d-character sha256 hex digest", sha, maskingSHALength)
 		}
 
-		shas = append(shas, normalized)
+		shas = append(shas, models.NormalizeMaskingPolicySHA(sha))
 	}
 
 	policy.AllowedMaskingSHAs = shas

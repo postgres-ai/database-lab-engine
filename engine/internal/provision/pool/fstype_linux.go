@@ -17,6 +17,7 @@ import (
 
 var fsTypeToString = map[string]string{
 	"ef53":     ext4,
+	"58465342": xfs,
 	"2fc12fc1": zfs.PoolMode,
 }
 
@@ -26,7 +27,12 @@ func getFSInfo(path string) (string, error) {
 		return "", err
 	}
 
-	return detectFSType(fs.Type), nil
+	fsType := detectFSType(fs.Type)
+	if (fsType == ext4 || fsType == xfs) && isLVMMountPath(path) {
+		return removedLVMMode, nil
+	}
+
+	return fsType, nil
 }
 
 // detectFSType detects the filesystem type of the underlying mounted filesystem.

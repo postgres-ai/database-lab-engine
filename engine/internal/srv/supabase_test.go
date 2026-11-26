@@ -781,3 +781,112 @@ func TestSupabaseHTTPHandlers_PIIIsolationAndGovernance(t *testing.T) {
 	_, stillConnected := rt.NetworkAliasesFor("dblab-pii-pii-unmasked-internal", "pii-unmasked")
 	assert.False(t, stillConnected)
 }
+
+func TestSupabaseHandlers_AuthorizeCloneAccessAndDottedID(t *testing.T) {
+	mailpitSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"total": 0, "count": 0, "messages": []any{}})
+	}))
+	defer mailpitSrv.Close()
+
+	sqlExec := &mockSupabaseSQLExecutor{}
+	rt := supabase.NewMemoryRuntime()
+	orch := supabase.NewOrchestrator(
+		rt,
+		supabase.WithDefaultKongURL(mailpitSrv.URL),
+		supabase.WithSQLExecutor(sqlExec),
+		supabase.WithStorageBaseDir(t.TempDir()),
+		supabase.WithKongConfigDir(t.TempDir()),
+	)
+
+	pl, err := platform.New(context.Background(), platform.Config{}, "instanceID")
+	require.NoError(t, err)
+
+	s := &Server{
+		Config:               &srvCfg.Config{VerificationToken: "secret-token", Port: 2345},
+		Platform:             pl,
+		governancePolicyPath: filepath.Join(t.TempDir(), "governance_policy.json"),
+	}
+	s.setSupabaseController(orch, supabase.NewMailpitClient(mailpitSrv.Client()))
+	t.Cleanup(s.clearSupabaseController)
+
+	// Dotted clone ID matching ADR-0002 (e.g. "release-1.2") owned by alice@example.com.
+	const branchID = "release-1.2"
+	s.setSupabaseCloneGetter(func(id string) (*models.Clone, error) {
+		if id != branchID {
+			return nil, errors.New("clone not found")
+		}
+
+		return &models.Clone{
+			ID: branchID,
+			DB: models.Database{
+				Host:      "127.0.0.1",
+				Port:      "6050",
+				Username:  "postgres",
+				Password:  "secret",
+				DBName:    "postgres",
+				OwnerUser: "alice@example.com",
+			},
+		}, nil
+	})
+
+	doAs := func(handler http.HandlerFunc, method, path, body, email string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		vars := map[string]string{"id": branchID}
+		if strings.Contains(path, "/storage/") {
+			vars["bucket"] = "avatars"
+			vars["key"] = "photo.png"
+		}
+		req = mux.SetURLVars(req, vars)
+		if email != "" {
+			req = req.WithContext(mw.WithUserIdentity(req.Context(), platform.UserIdentity{Email: email}))
+		}
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		return rec
+	}
+
+	// Owner (Alice) can create a full stack on a dotted clone ID.
+	rec := doAs(s.upsertSupabaseStack, http.MethodPost, "/supabase/branch/"+branchID+"/stack", `{"profile":"full"}`, "Alice <alice@example.com>")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// Non-owner personal token (Bob) must receive 403 Forbidden on ALL 7 Supabase handlers.
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+		method  string
+		path    string
+		body    string
+	}{
+		{"upsertSupabaseStack", s.upsertSupabaseStack, http.MethodPost, "/supabase/branch/" + branchID + "/stack", `{"profile":"api"}`},
+		{"getSupabaseStack", s.getSupabaseStack, http.MethodGet, "/supabase/branch/" + branchID + "/stack", ""},
+		{"deleteSupabaseStack", s.deleteSupabaseStack, http.MethodDelete, "/supabase/branch/" + branchID + "/stack", ""},
+		{"impersonateSupabaseAuth", s.impersonateSupabaseAuth, http.MethodPost, "/supabase/branch/" + branchID + "/auth-as", `{"email":"alice@example.com"}`},
+		{"getSupabaseInbox", s.getSupabaseInbox, http.MethodGet, "/supabase/branch/" + branchID + "/inbox", ""},
+		{"applySupabaseSinks (dryRun)", s.applySupabaseSinks, http.MethodPost, "/supabase/branch/" + branchID + "/sinks/apply", `{"dryRun":true}`},
+		{"applySupabaseSinks (apply)", s.applySupabaseSinks, http.MethodPost, "/supabase/branch/" + branchID + "/sinks/apply", `{}`},
+		{"proxySupabaseStorage", s.proxySupabaseStorage, http.MethodGet, "/supabase/branch/" + branchID + "/storage/avatars/photo.png", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run("bob denied on "+tc.name, func(t *testing.T) {
+			resp := doAs(tc.handler, tc.method, tc.path, tc.body, "bob@example.com")
+			assert.Equal(t, http.StatusForbidden, resp.Code, "expected 403 for bob on %s, got %d: %s", tc.name, resp.Code, resp.Body.String())
+		})
+	}
+
+	// Owner (Alice) succeeds on read/impersonate/sinks/delete.
+	assert.Equal(t, http.StatusOK, doAs(s.getSupabaseStack, http.MethodGet, "/supabase/branch/"+branchID+"/stack", "", "alice@example.com").Code)
+	assert.Equal(t, http.StatusOK, doAs(s.impersonateSupabaseAuth, http.MethodPost, "/supabase/branch/"+branchID+"/auth-as", `{"email":"u@example.com"}`, "alice@example.com").Code)
+	assert.Equal(t, http.StatusOK, doAs(s.applySupabaseSinks, http.MethodPost, "/supabase/branch/"+branchID+"/sinks/apply", `{"dryRun":true}`, "alice@example.com").Code)
+
+	// Shared admin token (no UserIdentity) also succeeds.
+	assert.Equal(t, http.StatusOK, doAs(s.getSupabaseStack, http.MethodGet, "/supabase/branch/"+branchID+"/stack", "", "").Code)
+	assert.Equal(t, http.StatusOK, doAs(s.deleteSupabaseStack, http.MethodDelete, "/supabase/branch/"+branchID+"/stack", "", "").Code)
+
+	// Path traversal with ".." must still be rejected by parseSupabaseBranchID.
+	badReq := httptest.NewRequest(http.MethodGet, "/supabase/branch/bad..id/stack", nil)
+	badReq = mux.SetURLVars(badReq, map[string]string{"id": "bad..id"})
+	_, valid := parseSupabaseBranchID(badReq)
+	assert.False(t, valid)
+}

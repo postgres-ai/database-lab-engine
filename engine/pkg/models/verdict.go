@@ -4,6 +4,8 @@
 
 package models
 
+import "encoding/json"
+
 // Migration verdict statuses, hazard severities, defaults, and CLI-compatible exit codes.
 const (
 	// VerdictPass indicates the migration succeeded with no policy failures or warnings.
@@ -48,6 +50,29 @@ type VerifyMigrationRequest struct {
 	FailOnNonConcurrentIndex *bool    `json:"fail_on_non_concurrent_index,omitempty"`
 	FailOnInvalidConstraint  *bool    `json:"fail_on_invalid_constraint,omitempty"`
 	ResetAfter               bool     `json:"reset_after,omitempty"`
+}
+
+// UnmarshalJSON accepts both canonical max_access_exclusive_ms and the legacy max_lock_ms alias.
+func (r *VerifyMigrationRequest) UnmarshalJSON(data []byte) error {
+	type alias VerifyMigrationRequest
+
+	if err := json.Unmarshal(data, (*alias)(r)); err != nil {
+		return err
+	}
+
+	var legacy struct {
+		MaxLockMS int64 `json:"max_lock_ms"`
+	}
+
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return err
+	}
+
+	if r.MaxAccessExclusiveMS == 0 && legacy.MaxLockMS != 0 {
+		r.MaxAccessExclusiveMS = legacy.MaxLockMS
+	}
+
+	return nil
 }
 
 // EffectiveLockTimeout returns the configured lock timeout or the default ("2s").

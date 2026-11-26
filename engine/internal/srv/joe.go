@@ -47,8 +47,10 @@ func (s *Server) joeSvc() *joe.Service {
 
 func requestContextWithCaller(r *http.Request) context.Context {
 	ctx := r.Context()
-	if identity, ok := mw.UserIdentityFromContext(ctx); ok && strings.TrimSpace(identity.Email) != "" {
-		return joe.WithCaller(ctx, identity.Email)
+	if identity, ok := mw.UserIdentityFromContext(ctx); ok {
+		if caller := callerOwnerFromEmail(identity.Email); caller != "" {
+			return joe.WithCaller(ctx, caller)
+		}
 	}
 
 	return ctx

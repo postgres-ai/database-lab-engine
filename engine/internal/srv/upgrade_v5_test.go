@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/cloud"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
 	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/upgrade"
@@ -367,4 +368,83 @@ func TestPlanHistoryRoutes_RecordAndList(t *testing.T) {
 	assert.Empty(t, decodeV5[[]models.LinkedPlanEntry](t, h.do(t, http.MethodGet, "/plans/history?fingerprint=ffff", "")))
 	assert.Equal(t, http.StatusBadRequest, h.do(t, http.MethodGet, "/plans/history?limit=-1", "").Code)
 	assert.Equal(t, http.StatusBadRequest, h.do(t, http.MethodPost, "/plans/history", `{"query": "select 1"}`).Code)
+}
+
+func TestPlanHistoryRoutes_CallerIsolation(t *testing.T) {
+	h := newV5Harness(t)
+
+	// Use the handler methods directly with user identity in context (mirroring personal-token auth middleware).
+	postAs := func(body, email string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/plans/history", strings.NewReader(body))
+		if email != "" {
+			req = req.WithContext(mw.WithUserIdentity(req.Context(), platform.UserIdentity{Email: email}))
+		}
+		rec := httptest.NewRecorder()
+		h.api.recordPlanHistory(rec, req)
+		return rec
+	}
+
+	getAs := func(rawQuery, email string) *httptest.ResponseRecorder {
+		path := "/plans/history"
+		if rawQuery != "" {
+			path += "?" + rawQuery
+		}
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if email != "" {
+			req = req.WithContext(mw.WithUserIdentity(req.Context(), platform.UserIdentity{Email: email}))
+		}
+		rec := httptest.NewRecorder()
+		h.api.listPlanHistory(rec, req)
+		return rec
+	}
+
+	// Alice records a plan while attempting to spoof owner="bob@example.com"; normalized Alice email must win.
+	recAlice := postAs(`{"query":"SELECT * FROM accounts WHERE id = 1","owner":"bob@example.com","beforePlan":[{"Plan":{"Node Type":"Seq Scan"}}]}`, "Alice <alice@example.com>")
+	require.Equal(t, http.StatusCreated, recAlice.Code, recAlice.Body.String())
+	aliceEntry := decodeV5[models.LinkedPlanEntry](t, recAlice)
+	assert.Equal(t, "alice@example.com", aliceEntry.Owner)
+
+	// Bob records his own plan.
+	recBob := postAs(`{"query":"SELECT * FROM invoices WHERE id = 2","beforePlan":[{"Plan":{"Node Type":"Index Scan"}}]}`, "bob@example.com")
+	require.Equal(t, http.StatusCreated, recBob.Code, recBob.Body.String())
+	bobEntry := decodeV5[models.LinkedPlanEntry](t, recBob)
+	assert.Equal(t, "bob@example.com", bobEntry.Owner)
+
+	// Admin records a global plan (no owner) and an owner-tagged plan.
+	recGlobal := postAs(`{"query":"SELECT * FROM global_cfg WHERE id = 3","beforePlan":[{"Plan":{"Node Type":"Seq Scan"}}]}`, "")
+	require.Equal(t, http.StatusCreated, recGlobal.Code, recGlobal.Body.String())
+	globalEntry := decodeV5[models.LinkedPlanEntry](t, recGlobal)
+	assert.Empty(t, globalEntry.Owner)
+
+	// Alice only sees her own entry (even if she passes ?owner=bob@example.com).
+	aliceList := decodeV5[[]models.LinkedPlanEntry](t, getAs("owner=bob@example.com", "alice@example.com"))
+	require.Len(t, aliceList, 1)
+	assert.Equal(t, "alice@example.com", aliceList[0].Owner)
+
+	// Bob only sees his own entry.
+	bobList := decodeV5[[]models.LinkedPlanEntry](t, getAs("", "bob@example.com"))
+	require.Len(t, bobList, 1)
+	assert.Equal(t, "bob@example.com", bobList[0].Owner)
+
+	// Admin sees all 3 entries and can also filter by ?owner=.
+	adminAll := decodeV5[[]models.LinkedPlanEntry](t, getAs("", ""))
+	assert.Len(t, adminAll, 3)
+
+	adminAlice := decodeV5[[]models.LinkedPlanEntry](t, getAs("owner=alice@example.com", ""))
+	require.Len(t, adminAlice, 1)
+	assert.Equal(t, "alice@example.com", adminAlice[0].Owner)
+
+	// Personal token with empty email cannot write (403) and sees empty list on GET.
+	reqEmptyPost := httptest.NewRequest(http.MethodPost, "/plans/history", strings.NewReader(`{"query":"SELECT 1","beforePlan":[{"Plan":{}}]}`))
+	reqEmptyPost = reqEmptyPost.WithContext(mw.WithUserIdentity(reqEmptyPost.Context(), platform.UserIdentity{Email: ""}))
+	recEmptyPost := httptest.NewRecorder()
+	h.api.recordPlanHistory(recEmptyPost, reqEmptyPost)
+	assert.Equal(t, http.StatusForbidden, recEmptyPost.Code)
+
+	reqEmptyGet := httptest.NewRequest(http.MethodGet, "/plans/history", nil)
+	reqEmptyGet = reqEmptyGet.WithContext(mw.WithUserIdentity(reqEmptyGet.Context(), platform.UserIdentity{Email: ""}))
+	recEmptyGet := httptest.NewRecorder()
+	h.api.listPlanHistory(recEmptyGet, reqEmptyGet)
+	assert.Equal(t, http.StatusOK, recEmptyGet.Code)
+	assert.Empty(t, decodeV5[[]models.LinkedPlanEntry](t, recEmptyGet))
 }

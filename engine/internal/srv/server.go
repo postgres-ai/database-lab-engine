@@ -89,6 +89,10 @@ type Server struct {
 	joeService           *joe.Service
 	cdcTrackerMu         sync.Mutex
 	cdcTracker           *logicalcdc.StatusTracker
+	supabaseCtrlMu       sync.RWMutex
+	supabaseController   *supabaseController
+	pullServiceMu        sync.RWMutex
+	pullService          *PullService
 	v5API                *v5.API
 }
 

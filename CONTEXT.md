@@ -93,7 +93,7 @@ Another engine that this engine pulls snapshots from, addressed by name, as in G
 _Avoid_: upstream, peer, origin (as a type).
 
 **Pull & Push** (new in DBLab 5)
-Transfer branch snapshots incrementally and resumably between Cloud and local engines over `zfs send` and `zfs receive` (`POST /pull/sync`, `POST /pull/push-plan`, `POST /pull/receive`), enforcing compatibility and masking governance policy on both ends.
+Transfer branch snapshots incrementally and resumably between Cloud and local engines over `zfs send` and `zfs receive` (`POST /pull/sync`, `POST /pull/push`, `POST /pull/push-plan`, `POST /pull/receive`), enforcing compatibility and masking governance policy on both ends.
 _Avoid_: sync, replicate, fetch.
 
 ### Testing a change
@@ -111,7 +111,7 @@ The schema difference, and on request the data difference, between two database 
 _Avoid_: comparison, delta.
 
 **Joe Session**
-One user or one agent working on one clone through Joe (`explain`, `plan`, `exec`, `reset`). Joe is the query optimization assistant, which in DBLab 5 runs inside `dblab-server`. Code today: `engine/joe`, a separate binary.
+One user or one agent working on one clone through Joe (`explain`, `plan`, `exec`, `reset`). Joe is the query optimization assistant, which in DBLab 5 runs embedded inside `dblab-server` (`engine/internal/joe` and `engine/internal/srv/joe.go`), while `engine/joe` remains for legacy Slack and Web front-end adapters.
 _Avoid_: session (alone), chat, conversation.
 
 ### Supabase
@@ -163,7 +163,7 @@ _Avoid_: capability (that is the report as a whole), module, plugin.
 >
 > **Dev:** Can it pull that branch to a laptop?
 >
-> **Engine maintainer:** Only if the provenance says the snapshot is masked with an approved policy. And only pull. We do not accept a ZFS stream from a laptop.
+> **Engine maintainer:** Only if the provenance says the snapshot is masked with an approved policy. Both pull and push require admin authentication, compatibility checks, property stripping, and masking governance.
 
 ## Seams and adapters
 
@@ -171,7 +171,7 @@ A seam is a place where behaviour changes without an edit in that place, and an 
 
 | Seam | Where | Adapters |
 |---|---|---|
-| Thin-clone manager `pool.FSManager` | `internal/provision/pool` | ZFS (`thinclones/zfs`), LVM (`thinclones/lvm`). Branching works on ZFS only; LVM answers those calls with no-ops. |
+| Thin-clone manager `pool.FSManager` | `internal/provision/pool` | ZFS (`thinclones/zfs`) only; LVM thin cloning was removed in DBLab 5 (`ErrLVMRemoved`). |
 | Command runner `runners.Runner` | `internal/provision/runners` | `LocalRunner` (`bash -c`); fakes in tests. |
 | Retrieval job `components.JobRunner` | `internal/retrieval/components` | `logicalDump`, `logicalRestore`, `physicalRestore`, `logicalSnapshot`, `physicalSnapshot`. |
 | Physical restore tool `restorer` | `internal/retrieval/engine/postgres/physical` | WAL-G, pgBackRest, custom command. |

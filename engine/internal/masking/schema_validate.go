@@ -154,6 +154,8 @@ func validateRuleAgainstSchema(
 			})
 		}
 
+		issues = append(issues, validateDropColumnUniqueConstraints(tbl, colName)...)
+		issues = append(issues, validateDropColumnCheckConstraints(tbl, colName)...)
 		issues = append(issues, validateFunctionalIndexes(tbl, colName, rule)...)
 
 		return issues
@@ -576,6 +578,66 @@ func validateCheckConstraints(tbl models.TableSchema, colName string, rule model
 	return issues
 }
 
+func validateDropColumnUniqueConstraints(tbl models.TableSchema, colName string) []ValidationIssue {
+	var issues []ValidationIssue
+
+	qn := tbl.QualifiedName()
+
+	for _, uc := range tbl.UniqueConstraints {
+		matched := false
+
+		for _, c := range uc.Columns {
+			if strings.EqualFold(c, colName) {
+				matched = true
+
+				break
+			}
+		}
+
+		if !matched {
+			continue
+		}
+
+		issues = append(issues, ValidationIssue{
+			Severity: SeverityError,
+			Code:     "DROP_UNIQUE_COLUMN",
+			Table:    qn,
+			Column:   colName,
+			Message: fmt.Sprintf(
+				"transform drop_column cannot drop column %s.%s referenced by UNIQUE constraint %q (%s)",
+				qn, colName, truncateForMsg(uc.Name), strings.Join(uc.Columns, ", "),
+			),
+		})
+	}
+
+	return issues
+}
+
+func validateDropColumnCheckConstraints(tbl models.TableSchema, colName string) []ValidationIssue {
+	var issues []ValidationIssue
+
+	qn := tbl.QualifiedName()
+
+	for _, chk := range tbl.CheckConstraints {
+		if !constraintMentionsColumn(chk.Columns, chk.Expression, colName) {
+			continue
+		}
+
+		issues = append(issues, ValidationIssue{
+			Severity: SeverityError,
+			Code:     "DROP_CHECK_COLUMN",
+			Table:    qn,
+			Column:   colName,
+			Message: fmt.Sprintf(
+				"transform drop_column cannot drop column %s.%s referenced by CHECK constraint %q (%s)",
+				qn, colName, truncateForMsg(chk.Name), truncateForMsg(chk.Expression),
+			),
+		})
+	}
+
+	return issues
+}
+
 func validateFunctionalIndexes(tbl models.TableSchema, colName string, rule models.MaskingRule) []ValidationIssue {
 	var issues []ValidationIssue
 
@@ -588,6 +650,21 @@ func validateFunctionalIndexes(tbl models.TableSchema, colName string, rule mode
 
 		idxNameMsg := truncateForMsg(idx.Name)
 		idxExprMsg := truncateForMsg(idx.Expression)
+
+		if rule.Transform == models.TransformDropColumn {
+			issues = append(issues, ValidationIssue{
+				Severity: SeverityError,
+				Code:     "DROP_INDEX_COLUMN",
+				Table:    qn,
+				Column:   colName,
+				Message: fmt.Sprintf(
+					"transform drop_column cannot drop column %s.%s referenced by expression/functional index %q (%s)",
+					qn, colName, idxNameMsg, idxExprMsg,
+				),
+			})
+
+			continue
+		}
 
 		if idx.Unique && (rule.Transform == models.TransformRedact || rule.Transform == models.TransformNullify) {
 			issues = append(issues, ValidationIssue{
