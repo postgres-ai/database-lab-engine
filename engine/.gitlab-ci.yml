@@ -10,7 +10,7 @@ workflow:
 default:
   image:
     name: golang:1.27
-    pull_policy: always
+    pull_policy: if-not-present
   interruptible: true  # All jobs can be cancelled by default
 
 # Publishing has to come after the tests that qualify the artifact, and `needs:` cannot point at a
@@ -66,11 +66,22 @@ variables:
       changes:
         - engine/**/*
 
+# Heavy feature-MR jobs run automatically when targeting the default branch or when
+# the MR carries the `run-heavy-ci` label. Nested MRs (e.g. targeting v5/integration)
+# leave them as optional manual jobs so fast lint/test feedback stays quick.
 .only_dle_feature: &only_feature
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH'
       changes:
         - engine/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)run-heavy-ci(,|$)/'
+      changes:
+        - engine/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - engine/**/*
+      when: manual
+      allow_failure: true
 
 # The tag-pipeline test set, referenced by every publish job so the gate is stated at each push site
 # and not just implied by stage order. `artifacts: false` because publish jobs take their binaries
@@ -111,16 +122,44 @@ variables:
     - job: build-binary-alpine
       artifacts: true
 
+# Go module, build, and linter caches under $CI_PROJECT_DIR/.cache/go for fastlane jobs.
+.go_cache: &go_cache
+  variables:
+    GOPATH: "$CI_PROJECT_DIR/.cache/go"
+    GOCACHE: "$CI_PROJECT_DIR/.cache/go/build"
+    GOMODCACHE: "$CI_PROJECT_DIR/.cache/go/pkg/mod"
+    GOLANGCI_LINT_CACHE: "$CI_PROJECT_DIR/.cache/go/golangci-lint"
+  before_script:
+    - mkdir -p "$GOPATH/bin" "$GOCACHE" "$GOMODCACHE" "$GOLANGCI_LINT_CACHE"
+    - export PATH="$GOPATH/bin:$PATH"
+  cache:
+    key:
+      files:
+        - engine/go.sum
+      prefix: "go-engine"
+    paths:
+      - .cache/go/pkg/mod
+      - .cache/go/build
+      - .cache/go/golangci-lint
+
 test:
-  <<: *only_engine
+  <<: [*only_engine, *go_cache]
   stage: test
+  # Routed to the Apple Silicon fastlane runner (m1-air-fastlane); heavy DinD/amd64
+  # Docker builds and E2E stay untagged on Hetzner runners.
+  tags:
+    - fastlane
   script:
     - cd engine
     - make test
 
 lint:
-  <<: *only_engine
+  <<: [*only_engine, *go_cache]
   stage: test
+  # Routed to the Apple Silicon fastlane runner (m1-air-fastlane); heavy DinD/amd64
+  # Docker builds and E2E stay untagged on Hetzner runners.
+  tags:
+    - fastlane
   script:
     - cd engine
     - make lint
@@ -130,7 +169,7 @@ build-binary-alpine:
   <<: *only_engine
   image:
     name: golang:1.27-alpine
-    pull_policy: always
+    pull_policy: if-not-present
   stage: build-binary
   artifacts:
     paths:
@@ -152,9 +191,17 @@ build-binary-client-dev:
 
 build-binary-client-branch:
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH == $CI_PROJECT_PATH && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH'
+      changes:
+        - engine/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH == $CI_PROJECT_PATH && $CI_MERGE_REQUEST_LABELS =~ /(^|,)run-heavy-ci(,|$)/'
+      changes:
+        - engine/**/*
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH == $CI_PROJECT_PATH'
       changes:
         - engine/**/*
+      when: manual
+      allow_failure: true
   stage: build-binary
   artifacts:
     paths:
@@ -731,15 +778,25 @@ publish-binary-client-rc:
     - dle-e2e
 
 # MR pipelines: Only run PG 17 and PG 18 to reduce queue time
-# (10 jobs competing for 2 runners was causing 35+ min queue times)
+# (10 jobs competing for 2 runners was causing 35+ min queue times).
+# Automatically run when targeting the default branch or labeled `run-heavy-ci`;
+# nested MRs (e.g. targeting v5/integration) expose them as optional manual jobs.
 .bash-test-mr: &bash_test_mr
   <<: *bash_test_base
   rules:
     - if: '$CI_PROJECT_NAMESPACE != "postgres-ai"'
       when: never
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH'
       changes:
         - engine/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)run-heavy-ci(,|$)/'
+      changes:
+        - engine/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - engine/**/*
+      when: manual
+      allow_failure: true
 
 # Main branch and release tags: run the full test matrix for comprehensive coverage. The tag rules
 # carry no `changes:` clause - a tag pipeline has no meaningful diff to compare against, and a
@@ -822,9 +879,17 @@ integration-test:
       alias: docker
       command: [ "--tls=false" ]
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH'
       changes:
         - engine/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)run-heavy-ci(,|$)/'
+      changes:
+        - engine/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - engine/**/*
+      when: manual
+      allow_failure: true
     - if: $CI_COMMIT_TAG =~ /^v[0-9.]+$/
     - if: $CI_COMMIT_TAG =~ /^v[0-9.]+[\-_]*[a-zA-Z]+[a-zA-Z0-9.\-_]*[a-zA-Z0-9]+$/
   stage: e2e

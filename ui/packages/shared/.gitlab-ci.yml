@@ -1,8 +1,16 @@
 .only_ui_feature: &only_ui_feature
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH'
       changes:
         - ui/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)run-heavy-ci(,|$)/'
+      changes:
+        - ui/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - ui/**/*
+      when: manual
+      allow_failure: true
 
 # The two v-tag shapes the engine e2e matrix runs on, matched exactly because the release job below
 # is gated on that matrix: a broader pattern would admit tags that create the publish job but none of
@@ -15,7 +23,7 @@
 .shared_base: &shared_base
   image:
     name: node:lts-alpine
-    pull_policy: always
+    pull_policy: if-not-present
   allow_failure: true
   cache:
     key: "$CI_COMMIT_REF_SLUG"
@@ -23,8 +31,7 @@
       - .pnpm-store
   before_script:
     - apk add --no-cache rsync jq
-    - corepack enable
-    - corepack prepare pnpm@8.15.9 --activate
+    - npm install -g pnpm@8.15.9
     - pnpm config set store-dir .pnpm-store
     - pnpm --dir ui/packages/shared install --frozen-lockfile
 

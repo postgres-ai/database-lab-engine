@@ -19,7 +19,7 @@ RUN apk add --no-cache --update git && \
     find /app/packages/ce/build -name '*.map' -delete
 
 # Run phase.
-FROM nginx:1.30.6-alpine as run
+FROM nginx:1.30.7-alpine as run
 
 # Pull latest Alpine package versions before adding application files.
 # Without this, the published image inherits whatever package versions were

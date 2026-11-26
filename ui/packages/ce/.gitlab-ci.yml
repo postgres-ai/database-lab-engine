@@ -1,9 +1,19 @@
 # Conditions.
+# Heavy feature-MR jobs (Docker build, Trivy scan) run automatically when targeting the
+# default branch or labeled `run-heavy-ci`; nested MRs expose them as optional manual jobs.
 .only_ui_feature: &only_ui_feature
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH'
       changes:
         - ui/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)run-heavy-ci(,|$)/'
+      changes:
+        - ui/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - ui/**/*
+      when: manual
+      allow_failure: true
 
 .only_ui_master: &only_ui_master
   rules:
@@ -22,7 +32,7 @@
 .ui_cache: &ui_cache
   image:
     name: node:lts-alpine
-    pull_policy: always
+    pull_policy: if-not-present
   cache:
     key: "$CI_COMMIT_REF_SLUG"
     paths:

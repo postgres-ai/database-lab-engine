@@ -14,7 +14,9 @@ include:
         - ui/**/*
 
 .ui_cache: &ui_cache
-  image: node:22-alpine
+  image:
+    name: node:22-alpine
+    pull_policy: if-not-present
   cache: &cache
     key: "$CI_COMMIT_REF_SLUG"
     paths:
@@ -22,16 +24,19 @@ include:
       - .pnpm-store
     policy: pull
 
-check-code-style:
-  <<: *ui_checks
-  <<: *ui_cache
-  stage: test
-  before_script:
-    - corepack enable
-    - corepack prepare pnpm@8.15.9 --activate
-    - export PNPM_HOME=/usr/local/bin
-    - pnpm config set store-dir /builds/postgres-ai/database-lab/.pnpm-store/
+.ui_pnpm_setup: &ui_pnpm_setup
+  - npm install -g pnpm@8.15.9
+  - export PNPM_HOME=/usr/local/bin
+  - pnpm config set store-dir "$CI_PROJECT_DIR/.pnpm-store/"
 
+check-code-style:
+  <<: [*ui_checks, *ui_cache]
+  stage: test
+  # Routed to the Apple Silicon fastlane runner (m1-air-fastlane); heavy DinD/amd64
+  # Docker builds and E2E stay untagged on Hetzner runners.
+  tags:
+    - fastlane
+  before_script: *ui_pnpm_setup
   script:
     - pnpm --dir ui/ i
     - pnpm --dir ui/ -r run lint
@@ -40,16 +45,13 @@ check-code-style:
     <<: *cache
     policy: push
 
-.ui_pnpm_setup: &ui_pnpm_setup
-  - corepack enable
-  - corepack prepare pnpm@8.15.9 --activate
-  - export PNPM_HOME=/usr/local/bin
-  - pnpm config set store-dir /builds/postgres-ai/database-lab/.pnpm-store/
-
 ui-unit-tests:
-  <<: *ui_checks
-  <<: *ui_cache
+  <<: [*ui_checks, *ui_cache]
   stage: test
+  # Routed to the Apple Silicon fastlane runner (m1-air-fastlane); heavy DinD/amd64
+  # Docker builds and E2E stay untagged on Hetzner runners.
+  tags:
+    - fastlane
   variables:
     CYPRESS_INSTALL_BINARY: "0"
   before_script: *ui_pnpm_setup
@@ -61,9 +63,12 @@ ui-unit-tests:
 # The result depends on the advisory database at run time, not on the commit,
 # so a newly published CVE must not block unrelated merge requests.
 ce-dependency-audit:
-  <<: *ui_checks
-  <<: *ui_cache
+  <<: [*ui_checks, *ui_cache]
   stage: test
+  # Routed to the Apple Silicon fastlane runner (m1-air-fastlane); heavy DinD/amd64
+  # Docker builds and E2E stay untagged on Hetzner runners.
+  tags:
+    - fastlane
   allow_failure: true
   variables:
     CYPRESS_INSTALL_BINARY: "0"
@@ -96,8 +101,26 @@ semgrep-sast:
       sast: gl-sast-report.json
 
 e2e-ce-ui-test:
-  <<: *ui_checks
-  image: node:22
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^ui\/[0-9.]+$/
+    - if: $CI_COMMIT_TAG =~ /^v[a-zA-Z0-9_.-]*/
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      changes:
+        - ui/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH'
+      changes:
+        - ui/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)run-heavy-ci(,|$)/'
+      changes:
+        - ui/**/*
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - ui/**/*
+      when: manual
+      allow_failure: true
+  image:
+    name: node:22
+    pull_policy: if-not-present
   stage: e2e
   variables:
     CYPRESS_CACHE_FOLDER: '$CI_PROJECT_DIR/cache/Cypress'

@@ -34,6 +34,10 @@ include:
 
 empty-job:
   stage: test
+  # Routed to the Apple Silicon fastlane runner (m1-air-fastlane); heavy DinD/amd64
+  # Docker builds and E2E stay untagged on Hetzner runners.
+  tags:
+    - fastlane
   script:
     - echo 'success'
   rules:
