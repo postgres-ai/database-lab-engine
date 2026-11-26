@@ -1,0 +1,273 @@
+# DBLab 5 agent quickstart
+
+This guide is for a coding agent, or for a person who writes the instructions for one. It shows how to test a database change on real data with the DBLab HTTP API, with one clone, one loop and one rule to read every response.
+
+Words such as clone, checkpoint and verdict are defined in [CONTEXT.md](../CONTEXT.md). The full contract is [openapi-v5.yaml](../engine/api/openapi-v5.yaml).
+
+DBLab 5 is in development and features land one by one, so do not skip step 1 below, which tells you what your engine serves.
+
+## 0. Setup
+
+```bash
+export DBLAB=http://localhost:2345/api/v5     # the engine
+export TOKEN=...                              # verification token or personal token
+h=(-H "Verification-Token: $TOKEN" -H 'Content-Type: application/json')
+```
+
+Rules of the API:
+
+- Every JSON response is one envelope: `ok`, `requestId`, `exitCode`, `data`, `error`, `meta`.
+- Branch on `exitCode`, then on `error.code`. Never parse `error.message`.
+- Send a body as `Content-Type: application/json`, at most 1 MiB.
+- Send `X-Request-Id` (up to 64 characters of `A-Z a-z 0-9 . _ -`) to find your request in the engine log.
+
+| `exitCode` | meaning | what you do |
+|---|---|---|
+| 0 | success | continue |
+| 1 | the engine failed | wait and retry; after a few failures report `requestId` to a human |
+| 2 | validation or compatibility error | fix the request; the same request fails again |
+| 3 | a human has to act | stop; show `error.message` and `error.actionRequiredUrl` to the human |
+| 4 | a policy or a check said no | stop; do not retry and do not look for a way around it |
+
+A wrapper that turns a response into a shell exit code:
+
+```bash
+dblab() {  # usage: dblab METHOD PATH [JSON]
+  local out
+  out=$(curl -s "${h[@]}" -X "$1" "$DBLAB$2" ${3:+-d "$3"})
+  echo "$out"
+  return "$(echo "$out" | jq -r '.exitCode // 1')"
+}
+```
+
+## 1. Ask the engine what it can do
+
+```bash
+dblab GET /capabilities | jq '.data.features[] | {id, status, reason, unmet}'
+```
+
+```json
+{ "id": "clones", "status": "available" }
+{ "id": "checkpoints", "status": "unavailable", "reason": "this engine build does not serve the endpoints" }
+{ "id": "subclones", "status": "unavailable", "unmet": ["postgres>=18"], "reason": "this engine does not meet the requirements listed in unmet" }
+```
+
+- `available`: use it.
+- `partial`: look at `endpoints[].available` and call only those.
+- `unavailable`: do not call it. Use the fallback given in each section below.
+
+`data.runtime` holds the facts behind the statuses: the PostgreSQL major of the clones, the majors the engine supports, and the mode of each pool (`zfs` or `lvm`).
+
+## 2. The change loop: checkpoint, migrate, verify, diff, rewind
+
+### Create a clone
+
+```bash
+dblab POST /clone '{"id":"task-42","db":{"username":"agent","password":"'"$PW"'"}}'
+```
+
+The request returns while the clone is in `CREATING`. Wait for `OK`:
+
+```bash
+until [ "$(dblab GET /clone/task-42 | jq -r '.data.status.code')" = "OK" ]; do sleep 1; done
+dblab GET /clone/task-42 | jq '.data.db'    # host, port, username, dbName
+```
+
+Use one clone per task: clones are cheap, and a shared clone is where two agents overwrite the work of each other.
+
+### Checkpoint
+
+```bash
+dblab POST /clone/task-42/checkpoint '{"name":"before"}'
+```
+
+Postgres keeps running and no connection drops.
+
+### Migrate and verify
+
+```bash
+dblab POST /clone/task-42/verify-migration '{
+  "sql": "alter table orders alter column total type numeric(12,2);",
+  "maxAccessExclusiveLockMs": 10000,
+  "rewind": false
+}'
+```
+
+The engine runs the SQL on the clone under the observer. A `pass` or a `warn` returns `exitCode` 0, while a `fail` returns HTTP 422 with `exitCode` 4 and the verdict in `data`:
+
+```json
+{
+  "ok": false,
+  "exitCode": 4,
+  "error": { "code": "CHECK_FAILED", "message": "the migration holds AccessExclusiveLock on public.orders for 42 s (limit: 10 s)" },
+  "data": {
+    "verdict": "fail",
+    "durationMs": 42310,
+    "maxAccessExclusiveLockMs": 42000,
+    "locks": [{ "object": "public.orders", "mode": "AccessExclusiveLock", "heldMs": 42000, "statementIndex": 0 }],
+    "rewrites": [{ "table": "public.orders", "sizeBytes": 81604378624 }],
+    "nonConcurrentIndexes": [],
+    "dataLossHazards": [],
+    "invalidConstraints": [],
+    "checks": [{ "id": "access-exclusive-lock", "status": "fail", "message": "42 s under AccessExclusiveLock, limit 10 s" }],
+    "rewound": false
+  }
+}
+```
+
+How to read it:
+
+- `rewrites` is not empty: the statement rewrote the table, and the lock time grows with the table size. Look for a form that does not rewrite, or split the change (add a column, backfill in batches, switch).
+- `nonConcurrentIndexes` is not empty: use `create index concurrently` and run it outside a transaction.
+- `dataLossHazards` is not empty: ask a human before you go on.
+- `invalidConstraints` is not empty: the migration left a `not valid` constraint or an invalid index; add the `validate constraint` step or rebuild the index.
+
+With `"rewind": true` (the default) the engine takes its own checkpoint, runs the SQL and puts the clone back, which is what you want when you only need the verdict. Use `"rewind": false` when you want to look at the result, as here.
+
+Fallback when `migration-verdicts` is unavailable: run the SQL yourself with `psql` on the clone with `set lock_timeout`, and time it. That gives you the duration and the errors, but no lock and rewrite evidence.
+
+### Diff
+
+```bash
+dblab POST /diff '{"from":{"cloneId":"task-42","checkpoint":"before"},"to":{"cloneId":"task-42"}}' \
+  | jq '.data.schema.changes[] | {kind, object, breaking}'
+```
+
+`data.schema.migrationSql` is idempotent SQL for the same change. `data.postgrest.breakingChanges` lists what breaks the generated REST API of a Supabase project.
+
+### Rewind
+
+```bash
+dblab POST /clone/task-42/checkpoint/before/rewind
+```
+
+Postgres restarts on the same host and port, so your connection string stays valid: reconnect and continue. The checkpoints taken after `before` are gone.
+
+Fallback when `checkpoints` is unavailable: `dblab POST /clone/task-42/reset`. A reset goes back to the snapshot the clone started from, so it takes longer and you lose everything you did in the clone.
+
+### Clean up
+
+```bash
+dblab DELETE /clone/task-42
+```
+
+The engine deletes an idle clone after its idle time, but do not rely on that inside a task.
+
+## 3. Query optimization loop with Joe
+
+The goal is evidence: the same query, before and after, on the same data.
+
+```bash
+sid=$(dblab POST /joe/sessions '{"cloneId":"task-42"}' | jq -r '.data.id')
+q='select * from orders where customer_id = 42 order by created_at desc limit 20'
+
+# 1. baseline: the query really runs
+dblab POST /joe/explain "$(jq -n --arg s "$sid" --arg q "$q" '{sessionId:$s, sql:$q}')" \
+  | jq '.data | {timing, buffers}'
+
+# 2. candidate
+dblab POST /joe/exec "$(jq -n --arg s "$sid" '{sessionId:$s, sql:"create index on orders (customer_id, created_at desc)"}')"
+
+# 3. measure again, twice: the first run after a change reads from disk
+dblab POST /joe/explain "$(jq -n --arg s "$sid" --arg q "$q" '{sessionId:$s, sql:$q}')" | jq '.data | {timing, buffers}'
+dblab POST /joe/explain "$(jq -n --arg s "$sid" --arg q "$q" '{sessionId:$s, sql:$q}')" | jq '.data | {timing, buffers}'
+
+# 4. next idea: back to the same starting point
+dblab POST /clone/task-42/checkpoint/before/rewind
+```
+
+Rules that keep the numbers honest:
+
+- Compare `buffers` first and timing second. Buffer numbers do not depend on the load of the machine.
+- Report cold and warm runs separately.
+- One experiment per clone. Two indexes tested on one clone change the buffer pool for each other. For a second idea in parallel, start a second session on a second clone.
+- On the clone, a plain `create index` is fine and faster. In the SQL you propose for production, write `create index concurrently`.
+- Use `POST /joe/plan` when you only need the plan shape. It does not run the query.
+
+What to hand back to the human: the snapshot ID and the PostgreSQL version of the clone (`GET /clone/task-42`), the query, both plans with buffers, the size of the new index, and the exact SQL for production.
+
+Fallback when `joe` is unavailable on the engine: the `pgai` CLI talks to Joe through PostgresAI Cloud today.
+
+```bash
+npx pgai@latest joe explain --project app "$q"
+npx pgai@latest joe exec    --project app "create index on orders (customer_id, created_at desc)"
+```
+
+## 4. Supabase: test RLS with real users
+
+```bash
+# a stack with PostgREST, Auth and a mail catcher next to the clone
+dblab POST /clone/task-42/supabase/stack '{"profile":"api"}'
+until [ "$(dblab GET /clone/task-42/supabase/stack | jq -r '.data.status')" = "running" ]; do sleep 1; done
+api=$(dblab GET /clone/task-42/supabase/stack | jq -r '.data.apiUrl')
+anon=$(dblab GET /clone/task-42/supabase/stack | jq -r '.data.anonKey')
+
+# act as a real (masked) user
+jwt=$(dblab POST /clone/task-42/supabase/auth-as '{"email":"user1042@example.com"}' | jq -r '.data.jwt')
+
+# what does this user see through the API?
+curl -s "$api/rest/v1/orders?select=id&limit=5" -H "apikey: $anon" -H "Authorization: Bearer $jwt"
+```
+
+Then check that the policy is fast and not only correct. `auth-as` also returns `data.sql`, the `set local` statements that put the same claims into a database session:
+
+```sql
+begin;
+set local role authenticated;
+set local request.jwt.claims = '{"sub":"…","role":"authenticated"}';
+explain (analyze, buffers) select id from orders limit 5;
+rollback;
+```
+
+On an empty branch this plan is always fast. On a clone with full-size tables you see the sequential scan that a policy without an index causes.
+
+Sign-up and login flows send mail. The stack keeps it:
+
+```bash
+dblab GET '/clone/task-42/supabase/inbox?latest=true' | jq '.data.messages[0] | {subject, otp, links}'
+```
+
+No mail leaves the stack, and `pg_net` and database webhooks do not reach the outside, so you can run a full sign-up flow against real user rows.
+
+## 5. Other calls an agent needs
+
+| Need | Call |
+|---|---|
+| Is the data fresh? | `GET /status` → `data.retrieving`, `data.pools[].dataStateAt` |
+| Where does this data come from, is it masked? | `GET /provenance/clone/{id}` |
+| Does the engine match production (minor version, glibc)? | `GET /parity` |
+| Keep a prepared state for the team | `POST /branch/snapshot` with `{"cloneID": "...", "message": "..."}` |
+| Start from a branch | `POST /clone` with `{"branch": "..."}` |
+| Many databases in one clone (PostgreSQL 18+) | `POST /clone/{id}/subclone` with `{"count": 8}` |
+| Rehearse a major upgrade | `POST /clone/{id}/upgrade/preflight`, then `POST /clone/{id}/upgrade`, then `POST /clone/{id}/upgrade/verify` |
+
+## 6. What an agent must not do
+
+- Do not call `/admin/*`. Those routes change the engine and take the shared token only.
+- Do not retry on `exitCode` 4, and do not try another route to the same result. A policy refused it.
+- Do not use a snapshot whose provenance says `masked: false` unless a human told you to.
+- Do not put a password into a connection string that you log or send somewhere. Pass it in its own field or in `PGPASSWORD`.
+- Do not delete clones, branches or snapshots that you did not create.
+
+## 7. MCP tool reference
+
+The `pgai` MCP server starts with `npx -y pgai@latest mcp start`; `npx pgai@latest mcp install` writes the config for your coding tool. In `pgai` 0.18 the server has tools for issues, checkup reports and monitoring, and no DBLab tools yet.
+
+The DBLab tool set below is the plan: a small number of tools, each a thin call to one endpoint of this API and each returning the envelope. The names can change before release.
+
+| Tool | Endpoint | Use |
+|---|---|---|
+| `dblab_capabilities` | `GET /capabilities` | first call of a session |
+| `dblab_clone_create` | `POST /clone` | one clone per task |
+| `dblab_clone_status` | `GET /clone/{id}` | wait for `OK`, get the connection |
+| `dblab_clone_destroy` | `DELETE /clone/{id}` | clean up |
+| `dblab_checkpoint` | `POST /clone/{id}/checkpoint` | before a change |
+| `dblab_rewind` | `POST /clone/{id}/checkpoint/{checkpoint}/rewind` | undo |
+| `dblab_verify_migration` | `POST /clone/{id}/verify-migration` | verdict for a migration |
+| `dblab_diff` | `POST /diff` | what changed |
+| `joe_explain` | `POST /joe/explain`, `POST /joe/plan` | plan, with or without running the query |
+| `joe_exec` | `POST /joe/exec` | DDL in an experiment |
+| `supabase_auth_as` | `POST /clone/{id}/supabase/auth-as` | act as a user |
+| `supabase_inbox` | `GET /clone/{id}/supabase/inbox` | read OTP codes and magic links |
+
+Until these tools ship, give the agent this document and the `dblab` shell function from section 0.
