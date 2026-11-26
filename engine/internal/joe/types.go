@@ -60,6 +60,8 @@ type ExplainRequest struct {
 	Settings             *bool           `json:"settings,omitempty"`
 	Verbose              *bool           `json:"verbose,omitempty"`
 	Passes               int             `json:"passes,omitempty"`
+	Role                 string          `json:"role,omitempty"`
+	Username             string          `json:"username,omitempty"`
 	ImpersonateJWTClaims json.RawMessage `json:"impersonate_jwt_claims,omitempty"`
 }
 
@@ -96,6 +98,8 @@ type PlanRequest struct {
 	Costs                *bool           `json:"costs,omitempty"`
 	Verbose              *bool           `json:"verbose,omitempty"`
 	Settings             *bool           `json:"settings,omitempty"`
+	Role                 string          `json:"role,omitempty"`
+	Username             string          `json:"username,omitempty"`
 	ImpersonateJWTClaims json.RawMessage `json:"impersonate_jwt_claims,omitempty"`
 }
 
@@ -117,6 +121,8 @@ type ExecRequest struct {
 	SessionID string `json:"session_id,omitempty"`
 	CloneID   string `json:"clone_id,omitempty"`
 	Query     string `json:"query"`
+	Role      string `json:"role,omitempty"`
+	Username  string `json:"username,omitempty"`
 }
 
 // ExecResponse describes the structured response of POST /joe/exec.
@@ -223,6 +229,7 @@ type PlanTreeNode struct {
 // HistoryEntry records an explain, plan, exec, or reset action in Joe history.
 type HistoryEntry struct {
 	ID           string       `json:"id"`
+	User         string       `json:"user,omitempty"`
 	SessionID    string       `json:"session_id,omitempty"`
 	CloneID      string       `json:"clone_id"`
 	Command      string       `json:"command"`

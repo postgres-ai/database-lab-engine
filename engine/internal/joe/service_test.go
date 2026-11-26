@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -73,7 +74,7 @@ type recordedExplainCall struct {
 
 type recordedExecCall struct {
 	cloneID string
-	query   string
+	input   ExecQueryInput
 }
 
 type fakeExecutor struct {
@@ -81,7 +82,7 @@ type fakeExecutor struct {
 	explainCalls []recordedExplainCall
 	execCalls    []recordedExecCall
 	explainFn    func(clone *models.Clone, input ExplainQueryInput) (string, error)
-	execFn       func(clone *models.Clone, query string) (ExecQueryResult, error)
+	execFn       func(clone *models.Clone, input ExecQueryInput) (ExecQueryResult, error)
 }
 
 func (e *fakeExecutor) QueryExplain(_ context.Context, clone *models.Clone, input ExplainQueryInput) (string, error) {
@@ -97,14 +98,14 @@ func (e *fakeExecutor) QueryExplain(_ context.Context, clone *models.Clone, inpu
 	return sampleAnalyzeJSON, nil
 }
 
-func (e *fakeExecutor) ExecQuery(_ context.Context, clone *models.Clone, query string) (ExecQueryResult, error) {
+func (e *fakeExecutor) ExecQuery(_ context.Context, clone *models.Clone, input ExecQueryInput) (ExecQueryResult, error) {
 	e.mu.Lock()
-	e.execCalls = append(e.execCalls, recordedExecCall{cloneID: clone.ID, query: query})
+	e.execCalls = append(e.execCalls, recordedExecCall{cloneID: clone.ID, input: input})
 	fn := e.execFn
 	e.mu.Unlock()
 
 	if fn != nil {
-		return fn(clone, query)
+		return fn(clone, input)
 	}
 
 	return ExecQueryResult{
@@ -121,6 +122,7 @@ func TestEmbeddedJoeConcurrentSessionsAndCloneSwitching(t *testing.T) {
 	)
 	exec := &fakeExecutor{}
 	svc := NewService(cloning, exec)
+	ctx := context.Background()
 
 	// Spawn multiple concurrent sessions and run explains concurrently to verify race safety.
 	const workers = 10
@@ -135,7 +137,7 @@ func TestEmbeddedJoeConcurrentSessionsAndCloneSwitching(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 
-			sess, err := svc.CreateSession(CreateSessionRequest{
+			sess, err := svc.CreateSession(ctx, CreateSessionRequest{
 				User:    fmt.Sprintf("user-%d@example.com", idx%2),
 				Name:    fmt.Sprintf("exp-%d", idx),
 				CloneID: "clone-a",
@@ -144,7 +146,7 @@ func TestEmbeddedJoeConcurrentSessionsAndCloneSwitching(t *testing.T) {
 			assert.Equal(t, "main", sess.Branch)
 			sessionIDs[idx] = sess.ID
 
-			_, err = svc.Explain(context.Background(), ExplainRequest{
+			_, err = svc.Explain(ctx, ExplainRequest{
 				SessionID: sess.ID,
 				Query:     fmt.Sprintf("select * from orders where user_id = %d", idx),
 			})
@@ -154,15 +156,15 @@ func TestEmbeddedJoeConcurrentSessionsAndCloneSwitching(t *testing.T) {
 
 	wg.Wait()
 
-	allSessions := svc.ListSessions("")
+	allSessions := svc.ListSessions(ctx, "")
 	assert.Len(t, allSessions, workers)
-	assert.Len(t, svc.ListSessions("user-0@example.com"), workers/2)
+	assert.Len(t, svc.ListSessions(ctx, "user-0@example.com"), workers/2)
 
 	// Switch target clone on the first session and verify branch auto-updates and subsequent explain uses clone-b.
 	targetID := sessionIDs[0]
 	newClone := "clone-b"
 	newName := "exp-switched"
-	updated, err := svc.UpdateSession(targetID, UpdateSessionRequest{
+	updated, err := svc.UpdateSession(ctx, targetID, UpdateSessionRequest{
 		CloneID: &newClone,
 		Name:    &newName,
 	})
@@ -172,20 +174,20 @@ func TestEmbeddedJoeConcurrentSessionsAndCloneSwitching(t *testing.T) {
 	assert.Equal(t, "exp-switched", updated.Name)
 	assert.Equal(t, 1, updated.HistoryCount)
 
-	expResp, err := svc.Explain(context.Background(), ExplainRequest{
+	expResp, err := svc.Explain(ctx, ExplainRequest{
 		SessionID: targetID,
 		Query:     "select * from orders where user_id = 42",
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "clone-b", expResp.CloneID)
 
-	got, err := svc.GetSession(targetID)
+	got, err := svc.GetSession(ctx, targetID)
 	require.NoError(t, err)
 	assert.Equal(t, 2, got.HistoryCount)
 
 	// Switching to a nonexistent clone returns 404.
 	missingClone := "does-not-exist"
-	_, err = svc.UpdateSession(targetID, UpdateSessionRequest{CloneID: &missingClone})
+	_, err = svc.UpdateSession(ctx, targetID, UpdateSessionRequest{CloneID: &missingClone})
 	require.Error(t, err)
 
 	var modelErr *models.Error
@@ -193,10 +195,216 @@ func TestEmbeddedJoeConcurrentSessionsAndCloneSwitching(t *testing.T) {
 	assert.Equal(t, models.ErrCodeNotFound, modelErr.Code)
 
 	// Delete session and confirm 404 on subsequent lookup.
-	require.NoError(t, svc.DeleteSession(targetID))
-	_, err = svc.GetSession(targetID)
+	require.NoError(t, svc.DeleteSession(ctx, targetID))
+	_, err = svc.GetSession(ctx, targetID)
 	require.ErrorAs(t, err, &modelErr)
 	assert.Equal(t, models.ErrCodeNotFound, modelErr.Code)
+}
+
+func TestEmbeddedJoeAtomicPatchValidation(t *testing.T) {
+	cloning := newFakeCloneProvider(
+		&models.Clone{ID: "clone-a", Branch: "main"},
+		&models.Clone{ID: "clone-b", Branch: "feat-b"},
+	)
+	svc := NewService(cloning, &fakeExecutor{})
+	ctx := context.Background()
+
+	sess, err := svc.CreateSession(ctx, CreateSessionRequest{
+		CloneID: "clone-a",
+		Name:    "original-name",
+	})
+	require.NoError(t, err)
+
+	// PATCH with valid clone_id AND invalid empty name must fail atomically without mutating clone_id/branch.
+	newClone := "clone-b"
+	emptyName := "   "
+	_, err = svc.UpdateSession(ctx, sess.ID, UpdateSessionRequest{
+		CloneID: &newClone,
+		Name:    &emptyName,
+	})
+	require.Error(t, err)
+
+	var modelErr *models.Error
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeBadRequest, modelErr.Code)
+
+	afterEmptyName, err := svc.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "clone-a", afterEmptyName.CloneID)
+	assert.Equal(t, "main", afterEmptyName.Branch)
+	assert.Equal(t, "original-name", afterEmptyName.Name)
+
+	// PATCH with valid clone_id AND invalid empty branch must fail atomically.
+	emptyBranch := ""
+	_, err = svc.UpdateSession(ctx, sess.ID, UpdateSessionRequest{
+		CloneID: &newClone,
+		Branch:  &emptyBranch,
+	})
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeBadRequest, modelErr.Code)
+
+	// PATCH with valid name AND invalid branch characters must fail atomically.
+	newName := "updated-name"
+	badBranch := "bad branch!"
+	_, err = svc.UpdateSession(ctx, sess.ID, UpdateSessionRequest{
+		Name:   &newName,
+		Branch: &badBranch,
+	})
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeBadRequest, modelErr.Code)
+
+	// PATCH with valid name AND nonexistent clone_id must fail atomically.
+	missingClone := "nope"
+	_, err = svc.UpdateSession(ctx, sess.ID, UpdateSessionRequest{
+		Name:    &newName,
+		CloneID: &missingClone,
+	})
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeNotFound, modelErr.Code)
+
+	unchanged, err := svc.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "clone-a", unchanged.CloneID)
+	assert.Equal(t, "main", unchanged.Branch)
+	assert.Equal(t, "original-name", unchanged.Name)
+}
+
+func TestEmbeddedJoeCallerOwnershipAndCloneIsolation(t *testing.T) {
+	cloning := newFakeCloneProvider(
+		&models.Clone{ID: "clone-shared", Branch: "main"},
+		&models.Clone{ID: "clone-alice", Branch: "main", DB: models.Database{OwnerUser: "alice@example.com"}},
+	)
+	svc := NewService(cloning, &fakeExecutor{})
+
+	aliceCtx := WithCaller(context.Background(), "alice@example.com")
+	bobCtx := WithCaller(context.Background(), "bob@example.com")
+
+	// Spoofed req.User is ignored when caller is authenticated.
+	aliceSess, err := svc.CreateSession(aliceCtx, CreateSessionRequest{
+		User:    "spoofed@example.com",
+		CloneID: "clone-alice",
+		Name:    "alice-session",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "alice@example.com", aliceSess.User)
+
+	// Alice runs an explain.
+	_, err = svc.Explain(aliceCtx, ExplainRequest{
+		SessionID: aliceSess.ID,
+		Query:     "select * from secrets where id = 1",
+	})
+	require.NoError(t, err)
+
+	var modelErr *models.Error
+
+	// Bob cannot GET, PATCH, DELETE, Explain, Plan, Exec, Reset, or read History of Alice's session.
+	_, err = svc.GetSession(bobCtx, aliceSess.ID)
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+
+	newName := "hijacked"
+	_, err = svc.UpdateSession(bobCtx, aliceSess.ID, UpdateSessionRequest{Name: &newName})
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+
+	err = svc.DeleteSession(bobCtx, aliceSess.ID)
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+
+	_, err = svc.Explain(bobCtx, ExplainRequest{SessionID: aliceSess.ID, Query: "select 1"})
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+
+	_, err = svc.Plan(bobCtx, PlanRequest{SessionID: aliceSess.ID, Query: "select 1"})
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+
+	_, err = svc.Exec(bobCtx, ExecRequest{SessionID: aliceSess.ID, Query: "analyze"})
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+
+	_, err = svc.Reset(bobCtx, ResetRequest{SessionID: aliceSess.ID})
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+
+	_, err = svc.History(bobCtx, HistoryFilter{SessionID: aliceSess.ID})
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+
+	// Bob listing sessions (even passing alice as user filter) sees 0 sessions.
+	assert.Empty(t, svc.ListSessions(bobCtx, "alice@example.com"))
+
+	// Bob listing unfiltered history sees 0 entries.
+	bobHist, err := svc.History(bobCtx, HistoryFilter{})
+	require.NoError(t, err)
+	assert.Equal(t, 0, bobHist.Total)
+
+	// Bob and unidentified callers cannot open sessions or query Alice's owned clone directly.
+	_, err = svc.CreateSession(bobCtx, CreateSessionRequest{CloneID: "clone-alice"})
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+
+	_, err = svc.Explain(context.Background(), ExplainRequest{CloneID: "clone-alice", Query: "select 1"})
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+
+	// Alice sees her own session and history.
+	assert.Len(t, svc.ListSessions(aliceCtx, ""), 1)
+	aliceHist, err := svc.History(aliceCtx, HistoryFilter{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, aliceHist.Total)
+}
+
+func TestEmbeddedJoeCapsForSessionsAndHistoryRingBuffer(t *testing.T) {
+	cloning := newFakeCloneProvider(&models.Clone{ID: "clone-1", Branch: "main"})
+	svc := NewService(cloning, &fakeExecutor{})
+	svc.maxSessions = 5
+	svc.maxHistory = 5
+
+	baseTime := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
+	tick := 0
+	svc.nowFn = func() time.Time {
+		tick++
+		return baseTime.Add(time.Duration(tick) * time.Second)
+	}
+
+	ctx := context.Background()
+
+	// Create 7 sessions; only the 5 newest remain.
+	createdIDs := make([]string, 0, 7)
+	for i := 0; i < 7; i++ {
+		sess, err := svc.CreateSession(ctx, CreateSessionRequest{
+			User:    "alice@example.com",
+			CloneID: "clone-1",
+			Name:    fmt.Sprintf("s-%d", i),
+		})
+		require.NoError(t, err)
+		createdIDs = append(createdIDs, sess.ID)
+	}
+
+	assert.Len(t, svc.ListSessions(ctx, ""), 5)
+
+	_, err := svc.GetSession(ctx, createdIDs[0])
+	require.Error(t, err, "oldest session should have been evicted")
+	_, err = svc.GetSession(ctx, createdIDs[6])
+	require.NoError(t, err, "newest session should remain")
+
+	// Record 12 explains; ring buffer caps at 5 and preserves newest-first order.
+	for i := 0; i < 12; i++ {
+		_, err := svc.Explain(ctx, ExplainRequest{
+			CloneID: "clone-1",
+			Query:   fmt.Sprintf("select %d as n", i),
+		})
+		require.NoError(t, err)
+	}
+
+	hist, err := svc.History(ctx, HistoryFilter{Limit: 100})
+	require.NoError(t, err)
+	assert.Equal(t, 5, hist.Total)
+	require.Len(t, hist.Entries, 5)
+	assert.Equal(t, "select 11 as n", hist.Entries[0].Query)
+	assert.Equal(t, "select 7 as n", hist.Entries[4].Query)
+	assert.Len(t, svc.historyBuf, 5, "ring buffer backing slice must stay capped")
 }
 
 func TestEmbeddedJoeExplainMultiPassAndJWTImpersonation(t *testing.T) {
@@ -216,22 +424,26 @@ func TestEmbeddedJoeExplainMultiPassAndJWTImpersonation(t *testing.T) {
 	}
 
 	svc := NewService(cloning, exec)
-	sess, err := svc.CreateSession(CreateSessionRequest{CloneID: "clone-rls", User: "nik@postgres.ai"})
+	ctx := context.Background()
+	sess, err := svc.CreateSession(ctx, CreateSessionRequest{CloneID: "clone-rls", User: "nik@postgres.ai"})
 	require.NoError(t, err)
 
 	walOn := true
 	settingsOn := true
 	costsOff := false
 	timingOn := true
+	verboseOn := true
 
-	resp, err := svc.Explain(context.Background(), ExplainRequest{
+	resp, err := svc.Explain(ctx, ExplainRequest{
 		SessionID:            sess.ID,
 		Query:                "select id from docs where org_id = 'acme'",
 		Costs:                &costsOff,
 		Timing:               &timingOn,
+		Verbose:              &verboseOn,
 		WAL:                  &walOn,
 		Settings:             &settingsOn,
 		Passes:               2,
+		Username:             "app_reader",
 		ImpersonateJWTClaims: json.RawMessage(`{"sub":"user-123","role":"authenticated","note":"o'brien"}`),
 	})
 	require.NoError(t, err)
@@ -251,17 +463,19 @@ func TestEmbeddedJoeExplainMultiPassAndJWTImpersonation(t *testing.T) {
 	assert.Equal(t, uint64(100), resp.Summary.SharedHitBlocks)
 	assert.InDelta(t, 1.0, resp.Summary.ExecutionTimeMS, 0.001)
 
-	// Verify exact SQL and JWT claims setup statements passed to executor.
+	// Verify exact SQL and RLS role + JWT claims setup statements passed to executor in exact order.
 	require.Len(t, exec.explainCalls, 2)
 	for _, call := range exec.explainCalls {
 		assert.Equal(t, "clone-rls", call.cloneID)
-		assert.Equal(t, "explain (analyze, buffers, costs false, timing true, wal, settings, format json) select id from docs where org_id = 'acme'", call.input.SQL)
-		require.Len(t, call.input.SetupStatements, 1)
-		assert.Equal(t, `set local request.jwt.claims = '{"sub":"user-123","role":"authenticated","note":"o''brien"}'`, call.input.SetupStatements[0])
+		assert.Equal(t, "app_reader", call.input.Username)
+		assert.Equal(t, "explain (analyze, buffers, costs false, timing true, verbose, wal, settings, format json) select id from docs where org_id = 'acme'", call.input.SQL)
+		require.Len(t, call.input.SetupStatements, 2)
+		assert.Equal(t, "set local role authenticated", call.input.SetupStatements[0])
+		assert.Equal(t, `set local request.jwt.claims = '{"sub":"user-123","role":"authenticated","note":"o''brien"}'`, call.input.SetupStatements[1])
 	}
 
 	// Invalid JWT claims JSON rejected with 400.
-	_, err = svc.Explain(context.Background(), ExplainRequest{
+	_, err = svc.Explain(ctx, ExplainRequest{
 		SessionID:            sess.ID,
 		Query:                "select 1",
 		ImpersonateJWTClaims: json.RawMessage(`[1,2,3]`),
@@ -273,7 +487,7 @@ func TestEmbeddedJoeExplainMultiPassAndJWTImpersonation(t *testing.T) {
 	assert.Equal(t, models.ErrCodeBadRequest, modelErr.Code)
 
 	// Too many passes rejected with 400.
-	_, err = svc.Explain(context.Background(), ExplainRequest{
+	_, err = svc.Explain(ctx, ExplainRequest{
 		SessionID: sess.ID,
 		Query:     "select 1",
 		Passes:    maxExplainPasses + 1,
@@ -282,13 +496,20 @@ func TestEmbeddedJoeExplainMultiPassAndJWTImpersonation(t *testing.T) {
 	assert.Equal(t, models.ErrCodeBadRequest, modelErr.Code)
 }
 
-func TestEmbeddedJoePlanExecResetAndHistory(t *testing.T) {
+func TestEmbeddedJoePlanExecResetHistoryAndPGErrorClassification(t *testing.T) {
 	cloning := newFakeCloneProvider(
 		&models.Clone{ID: "clone-1", Branch: "main"},
 		&models.Clone{ID: "clone-2", Branch: "dev"},
 	)
 	exec := &fakeExecutor{
-		execFn: func(_ *models.Clone, query string) (ExecQueryResult, error) {
+		execFn: func(_ *models.Clone, input ExecQueryInput) (ExecQueryResult, error) {
+			if input.SQL == "bad sql" {
+				return ExecQueryResult{}, &pgconn.PgError{
+					Code:    "42601",
+					Message: `syntax error at or near "bad"`,
+				}
+			}
+
 			return ExecQueryResult{
 				CommandTag:   "ANALYZE",
 				RowsAffected: 3,
@@ -298,42 +519,66 @@ func TestEmbeddedJoePlanExecResetAndHistory(t *testing.T) {
 	}
 
 	svc := NewService(cloning, exec)
-	sess1, err := svc.CreateSession(CreateSessionRequest{CloneID: "clone-1", Name: "s1"})
+	ctx := context.Background()
+	sess1, err := svc.CreateSession(ctx, CreateSessionRequest{CloneID: "clone-1", Name: "s1"})
 	require.NoError(t, err)
 
-	// 1. Plan (no analyze).
-	planResp, err := svc.Plan(context.Background(), PlanRequest{
-		SessionID: sess1.ID,
-		Query:     "select * from orders where user_id = 10",
+	costsOn := true
+	verboseOn := true
+	settingsOn := true
+
+	// 1. Plan (no analyze) with custom role and JWT claims.
+	planResp, err := svc.Plan(ctx, PlanRequest{
+		SessionID:            sess1.ID,
+		Query:                "select * from orders where user_id = 10",
+		Costs:                &costsOn,
+		Verbose:              &verboseOn,
+		Settings:             &settingsOn,
+		Role:                 "anon",
+		ImpersonateJWTClaims: json.RawMessage(`{"sub":"u1"}`),
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "clone-1", planResp.CloneID)
 	assert.NotEmpty(t, planResp.Fingerprint)
 	assert.Contains(t, planResp.PlanText, "Index Scan")
 	require.Len(t, exec.explainCalls, 1)
-	assert.Equal(t, "explain (format json) select * from orders where user_id = 10", exec.explainCalls[0].input.SQL)
+	assert.Equal(t, "explain (costs true, verbose, settings, format json) select * from orders where user_id = 10", exec.explainCalls[0].input.SQL)
+	assert.Equal(t, []string{"set local role anon", `set local request.jwt.claims = '{"sub":"u1"}'`}, exec.explainCalls[0].input.SetupStatements)
 
-	// 2. Exec DDL/DML.
-	execResp, err := svc.Exec(context.Background(), ExecRequest{
+	// 2. Exec DDL/DML with explicit role & username.
+	execResp, err := svc.Exec(ctx, ExecRequest{
 		SessionID: sess1.ID,
 		Query:     "analyze orders",
+		Role:      "app_owner",
+		Username:  "app_user",
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "ok", execResp.Status)
 	assert.Equal(t, "ANALYZE", execResp.CommandTag)
 	assert.Equal(t, int64(3), execResp.RowsAffected)
 	assert.InDelta(t, 25.0, execResp.DurationMS, 0.1)
+	require.Len(t, exec.execCalls, 1)
+	assert.Equal(t, "app_owner", exec.execCalls[0].input.Role)
+	assert.Equal(t, "app_user", exec.execCalls[0].input.Username)
 
-	// 3. Explain same query shape on clone-2 to verify fingerprint grouping across clones.
-	expResp, err := svc.Explain(context.Background(), ExplainRequest{
+	// 2b. User SQL syntax error maps to BAD_REQUEST (400), not 500.
+	_, err = svc.Exec(ctx, ExecRequest{SessionID: sess1.ID, Query: "bad sql"})
+	require.Error(t, err)
+
+	var modelErr *models.Error
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeBadRequest, modelErr.Code)
+
+	// 3. Explain same query shape (with no spaces around =) on clone-2 to verify fingerprint grouping.
+	expResp, err := svc.Explain(ctx, ExplainRequest{
 		CloneID: "clone-2",
-		Query:   "SELECT * FROM orders WHERE user_id = 999",
+		Query:   "SELECT * FROM orders WHERE user_id=999",
 	})
 	require.NoError(t, err)
 	assert.Equal(t, planResp.Fingerprint, expResp.Fingerprint)
 
 	// 4. Reset target clone via session.
-	resetResp, err := svc.Reset(ResetRequest{
+	resetResp, err := svc.Reset(ctx, ResetRequest{
 		SessionID: sess1.ID,
 		Latest:    true,
 	})
@@ -344,22 +589,31 @@ func TestEmbeddedJoePlanExecResetAndHistory(t *testing.T) {
 	assert.True(t, cloning.resetCalls[0].opts.Latest)
 
 	// Reject latest + snapshot_id together.
-	_, err = svc.Reset(ResetRequest{SessionID: sess1.ID, Latest: true, SnapshotID: "snap-1"})
+	_, err = svc.Reset(ctx, ResetRequest{SessionID: sess1.ID, Latest: true, SnapshotID: "snap-1"})
 	require.Error(t, err)
 
 	// 5. History filtering.
-	allHist := svc.History(HistoryFilter{})
+	allHist, err := svc.History(ctx, HistoryFilter{})
+	require.NoError(t, err)
 	assert.Equal(t, 4, allHist.Total)
 	assert.Equal(t, CommandReset, allHist.Entries[0].Command, "history must be ordered newest-first")
 
-	byFP := svc.History(HistoryFilter{Fingerprint: planResp.Fingerprint})
+	byFP, err := svc.History(ctx, HistoryFilter{Fingerprint: planResp.Fingerprint})
+	require.NoError(t, err)
 	assert.Equal(t, 2, byFP.Total)
 
-	bySess := svc.History(HistoryFilter{SessionID: sess1.ID, Limit: 2})
+	bySess, err := svc.History(ctx, HistoryFilter{SessionID: sess1.ID, Limit: 2})
+	require.NoError(t, err)
 	assert.Equal(t, 3, bySess.Total)
 	assert.Len(t, bySess.Entries, 2)
 
-	byClone := svc.History(HistoryFilter{CloneID: "clone-2"})
+	byClone, err := svc.History(ctx, HistoryFilter{CloneID: "clone-2", Command: CommandExplain})
+	require.NoError(t, err)
 	assert.Equal(t, 1, byClone.Total)
 	assert.Equal(t, CommandExplain, byClone.Entries[0].Command)
+
+	// 6. Format direct method.
+	fmtResp, err := svc.Format([]byte(sampleAnalyzeJSON))
+	require.NoError(t, err)
+	assert.Contains(t, fmtResp.PlanText, "Limit")
 }

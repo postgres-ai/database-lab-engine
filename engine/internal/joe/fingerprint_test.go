@@ -23,16 +23,19 @@ func TestJoeFingerprintDeterministic(t *testing.T) {
 	q2 := `/* nested /* comment */ ok */ select id, total_cents from orders where user_id = 9999 and status = 'refunded' and total_cents > 0.01`
 	q3 := `select id, total_cents from orders where user_id = $1 and status = $$pending$$ and total_cents > 1e3;`
 	q4 := `select id, total_cents from orders where user_id = 0x2a and status = E'it\'s ok' and total_cents > 5`
+	q5 := `select id,total_cents from orders where user_id=42 and status='paid' and total_cents>100.50`
 
 	fp1 := FingerprintQuery(q1)
 	fp2 := FingerprintQuery(q2)
 	fp3 := FingerprintQuery(q3)
 	fp4 := FingerprintQuery(q4)
+	fp5 := FingerprintQuery(q5)
 
 	require.Len(t, fp1, 16)
 	assert.Equal(t, fp1, fp2, "queries differing in comments, casing, whitespace, and literals must share fingerprint")
 	assert.Equal(t, fp1, fp3, "dollar-quoted strings and positional parameters must normalize identically")
 	assert.Equal(t, fp1, fp4, "hex and escape strings must normalize identically")
+	assert.Equal(t, fp1, fp5, "queries differing only in operator/comma spacing must share fingerprint")
 
 	// Different structure must produce a different fingerprint.
 	fpOther := FingerprintQuery(`select id from accounts where user_id = 42`)
@@ -46,6 +49,23 @@ func TestJoeFingerprintDeterministic(t *testing.T) {
 
 	// Empty or comment-only input returns empty fingerprint.
 	assert.Empty(t, FingerprintQuery("   -- only comment\n/* block */  "))
+}
+
+func TestJoeFingerprintOperatorSpacingNormalization(t *testing.T) {
+	pairs := [][2]string{
+		{"SELECT * FROM items WHERE id=1", "SELECT * FROM items WHERE id = 1"},
+		{"SELECT * FROM items WHERE id =1", "SELECT * FROM items WHERE id= 1"},
+		{"SELECT * FROM items WHERE price>=100 AND qty!=0", "SELECT * FROM items WHERE price >= 100 AND qty != 0"},
+		{"SELECT * FROM items WHERE status<>'deleted'", "SELECT * FROM items WHERE status <> 'archived'"},
+		{"SELECT payload->>'name' FROM docs WHERE id=5", "SELECT payload ->> 'title' FROM docs WHERE id = 99"},
+		{"SELECT id::text FROM public.users WHERE id IN(1,2,3)", "SELECT id :: text FROM public.users WHERE id IN ( 4 , 5 , 6 )"},
+		{"SELECT a+b*c FROM t WHERE x<=10", "SELECT a + b * c FROM t WHERE x <= 20"},
+	}
+
+	for _, pair := range pairs {
+		assert.Equal(t, NormalizeQuery(pair[0]), NormalizeQuery(pair[1]), "normalized forms must match for %q vs %q", pair[0], pair[1])
+		assert.Equal(t, FingerprintQuery(pair[0]), FingerprintQuery(pair[1]), "fingerprints must match for %q vs %q", pair[0], pair[1])
+	}
 }
 
 func TestJoeBuildCloneDSN(t *testing.T) {

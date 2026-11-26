@@ -6,6 +6,7 @@ package srv
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -44,8 +45,22 @@ func (s *Server) joeSvc() *joe.Service {
 	return s.joeService
 }
 
-func (s *Server) createJoeSession(w http.ResponseWriter, r *http.Request) {
-	var req *joe.CreateSessionRequest
+func requestContextWithCaller(r *http.Request) context.Context {
+	ctx := r.Context()
+	if identity, ok := mw.UserIdentityFromContext(ctx); ok && strings.TrimSpace(identity.Email) != "" {
+		return joe.WithCaller(ctx, identity.Email)
+	}
+
+	return ctx
+}
+
+func handleJoeJSON[Req any, Resp any](
+	w http.ResponseWriter,
+	r *http.Request,
+	status int,
+	fn func(context.Context, Req) (Resp, error),
+) {
+	var req *Req
 	if err := api.ReadJSON(r, &req); err != nil {
 		api.SendDecodeError(w, r, err)
 		return
@@ -56,26 +71,24 @@ func (s *Server) createJoeSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strings.TrimSpace(req.User) == "" {
-		if identity, ok := mw.UserIdentityFromContext(r.Context()); ok && identity.Email != "" {
-			req.User = identity.Email
-		}
-	}
-
-	sess, err := s.joeSvc().CreateSession(*req)
+	resp, err := fn(requestContextWithCaller(r), *req)
 	if err != nil {
 		api.SendError(w, r, err)
 		return
 	}
 
-	if err := api.WriteJSON(w, http.StatusCreated, sess); err != nil {
+	if err := api.WriteJSON(w, status, resp); err != nil {
 		api.SendError(w, r, err)
 	}
 }
 
+func (s *Server) createJoeSession(w http.ResponseWriter, r *http.Request) {
+	handleJoeJSON(w, r, http.StatusCreated, s.joeSvc().CreateSession)
+}
+
 func (s *Server) listJoeSessions(w http.ResponseWriter, r *http.Request) {
 	userFilter := r.URL.Query().Get("user")
-	sessions := s.joeSvc().ListSessions(userFilter)
+	sessions := s.joeSvc().ListSessions(requestContextWithCaller(r), userFilter)
 
 	if err := api.WriteJSON(w, http.StatusOK, sessions); err != nil {
 		api.SendError(w, r, err)
@@ -85,7 +98,7 @@ func (s *Server) listJoeSessions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getJoeSession(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 
-	sess, err := s.joeSvc().GetSession(id)
+	sess, err := s.joeSvc().GetSession(requestContextWithCaller(r), id)
 	if err != nil {
 		api.SendError(w, r, err)
 		return
@@ -99,32 +112,15 @@ func (s *Server) getJoeSession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) updateJoeSession(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 
-	var req *joe.UpdateSessionRequest
-	if err := api.ReadJSON(r, &req); err != nil {
-		api.SendDecodeError(w, r, err)
-		return
-	}
-
-	if req == nil {
-		api.SendBadRequestError(w, r, errEmptyRequestBody)
-		return
-	}
-
-	sess, err := s.joeSvc().UpdateSession(id, *req)
-	if err != nil {
-		api.SendError(w, r, err)
-		return
-	}
-
-	if err := api.WriteJSON(w, http.StatusOK, sess); err != nil {
-		api.SendError(w, r, err)
-	}
+	handleJoeJSON(w, r, http.StatusOK, func(ctx context.Context, req joe.UpdateSessionRequest) (*joe.Session, error) {
+		return s.joeSvc().UpdateSession(ctx, id, req)
+	})
 }
 
 func (s *Server) deleteJoeSession(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 
-	if err := s.joeSvc().DeleteSession(id); err != nil {
+	if err := s.joeSvc().DeleteSession(requestContextWithCaller(r), id); err != nil {
 		api.SendError(w, r, err)
 		return
 	}
@@ -133,95 +129,19 @@ func (s *Server) deleteJoeSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) joeExplain(w http.ResponseWriter, r *http.Request) {
-	var req *joe.ExplainRequest
-	if err := api.ReadJSON(r, &req); err != nil {
-		api.SendDecodeError(w, r, err)
-		return
-	}
-
-	if req == nil {
-		api.SendBadRequestError(w, r, errEmptyRequestBody)
-		return
-	}
-
-	resp, err := s.joeSvc().Explain(r.Context(), *req)
-	if err != nil {
-		api.SendError(w, r, err)
-		return
-	}
-
-	if err := api.WriteJSON(w, http.StatusOK, resp); err != nil {
-		api.SendError(w, r, err)
-	}
+	handleJoeJSON(w, r, http.StatusOK, s.joeSvc().Explain)
 }
 
 func (s *Server) joePlan(w http.ResponseWriter, r *http.Request) {
-	var req *joe.PlanRequest
-	if err := api.ReadJSON(r, &req); err != nil {
-		api.SendDecodeError(w, r, err)
-		return
-	}
-
-	if req == nil {
-		api.SendBadRequestError(w, r, errEmptyRequestBody)
-		return
-	}
-
-	resp, err := s.joeSvc().Plan(r.Context(), *req)
-	if err != nil {
-		api.SendError(w, r, err)
-		return
-	}
-
-	if err := api.WriteJSON(w, http.StatusOK, resp); err != nil {
-		api.SendError(w, r, err)
-	}
+	handleJoeJSON(w, r, http.StatusOK, s.joeSvc().Plan)
 }
 
 func (s *Server) joeExec(w http.ResponseWriter, r *http.Request) {
-	var req *joe.ExecRequest
-	if err := api.ReadJSON(r, &req); err != nil {
-		api.SendDecodeError(w, r, err)
-		return
-	}
-
-	if req == nil {
-		api.SendBadRequestError(w, r, errEmptyRequestBody)
-		return
-	}
-
-	resp, err := s.joeSvc().Exec(r.Context(), *req)
-	if err != nil {
-		api.SendError(w, r, err)
-		return
-	}
-
-	if err := api.WriteJSON(w, http.StatusOK, resp); err != nil {
-		api.SendError(w, r, err)
-	}
+	handleJoeJSON(w, r, http.StatusOK, s.joeSvc().Exec)
 }
 
 func (s *Server) joeReset(w http.ResponseWriter, r *http.Request) {
-	var req *joe.ResetRequest
-	if err := api.ReadJSON(r, &req); err != nil {
-		api.SendDecodeError(w, r, err)
-		return
-	}
-
-	if req == nil {
-		api.SendBadRequestError(w, r, errEmptyRequestBody)
-		return
-	}
-
-	resp, err := s.joeSvc().Reset(*req)
-	if err != nil {
-		api.SendError(w, r, err)
-		return
-	}
-
-	if err := api.WriteJSON(w, http.StatusOK, resp); err != nil {
-		api.SendError(w, r, err)
-	}
+	handleJoeJSON(w, r, http.StatusOK, s.joeSvc().Reset)
 }
 
 func (s *Server) joeFormat(w http.ResponseWriter, r *http.Request) {
@@ -305,7 +225,12 @@ func (s *Server) joeHistory(w http.ResponseWriter, r *http.Request) {
 		filter.Limit = limit
 	}
 
-	resp := s.joeSvc().History(filter)
+	resp, err := s.joeSvc().History(requestContextWithCaller(r), filter)
+	if err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
 	if err := api.WriteJSON(w, http.StatusOK, resp); err != nil {
 		api.SendError(w, r, err)
 	}
