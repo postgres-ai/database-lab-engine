@@ -95,6 +95,30 @@ func (r *Registry) ResolveImage(
 
 	tags := r.listTags(ctx, repo)
 
+	return resolveFromTags(repo, tags, major, glibcSuffix)
+}
+
+// ResolveFallbackImage resolves a pullable `<repo>:<tag>` reference and tag
+// strictly from the embedded offline snapshot (images_fallback.json), falling
+// back to `<repo>:<major>` when the major is absent. It performs no network I/O.
+func ResolveFallbackImage(providerKey string, major int, collationVersion string) (resolvedRef, dockerTag string) {
+	repo := providerRepo(providerKey)
+
+	glibcSuffix := ""
+	if major >= collationMinMajor {
+		glibcSuffix = normalizeGlibcSuffix(collationVersion)
+	}
+
+	tags := loadFallback()[repo.imageRef]
+
+	return resolveFromTags(repo, tags, major, glibcSuffix)
+}
+
+func resolveFromTags(repo repoRef, tags []string, major int, glibcSuffix string) (string, string) {
+	if major <= 0 {
+		return repo.imageRef, ""
+	}
+
 	if tag, ok := selectImageTag(tags, major, glibcSuffix); ok {
 		return repo.imageRef + ":" + tag, tag
 	}

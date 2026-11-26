@@ -1756,6 +1756,155 @@ paths:
               example:
                 code: "UNAUTHORIZED"
                 message: "Check your verification token."
+  /parity/matrix:
+    get:
+      tags:
+      - Instance
+      summary: PostgreSQL parity, PG19 extension, and OS/glibc compatibility matrix
+      description: "Returns supported PostgreSQL major versions (14-19), multi-arch targets,
+        curated PG19 extension readiness entries, and the LTS OS/glibc collation matrix."
+      operationId: getParityMatrix
+      parameters:
+      - name: Verification-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      responses:
+        200:
+          description: Parity compatibility matrix
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParityMatrixResponse'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /parity/check:
+    post:
+      tags:
+      - Instance
+      summary: Evaluate source/target PostgreSQL version, collation, extension, and PII parity
+      description: "Evaluates PostgreSQL major/minor version policy, libc/ICU collation compatibility,
+        PG19 extension readiness, pullable container image resolution with optional custom_build_args,
+        retrieval mode/cost estimates, and column PII hints."
+      operationId: checkParity
+      parameters:
+      - name: Verification-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      requestBody:
+        description: Source and optional target PostgreSQL metadata to evaluate
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ParityCheckRequest'
+      responses:
+        200:
+          description: Parity evaluation result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParityCheckResponse'
+        400:
+          description: Invalid request payload or unsupported version/policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /sync/health:
+    get:
+      tags:
+      - Instance
+      summary: Physical sync health status, lag history, and high-write tuning recommendations
+      description: "Returns the live state and recorded lag samples from the persistent Server-owned
+        SyncLagMonitor together with RAM- and PG-version-aware PostgreSQL and ZFS tuning recommendations."
+      operationId: getSyncHealth
+      parameters:
+      - name: Verification-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      - name: host_ram_gb
+        in: query
+        required: false
+        description: Optional host RAM override in GiB for tuning calculations
+        schema:
+          type: integer
+      - name: pg_major
+        in: query
+        required: false
+        description: Optional PostgreSQL major version override (defaults to detected cluster version)
+        schema:
+          type: integer
+      responses:
+        200:
+          description: Current sync health status, samples, and tuning recommendation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncHealthResponse'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /sync/health/sample:
+    post:
+      tags:
+      - Instance
+      summary: Record a sync health observation into the persistent sync monitor
+      description: "Evaluates a sync health sample (and optional restart event) against the persistent
+        SyncLagMonitor, updating Prometheus metrics (dblab_sync_replay_lag_seconds,
+        dblab_sync_wal_backlog_bytes, dblab_sync_restarts_total, dblab_sync_healthy) and dispatching
+        configured webhook alerts."
+      operationId: postSyncHealthSample
+      parameters:
+      - name: Verification-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      requestBody:
+        description: Sync health sample to record
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncHealthSampleRequest'
+      responses:
+        200:
+          description: Updated sync health status, recorded samples, and tuning recommendation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncHealthResponse'
+        400:
+          description: Invalid JSON sample payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /metrics:
     get:
       tags:
@@ -3300,3 +3449,109 @@ components:
         priveleged_until:
           type: string
           format: date-time
+    ParityMatrixResponse:
+      type: object
+      properties:
+        supported_pg_majors:
+          type: array
+          items:
+            type: integer
+        supported_arches:
+          type: array
+          items:
+            type: string
+        pg19_extensions:
+          type: array
+          items:
+            type: object
+        glibc_matrix:
+          type: array
+          items:
+            type: object
+    ParityCheckRequest:
+      type: object
+      properties:
+        source_version:
+          type: string
+        source_version_num:
+          type: integer
+        target_version:
+          type: string
+        target_image:
+          type: string
+        minor_policy:
+          type: string
+          enum: [strict, auto, warn]
+        collation_provider:
+          type: string
+          enum: [libc, c, icu, builtin]
+        source_locale:
+          type: string
+        source_collation_version:
+          type: string
+        target_collation_version:
+          type: string
+        glibc_version:
+          type: string
+        target_glibc_version:
+          type: string
+        extensions:
+          type: array
+          items:
+            type: string
+        database_size_bytes:
+          type: integer
+          format: int64
+        columns:
+          type: array
+          items:
+            type: object
+        provider:
+          type: string
+        arch:
+          type: string
+        pinned_digest:
+          type: string
+    ParityCheckResponse:
+      type: object
+      properties:
+        enriched:
+          type: object
+        minor_check:
+          type: object
+        collation_check:
+          type: object
+        pg19_extensions:
+          type: object
+    SyncHealthSampleRequest:
+      type: object
+      properties:
+        replay_lag_seconds:
+          type: number
+        wal_backlog_bytes:
+          type: integer
+          format: int64
+        last_replayed_lsn:
+          type: string
+        postgres_up:
+          type: boolean
+        record_restart:
+          type: boolean
+        timestamp:
+          type: string
+          format: date-time
+    SyncHealthResponse:
+      type: object
+      properties:
+        mode:
+          type: string
+        sync:
+          type: object
+        health:
+          type: object
+        samples:
+          type: array
+          items:
+            type: object
+        tuning_recommendation:
+          type: object

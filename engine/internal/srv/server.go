@@ -29,6 +29,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/physical"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/probe"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
 	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
@@ -77,6 +78,8 @@ type Server struct {
 	metricsCollector *metrics.Collector
 	metricsCancel    context.CancelFunc
 	imageRegistry    *probe.Registry
+	syncMonitor      *physical.SyncLagMonitor
+	syncMonitorOnce  sync.Once
 }
 
 // WSService defines a service to manage web-sockets.
@@ -100,6 +103,11 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 
 	if err := m.Register(metricsRegistry); err != nil {
 		log.Err("failed to register prometheus metrics:", err)
+	}
+
+	syncMonitor := physical.NewSyncLagMonitor(buildSyncAlertConfig(cfg))
+	if err := syncMonitor.Metrics().Register(metricsRegistry); err != nil {
+		log.Err("failed to register sync reliability prometheus metrics:", err)
 	}
 
 	server := &Server{
@@ -126,6 +134,7 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 		webhookCh:       webhookCh,
 		metricsRegistry: metricsRegistry,
 		imageRegistry:   probe.NewRegistry(),
+		syncMonitor:     syncMonitor,
 	}
 
 	collector, err := metrics.NewCollector(m, cloning, retrievalSvc, pm, engineProps, dockerClient, startedAt)
@@ -135,13 +144,21 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 
 	server.metricsCollector = collector
 
-	if collector != nil {
+	if collector != nil || retrievalSvc != nil {
 		metricsCtx, metricsCancel := context.WithCancel(context.Background())
 		server.metricsCancel = metricsCancel
 
-		goroutine.Loop(metricsCtx, "metrics collection", func() {
-			collector.StartBackgroundCollection(metricsCtx, metricsCollectionInterval)
-		})
+		if collector != nil {
+			goroutine.Loop(metricsCtx, "metrics collection", func() {
+				collector.StartBackgroundCollection(metricsCtx, metricsCollectionInterval)
+			})
+		}
+
+		if retrievalSvc != nil {
+			goroutine.Loop(metricsCtx, "sync health monitoring", func() {
+				server.runSyncHealthPoller(metricsCtx, metricsCollectionInterval)
+			})
+		}
 	}
 
 	return server
@@ -332,6 +349,8 @@ func (s *Server) newRouter() *mux.Router {
 	r.HandleFunc("/branch/snapshot/{id:.*}", authMW.Authorized(s.getCommit)).Methods(http.MethodGet)
 	r.HandleFunc("/branch/{branchName}", authMW.Authorized(s.deleteBranch)).Methods(http.MethodDelete)
 	r.HandleFunc("/branch/{branchName}", authMW.Authorized(s.patchBranch)).Methods(http.MethodPatch)
+
+	s.registerParityRoutes(r, authMW)
 
 	// Sub-route /admin
 	adminR := r.PathPrefix("/admin").Subrouter()
