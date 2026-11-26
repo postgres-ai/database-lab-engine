@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { ExplainPass, explainQuery, PassMode, Source } from 'api/v5/client'
 import { useStudio } from 'App/Studio/context'
@@ -44,7 +44,7 @@ const safeParse = (pass: ExplainPass | undefined): { summary: PlanSummary | null
 }
 
 export const PlanVisualizer = () => {
-  const { clone } = useStudio()
+  const { clone, demoMode, setDemoMode } = useStudio()
   const [sql, setSql] = useState(DEFAULT_SQL)
   const [passes, setPasses] = useState<PassMode>('both')
   const [claimsInput, setClaimsInput] = useState('')
@@ -54,16 +54,29 @@ export const PlanVisualizer = () => {
   const [error, setError] = useState<string | null>(null)
   const [running, setRunning] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const generationRef = useRef(0)
 
   const claims = parseClaims(claimsInput)
   const pass = result.find((p) => p.name === active) ?? result[0]
   const parsed = useMemo(() => safeParse(pass), [pass])
   const canRun = Boolean(clone && sql.trim() && !claims.error && !running)
 
+  useEffect(() => {
+    generationRef.current += 1
+    setRunning(false)
+    setError(null)
+    setResult([])
+    setSource(null)
+    setSelectedId(null)
+  }, [clone?.id, demoMode])
+
   const run = async () => {
     if (!clone || !canRun) return
+    const gen = generationRef.current
     setRunning(true)
-    const r = await explainQuery({ cloneId: clone.id, sql, passes, rlsClaims: claims.claims })
+    setError(null)
+    const r = await explainQuery({ cloneId: clone.id, sql, passes, rlsClaims: claims.claims }, { demo: demoMode })
+    if (generationRef.current !== gen) return
     setRunning(false)
     setSource(r.source)
     setError(r.error)
@@ -105,7 +118,10 @@ export const PlanVisualizer = () => {
             spellCheck={false}
           />
         </label>
-        <ErrorNotice error={claims.error ?? error ?? parsed.error} />
+        <ErrorNotice
+          error={claims.error ?? error ?? parsed.error}
+          onTryDemo={!claims.error && !parsed.error && error && !demoMode ? () => setDemoMode(true) : undefined}
+        />
         <div className={styles.row}>
           <button type="button" className={btn('primary')} onClick={run} disabled={!canRun}>
             {running ? 'Running…' : 'Explain'}

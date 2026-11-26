@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import cn from 'classnames'
 
 import { Source, verifyMigration } from 'api/v5/client'
@@ -111,18 +111,30 @@ export const Findings = ({ result }: { result: VerifyResult }) => (
 )
 
 export const Verdicts = () => {
-  const { clone } = useStudio()
+  const { clone, demoMode, setDemoMode } = useStudio()
   const [sql, setSql] = useState(DEFAULT_SQL)
   const [result, setResult] = useState<VerifyResult | null>(null)
   const [source, setSource] = useState<Source | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [running, setRunning] = useState(false)
+  const generationRef = useRef(0)
   const canRun = Boolean(clone && sql.trim() && !running)
+
+  useEffect(() => {
+    generationRef.current += 1
+    setRunning(false)
+    setError(null)
+    setResult(null)
+    setSource(null)
+  }, [clone?.id, demoMode])
 
   const run = async () => {
     if (!clone || !canRun) return
+    const gen = generationRef.current
     setRunning(true)
-    const r = await verifyMigration(clone.id, sql)
+    setError(null)
+    const r = await verifyMigration(clone.id, sql, { demo: demoMode })
+    if (generationRef.current !== gen) return
     setRunning(false)
     setSource(r.source)
     setError(r.error)
@@ -153,7 +165,7 @@ export const Verdicts = () => {
             <span className={styles.kbd}>⌘</span> <span className={styles.kbd}>↵</span>
           </span>
         </div>
-        <ErrorNotice error={error} />
+        <ErrorNotice error={error} onTryDemo={!demoMode ? () => setDemoMode(true) : undefined} />
       </Card>
       <Card title="Verdict" actions={source && <SourceBadge source={source} />}>
         {source === 'demo' && result && (

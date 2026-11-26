@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import cn from 'classnames'
 
-import { createCheckpoint, listCheckpoints, rewindClone, Source } from 'api/v5/client'
+import { createCheckpoint, listCheckpoints, rewindCheckpoint, Source } from 'api/v5/client'
 import { useStudio } from 'App/Studio/context'
 import {
   Checkpoint,
@@ -78,33 +78,52 @@ export const RewindSummary = ({ result, expectedDsn }: { result: RewindResult; e
 }
 
 export const Checkpoints = () => {
-  const { clone } = useStudio()
+  const { clone, demoMode, setDemoMode } = useStudio()
   const [items, setItems] = useState<Checkpoint[]>([])
   const [source, setSource] = useState<Source | null>(null)
   const [label, setLabel] = useState('')
+  const [creating, setCreating] = useState(false)
   const [busyId, setBusyId] = useState<string | null>(null)
   const [rewind, setRewind] = useState<RewindResult | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const activeCloneIdRef = useRef<string | null>(null)
+  const generationRef = useRef(0)
 
   useEffect(() => {
-    if (!clone) return
-    let active = true
+    const nextId = clone?.id ?? null
+    activeCloneIdRef.current = nextId
+    generationRef.current += 1
+    const gen = generationRef.current
+
     setRewind(null)
-    listCheckpoints(clone.id).then((r) => {
-      if (!active) return
+    setBusyId(null)
+    setCreating(false)
+    setError(null)
+    if (!clone) {
+      setItems([])
+      setSource(null)
+      return
+    }
+
+    listCheckpoints(clone.id, { demo: demoMode }).then((r) => {
+      if (generationRef.current !== gen || activeCloneIdRef.current !== clone.id) return
       setItems(r.data ?? [])
       setSource(r.source)
       setError(r.error)
     })
-    return () => {
-      active = false
-    }
-  }, [clone])
+  }, [clone, demoMode])
 
   const onCreate = async () => {
     const clean = normalizeLabel(label)
-    if (!clone || !clean) return
-    const r = await createCheckpoint(clone.id, clean)
+    if (!clone || !clean || creating) return
+    const targetCloneId = clone.id
+    const gen = generationRef.current
+    setCreating(true)
+    setError(null)
+    const r = await createCheckpoint(targetCloneId, clean, { demo: demoMode })
+    if (generationRef.current !== gen || activeCloneIdRef.current !== targetCloneId) return
+    setCreating(false)
+    setSource(r.source)
     setError(r.error)
     if (!r.data) return
     const created = r.data
@@ -113,10 +132,15 @@ export const Checkpoints = () => {
   }
 
   const onRewind = async (checkpointId: string) => {
-    if (!clone) return
+    if (!clone || busyId !== null) return
+    const targetClone = clone
+    const gen = generationRef.current
     setBusyId(checkpointId)
-    const r = await rewindClone(clone, checkpointId)
+    setError(null)
+    const r = await rewindCheckpoint(targetClone, checkpointId, { demo: demoMode })
+    if (generationRef.current !== gen || activeCloneIdRef.current !== targetClone.id) return
     setBusyId(null)
+    setSource(r.source)
     setError(r.error)
     setRewind(r.data)
   }
@@ -148,13 +172,13 @@ export const Checkpoints = () => {
             aria-label="Checkpoint label"
             value={label}
             onChange={(e) => setLabel(e.target.value)}
-            disabled={!clone}
+            disabled={!clone || creating}
           />
-          <button type="submit" className={btn('primary')} disabled={!clone || !normalizeLabel(label)}>
-            Create checkpoint
+          <button type="submit" className={btn('primary')} disabled={!clone || !normalizeLabel(label) || creating}>
+            {creating ? 'Creating…' : 'Create checkpoint'}
           </button>
         </form>
-        <ErrorNotice error={error} />
+        <ErrorNotice error={error} onTryDemo={!demoMode ? () => setDemoMode(true) : undefined} />
         <CheckpointTimeline checkpoints={items} headId={headId} busyId={busyId} onRewind={onRewind} />
       </Card>
       <Card title="Connection" description="Host, port and user stay fixed for the life of the clone.">

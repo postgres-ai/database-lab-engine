@@ -1,23 +1,44 @@
-import { describe, it, expect, vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+
+const { request } = vi.hoisted(() => ({ request: vi.fn() }))
+
+vi.mock('helpers/request', () => ({ request }))
 
 import { latencyPill, normalizeLabel, relativeTime, sortTimeline, stableDsn } from 'App/Studio/lib/checkpoints'
 import { CheckpointTimeline, RewindSummary } from 'App/Studio/panels/Checkpoints'
+import { Studio } from 'App/Studio'
 
-const clone = { id: 'c1', status: { code: 'OK' }, db: { username: 'agent', host: 'db.internal', port: '6001' } }
+const json = (status: number, body: unknown, statusText = '') => new Response(JSON.stringify(body), { status, statusText })
+const networkErr = () => new Response(null, { status: 500, statusText: 'Unknown error' })
+
+const clone = { id: 'c1', status: { code: 'OK' }, db: { username: 'agent', host: 'db.internal', port: '6001', dbName: 'billing' } }
+const cloneNoDb = { id: 'c2', status: { code: 'OK' }, db: { username: 'agent', host: 'db.internal', port: '6002' } }
 
 const checkpoints = [
   { id: 'b', cloneId: 'c1', label: 'second', createdAt: '2026-11-25T10:05:00Z' },
   { id: 'a', cloneId: 'c1', label: 'first', createdAt: '2026-11-25T10:00:00Z' },
 ]
 
+beforeEach(() => {
+  request.mockReset()
+})
+
 describe('stableDsn', () => {
-  it('builds a password-free DSN from the clone endpoint', () => {
-    expect(stableDsn(clone)).toBe('postgresql://agent@db.internal:6001/postgres')
+  it('uses the clone db.dbName when provided', () => {
+    expect(stableDsn(clone)).toBe('postgresql://agent@db.internal:6001/billing')
   })
 
-  it('falls back to localhost and encodes the user', () => {
-    expect(stableDsn({ ...clone, db: { username: 'a@b', host: '', port: '6000' } }, 'app')).toBe('postgresql://a%40b@localhost:6000/app')
+  it('falls back to postgres only when db.dbName is missing or empty', () => {
+    expect(stableDsn(cloneNoDb)).toBe('postgresql://agent@db.internal:6002/postgres')
+    expect(stableDsn({ ...clone, db: { ...clone.db, dbName: '   ' } })).toBe('postgresql://agent@db.internal:6001/postgres')
+  })
+
+  it('falls back to localhost, encodes the user, and allows an explicit database override', () => {
+    expect(stableDsn({ ...clone, db: { username: 'a@b', host: '', port: '6000', dbName: 'ignored' } }, 'app')).toBe(
+      'postgresql://a%40b@localhost:6000/app',
+    )
   })
 })
 
@@ -92,9 +113,102 @@ describe('RewindSummary', () => {
   })
 
   it('calls out a changed DSN and shows the new one', () => {
-    const moved = 'postgresql://agent@db.internal:6009/postgres'
+    const moved = 'postgresql://agent@db.internal:6009/billing'
     render(<RewindSummary result={{ checkpointId: 'a', dsn: moved, durationMs: 200 }} expectedDsn={dsn} />)
     expect(screen.getByTestId('rewind-dsn')).toHaveTextContent('DSN changed')
     expect(screen.getByText(moved)).toBeInTheDocument()
+  })
+})
+
+describe('Checkpoints panel error handling and stale-response guard', () => {
+  it.each([
+    ['404', () => Promise.resolve(json(404, {})), '404'],
+    ['500', () => Promise.resolve(json(500, { message: 'zfs rollback failed' })), 'zfs rollback failed'],
+    ['504', () => Promise.resolve(new Response(null, { status: 504, statusText: 'Gateway Timeout' })), '504'],
+    ['network failure', () => Promise.resolve(networkErr()), 'Network error'],
+  ])('never fakes a live rewind on %s and updates source badge & error banner', async (_, rewindReply, expectedText) => {
+    request.mockImplementation(async (path: string) => {
+      if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, cloning: { clones: [clone] } })
+      if (path === '/api/v5/capabilities') return json(200, { zfs: true })
+      if (path === '/clone/c1/checkpoints') return json(404, {})
+      if (path.endsWith('/rewind')) return rewindReply()
+      return json(404, {})
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/studio/checkpoints']}>
+        <Studio />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('demo data')).toBeInTheDocument())
+    expect(screen.getByText('postgresql://agent@db.internal:6001/billing')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Rewind to before-migration' }))
+
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(expectedText))
+    expect(screen.queryByTestId('rewind-summary')).toBeNull()
+    expect(screen.getByText('live')).toBeInTheDocument()
+  })
+
+  it('never fakes createCheckpoint success on error and updates source badge', async () => {
+    request.mockImplementation(async (path: string) => {
+      if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, cloning: { clones: [clone] } })
+      if (path === '/api/v5/capabilities') return json(200, { zfs: true })
+      if (path === '/clone/c1/checkpoints') return json(404, {})
+      if (path === '/clone/c1/checkpoint') return json(504, {})
+      return json(404, {})
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/studio/checkpoints']}>
+        <Studio />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('demo data')).toBeInTheDocument())
+    fireEvent.change(screen.getByLabelText('Checkpoint label'), { target: { value: 'after-seed' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create checkpoint' }))
+
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('504'))
+    expect(screen.queryByText('after-seed')).toBeNull()
+    expect(screen.getByText('live')).toBeInTheDocument()
+  })
+
+  it('ignores stale rewind responses when switching clones mid-rewind', async () => {
+    let resolveRewind!: (res: Response) => void
+    const rewindPromise = new Promise<Response>((resolve) => {
+      resolveRewind = resolve
+    })
+
+    request.mockImplementation(async (path: string) => {
+      if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, cloning: { clones: [clone, cloneNoDb] } })
+      if (path === '/api/v5/capabilities') return json(200, { zfs: true })
+      if (path === '/clone/c1/checkpoints') return json(200, checkpoints)
+      if (path === '/clone/c2/checkpoints') return json(200, [{ id: 'c2-a', cloneId: 'c2', label: 'c2-init', createdAt: '2026-11-25T10:00:00Z' }])
+      if (path === '/clone/c1/checkpoint/a/rewind') return rewindPromise
+      return json(404, {})
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/studio/checkpoints']}>
+        <Studio />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Rewind to first' })).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'Rewind to first' }))
+    expect(screen.getByText('Rewinding…')).toBeInTheDocument()
+
+    // Switch to clone c2 while clone c1's rewind is still in flight.
+    fireEvent.change(screen.getByLabelText('Clone'), { target: { value: 'c2' } })
+    await waitFor(() => expect(screen.getByText('c2-init')).toBeInTheDocument())
+
+    // Now resolve the stale c1 rewind response.
+    resolveRewind(json(200, { checkpointId: 'a', dsn: stableDsn(clone), durationMs: 120 }))
+    await new Promise((r) => setTimeout(r, 20))
+
+    expect(screen.queryByTestId('rewind-summary')).toBeNull()
+    expect(screen.getByText('postgresql://agent@db.internal:6002/postgres')).toBeInTheDocument()
   })
 })

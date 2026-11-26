@@ -72,15 +72,23 @@ export const SourceBadge = ({ source }: { source: Source }) =>
   source === 'live' ? (
     <Pill tone="ok">live</Pill>
   ) : (
-    <Pill tone="neutral" title="This engine does not serve the endpoint yet; showing demo data">
+    <Pill tone="neutral" title="Showing simulated demo data">
       demo data
     </Pill>
   )
 
-export const ErrorNotice = ({ error }: { error: string | null }) =>
+export const ErrorNotice = ({ error, onTryDemo }: { error: string | null; onTryDemo?: () => void }) =>
   error ? (
     <div role="alert" className={cn(styles.notice, styles.errorNotice)}>
-      {error}
+      <span>{error}</span>
+      {onTryDemo && (
+        <>
+          <span className={styles.spacer} />
+          <button type="button" className={btn(undefined, 'small')} onClick={onTryDemo}>
+            Try Demo Mode
+          </button>
+        </>
+      )}
     </div>
   ) : null
 

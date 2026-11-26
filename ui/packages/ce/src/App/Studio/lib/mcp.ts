@@ -8,7 +8,7 @@ export const DEFAULT_SERVER_NAME = 'dblab'
 
 const PACKAGE = 'pgai@latest'
 
-export const MCP_ARGS = ['-y', PACKAGE, 'mcp', 'start']
+export const MCP_ARGS = ['-y', PACKAGE, 'mcp', 'start', '--surface', 'dblab']
 
 // the token stays a placeholder on purpose: snippets get pasted into repos, chats and tickets.
 const env = (input: McpInput) => ({ DBLAB_URL: input.apiUrl, DBLAB_TOKEN: TOKEN_PLACEHOLDER })
@@ -53,10 +53,10 @@ export const mcpSnippet = (client: McpClient, input: McpInput): McpSnippet => {
 }
 
 export const quickCommands = (input: McpInput) => [
-  { label: 'Start the MCP server', command: `DBLAB_URL=${input.apiUrl} DBLAB_TOKEN=${TOKEN_PLACEHOLDER} npx ${MCP_ARGS.join(' ')}` },
-  { label: 'Create a clone', command: `npx ${PACKAGE} clone create --branch main --id agent-$(date +%s)` },
-  { label: 'Checkpoint before a risky step', command: `npx ${PACKAGE} checkpoint create <clone-id> --label before-migration` },
-  { label: 'Verify a migration', command: `npx ${PACKAGE} migration verify <clone-id> --file migration.sql` },
+  { label: 'Start the MCP server', command: `DBLAB_URL=${input.apiUrl} DBLAB_TOKEN=${TOKEN_PLACEHOLDER} npx ${PACKAGE} mcp start --surface dblab` },
+  { label: 'Probe engine and source', command: `npx ${PACKAGE} dblab probe` },
+  { label: 'Checkpoint before a risky step', command: `npx ${PACKAGE} dblab checkpoint create <clone-id> --label before-migration` },
+  { label: 'Verify a migration', command: `npx ${PACKAGE} dblab verify <clone-id> --file migration.sql` },
 ]
 
 export const apiUrlFromLocation = (location: Pick<Location, 'origin'>, prefix: string) =>
