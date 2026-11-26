@@ -233,6 +233,9 @@
     "mailpit",
     "relfilenode",
     "nums",
-    "Cond"
+    "Cond",
+    "subclones",
+    "sqlstate",
+    "openapi"
   ]
 }

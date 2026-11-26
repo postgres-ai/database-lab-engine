@@ -77,7 +77,61 @@ export const decodeJwt = (token: string): Record<string, unknown> | null => {
   }
 }
 
-export type MailMessage = { id: string; to: string; subject: string; receivedAt: string; text: string }
+export type MailpitAddress = { name?: string; address?: string }
+
+export type MailAddressInput = string | MailpitAddress | MailpitAddress[] | string[] | null | undefined
+
+export type RawMailMessage = {
+  id?: string
+  messageId?: string
+  from?: MailAddressInput
+  to?: MailAddressInput
+  subject?: string
+  snippet?: string
+  text?: string
+  html?: string
+  receivedAt?: string
+  created?: string
+  otpCodes?: string[] | null
+  magicLinks?: string[] | null
+}
+
+export type MailMessage = {
+  id: string
+  from?: string
+  to: string
+  subject: string
+  receivedAt: string
+  text: string
+  otpCodes?: string[]
+  magicLinks?: string[]
+}
+
+export const formatMailAddress = (input: MailAddressInput): string => {
+  if (!input) return ''
+  if (typeof input === 'string') return input
+  if (Array.isArray(input)) {
+    return input
+      .map((item) => formatMailAddress(item))
+      .filter(Boolean)
+      .join(', ')
+  }
+  const name = input.name?.trim()
+  const address = input.address?.trim()
+  if (name && address) return `${name} <${address}>`
+  return address || name || ''
+}
+
+export const normalizeMailMessage = (raw: RawMailMessage, index = 0): MailMessage => ({
+  id: raw.id ?? raw.messageId ?? `mail-${index}`,
+  from: formatMailAddress(raw.from) || undefined,
+  to: formatMailAddress(raw.to),
+  subject: raw.subject ?? '(no subject)',
+  receivedAt: raw.receivedAt ?? raw.created ?? '',
+  text: raw.text ?? raw.snippet ?? '',
+  otpCodes: Array.isArray(raw.otpCodes) ? raw.otpCodes : undefined,
+  magicLinks: Array.isArray(raw.magicLinks) ? raw.magicLinks : undefined,
+})
 
 export const extractOtp = (text: string) => text.match(/\b(\d{6})\b/)?.[1] ?? null
 
@@ -86,8 +140,9 @@ export const extractMagicLink = (text: string) =>
 
 export type SinkStatus = { name: string; blocked: boolean; captured: number; lastTarget?: string }
 
-export const sinkSummary = (sinks: SinkStatus[]) => {
-  const leaking = sinks.filter((s) => !s.blocked)
-  const captured = sinks.reduce((acc, s) => acc + s.captured, 0)
+export const sinkSummary = (sinks?: SinkStatus[] | null) => {
+  const list = sinks ?? []
+  const leaking = list.filter((s) => !s.blocked)
+  const captured = list.reduce((acc, s) => acc + s.captured, 0)
   return { safe: leaking.length === 0, leaking: leaking.map((s) => s.name), captured }
 }

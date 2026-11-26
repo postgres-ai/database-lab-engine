@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import cn from 'classnames'
 
-import { getSupabaseState, listMail, mintAuthJwt, Source, SupabaseState, updateSupabaseStack } from 'api/v5/client'
+import {
+  deleteSupabaseStack,
+  getSupabaseState,
+  listMail,
+  mintAuthJwt,
+  Source,
+  SupabaseState,
+  updateSupabaseStack,
+} from 'api/v5/client'
 import { useStudio } from 'App/Studio/context'
 import {
   AuthRole,
@@ -12,6 +20,8 @@ import {
   DEMO_SIGNATURE,
   extractMagicLink,
   extractOtp,
+  formatMailAddress,
+  MailAddressInput,
   MailMessage,
   ProfileId,
   PROFILES,
@@ -134,28 +144,45 @@ export const JwtMinter = ({ branchId = 'main', demoMode = false, onTryDemo }: Jw
   )
 }
 
-export const MailInbox = ({ messages }: { messages: MailMessage[] }) => {
-  if (messages.length === 0) return <div className={styles.notice}>No mail captured yet.</div>
+type MailInboxItem = Omit<MailMessage, 'to' | 'from'> & {
+  to: MailAddressInput
+  from?: MailAddressInput
+  created?: string
+  snippet?: string
+}
+
+export const MailInbox = ({ messages }: { messages: MailInboxItem[] }) => {
+  const list = messages ?? []
+  if (list.length === 0) return <div className={styles.notice}>No mail captured yet.</div>
   return (
     <ul className={local.inbox} aria-label="captured mail">
-      {messages.map((m) => {
-        const otp = extractOtp(m.text)
-        const link = extractMagicLink(m.text)
+      {list.map((m, idx) => {
+        const text = m.text || m.snippet || ''
+        const otp = m.otpCodes?.[0] ?? extractOtp(text)
+        const link = m.magicLinks?.[0] ?? extractMagicLink(text)
+        const toText = formatMailAddress(m.to)
+        const fromText = formatMailAddress(m.from)
+        const timestamp = m.receivedAt || m.created || ''
         return (
-          <li key={m.id} className={local.mail}>
+          <li key={m.id || `mail-${idx}`} className={local.mail}>
             <div className={styles.row}>
-              <strong>{m.subject}</strong>
+              <strong>{m.subject || '(no subject)'}</strong>
               <span className={styles.spacer} />
-              <span className={cn(styles.muted, styles.num)}>{relativeTime(m.receivedAt)}</span>
+              <span className={cn(styles.muted, styles.num)}>{relativeTime(timestamp)}</span>
             </div>
-            <span className={styles.muted}>to {m.to}</span>
+            {fromText && <span className={styles.muted}>from {fromText}</span>}
+            <span className={styles.muted}>to {toText || '—'}</span>
             <div className={styles.row}>
               {otp && (
                 <span className={local.otp} data-testid="otp">
                   {otp}
                 </span>
               )}
-              {otp && <span className={styles.copyGroup}><CopyButton text={otp} label="Copy code" /></span>}
+              {otp && (
+                <span className={styles.copyGroup}>
+                  <CopyButton text={otp} label="Copy code" />
+                </span>
+              )}
               {link && (
                 <span className={styles.copyGroup}>
                   <CopyButton text={link} label="Copy magic link" />
@@ -170,7 +197,8 @@ export const MailInbox = ({ messages }: { messages: MailMessage[] }) => {
 }
 
 export const SinkBadges = ({ state, source = 'live' }: { state: SupabaseState; source?: Source | null }) => {
-  const summary = sinkSummary(state.sinks)
+  const sinks = state.sinks ?? []
+  const summary = sinkSummary(sinks)
   const isDemo = source === 'demo'
   return (
     <div className={styles.stack}>
@@ -188,7 +216,7 @@ export const SinkBadges = ({ state, source = 'live' }: { state: SupabaseState; s
       </div>
       <table className={styles.table}>
         <tbody>
-          {state.sinks.map((s) => (
+          {sinks.map((s) => (
             <tr key={s.name}>
               <td>{s.name}</td>
               <td>
@@ -204,11 +232,21 @@ export const SinkBadges = ({ state, source = 'live' }: { state: SupabaseState; s
   )
 }
 
+const URL_ENTRIES: { key: keyof NonNullable<SupabaseState['urls']>; label: string }[] = [
+  { key: 'api', label: 'API' },
+  { key: 'rest', label: 'REST' },
+  { key: 'auth', label: 'Auth' },
+  { key: 'mailpitUi', label: 'Mailpit UI' },
+  { key: 'studio', label: 'Studio' },
+  { key: 'app', label: 'App' },
+]
+
 export const Supabase = () => {
   const { clone, demoMode, setDemoMode } = useStudio()
-  const branchId = clone?.branch || clone?.id || 'main'
+  const branchId = clone?.id || clone?.branch || 'main'
   const [state, setState] = useState<SupabaseState | null>(null)
   const [profile, setProfile] = useState<ProfileId>('api')
+  const [piiIsolated, setPiiIsolated] = useState(false)
   const [updatingStack, setUpdatingStack] = useState(false)
   const [mail, setMail] = useState<MailMessage[]>([])
   const [mailSource, setMailSource] = useState<Source | null>(null)
@@ -240,18 +278,24 @@ export const Supabase = () => {
       setSource(r.source)
       setError(r.error)
       setState(r.data)
-      if (r.data) setProfile(r.data.profile)
+      if (r.data) {
+        setProfile(r.data.profile)
+        setPiiIsolated(Boolean(r.data.networkIsolated))
+      }
     })
     loadMail()
   }, [branchId, demoMode, loadMail])
 
-  const onProfileChange = async (next: ProfileId) => {
+  const applyStack = async (nextProfile: ProfileId, nextPiiIsolated: boolean) => {
     if (updatingStack) return
     const gen = stateGenRef.current + 1
     stateGenRef.current = gen
     setUpdatingStack(true)
     setError(null)
-    const r = await updateSupabaseStack(branchId, next, { demo: demoMode })
+    const r = await updateSupabaseStack(branchId, nextProfile, {
+      demo: demoMode,
+      piiIsolated: nextPiiIsolated ? true : undefined,
+    })
     if (stateGenRef.current !== gen) return
     setUpdatingStack(false)
     setSource(r.source)
@@ -259,7 +303,49 @@ export const Supabase = () => {
     if (!r.data) return
     setState(r.data)
     setProfile(r.data.profile)
+    setPiiIsolated(Boolean(r.data.networkIsolated))
   }
+
+  const onProfileChange = (next: ProfileId) => {
+    applyStack(next, piiIsolated)
+  }
+
+  const onTogglePiiIsolated = async (checked: boolean) => {
+    setPiiIsolated(checked)
+    if (updatingStack) return
+    const gen = stateGenRef.current + 1
+    stateGenRef.current = gen
+    setUpdatingStack(true)
+    setError(null)
+    const r = await updateSupabaseStack(branchId, profile, { demo: demoMode, piiIsolated: checked })
+    if (stateGenRef.current !== gen) return
+    setUpdatingStack(false)
+    setSource(r.source)
+    setError(r.error)
+    if (!r.data) return
+    setState(r.data)
+    setProfile(r.data.profile)
+    setPiiIsolated(Boolean(r.data.networkIsolated))
+  }
+
+  const onStopStack = async () => {
+    if (updatingStack) return
+    const gen = stateGenRef.current + 1
+    stateGenRef.current = gen
+    setUpdatingStack(true)
+    setError(null)
+    const r = await deleteSupabaseStack(branchId, { demo: demoMode })
+    if (stateGenRef.current !== gen) return
+    setUpdatingStack(false)
+    setSource(r.source)
+    setError(r.error)
+    if (r.data) {
+      setState((prev) => (prev ? { ...prev, state: r.data.state } : prev))
+    }
+  }
+
+  const urls = state?.urls
+  const visibleUrls = urls ? URL_ENTRIES.filter((entry) => Boolean(urls[entry.key])) : []
 
   return (
     <div className={styles.stack}>
@@ -267,17 +353,66 @@ export const Supabase = () => {
         eyebrow="F1"
         title="Real-data branch profile"
         description="Pick how much of the Supabase stack each branch runs."
-        actions={source && <SourceBadge source={source} />}
+        actions={
+          <div className={styles.row}>
+            {source && <SourceBadge source={source} />}
+            {state && state.state !== 'stopped' && (
+              <button type="button" className={btn(undefined, 'small')} onClick={onStopStack} disabled={updatingStack}>
+                Stop stack
+              </button>
+            )}
+          </div>
+        }
       >
         <ErrorNotice error={error} onTryDemo={tryDemo} />
-        {state && (
-          <div className={styles.row}>
+        <div className={styles.row}>
+          {state && (
             <Pill tone="neutral" plain>
               RAM budget <span className={styles.num}>{state.budgetMiB} MiB</span>
             </Pill>
-          </div>
-        )}
+          )}
+          {state?.state && (
+            <Pill tone={state.state === 'running' ? 'ok' : 'neutral'} plain testId="stack-state">
+              {state.state}
+            </Pill>
+          )}
+          {state?.networkIsolated && (
+            <Pill tone="ok" testId="pii-isolated-badge">
+              PII isolated{state.internalNetwork ? ` · ${state.internalNetwork}` : ''}
+            </Pill>
+          )}
+          <span className={styles.spacer} />
+          <label className={styles.row}>
+            <input
+              type="checkbox"
+              aria-label="PII isolated (--pii-isolated)"
+              checked={piiIsolated}
+              disabled={updatingStack}
+              onChange={(e) => onTogglePiiIsolated(e.target.checked)}
+            />
+            <span>PII isolated (--pii-isolated)</span>
+          </label>
+        </div>
         <ProfileSwitcher value={profile} budgetMiB={state?.budgetMiB ?? 0} onChange={onProfileChange} disabled={updatingStack} />
+        {visibleUrls.length > 0 && (
+          <table className={styles.table} aria-label="Supabase stack endpoints">
+            <tbody>
+              {visibleUrls.map((entry) => (
+                <tr key={entry.key}>
+                  <td className={styles.muted}>{entry.label}</td>
+                  <td>
+                    <code className={styles.num}>{urls?.[entry.key]}</code>
+                  </td>
+                  <td className={styles.right}>
+                    <span className={styles.copyGroup}>
+                      <CopyButton text={urls?.[entry.key] ?? ''} />
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </Card>
       <div className={styles.split}>
         <Card eyebrow="F2" title="Impersonate an auth user" description="Mint a JWT for anon, a real auth.users row or service_role.">

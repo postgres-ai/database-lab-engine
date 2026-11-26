@@ -44,7 +44,7 @@ export const AgentConnect = () => {
         </Card>
       </div>
       <div className={styles.stack}>
-        <Card title="Quick commands" description="npx pgai@latest runs with no install step.">
+        <Card title="Quick commands" description="npx -y postgresai@latest runs with no install step.">
           <table className={styles.table}>
             <tbody>
               {quickCommands({ apiUrl }).map((c) => (

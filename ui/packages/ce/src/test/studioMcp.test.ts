@@ -5,13 +5,13 @@ import { apiUrlFromLocation, mcpJson, mcpSnippet, quickCommands, TOKEN_PLACEHOLD
 const input = { apiUrl: 'https://dblab.example.com/api' }
 
 describe('mcp snippets', () => {
-  it('builds an mcpServers JSON config that runs pgai via npx with dblab surface', () => {
+  it('builds an mcpServers JSON config that runs postgresai via npx with dblab surface', () => {
     expect(JSON.parse(mcpJson(input))).toEqual({
       mcpServers: {
         dblab: {
           command: 'npx',
-          args: ['-y', 'pgai@latest', 'mcp', 'start', '--surface', 'dblab'],
-          env: { DBLAB_URL: 'https://dblab.example.com/api', DBLAB_TOKEN: TOKEN_PLACEHOLDER },
+          args: ['-y', 'postgresai@latest', 'mcp', 'start', '--surface', 'dblab'],
+          env: { DBLAB_ENGINE_URL: 'https://dblab.example.com/api', DBLAB_TOKEN: TOKEN_PLACEHOLDER },
         },
       },
     })
@@ -29,13 +29,16 @@ describe('mcp snippets', () => {
     const s = mcpSnippet(client, input)
     expect(s).toMatchObject({ client, language, file })
     expect(s.body).toContain(marker)
-    expect(s.body).toContain('pgai@latest')
+    expect(s.body).toContain('postgresai@latest')
+    expect(s.body).toContain('DBLAB_ENGINE_URL')
     expect(s.body).toContain('--surface')
     expect(s.body).toContain(TOKEN_PLACEHOLDER)
   })
 
   it('renders codex args as a toml array', () => {
-    expect(mcpSnippet('codex', input).body).toContain('args = ["-y", "pgai@latest", "mcp", "start", "--surface", "dblab"]')
+    expect(mcpSnippet('codex', input).body).toContain(
+      'args = ["-y", "postgresai@latest", "mcp", "start", "--surface", "dblab"]',
+    )
   })
 
   it('never embeds a real token', () => {
@@ -44,12 +47,12 @@ describe('mcp snippets', () => {
     expect(`${all}\n${commands}`).not.toMatch(/DBLAB_TOKEN[=:]\s*"?(?!<DBLAB_TOKEN>)[A-Za-z0-9]/)
   })
 
-  it('offers copy-ready v5 npx pgai@latest dblab commands', () => {
+  it('offers copy-ready v5 npx -y postgresai@latest dblab commands', () => {
     const commands = quickCommands(input).map((c) => c.command)
-    expect(commands.some((c) => c.includes('npx pgai@latest mcp start --surface dblab'))).toBe(true)
-    expect(commands).toContain('npx pgai@latest dblab probe')
-    expect(commands.some((c) => c.startsWith('npx pgai@latest dblab checkpoint create'))).toBe(true)
-    expect(commands.some((c) => c.startsWith('npx pgai@latest dblab verify'))).toBe(true)
+    expect(commands.some((c) => c.includes('DBLAB_ENGINE_URL=') && c.includes('npx -y postgresai@latest mcp start --surface dblab'))).toBe(true)
+    expect(commands).toContain('npx -y postgresai@latest dblab probe')
+    expect(commands).toContain('npx -y postgresai@latest dblab checkpoint create <clone-id> --name before-migration')
+    expect(commands.some((c) => c.startsWith('npx -y postgresai@latest dblab verify'))).toBe(true)
   })
 
   it.each([

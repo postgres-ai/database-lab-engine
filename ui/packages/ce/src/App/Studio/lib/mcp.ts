@@ -6,12 +6,12 @@ export const TOKEN_PLACEHOLDER = '<DBLAB_TOKEN>'
 
 export const DEFAULT_SERVER_NAME = 'dblab'
 
-const PACKAGE = 'pgai@latest'
+const PACKAGE = 'postgresai@latest'
 
 export const MCP_ARGS = ['-y', PACKAGE, 'mcp', 'start', '--surface', 'dblab']
 
 // the token stays a placeholder on purpose: snippets get pasted into repos, chats and tickets.
-const env = (input: McpInput) => ({ DBLAB_URL: input.apiUrl, DBLAB_TOKEN: TOKEN_PLACEHOLDER })
+const env = (input: McpInput) => ({ DBLAB_ENGINE_URL: input.apiUrl, DBLAB_TOKEN: TOKEN_PLACEHOLDER })
 
 export const mcpJson = (input: McpInput) =>
   JSON.stringify(
@@ -27,14 +27,14 @@ const codexToml = (input: McpInput) => {
     `[mcp_servers.${name}]`,
     'command = "npx"',
     `args = [${MCP_ARGS.map((a) => `"${a}"`).join(', ')}]`,
-    `env = { DBLAB_URL = "${vars.DBLAB_URL}", DBLAB_TOKEN = "${vars.DBLAB_TOKEN}" }`,
+    `env = { DBLAB_ENGINE_URL = "${vars.DBLAB_ENGINE_URL}", DBLAB_TOKEN = "${vars.DBLAB_TOKEN}" }`,
   ].join('\n')
 }
 
 const claudeCommand = (input: McpInput) =>
   [
     `claude mcp add ${input.serverName ?? DEFAULT_SERVER_NAME}`,
-    `-e DBLAB_URL=${input.apiUrl}`,
+    `-e DBLAB_ENGINE_URL=${input.apiUrl}`,
     `-e DBLAB_TOKEN=${TOKEN_PLACEHOLDER}`,
     `-- npx ${MCP_ARGS.join(' ')}`,
   ].join(' \\\n  ')
@@ -53,10 +53,16 @@ export const mcpSnippet = (client: McpClient, input: McpInput): McpSnippet => {
 }
 
 export const quickCommands = (input: McpInput) => [
-  { label: 'Start the MCP server', command: `DBLAB_URL=${input.apiUrl} DBLAB_TOKEN=${TOKEN_PLACEHOLDER} npx ${PACKAGE} mcp start --surface dblab` },
-  { label: 'Probe engine and source', command: `npx ${PACKAGE} dblab probe` },
-  { label: 'Checkpoint before a risky step', command: `npx ${PACKAGE} dblab checkpoint create <clone-id> --label before-migration` },
-  { label: 'Verify a migration', command: `npx ${PACKAGE} dblab verify <clone-id> --file migration.sql` },
+  {
+    label: 'Start the MCP server',
+    command: `DBLAB_ENGINE_URL=${input.apiUrl} DBLAB_TOKEN=${TOKEN_PLACEHOLDER} npx -y ${PACKAGE} mcp start --surface dblab`,
+  },
+  { label: 'Probe engine and source', command: `npx -y ${PACKAGE} dblab probe` },
+  {
+    label: 'Checkpoint before a risky step',
+    command: `npx -y ${PACKAGE} dblab checkpoint create <clone-id> --name before-migration`,
+  },
+  { label: 'Verify a migration', command: `npx -y ${PACKAGE} dblab verify <clone-id> --file migration.sql` },
 ]
 
 export const apiUrlFromLocation = (location: Pick<Location, 'origin'>, prefix: string) =>

@@ -155,7 +155,10 @@ describe('v5 client', () => {
     request.mockImplementation(async () => json(200, {}))
 
     await createCheckpoint('c1', 'before')
-    expect(request).toHaveBeenLastCalledWith('/clone/c1/checkpoint', expect.objectContaining({ method: 'POST' }))
+    expect(request).toHaveBeenLastCalledWith(
+      '/clone/c1/checkpoint',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ name: 'before' }) }),
+    )
 
     await listCheckpoints('c1')
     expect(request).toHaveBeenLastCalledWith('/clone/c1/checkpoints', undefined)
@@ -164,13 +167,25 @@ describe('v5 client', () => {
     expect(request).toHaveBeenLastCalledWith('/clone/c1/checkpoint/cp-1/rewind', expect.objectContaining({ method: 'POST' }))
 
     await verifyMigration('c1', 'select 1')
-    expect(request).toHaveBeenLastCalledWith('/clone/c1/verify-migration', expect.objectContaining({ method: 'POST' }))
+    expect(request).toHaveBeenLastCalledWith(
+      '/clone/c1/verify-migration',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ sql: 'select 1', max_access_exclusive_ms: 500 }) }),
+    )
 
     await getDiff({ from: 'main', to: 'feat' })
-    expect(request).toHaveBeenLastCalledWith('/diff?from=main&to=feat', undefined)
+    expect(request).toHaveBeenLastCalledWith(
+      '/diff',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ sourceBranch: 'main', targetBranch: 'feat', includePostgREST: true }),
+      }),
+    )
 
     await explainQuery({ cloneId: 'c1', sql: 'select 1', passes: 'cold' })
-    expect(request).toHaveBeenLastCalledWith('/joe/explain', expect.objectContaining({ method: 'POST' }))
+    expect(request).toHaveBeenLastCalledWith(
+      '/joe/explain',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ clone_id: 'c1', query: 'select 1', passes: 1 }) }),
+    )
 
     await getSupabaseState('branch-1')
     expect(request).toHaveBeenLastCalledWith('/supabase/branch/branch-1/stack', undefined)

@@ -148,10 +148,33 @@ export const explain = (passes: PassMode): ExplainResponse => {
 export const verify = (sql: string): VerifyResult => staticVerify(sql)
 
 export const diff = (): DiffResponse => ({
+  hasSchemaChanges: true,
+  hasBreakingPostgREST: true,
+  schemaDiff: {
+    schemas: [],
+    tables: [
+      { schema: 'public', name: 'orders', change: 'modified', columns: [{ name: 'note', change: 'added' }] },
+      { schema: 'public', name: 'users', change: 'modified', columns: [{ name: 'legacy_flags', change: 'dropped' }] },
+    ],
+    views: [],
+    functions: [],
+    enums: [],
+  },
+  migrationSQL: 'ALTER TABLE public.orders ADD COLUMN note text;\nALTER TABLE public.users DROP COLUMN legacy_flags;',
+  postgrestWarnings: [
+    {
+      severity: 'breaking',
+      code: 'column_dropped',
+      object: 'public.users.legacy_flags',
+      message: 'column removed from exposed table',
+    },
+  ],
+  dataDeltas: [],
   changes: [
     { kind: 'added', object: 'orders.note', detail: 'new nullable text column', breaking: false },
     { kind: 'removed', object: 'users.legacy_flags', detail: 'column removed from schema', breaking: true },
   ],
+  sql: 'ALTER TABLE public.orders ADD COLUMN note text;\nALTER TABLE public.users DROP COLUMN legacy_flags;',
 })
 
 export const supabaseState = (profile: ProfileId = 'api'): SupabaseState => ({
