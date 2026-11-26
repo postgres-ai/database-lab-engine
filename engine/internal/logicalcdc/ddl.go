@@ -99,6 +99,7 @@ create schema if not exists _dblab_cdc;
 create or replace function _dblab_cdc.emit_ddl_message()
 returns event_trigger
 language plpgsql
+set search_path = pg_catalog, pg_temp
 as $$
 declare
     cmd record;
@@ -110,18 +111,18 @@ begin
             schema_name,
             object_identity,
             in_extension
-        from pg_event_trigger_ddl_commands()
+        from pg_catalog.pg_event_trigger_ddl_commands()
     loop
-        perform pg_logical_emit_message(
+        perform pg_catalog.pg_logical_emit_message(
             true,
             'dblab_ddl',
-            jsonb_build_object(
+            pg_catalog.jsonb_build_object(
                 'command_tag', cmd.command_tag,
                 'object_type', cmd.object_type,
                 'schema_name', cmd.schema_name,
                 'object_identity', cmd.object_identity,
                 'in_extension', cmd.in_extension,
-                'emitted_at', clock_timestamp()
+                'emitted_at', pg_catalog.clock_timestamp()
             )::text
         );
     end loop;
@@ -131,6 +132,7 @@ $$;
 create or replace function _dblab_cdc.emit_sql_drop_message()
 returns event_trigger
 language plpgsql
+set search_path = pg_catalog, pg_temp
 as $$
 declare
     obj record;
@@ -140,19 +142,19 @@ begin
             object_type,
             schema_name,
             object_identity
-        from pg_event_trigger_dropped_objects()
+        from pg_catalog.pg_event_trigger_dropped_objects()
         where original
     loop
-        perform pg_logical_emit_message(
+        perform pg_catalog.pg_logical_emit_message(
             true,
             'dblab_ddl',
-            jsonb_build_object(
+            pg_catalog.jsonb_build_object(
                 'command_tag', tg_tag,
                 'object_type', obj.object_type,
                 'schema_name', obj.schema_name,
                 'object_identity', obj.object_identity,
                 'in_extension', false,
-                'emitted_at', clock_timestamp()
+                'emitted_at', pg_catalog.clock_timestamp()
             )::text
         );
     end loop;

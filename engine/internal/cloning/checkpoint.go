@@ -309,6 +309,7 @@ func (c *Base) StartCheckpointDiffClone(_ context.Context, sourceCloneID, checkp
 	ephemeralUser := resources.EphemeralUser{
 		Name:        dbUser,
 		Password:    "DiffCp!" + xid.New().String(),
+		Restricted:  true,
 		AvailableDB: cs.clone.DB.DBName,
 	}
 
@@ -317,9 +318,12 @@ func (c *Base) StartCheckpointDiffClone(_ context.Context, sourceCloneID, checkp
 		return "", nil, fmt.Errorf("failed to start ephemeral checkpoint diff clone for %q: %w", checkpointName, err)
 	}
 
-	tempClone.DB.Password = ephemeralUser.Password
+	// Never store the password on tempClone or expose internal checkpoint-diff clones in GET /clones;
+	// ConnectToClone connects via the local Unix socket as the engine user.
+	tempClone.DB.Password = ""
 
 	w := NewCloneWrapper(tempClone, now)
+	w.Internal = true
 	c.setWrapper(tempID, w)
 	c.fillCloneSession(tempID, session)
 

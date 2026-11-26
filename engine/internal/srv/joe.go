@@ -204,6 +204,12 @@ func (s *Server) joeReset(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+
+		// Pin the exact snapshot ID evaluated by governance so Joe reset cannot resolve a different snapshot.
+		if req.Latest && targetSnap != "" {
+			req.SnapshotID = targetSnap
+			req.Latest = false
+		}
 	}
 
 	resp, err := s.joeSvc().Reset(ctx, *req)

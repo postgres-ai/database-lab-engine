@@ -15,8 +15,9 @@ import (
 
 // CloneWrapper represents a cloning service wrapper.
 type CloneWrapper struct {
-	Clone   *models.Clone      `json:"clone"`
-	Session *resources.Session `json:"session"`
+	Clone    *models.Clone      `json:"clone"`
+	Session  *resources.Session `json:"session"`
+	Internal bool               `json:"-"`
 
 	TimeCreatedAt time.Time `json:"time_created_at"`
 	TimeStartedAt time.Time `json:"time_started_at"`

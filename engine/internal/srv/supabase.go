@@ -492,6 +492,20 @@ func (s *Server) cleanupSupabaseStackForClone(ctx context.Context, cloneID strin
 	}
 }
 
+// resetSupabaseBranchSinks clears the cached sinksApplied state for a reset clone so
+// safe sinks will be re-applied on the fresh database.
+func (s *Server) resetSupabaseBranchSinks(cloneID string) {
+	s.supabaseCtrlMu.Lock()
+	ctrl := s.supabaseController
+	s.supabaseCtrlMu.Unlock()
+
+	if ctrl == nil || ctrl.orchestrator == nil || strings.TrimSpace(cloneID) == "" {
+		return
+	}
+
+	ctrl.orchestrator.ResetSinksApplied(cloneID)
+}
+
 // hasNonIsolatedSupabaseStack reports whether branchOrCloneID currently has a running Supabase
 // sidecar stack that is NOT PII network-isolated.
 func (s *Server) hasNonIsolatedSupabaseStack(ctx context.Context, branchOrCloneID string) bool {

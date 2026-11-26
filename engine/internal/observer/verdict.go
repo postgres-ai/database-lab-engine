@@ -521,7 +521,16 @@ func (v *MigrationVerifier) Verify(
 	}
 
 	// stop lock sampler cleanly via stopCh and wait for any in-flight poll to finish normally.
-	verdict.Locks = sampler.stopAndCollect()
+	var samplerErr error
+	verdict.Locks, samplerErr = sampler.stopAndCollect()
+	if samplerErr != nil {
+		verdict.Hazards = append(verdict.Hazards, models.MigrationHazard{
+			Code:           HazardPostCheckFailed,
+			Severity:       models.HazardSeverityError,
+			StatementIndex: noStatementIndex,
+			Message:        fmt.Sprintf("Lock sampler failed during migration (lock durations could not be verified): %v", samplerErr),
+		})
+	}
 
 	// re-snapshot pg_class and pg_constraint under a bounded timeout; never swallow errors as pass.
 	postCtx, cancelPost := context.WithTimeout(ctx, postTimeout)
@@ -622,6 +631,7 @@ type lockSampler struct {
 	stopOnce     sync.Once
 	wg           sync.WaitGroup
 	stats        map[lockKey]*lockAccum
+	sampleErr    error
 }
 
 func newLockSampler(db MigrationDB, pid int32, interval, queryTimeout time.Duration) *lockSampler {
@@ -670,6 +680,10 @@ func (s *lockSampler) sampleTick(ctx context.Context, delta time.Duration) {
 
 	samples, err := s.db.SampleLocks(pollCtx, s.pid)
 	if err != nil {
+		if s.sampleErr == nil {
+			s.sampleErr = err
+		}
+
 		return
 	}
 
@@ -704,7 +718,7 @@ func (s *lockSampler) sampleTick(ctx context.Context, delta time.Duration) {
 	}
 }
 
-func (s *lockSampler) stopAndCollect() []models.MigrationLock {
+func (s *lockSampler) stopAndCollect() ([]models.MigrationLock, error) {
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
 	})
@@ -736,7 +750,7 @@ func (s *lockSampler) stopAndCollect() []models.MigrationLock {
 		return locks[i].LockMode < locks[j].LockMode
 	})
 
-	return locks
+	return locks, s.sampleErr
 }
 
 func detectTableRewrites(before, after []RelationSnapshot) []models.TableRewrite {

@@ -1519,13 +1519,15 @@ func (o *Orchestrator) Down(ctx context.Context, branchID string) error {
 		return fmt.Errorf("%w: %s", ErrStackNotFound, branchID)
 	}
 
+	var cleanupErr error
+
 	for _, c := range managed.spec.Containers {
 		if c.Shared && o.isSharedContainerReferencedLocked(c.Name, branchID) {
 			continue
 		}
 
-		if err := o.runtime.StopAndRemove(ctx, c.Name); err != nil {
-			return fmt.Errorf("remove container %q: %w", c.Name, err)
+		if err := o.runtime.StopAndRemove(ctx, c.Name); err != nil && cleanupErr == nil {
+			cleanupErr = fmt.Errorf("remove container %q: %w", c.Name, err)
 		}
 	}
 
@@ -1536,8 +1538,8 @@ func (o *Orchestrator) Down(ctx context.Context, branchID string) error {
 					ctx,
 					managed.attachedCloneContainer,
 					managed.spec.InternalNetwork,
-				); err != nil {
-					return fmt.Errorf(
+				); err != nil && cleanupErr == nil {
+					cleanupErr = fmt.Errorf(
 						"disconnect clone container %q from %q: %w",
 						managed.attachedCloneContainer,
 						managed.spec.InternalNetwork,
@@ -1554,6 +1556,13 @@ func (o *Orchestrator) Down(ctx context.Context, branchID string) error {
 		_ = os.Remove(o.isolatedKongConfigPath(managed.spec.SanitizedBranch))
 	}
 
+	// Remove per-branch storage overlay directory so a subsequent clone reusing this ID cannot read old objects.
+	if o.storageBaseDir != "" && managed.spec != nil && managed.spec.SanitizedBranch != "" {
+		_ = os.RemoveAll(filepath.Join(o.storageBaseDir, managed.spec.SanitizedBranch))
+	}
+
+	// Always drop registry state and release ports even if Docker removal partially failed,
+	// preventing a later clone with the same ID from inheriting the previous owner's keys or stack.
 	o.releaseBranchPortsLocked(branchID)
 	delete(o.stacks, branchID)
 
@@ -1563,7 +1572,7 @@ func (o *Orchestrator) Down(ctx context.Context, branchID string) error {
 		}
 	}
 
-	return nil
+	return cleanupErr
 }
 
 // Status inspects live container states and returns the current Supabase stack status for a branch.
@@ -1735,7 +1744,7 @@ func (o *Orchestrator) DBConnStrForBranch(branchID string) string {
 	return ""
 }
 
-// StorageProxyForBranch returns the active CoW storage proxy for a branch when running profile "full".
+// StorageProxyForBranch returns the active CoW storage proxy for an exact branch ID when running profile "full".
 func (o *Orchestrator) StorageProxyForBranch(branchID string) (*StorageProxy, bool) {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
@@ -1744,13 +1753,17 @@ func (o *Orchestrator) StorageProxyForBranch(branchID string) (*StorageProxy, bo
 		return m.storageProxy, true
 	}
 
-	for _, m := range o.stacks {
-		if m.spec != nil && m.spec.SanitizedBranch == branchID && m.storageProxy != nil {
-			return m.storageProxy, true
-		}
-	}
-
 	return nil, false
+}
+
+// ResetSinksApplied clears the cached sinksApplied marker for branchID (called when the underlying clone is reset).
+func (o *Orchestrator) ResetSinksApplied(branchID string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	if m, ok := o.stacks[branchID]; ok {
+		m.sinksApplied = false
+	}
 }
 
 // KongConfigPath returns the path of the shared merged Kong declarative config file on disk.

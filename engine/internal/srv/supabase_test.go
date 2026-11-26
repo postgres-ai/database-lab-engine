@@ -483,6 +483,13 @@ func TestSupabaseHTTPHandlers_AllErrorPathsAndHelpers(t *testing.T) {
 	rec = doSupabaseReq(router, http.MethodDelete, "/supabase/branch/b1/stack", "", true)
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	delete(rt.FailOnRemove, "dblab-sb-b1-postgrest")
+	// M5: even when a container removal fails, Down must drop the stack entry so a reused ID cannot inherit it.
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/b1/inbox", "", true)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	// Re-create b1 stack for subsequent auth-as and inbox validation checks.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/stack", `{"profile":"api"}`, true)
+	require.Equal(t, http.StatusOK, rec.Code)
 
 	// 5. auth-as error paths: invalid JSON and invalid role / negative TTL.
 	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/auth-as", "{bad", true)

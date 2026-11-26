@@ -373,7 +373,13 @@ func (p *StorageProxy) handleRead(w http.ResponseWriter, r *http.Request, bucket
 }
 
 func (p *StorageProxy) proxyUpstreamRead(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	upstreamTarget := p.cfg.UpstreamURL + "/" + bucket + "/" + key
+	keySegments := strings.Split(key, "/")
+	escapedSegments := make([]string, len(keySegments))
+	for i, seg := range keySegments {
+		escapedSegments[i] = url.PathEscape(seg)
+	}
+
+	upstreamTarget := p.cfg.UpstreamURL + "/" + url.PathEscape(bucket) + "/" + strings.Join(escapedSegments, "/")
 
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamTarget, nil)
 	if err != nil {

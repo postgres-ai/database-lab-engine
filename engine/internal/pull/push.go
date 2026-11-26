@@ -321,8 +321,32 @@ func resolvePushManifestTarget(manifest models.SnapshotManifest, req models.Push
 		}
 	}
 
-	if strings.TrimSpace(req.ResumeToken) == "" && !IsValidSnapshotName(manifest.SnapshotName) {
+	if !IsValidSnapshotName(manifest.SnapshotName) {
 		return models.SnapshotManifest{}, fmt.Errorf("local manifest has invalid snapshot name %q", manifest.SnapshotName)
+	}
+
+	if tok := strings.TrimSpace(req.ResumeToken); tok != "" {
+		branchDataset, _, _ := strings.Cut(manifest.SnapshotName, "@")
+		decoded, err := ValidateResumeTokenForBranch(tok, branchDataset, manifest.AvailableSnapshots, manifest.SnapshotName)
+		if err != nil {
+			return models.SnapshotManifest{}, fmt.Errorf("invalid push resume_token: %w", err)
+		}
+
+		if decoded.ToName != manifest.SnapshotName {
+			return models.SnapshotManifest{}, fmt.Errorf(
+				"resume_token snapshot %q does not match target snapshot %q",
+				decoded.ToName,
+				manifest.SnapshotName,
+			)
+		}
+
+		if manifest.GUID != "" && decoded.ToGUID != "" && decoded.ToGUID != manifest.GUID {
+			return models.SnapshotManifest{}, fmt.Errorf(
+				"resume_token GUID %q does not match target snapshot GUID %q",
+				decoded.ToGUID,
+				manifest.GUID,
+			)
+		}
 	}
 
 	return manifest, nil

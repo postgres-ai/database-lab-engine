@@ -461,6 +461,7 @@ type StackBuildOptions struct {
 }
 
 // SanitizeBranchName converts an arbitrary branch identifier into a Docker- and DNS-safe slug.
+// The reserved slug "shared" is suffixed to prevent collisions with shared Kong/Studio containers.
 func SanitizeBranchName(branchID string) string {
 	s := strings.ToLower(strings.TrimSpace(branchID))
 	s = nonDNSChars.ReplaceAllString(s, "-")
@@ -468,6 +469,11 @@ func SanitizeBranchName(branchID string) string {
 
 	if len(s) > maxBranchSlugLen {
 		s = strings.TrimRight(s[:maxBranchSlugLen], "-")
+	}
+
+	if s == "shared" {
+		sum := sha256.Sum256([]byte(branchID))
+		return "shared-" + hex.EncodeToString(sum[:])[:slugHashLen]
 	}
 
 	return s

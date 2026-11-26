@@ -244,6 +244,13 @@ func (s *Server) deleteSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if force {
+		if authErr := s.authorizeDependentClonesForSnapshot(r, snapshotID); authErr != nil {
+			api.SendError(w, r, authErr)
+			return
+		}
+	}
+
 	if err := s.destroySnapshotByID(snapshotID, force); err != nil {
 		api.SendBadRequestError(w, r, err.Error())
 		return
@@ -271,6 +278,42 @@ func (s *Server) deleteSnapshot(w http.ResponseWriter, r *http.Request) {
 	s.tm.SendEvent(context.Background(), telemetry.SnapshotDestroyedEvent, telemetry.SnapshotDestroyed{
 		ID: snapshotID,
 	})
+}
+
+// authorizeDependentClonesForSnapshot ensures the caller is authorized to destroy every
+// dependent clone before a forced snapshot deletion proceeds.
+func (s *Server) authorizeDependentClonesForSnapshot(r *http.Request, snapshotID string) error {
+	if s.Cloning == nil || s.pm == nil {
+		return nil
+	}
+
+	poolName, err := s.detectPoolName(snapshotID)
+	if err != nil || poolName == "" {
+		return nil
+	}
+
+	fsm, err := s.pm.GetFSManager(poolName)
+	if err != nil || fsm == nil {
+		return nil
+	}
+
+	cloneIDs, _, err := s.dependentClones(fsm, snapshotID, poolName)
+	if err != nil {
+		return nil
+	}
+
+	for _, cloneID := range cloneIDs {
+		clone, getErr := s.Cloning.GetClone(cloneID)
+		if getErr != nil || clone == nil {
+			continue
+		}
+
+		if authErr := s.authorizeCloneAccess(r, clone); authErr != nil {
+			return authErr
+		}
+	}
+
+	return nil
 }
 
 // ensureNotProtected returns an error when the target snapshot or branch dataset is
@@ -1183,12 +1226,19 @@ func (s *Server) resetClone(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Pin the exact snapshot ID evaluated by governance so ResetClone cannot resolve a different snapshot.
+	if resetOptions.Latest && targetSnapshotID != "" {
+		resetOptions.SnapshotID = targetSnapshotID
+		resetOptions.Latest = false
+	}
+
 	if err := s.Cloning.ResetClone(cloneID, resetOptions); err != nil {
 		api.SendError(w, r, errors.Wrap(err, "failed to reset clone"))
 		return
 	}
 
 	s.getGovernance().subclones.DeleteClone(cloneID)
+	s.resetSupabaseBranchSinks(cloneID)
 
 	log.Dbg(fmt.Sprintf("Clone ID=%s is being reset", cloneID))
 }
@@ -1213,6 +1263,11 @@ func (s *Server) startObservation(w http.ResponseWriter, r *http.Request) {
 	clone, err := s.Cloning.GetClone(observationRequest.CloneID)
 	if err != nil {
 		api.SendNotFoundError(w, r)
+		return
+	}
+
+	if authErr := s.authorizeCloneAccess(r, clone); authErr != nil {
+		api.SendError(w, r, authErr)
 		return
 	}
 
@@ -1298,8 +1353,14 @@ func (s *Server) stopObservation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := s.Cloning.GetClone(observationRequest.CloneID); err != nil {
+	clone, err := s.Cloning.GetClone(observationRequest.CloneID)
+	if err != nil {
 		api.SendNotFoundError(w, r)
+		return
+	}
+
+	if authErr := s.authorizeCloneAccess(r, clone); authErr != nil {
+		api.SendError(w, r, authErr)
 		return
 	}
 
@@ -1379,6 +1440,15 @@ func (s *Server) sessionSummaryObservation(w http.ResponseWriter, r *http.Reques
 
 	cloneID := vars["clone_id"]
 
+	if s.Cloning != nil {
+		if clone, getErr := s.Cloning.GetClone(cloneID); getErr == nil && clone != nil {
+			if authErr := s.authorizeCloneAccess(r, clone); authErr != nil {
+				api.SendError(w, r, authErr)
+				return
+			}
+		}
+	}
+
 	sessionID, err := strconv.ParseUint(vars["session_id"], 10, 64)
 	if err != nil {
 		api.SendBadRequestError(w, r, fmt.Sprintf("invalid session_id: %v", sessionID))
@@ -1419,6 +1489,15 @@ func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cloneID := values.Get("clone_id")
+
+	if s.Cloning != nil {
+		if clone, getErr := s.Cloning.GetClone(cloneID); getErr == nil && clone != nil {
+			if authErr := s.authorizeCloneAccess(r, clone); authErr != nil {
+				api.SendError(w, r, authErr)
+				return
+			}
+		}
+	}
 
 	observingClone, err := s.Observer.GetObservingClone(cloneID)
 	if err != nil || !observingClone.IsExistArtifacts(sessionID) {

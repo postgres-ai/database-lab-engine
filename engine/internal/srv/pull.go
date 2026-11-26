@@ -621,6 +621,39 @@ func (s *Server) pushPull(w http.ResponseWriter, r *http.Request) {
 		targetSnap = requested
 	}
 
+	if resumeToken := strings.TrimSpace(req.ResumeToken); resumeToken != "" {
+		branchDataset, _, _ := strings.Cut(manifest.SnapshotName, "@")
+
+		decoded, tokenErr := pull.ValidateResumeTokenForBranch(
+			resumeToken,
+			branchDataset,
+			manifest.AvailableSnapshots,
+			manifest.SnapshotName,
+		)
+		if tokenErr != nil {
+			if errors.Is(tokenErr, pull.ErrResumeTokenUnauthorized) {
+				_ = api.WriteJSON(w, http.StatusForbidden, models.New(models.ErrCodeBadRequest, tokenErr.Error()))
+				return
+			}
+
+			api.SendBadRequestError(w, r, tokenErr.Error())
+
+			return
+		}
+
+		if strings.TrimSpace(req.Snapshot) != "" && decoded.ToName != targetSnap {
+			api.SendBadRequestError(
+				w,
+				r,
+				fmt.Sprintf("resume_token snapshot %q does not match requested snapshot %q", decoded.ToName, targetSnap),
+			)
+
+			return
+		}
+
+		targetSnap = decoded.ToName
+	}
+
 	if decision := s.getGovernance().evaluatePull(r, targetSnap); !decision.Allowed {
 		if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
 			api.SendError(w, r, err)

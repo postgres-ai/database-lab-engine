@@ -284,7 +284,7 @@ const notExtensionMember = `not exists (select 1 from pg_depend d where d.classi
 
 var notExtensionClass = fmt.Sprintf(notExtensionMember, "pg_class", "c.oid")
 
-const emptySearchPath = `select set_config('search_path', '', false)`
+const emptySearchPath = `select pg_catalog.set_config('search_path', '', false)`
 
 var (
 	schemasQuery = `select n.nspname from pg_namespace n

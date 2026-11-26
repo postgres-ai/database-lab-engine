@@ -162,6 +162,18 @@ func (s *Stamper) Get(kind Kind, id string) (models.Provenance, bool) {
 	return p, ok
 }
 
+// Delete removes an in-memory provenance stamp (for example when a clone is destroyed,
+// so a newly created clone reusing the same ID cannot inherit stale masked provenance).
+func (s *Stamper) Delete(kind Kind, id string) {
+	if id == "" {
+		return
+	}
+
+	s.mu.Lock()
+	delete(s.records, recordKey(kind, id))
+	s.mu.Unlock()
+}
+
 // Stamp records provenance on the entity and writes it to dataset when dataset is not empty.
 // The first stamp wins: a later call returns the existing record with ErrAlreadyStamped.
 // Nothing is recorded in memory when the ZFS write fails, so the stamp can be retried.

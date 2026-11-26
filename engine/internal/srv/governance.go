@@ -214,7 +214,10 @@ func (s *Server) newGovernanceAPI() *governanceAPI {
 	}
 
 	if s.Cloning != nil {
-		s.Cloning.SetOnCloneDestroyed(g.onCloneDestroyed)
+		s.Cloning.SetOnCloneDestroyed(func(cloneID string) {
+			g.onCloneDestroyed(cloneID)
+			s.cleanupSupabaseStackForClone(context.Background(), cloneID)
+		})
 	}
 
 	return g
@@ -247,6 +250,7 @@ func (g *governanceAPI) register(r *mux.Router, authMW *mw.Auth) {
 
 func (g *governanceAPI) onCloneDestroyed(cloneID string) {
 	g.subclones.DeleteClone(cloneID)
+	g.stamper.Delete(governance.KindClone, cloneID)
 
 	g.agentMu.Lock()
 	delete(g.cloneAgents, cloneID)
@@ -313,12 +317,33 @@ func authenticatedUserFromRequest(r *http.Request) string {
 	return ""
 }
 
+// effectiveAgentForRequest binds agent identity to authenticated credentials for non-admin
+// personal-token callers so omitting or rotating X-DBLab-Agent cannot bypass requireMaskedForAgents
+// or maxClonesPerAgent. Shared-token admin requests continue honoring X-DBLab-Agent as an opt-in
+// agent marker.
+func effectiveAgentForRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+
+	if identity, ok := mw.UserIdentityFromContext(r.Context()); ok {
+		caller := callerOwnerFromEmail(identity.Email)
+		if caller != "" {
+			return "user:" + strings.ToLower(caller)
+		}
+
+		return "personal-token"
+	}
+
+	return strings.TrimSpace(r.Header.Get(AgentHeader))
+}
+
 func (g *governanceAPI) evaluateCloneCreate(
 	r *http.Request, snapshotID, ownerUser string,
 ) governance.Decision {
 	actor := governance.Actor{
 		User:  firstNonEmpty(authenticatedUserFromRequest(r), ownerUser),
-		Agent: r.Header.Get(AgentHeader),
+		Agent: effectiveAgentForRequest(r),
 	}
 
 	policyReq := governance.Request{Actor: actor, Action: governance.ActionClone}
@@ -337,7 +362,7 @@ func (g *governanceAPI) evaluateCloneReset(
 ) governance.Decision {
 	actor := governance.Actor{
 		User:  firstNonEmpty(authenticatedUserFromRequest(r), ownerUser, g.cloneOwner(cloneID)),
-		Agent: firstNonEmpty(r.Header.Get(AgentHeader), g.cloneAgent(cloneID)),
+		Agent: firstNonEmpty(effectiveAgentForRequest(r), g.cloneAgent(cloneID)),
 	}
 
 	policyReq := governance.Request{Actor: actor, Action: governance.ActionClone}
@@ -401,7 +426,7 @@ func (g *governanceAPI) recordCloneCreated(r *http.Request, clone *models.Clone)
 		return
 	}
 
-	g.setCloneAgent(clone.ID, r.Header.Get(AgentHeader))
+	g.setCloneAgent(clone.ID, effectiveAgentForRequest(r))
 	g.setCloneOwner(clone.ID, firstNonEmpty(clone.DB.OwnerUser, authenticatedUserFromRequest(r)))
 	g.stampClone(clone)
 }

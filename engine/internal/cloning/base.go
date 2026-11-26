@@ -894,6 +894,10 @@ func (c *Base) GetClones() []*models.Clone {
 	requestsByPool := make(map[string][]resources.SessionStateRequest)
 
 	for _, cloneWrapper := range c.clones {
+		if cloneWrapper.Internal {
+			continue
+		}
+
 		if cloneWrapper.Clone.Snapshot != nil {
 			snapshot, err := c.getSnapshotByID(cloneWrapper.Clone.Snapshot.ID)
 			if err != nil {
