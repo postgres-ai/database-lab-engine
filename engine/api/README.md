@@ -1,7 +1,8 @@
 # DBLab Engine API
 
 ## Directory contents
-- `swagger-spec` – OpenAPI 3.0 specification of DBLab API
+- `openapi-v5.yaml` – OpenAPI 3.1 description of the DBLab 5 API under `/api/v5`: one response envelope, exit codes, the capability report. The engine serves it at `/api/openapi-v5.yaml`. A test keeps it equal to the feature catalog in `internal/srv/v5/capabilities.go`
+- `swagger-spec` – OpenAPI 3.0 specification of the DBLab 4.x API at the root path; `openapi-v5.yaml` references its schemas
 - `swagger-ui` – Swagger UI to see the API specification (embedded in DBLab, available at :2345 or :2346/api)
 - `postman` – [Postman](https://www.postman.com/) collection and environment files used to test the API in CI/CD pipelines via [`newman`](https://github.com/postmanlabs/newman)
 
