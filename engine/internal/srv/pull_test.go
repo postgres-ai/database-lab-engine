@@ -11,20 +11,26 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/pull"
 	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
+
+const testPullPolicySHA = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func newTestPullServer(t *testing.T, token string) *Server {
 	t.Helper()
@@ -64,10 +70,29 @@ func (r *stubStreamRunner) RunStream(
 	return &runners.StreamResult{}, nil
 }
 
+type fakePullFSManager struct {
+	pool.FSManager
+	poolObj  *resources.Pool
+	branches map[string]string
+	repo     *models.Repo
+}
+
+func (f *fakePullFSManager) Pool() *resources.Pool {
+	return f.poolObj
+}
+
+func (f *fakePullFSManager) ListBranches() (map[string]string, error) {
+	return f.branches, nil
+}
+
+func (f *fakePullFSManager) GetRepo() (*models.Repo, error) {
+	return f.repo, nil
+}
+
 func testPullManifest() models.SnapshotManifest {
 	return models.SnapshotManifest{
 		GUID:             "9002",
-		SnapshotName:     "cloud_pool@snap_02",
+		SnapshotName:     "cloud_pool/dataset_1@snap_02",
 		Branch:           "main",
 		DataStateAt:      "20261126020000",
 		Arch:             "arm64",
@@ -76,17 +101,83 @@ func testPullManifest() models.SnapshotManifest {
 		GlibcVersion:     "2.39",
 		CollationVersion: "2.39",
 		ZFSFeatures:      []string{"lz4_compress"},
-		MaskingPolicySHA: "sha256:policy01",
+		MaskingPolicySHA: testPullPolicySHA,
 		MaskedOnly:       true,
 		HasBRTSubclones:  false,
 		DLEProperties: map[string]string{
-			"dle:branch":        "main",
-			"dblab:datastateat": "20261126020000",
+			"dle:branch":             "main",
+			"dle:masking_policy_sha": testPullPolicySHA,
+			"dblab:datastateat":      "20261126020000",
 		},
 		AvailableSnapshots: []models.SnapshotEntry{
-			{GUID: "9001", SnapshotName: "cloud_pool@snap_01", Creation: 1700000100},
-			{GUID: "9002", SnapshotName: "cloud_pool@snap_02", Creation: 1700000200},
+			{GUID: "9001", SnapshotName: "cloud_pool/dataset_1@snap_01", Creation: 1700000100},
+			{GUID: "9002", SnapshotName: "cloud_pool/dataset_1@snap_02", Creation: 1700000200},
 		},
+	}
+}
+
+func TestPullRoutes_AdminAuthEnforcedOnAllEndpoints(t *testing.T) {
+	// Mock Platform API that would accept a personal token on regular Authorized routes.
+	platformSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"personal":true,"email":"dev@example.com"}`)
+	}))
+	defer platformSrv.Close()
+
+	pl, err := platform.New(context.Background(), platform.Config{
+		URL:                 platformSrv.URL,
+		EnablePersonalToken: true,
+	}, "test-instance")
+	require.NoError(t, err)
+
+	s := &Server{
+		Config:   &srvCfg.Config{VerificationToken: "admin-secret"},
+		Platform: pl,
+	}
+	t.Cleanup(s.ClearPullService)
+
+	remotes := pull.NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
+	s.SetPullService(&PullService{
+		Remotes:      remotes,
+		StreamRunner: &stubStreamRunner{},
+		ManifestProvider: func(_ context.Context, _ string) (models.SnapshotManifest, error) {
+			return testPullManifest(), nil
+		},
+	})
+
+	router := s.newRouter()
+
+	endpoints := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/pull/manifest/main", ""},
+		{http.MethodGet, "/pull/stream?branch=main", ""},
+		{http.MethodGet, "/pull/remotes", ""},
+		{http.MethodPost, "/pull/remotes", `{"name":"c","url":"https://cloud.example.com"}`},
+		{http.MethodDelete, "/pull/remotes/c", ""},
+		{http.MethodPost, "/pull/sync", `{"remote":"c","branch":"main"}`},
+	}
+
+	for _, ep := range endpoints {
+		t.Run("rejects personal token on "+ep.method+" "+ep.path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(ep.method, ep.path, strings.NewReader(ep.body))
+			req.Header.Set("Verification-Token", "personal-user-token")
+			router.ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusUnauthorized, rec.Code)
+			assert.Contains(t, rec.Body.String(), "personal tokens are not accepted")
+		})
+
+		t.Run("rejects missing token on "+ep.method+" "+ep.path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(ep.method, ep.path, strings.NewReader(ep.body))
+			router.ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		})
 	}
 }
 
@@ -107,13 +198,6 @@ func TestPullRoutes_ManifestAndRemotes(t *testing.T) {
 
 	router := s.newRouter()
 
-	t.Run("requires authorization token", func(t *testing.T) {
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, "/pull/manifest/main", nil)
-		router.ServeHTTP(rec, req)
-		assert.Equal(t, http.StatusUnauthorized, rec.Code)
-	})
-
 	t.Run("GET /pull/manifest/{branch} returns manifest with available GUIDs", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/pull/manifest/main", nil)
@@ -127,8 +211,26 @@ func TestPullRoutes_ManifestAndRemotes(t *testing.T) {
 		assert.Len(t, got.AvailableSnapshots, 2)
 	})
 
-	t.Run("POST, GET, DELETE /pull/remotes lifecycle", func(t *testing.T) {
-		body := `{"name":"cloud","url":"https://cloud.example.com:2345","token_env":"CLOUD_TOK"}`
+	t.Run("POST /pull/remotes rejects arbitrary token_env and metadata/loopback URLs with 400", func(t *testing.T) {
+		badPayloads := []string{
+			`{"name":"leak1","url":"https://cloud.example.com:2345","token_env":"PGPASSWORD"}`,
+			`{"name":"leak2","url":"https://cloud.example.com:2345","token_env":"AWS_SECRET_ACCESS_KEY"}`,
+			`{"name":"ssrf1","url":"http://169.254.169.254/latest/meta-data"}`,
+			`{"name":"ssrf2","url":"http://127.0.0.1:2345"}`,
+			`{"name":"ssrf3","url":"http://metadata.google.internal"}`,
+		}
+
+		for _, body := range badPayloads {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/pull/remotes", strings.NewReader(body))
+			req.Header.Set("Verification-Token", "secret")
+			router.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "expected 400 for payload %s", body)
+		}
+	})
+
+	t.Run("POST, GET, DELETE /pull/remotes lifecycle with DBLAB_REMOTE_* token_env", func(t *testing.T) {
+		body := `{"name":"cloud","url":"https://cloud.example.com:2345","token_env":"DBLAB_REMOTE_CLOUD_TOKEN"}`
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/pull/remotes", strings.NewReader(body))
 		req.Header.Set("Verification-Token", "secret")
@@ -162,7 +264,7 @@ func TestPullRoutes_ManifestAndRemotes(t *testing.T) {
 	})
 }
 
-func TestPullRoutes_StreamCompatibilityAndIncremental(t *testing.T) {
+func TestPullRoutes_StreamCompatibilityIncrementalAndResumeGuards(t *testing.T) {
 	s := newTestPullServer(t, "secret")
 
 	manifest := testPullManifest()
@@ -174,8 +276,9 @@ func TestPullRoutes_StreamCompatibilityAndIncremental(t *testing.T) {
 	}
 
 	s.SetPullService(&PullService{
-		StreamRunner:  stub,
-		RequireMasked: true,
+		StreamRunner:             stub,
+		RequireMasked:            true,
+		AllowedMaskingPolicySHAs: []string{testPullPolicySHA},
 		ManifestProvider: func(_ context.Context, _ string) (models.SnapshotManifest, error) {
 			return manifest, nil
 		},
@@ -184,15 +287,16 @@ func TestPullRoutes_StreamCompatibilityAndIncremental(t *testing.T) {
 	router := s.newRouter()
 
 	compatibleEnv := pull.LocalEnv{
-		Arch:             "arm64",
-		PGMajor:          18,
-		GlibcVersion:     "2.39",
-		CollationVersion: "2.39",
-		ZFSFeatures:      []string{"lz4_compress"},
-		RequireMasked:    true,
+		Arch:                     "arm64",
+		PGMajor:                  18,
+		GlibcVersion:             "2.39",
+		CollationVersion:         "2.39",
+		ZFSFeatures:              []string{"lz4_compress"},
+		RequireMasked:            true,
+		AllowedMaskingPolicySHAs: []string{testPullPolicySHA},
 	}
 
-	t.Run("streams incremental zfs send -c -i when compatible", func(t *testing.T) {
+	t.Run("streams incremental zfs send -c -I by default when compatible", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/pull/stream?branch=main&base_guid=9001&target_guid=9002", nil)
 		req.Header.Set("Verification-Token", "secret")
@@ -205,7 +309,54 @@ func TestPullRoutes_StreamCompatibilityAndIncremental(t *testing.T) {
 		assert.Equal(t, "9002", rec.Header().Get(pull.HeaderSnapshotGUID))
 
 		require.Len(t, stub.calls, 1)
-		assert.Equal(t, []string{"zfs", "send", "-c", "-i", "cloud_pool@snap_01", "cloud_pool@snap_02"}, stub.calls[0])
+		assert.Equal(t, []string{"zfs", "send", "-c", "-I", "cloud_pool/dataset_1@snap_01", "cloud_pool/dataset_1@snap_02"}, stub.calls[0])
+	})
+
+	t.Run("supports intermediaries=false for zfs send -c -i", func(t *testing.T) {
+		stub.calls = nil
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/pull/stream?branch=main&base_guid=9001&target_guid=9002&intermediaries=false", nil)
+		req.Header.Set("Verification-Token", "secret")
+		pull.ApplyEnvHeaders(req.Header, compatibleEnv)
+
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Len(t, stub.calls, 1)
+		assert.Equal(t, []string{"zfs", "send", "-c", "-i", "cloud_pool/dataset_1@snap_01", "cloud_pool/dataset_1@snap_02"}, stub.calls[0])
+	})
+
+	t.Run("rejects stream without branch query parameter", func(t *testing.T) {
+		stub.calls = nil
+		tok, err := pull.EncodeResumeToken(pull.ResumeTokenInfo{
+			ToName: "cloud_pool/dataset_1@snap_02",
+			ToGUID: "9002",
+		})
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/pull/stream?resume_token="+tok, nil)
+		req.Header.Set("Verification-Token", "secret")
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Empty(t, stub.calls)
+	})
+
+	t.Run("rejects resume_token targeting unauthorized dataset with 403 before zfs send", func(t *testing.T) {
+		stub.calls = nil
+		evilTok, err := pull.EncodeResumeToken(pull.ResumeTokenInfo{
+			ToName: "secret_pool/unmasked@snap_secret",
+			ToGUID: "9999",
+		})
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/pull/stream?branch=main&resume_token="+evilTok, nil)
+		req.Header.Set("Verification-Token", "secret")
+		pull.ApplyEnvHeaders(req.Header, compatibleEnv)
+
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Empty(t, stub.calls)
 	})
 
 	t.Run("rejects incompatible arch header with 409 before streaming", func(t *testing.T) {
@@ -249,9 +400,14 @@ func TestPullRoutes_StreamCompatibilityAndIncremental(t *testing.T) {
 		assert.Equal(t, "masking_provenance", report.Issues[0].Check)
 	})
 
-	t.Run("streams resume token with zfs send -t", func(t *testing.T) {
+	t.Run("streams authorized resume token with zfs send -t", func(t *testing.T) {
 		stub.calls = nil
-		token := "1-c6454242b-130-789c636010600002"
+		token, err := pull.EncodeResumeToken(pull.ResumeTokenInfo{
+			ToName: "cloud_pool/dataset_1@snap_02",
+			ToGUID: "9002",
+		})
+		require.NoError(t, err)
+
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/pull/stream?branch=main&resume_token="+token, nil)
 		req.Header.Set("Verification-Token", "secret")
@@ -263,6 +419,149 @@ func TestPullRoutes_StreamCompatibilityAndIncremental(t *testing.T) {
 		require.Len(t, stub.calls, 1)
 		assert.Equal(t, []string{"zfs", "send", "-t", token}, stub.calls[0])
 	})
+}
+
+func TestResolvePullManifest_DefaultMetadataPopulation(t *testing.T) {
+	s := newTestPullServer(t, "secret")
+
+	// Prepare a fake PGDATA directory with PG_VERSION=18.
+	mountDir := t.TempDir()
+	dataDir := filepath.Join(mountDir, "dataset_1", "data")
+	require.NoError(t, os.MkdirAll(dataDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "PG_VERSION"), []byte("18\n"), 0o600))
+
+	fakePool := &resources.Pool{
+		Name:        "dblab_pool/dataset_1",
+		MountDir:    mountDir,
+		PoolDirName: "dataset_1",
+		DataSubDir:  "data",
+	}
+
+	repo := models.NewRepo()
+	repo.Branches["main"] = "dblab_pool/dataset_1@snap_02"
+	fakeFSM := &fakePullFSManager{
+		poolObj:  fakePool,
+		branches: map[string]string{"main": "dblab_pool/dataset_1@snap_02"},
+		repo:     repo,
+	}
+
+	stub := &stubStreamRunner{
+		handler: func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			if name == "zpool" && len(args) >= 5 && args[0] == "get" {
+				_, _ = io.WriteString(opts.Stdout, "feature@lz4_compress\tactive\nfeature@bookmarks\tenabled\n")
+				return &runners.StreamResult{}, nil
+			}
+			if name == "zfs" && len(args) >= 5 && args[0] == "list" && args[4] == "snapshot" {
+				_, _ = io.WriteString(opts.Stdout, "9001\tdblab_pool/dataset_1@snap_01\t1700000100\n9002\tdblab_pool/dataset_1@snap_02\t1700000200\n")
+				return &runners.StreamResult{}, nil
+			}
+			if name == "zfs" && len(args) >= 6 && args[0] == "get" && args[5] == "guid" {
+				_, _ = io.WriteString(opts.Stdout, "9002\n")
+				return &runners.StreamResult{}, nil
+			}
+			if name == "zfs" && len(args) >= 7 && args[0] == "get" && args[6] == "all" {
+				props := strings.Join([]string{
+					"dle:branch\tmain",
+					"dle:masked_only\ttrue",
+					"dle:masking_policy_sha\t" + testPullPolicySHA,
+					"dle:pg_minor\t2",
+					"dblab:datastateat\t20261126020000",
+				}, "\n")
+				_, _ = io.WriteString(opts.Stdout, props)
+				return &runners.StreamResult{}, nil
+			}
+			if name == "zfs" && len(args) >= 5 && args[0] == "get" && args[4] == "clones" {
+				_, _ = io.WriteString(opts.Stdout, "-\n")
+				return &runners.StreamResult{}, nil
+			}
+			return &runners.StreamResult{}, nil
+		},
+	}
+
+	svc := &PullService{
+		StreamRunner: stub,
+		FSManager:    fakeFSM,
+		DockerImage:  "postgresai/extended-postgres:18-0.8.0-glibc239",
+	}
+
+	manifest, err := s.resolvePullManifest(context.Background(), svc, "main")
+	require.NoError(t, err)
+	assert.Equal(t, "9002", manifest.GUID)
+	assert.Equal(t, 18, manifest.PGMajor)
+	assert.Equal(t, 2, manifest.PGMinor)
+	assert.Equal(t, "2.39", manifest.GlibcVersion)
+	assert.Equal(t, "2.39", manifest.CollationVersion)
+	assert.Equal(t, []string{"lz4_compress"}, manifest.ZFSFeatures)
+	assert.True(t, manifest.MaskedOnly)
+	assert.Equal(t, testPullPolicySHA, manifest.MaskingPolicySHA)
+	assert.False(t, manifest.HasBRTSubclones)
+	assert.Len(t, manifest.AvailableSnapshots, 2)
+
+	// Missing branch returns errPullBranchNotFound.
+	_, err = s.resolvePullManifest(context.Background(), svc, "nonexistent")
+	require.ErrorIs(t, err, errPullBranchNotFound)
+
+	// Default remotes path is in engine meta dir, never inside the dataset mount dir.
+	assert.True(t, strings.HasSuffix(defaultPullRemotesPath(), filepath.Join("meta", "remotes.json")))
+}
+
+func TestPullRoutes_BackgroundHoldCleanup(t *testing.T) {
+	s := newTestPullServer(t, "secret")
+	expiredTS := time.Now().Add(-10 * 24 * time.Hour).Unix()
+
+	var released bool
+	stub := &stubStreamRunner{
+		handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			if len(args) >= 5 && args[0] == "list" && args[4] == "snapshot" {
+				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool/dataset_1@snap_old\t1700000100\n")
+				return &runners.StreamResult{}, nil
+			}
+			if len(args) >= 1 && args[0] == "holds" {
+				_, _ = io.WriteString(opts.Stdout, "local_pool/dataset_1@snap_old\tdle_pull_cloud\t"+
+					strings.TrimSpace(time.Unix(expiredTS, 0).Format("1136239445"))+"\n")
+				// Use actual unix timestamp string.
+				opts.Stdout.(*bytes.Buffer).Reset()
+				_, _ = io.WriteString(opts.Stdout, "local_pool/dataset_1@snap_old\tdle_pull_cloud\t1600000000\n")
+				return &runners.StreamResult{}, nil
+			}
+			if len(args) >= 3 && args[0] == "release" && args[1] == "dle_pull_cloud" {
+				released = true
+			}
+			return &runners.StreamResult{}, nil
+		},
+	}
+
+	s.SetPullService(&PullService{
+		StreamRunner:        stub,
+		PoolName:            "local_pool/dataset_1",
+		HoldTTL:             24 * time.Hour,
+		HoldCleanupInterval: 10 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+
+	s.runPullHoldCleanup(ctx)
+	assert.True(t, released)
+}
+
+func TestPullRoutes_DefaultServiceAndSyncErrors(t *testing.T) {
+	s := newTestPullServer(t, "secret")
+	svc := s.getPullService()
+	require.NotNil(t, svc)
+	require.NotNil(t, svc.Remotes)
+	require.NotNil(t, svc.Syncer)
+
+	// Sync against unknown remote returns 404.
+	router := s.newRouter()
+	body, err := json.Marshal(models.PullRequest{Remote: "missing-remote", Branch: "main", TargetDataset: "pool/dataset_1"})
+	require.NoError(t, err)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/pull/sync", bytes.NewReader(body))
+	req.Header.Set("Verification-Token", "secret")
+	router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
 func TestPullRoutes_SyncEndpoint(t *testing.T) {
@@ -277,8 +576,9 @@ func TestPullRoutes_SyncEndpoint(t *testing.T) {
 		},
 	}
 	cloudSrv.SetPullService(&PullService{
-		StreamRunner:  cloudStub,
-		RequireMasked: true,
+		StreamRunner:             cloudStub,
+		RequireMasked:            true,
+		AllowedMaskingPolicySHAs: []string{testPullPolicySHA},
 		ManifestProvider: func(_ context.Context, _ string) (models.SnapshotManifest, error) {
 			return cloudManifest, nil
 		},
@@ -290,18 +590,23 @@ func TestPullRoutes_SyncEndpoint(t *testing.T) {
 	localSrv := newTestPullServer(t, "local-secret")
 
 	remotes := pull.NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
-	t.Setenv("CLOUD_PULL_TOKEN", "cloud-secret")
+	remotes.AllowLoopback = true
+	t.Setenv("DBLAB_REMOTE_CLOUD_TOKEN", "cloud-secret")
 	_, err := remotes.AddRemote(models.RemoteConfig{
 		Name:     "cloud",
 		URL:      ts.URL,
-		TokenEnv: "CLOUD_PULL_TOKEN",
+		TokenEnv: "DBLAB_REMOTE_CLOUD_TOKEN",
 	})
 	require.NoError(t, err)
 
 	localStub := &stubStreamRunner{
 		handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 			if len(args) >= 5 && args[0] == "list" && args[4] == "snapshot" {
-				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool@snap_01\t1700000100\n")
+				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool/dataset_1@snap_01\t1700000100\n")
+				return &runners.StreamResult{}, nil
+			}
+			if len(args) >= 7 && args[0] == "get" && args[6] == "dle:branch" {
+				_, _ = io.WriteString(opts.Stdout, "local_pool/dataset_1@snap_01\tmain\n")
 				return &runners.StreamResult{}, nil
 			}
 			if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
@@ -317,19 +622,20 @@ func TestPullRoutes_SyncEndpoint(t *testing.T) {
 	}
 
 	localEnv := pull.LocalEnv{
-		Arch:             "arm64",
-		PGMajor:          18,
-		PGMinor:          1,
-		GlibcVersion:     "2.39",
-		CollationVersion: "2.39",
-		ZFSFeatures:      []string{"lz4_compress"},
-		RequireMasked:    true,
+		Arch:                     "arm64",
+		PGMajor:                  18,
+		PGMinor:                  1,
+		GlibcVersion:             "2.39",
+		CollationVersion:         "2.39",
+		ZFSFeatures:              []string{"lz4_compress"},
+		RequireMasked:            true,
+		AllowedMaskingPolicySHAs: []string{testPullPolicySHA},
 	}
 
 	localSrv.SetPullService(&PullService{
 		StreamRunner:  localStub,
 		Remotes:       remotes,
-		Syncer:        pull.NewSyncer(remotes, localStub, localEnv, "local_pool"),
+		Syncer:        pull.NewSyncer(remotes, localStub, localEnv, "local_pool/dataset_1"),
 		LocalEnv:      localEnv,
 		RequireMasked: true,
 	})
@@ -349,7 +655,7 @@ func TestPullRoutes_SyncEndpoint(t *testing.T) {
 	assert.Equal(t, models.PullModeIncremental, res.Mode)
 	assert.Equal(t, "9001", res.BaseGUID)
 	assert.Equal(t, "9002", res.TargetGUID)
-	assert.Equal(t, "local_pool@snap_02", res.LocalSnapshot)
+	assert.Equal(t, "local_pool/dataset_1@snap_02", res.LocalSnapshot)
 	assert.Equal(t, int64(len("INCREMENTAL-ZFS-BYTES")), res.BytesTransferred)
 	assert.Equal(t, "dle_pull_cloud", res.HoldTag)
 }

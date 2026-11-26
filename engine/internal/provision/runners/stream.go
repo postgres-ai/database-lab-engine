@@ -90,7 +90,8 @@ func (r *LocalStreamRunner) RunStream(
 	}
 
 	execName := name
-	execArgs := append([]string(nil), args...)
+	execArgs := make([]string, len(args))
+	copy(execArgs, args)
 
 	if r.UseSudo && execName != sudoCmd {
 		execArgs = append([]string{sudoParams, execName}, execArgs...)
@@ -151,6 +152,7 @@ func (r *LocalStreamRunner) RunStream(
 	if inCounter != nil {
 		res.BytesIn = inCounter.Count()
 	}
+
 	if outCounter != nil {
 		res.BytesOut = outCounter.Count()
 	}
@@ -199,15 +201,18 @@ func (p *progressTracker) add(n int64) {
 	}
 
 	total := p.total.Add(n)
+
 	if p.cb == nil {
 		return
 	}
 
 	p.mu.Lock()
+
 	shouldReport := p.interval <= 0 || total-p.lastReported >= p.interval
 	if shouldReport {
 		p.lastReported = total
 	}
+
 	p.mu.Unlock()
 
 	if shouldReport {
@@ -223,10 +228,12 @@ func (p *progressTracker) flush() {
 	total := p.total.Load()
 
 	p.mu.Lock()
+
 	shouldReport := total > p.lastReported
 	if shouldReport {
 		p.lastReported = total
 	}
+
 	p.mu.Unlock()
 
 	if shouldReport {

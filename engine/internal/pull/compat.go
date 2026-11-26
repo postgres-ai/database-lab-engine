@@ -8,6 +8,7 @@ package pull
 import (
 	"fmt"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,6 +37,13 @@ const (
 	severityError   = "error"
 	severityWarning = "warning"
 )
+
+var maskingPolicySHARegexp = regexp.MustCompile(`^(sha256:)?[0-9a-fA-F]{64}$`)
+
+// IsValidMaskingPolicySHA reports whether sha is a valid SHA-256 hex digest (with optional sha256: prefix).
+func IsValidMaskingPolicySHA(sha string) bool {
+	return maskingPolicySHARegexp.MatchString(strings.TrimSpace(sha))
+}
 
 // LocalEnv describes the local host, Postgres, ZFS pool, and masking policy requirements.
 type LocalEnv struct {
@@ -79,6 +87,7 @@ func CheckCompatibility(local LocalEnv, remote models.SnapshotManifest) models.C
 	// 1. CPU architecture match (arm64 vs amd64).
 	localArch := normalizeArch(local.Arch)
 	remoteArch := normalizeArch(remote.Arch)
+
 	if remoteArch == "" {
 		addError("arch", localArch, remoteArch, "remote snapshot manifest is missing CPU architecture")
 	} else if localArch != "" && localArch != remoteArch {
@@ -87,13 +96,14 @@ func CheckCompatibility(local LocalEnv, remote models.SnapshotManifest) models.C
 	}
 
 	// 2. Postgres major version match.
-	if remote.PGMajor <= 0 {
+	switch {
+	case remote.PGMajor <= 0:
 		addError("pg_major", strconv.Itoa(local.PGMajor), strconv.Itoa(remote.PGMajor),
 			"remote snapshot manifest is missing Postgres major version")
-	} else if local.PGMajor > 0 && local.PGMajor != remote.PGMajor {
+	case local.PGMajor > 0 && local.PGMajor != remote.PGMajor:
 		addError("pg_major", strconv.Itoa(local.PGMajor), strconv.Itoa(remote.PGMajor),
 			fmt.Sprintf("Postgres major version mismatch: local PG %d != remote PG %d", local.PGMajor, remote.PGMajor))
-	} else if local.PGMinor > 0 && remote.PGMinor > 0 && local.PGMinor != remote.PGMinor {
+	case local.PGMinor > 0 && remote.PGMinor > 0 && local.PGMinor != remote.PGMinor:
 		addWarning("pg_minor", strconv.Itoa(local.PGMinor), strconv.Itoa(remote.PGMinor),
 			fmt.Sprintf("Postgres minor version differs: local %d.%d vs remote %d.%d",
 				local.PGMajor, local.PGMinor, remote.PGMajor, remote.PGMinor))
@@ -102,6 +112,7 @@ func CheckCompatibility(local LocalEnv, remote models.SnapshotManifest) models.C
 	// 3. glibc & collation version match.
 	localGlibc := strings.TrimSpace(local.GlibcVersion)
 	remoteGlibc := strings.TrimSpace(remote.GlibcVersion)
+
 	if localGlibc != "" {
 		if remoteGlibc == "" {
 			addError("glibc_version", localGlibc, remoteGlibc,
@@ -114,6 +125,7 @@ func CheckCompatibility(local LocalEnv, remote models.SnapshotManifest) models.C
 
 	localCollation := strings.TrimSpace(local.CollationVersion)
 	remoteCollation := strings.TrimSpace(remote.CollationVersion)
+
 	if localCollation != "" {
 		if remoteCollation == "" {
 			addError("collation_version", localCollation, remoteCollation,
@@ -127,6 +139,7 @@ func CheckCompatibility(local LocalEnv, remote models.SnapshotManifest) models.C
 	// 4. Required ZFS feature flags compatibility.
 	if len(remote.ZFSFeatures) > 0 {
 		localSet := make(map[string]struct{}, len(local.ZFSFeatures))
+
 		for _, f := range local.ZFSFeatures {
 			norm := normalizeFeature(f)
 			if norm != "" {
@@ -135,6 +148,7 @@ func CheckCompatibility(local LocalEnv, remote models.SnapshotManifest) models.C
 		}
 
 		missing := make([]string, 0)
+
 		for _, f := range remote.ZFSFeatures {
 			norm := normalizeFeature(f)
 			if norm == "" {
@@ -155,19 +169,33 @@ func CheckCompatibility(local LocalEnv, remote models.SnapshotManifest) models.C
 		}
 	}
 
-	// 5. Masking provenance check.
+	// 5. Masking provenance check: never blindly trust remote's self-reported masked_only
+	// without verifying masking_policy_sha against local allowed policy SHAs.
 	if local.RequireMasked {
-		if !remote.MaskedOnly {
+		remotePolicySHA := strings.TrimSpace(remote.MaskingPolicySHA)
+		dlePolicySHA := strings.TrimSpace(remote.DLEProperties[maskingPolicySHAPropKey])
+
+		switch {
+		case !remote.MaskedOnly:
 			addError("masking_provenance", "masked_only=true", "masked_only=false",
 				"unmasked snapshot rejected: local/organization policy requires masked-only snapshots")
-		} else if strings.TrimSpace(remote.MaskingPolicySHA) == "" {
+		case remotePolicySHA == "":
 			addError("masking_provenance", "masking_policy_sha required", "",
 				"snapshot rejected: masked_only is set but masking_policy_sha provenance is missing")
-		} else if len(local.AllowedMaskingPolicySHAs) > 0 && !slices.Contains(local.AllowedMaskingPolicySHAs, remote.MaskingPolicySHA) {
+		case !IsValidMaskingPolicySHA(remotePolicySHA):
+			addError("masking_provenance", "valid sha256 digest", remotePolicySHA,
+				fmt.Sprintf("snapshot rejected: masking_policy_sha %q is not a valid sha256 digest", remotePolicySHA))
+		case dlePolicySHA != "" && dlePolicySHA != remotePolicySHA:
+			addError("masking_provenance", dlePolicySHA, remotePolicySHA,
+				"snapshot rejected: manifest masking_policy_sha does not match dle:masking_policy_sha property")
+		case len(local.AllowedMaskingPolicySHAs) == 0:
+			addError("masking_provenance", "allowed_masking_policy_shas required", remotePolicySHA,
+				"snapshot rejected: local masked-only policy has no allowed masking_policy_sha configured")
+		case !slices.Contains(local.AllowedMaskingPolicySHAs, remotePolicySHA):
 			addError("masking_provenance",
 				strings.Join(local.AllowedMaskingPolicySHAs, ","),
-				remote.MaskingPolicySHA,
-				fmt.Sprintf("snapshot masking policy SHA %q is not in the allowed policy list", remote.MaskingPolicySHA))
+				remotePolicySHA,
+				fmt.Sprintf("snapshot masking policy SHA %q is not in the allowed policy list", remotePolicySHA))
 		}
 	}
 
@@ -187,6 +215,7 @@ func CompatibilityError(report models.CompatibilityReport) error {
 	}
 
 	msgs := make([]string, 0, len(report.Issues))
+
 	for _, issue := range report.Issues {
 		if issue.Severity == severityError {
 			msgs = append(msgs, fmt.Sprintf("[%s] %s", issue.Check, issue.Message))
@@ -228,6 +257,10 @@ func ApplyEnvHeaders(h http.Header, env LocalEnv) {
 
 	if env.RequireMasked {
 		h.Set(HeaderRequireMasked, "true")
+	}
+
+	if len(env.AllowedMaskingPolicySHAs) > 0 {
+		h.Set(HeaderMaskingPolicySHA, strings.Join(env.AllowedMaskingPolicySHAs, ","))
 	}
 }
 
@@ -274,6 +307,14 @@ func LocalEnvFromHeaders(h http.Header) (LocalEnv, error) {
 		env.RequireMasked = v
 	}
 
+	if raw := strings.TrimSpace(h.Get(HeaderMaskingPolicySHA)); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if sha := strings.TrimSpace(part); sha != "" {
+				env.AllowedMaskingPolicySHAs = append(env.AllowedMaskingPolicySHAs, sha)
+			}
+		}
+	}
+
 	return env, nil
 }
 
@@ -297,6 +338,10 @@ func ApplyManifestHeaders(h http.Header, m models.SnapshotManifest, mode models.
 
 	if m.PGMajor > 0 {
 		h.Set(HeaderPGMajor, strconv.Itoa(m.PGMajor))
+	}
+
+	if m.PGMinor > 0 {
+		h.Set(HeaderPGMinor, strconv.Itoa(m.PGMinor))
 	}
 
 	if m.GlibcVersion != "" {
@@ -330,5 +375,6 @@ func normalizeArch(arch string) string {
 func normalizeFeature(feature string) string {
 	f := strings.ToLower(strings.TrimSpace(feature))
 	f = strings.TrimPrefix(f, "feature@")
+
 	return f
 }

@@ -12,7 +12,7 @@ type PullMode string
 const (
 	// PullModeFull sends a full snapshot stream (zfs send -c <target>).
 	PullModeFull PullMode = "full"
-	// PullModeIncremental sends an incremental stream from a common GUID base (zfs send -c -i <base> <target>).
+	// PullModeIncremental sends an incremental stream from a common GUID base (zfs send -c -I <base> <target>).
 	PullModeIncremental PullMode = "incremental"
 	// PullModeResume resumes an interrupted receive using a ZFS receive_resume_token (zfs send -t <token>).
 	PullModeResume PullMode = "resume"
@@ -73,25 +73,28 @@ type CompatibilityReport struct {
 
 // PullRequest requests a pull sync from a configured remote.
 type PullRequest struct {
-	Remote        string `json:"remote"`
-	Branch        string `json:"branch"`
-	TargetDataset string `json:"target_dataset,omitempty"`
-	RequireMasked bool   `json:"require_masked,omitempty"`
-	Resume        bool   `json:"resume,omitempty"`
-	DryRun        bool   `json:"dry_run,omitempty"`
+	Remote             string `json:"remote"`
+	Branch             string `json:"branch"`
+	TargetDataset      string `json:"target_dataset,omitempty"`
+	RequireMasked      bool   `json:"require_masked,omitempty"`
+	Resume             bool   `json:"resume,omitempty"`
+	Force              bool   `json:"force,omitempty"`
+	SkipIntermediaries bool   `json:"skip_intermediaries,omitempty"`
+	DryRun             bool   `json:"dry_run,omitempty"`
 }
 
 // PullPlan describes the negotiated transfer strategy before streaming bytes.
 type PullPlan struct {
-	Remote         string              `json:"remote"`
-	Branch         string              `json:"branch"`
-	Mode           PullMode            `json:"mode"`
-	BaseGUID       string              `json:"base_guid,omitempty"`
-	BaseSnapshot   string              `json:"base_snapshot,omitempty"`
-	TargetGUID     string              `json:"target_guid"`
-	TargetSnapshot string              `json:"target_snapshot"`
-	ResumeToken    string              `json:"resume_token,omitempty"`
-	Compatibility  CompatibilityReport `json:"compatibility"`
+	Remote             string              `json:"remote"`
+	Branch             string              `json:"branch"`
+	Mode               PullMode            `json:"mode"`
+	BaseGUID           string              `json:"base_guid,omitempty"`
+	BaseSnapshot       string              `json:"base_snapshot,omitempty"`
+	TargetGUID         string              `json:"target_guid"`
+	TargetSnapshot     string              `json:"target_snapshot"`
+	ResumeToken        string              `json:"resume_token,omitempty"`
+	SkipIntermediaries bool                `json:"skip_intermediaries,omitempty"`
+	Compatibility      CompatibilityReport `json:"compatibility"`
 }
 
 // PullResult summarizes the outcome of a pull operation.

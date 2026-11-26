@@ -378,6 +378,7 @@ func (s *Server) Run(ctx context.Context) error {
 	reportLaunching(s.Config)
 
 	goroutine.Loop(ctx, "auto-deletion sweeper", func() { s.runAutoDeletion(ctx) })
+	goroutine.Loop(ctx, "pull hold cleanup", func() { s.runPullHoldCleanup(ctx) })
 
 	return s.httpSrv.ListenAndServe()
 }
