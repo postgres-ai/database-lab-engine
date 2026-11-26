@@ -102,7 +102,7 @@ export type RawVerifyResult = {
 
 export type Tone = 'ok' | 'warn' | 'bad' | 'info' | 'neutral'
 
-export const EXIT_CODES: Record<Verdict, number> = { PASS: 0, WARN: 1, FAIL: 2 }
+export const EXIT_CODES: Record<Verdict, number> = { PASS: 0, WARN: 0, FAIL: 4 }
 
 export const DEFAULT_LOCK_BUDGET_MS = 1000
 

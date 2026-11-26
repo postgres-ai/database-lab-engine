@@ -70,6 +70,11 @@ func (s *Server) upgradeClone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := s.authorizeCloneAccess(r, clone); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
 	plan, err := s.startCloneUpgrade(clone, upgradeRequest.DockerImage)
 	if err != nil {
 		api.SendError(w, r, err)

@@ -36,9 +36,10 @@ export type CallOptions = { demo?: boolean }
 // or fake sub-second rewind would be worse than surfacing the error.
 export type Result<T> = { data: T; source: Source; error: null } | { data: null; source: 'live'; error: string }
 
-// Only these status codes indicate a read-only v5 endpoint is not deployed on this engine yet.
-// Real errors (500, 502-504, network failures) are never treated as "not deployed".
-const NOT_DEPLOYED = [404, 405, 501]
+// Only 405/501 indicate an endpoint is genuinely not implemented on an older engine.
+// HTTP 404 is an ordinary resource state (e.g. no Supabase stack started yet, unknown clone)
+// and must NEVER substitute fabricated demo fixtures when Demo Mode is off.
+const NOT_DEPLOYED = [405, 501]
 
 const STATUS_TEXT: Record<number, string> = {
   400: 'Bad Request',
@@ -504,7 +505,10 @@ export const explainQuery = async (req: ExplainRequest, options?: CallOptions): 
   return { ...result, data: normalizeExplainResponse(result.data, req.passes) }
 }
 
-export type VerifyMigrationOptions = CallOptions & { maxAccessExclusiveMs?: number }
+export type VerifyMigrationOptions = CallOptions & {
+  maxAccessExclusiveMs?: number
+  resetAfter?: boolean
+}
 
 export const verifyMigration = async (
   cloneId: string,
@@ -512,10 +516,11 @@ export const verifyMigration = async (
   options?: VerifyMigrationOptions,
 ): Promise<Result<VerifyResult>> => {
   const maxAccessExclusiveMs = options?.maxAccessExclusiveMs ?? DEFAULT_MAX_ACCESS_EXCLUSIVE_MS
+  const resetAfter = options?.resetAfter ?? true
   const result = await mutate<RawVerifyResult>(
     `/clone/${encodeURIComponent(cloneId)}/verify-migration`,
     () => demo.verify(sql),
-    post({ sql, max_access_exclusive_ms: maxAccessExclusiveMs }),
+    post({ sql, max_access_exclusive_ms: maxAccessExclusiveMs, reset_after: resetAfter }),
     options,
   )
   if (result.data === null) return result
@@ -733,7 +738,7 @@ const buildDiffRequestBody = (req: DiffRequest): Record<string, unknown> => {
 }
 
 export const getDiff = async (req: DiffRequest, options?: CallOptions): Promise<Result<DiffResponse>> => {
-  const result = await call<RawDiffResponse>(
+  const result = await mutate<RawDiffResponse>(
     '/diff',
     () => demo.diff(),
     post(buildDiffRequestBody(req)),
@@ -808,15 +813,16 @@ type RawSupabaseState = {
 }
 
 const normalizeSupabaseState = (raw: RawSupabaseState): SupabaseState => {
-  const blockExternalWebhooks =
-    raw.blockExternalWebhooks ?? (raw.safeSinksEnabled || raw.sinksApplied || raw.networkIsolated)
+  // Only report database webhooks/pg_net as blocked when sinks were actually applied
+  // or network isolation is enforced (never from safeSinksEnabled config alone).
+  const sinksActive = Boolean(raw.sinksApplied || raw.networkIsolated)
+  const blockExternalWebhooks = raw.blockExternalWebhooks ?? sinksActive
   const blockExternalEmail =
-    raw.blockExternalEmail ?? (raw.safeSinksEnabled || Boolean(raw.urls?.mailpitUi) || raw.networkIsolated)
+    raw.blockExternalEmail ?? (Boolean(raw.urls?.mailpitUi) || sinksActive)
 
   const sinks: SinkStatus[] = Array.isArray(raw.sinks)
     ? raw.sinks
-    : raw.safeSinksEnabled !== undefined ||
-        raw.sinksApplied !== undefined ||
+    : raw.sinksApplied !== undefined ||
         raw.networkIsolated !== undefined ||
         raw.blockExternalWebhooks !== undefined ||
         raw.blockExternalEmail !== undefined ||
@@ -824,7 +830,7 @@ const normalizeSupabaseState = (raw: RawSupabaseState): SupabaseState => {
       ? [
           {
             name: 'pg_net',
-            blocked: Boolean(raw.sinksApplied || raw.safeSinksEnabled || raw.networkIsolated),
+            blocked: sinksActive,
             captured: 0,
           },
           {
@@ -861,14 +867,28 @@ const normalizeSupabaseState = (raw: RawSupabaseState): SupabaseState => {
 }
 
 export const getSupabaseState = async (branchId = 'main', options?: CallOptions): Promise<Result<SupabaseState>> => {
-  const result = await call<RawSupabaseState>(
-    `/supabase/branch/${encodeURIComponent(branchId)}/stack`,
-    () => demo.supabaseState(),
-    undefined,
-    options,
-  )
-  if (result.data === null) return result
-  return { ...result, data: normalizeSupabaseState(result.data) }
+  if (options?.demo) return { data: normalizeSupabaseState(demo.supabaseState()), source: 'demo', error: null }
+  const { response, error } = await safeRequest(`/supabase/branch/${encodeURIComponent(branchId)}/stack`)
+  if (!response) return { data: null, source: 'live', error: error ?? 'Network error: unable to reach DBLab engine' }
+  if (response.status === 404) {
+    // 404 on a live engine means no Supabase stack is started for this clone yet — NOT demo data.
+    return {
+      data: {
+        branchId,
+        budgetMiB: 0,
+        profile: 'api',
+        state: 'stopped',
+        sinks: [],
+      },
+      source: 'live',
+      error: null,
+    }
+  }
+  if (response.ok) {
+    return { data: normalizeSupabaseState(await parseResponseJson<RawSupabaseState>(response)), source: 'live', error: null }
+  }
+  if (isNotDeployed(response)) return { data: normalizeSupabaseState(demo.supabaseState()), source: 'demo', error: null }
+  return { data: null, source: 'live', error: await errorMessage(response) }
 }
 
 export type UpdateSupabaseStackOptions = CallOptions & {
@@ -935,17 +955,22 @@ export const mintAuthJwt = (branchId: string, req: ImpersonationRequest, options
 type RawInboxResponse = RawMailMessage[] | { messages?: RawMailMessage[] | null } | null
 
 export const listMail = async (branchId = 'main', options?: CallOptions): Promise<Result<MailMessage[]>> => {
-  const result = await call<RawInboxResponse>(
-    `/supabase/branch/${encodeURIComponent(branchId)}/inbox`,
-    () => demo.mail(),
-    undefined,
-    options,
-  )
-  if (result.error !== null) return result
-  const rawList = Array.isArray(result.data)
-    ? result.data
-    : result.data && Array.isArray(result.data.messages)
-      ? result.data.messages
-      : []
-  return { ...result, data: rawList.map((m, i) => normalizeMailMessage(m, i)) }
+  if (options?.demo) return { data: demo.mail().map((m, i) => normalizeMailMessage(m, i)), source: 'demo', error: null }
+  const { response, error } = await safeRequest(`/supabase/branch/${encodeURIComponent(branchId)}/inbox`)
+  if (!response) return { data: null, source: 'live', error: error ?? 'Network error: unable to reach DBLab engine' }
+  if (response.status === 404) {
+    // 404 on a live engine means no Mailpit inbox is active for this branch yet — return empty inbox, never demo emails.
+    return { data: [], source: 'live', error: null }
+  }
+  if (response.ok) {
+    const data = await parseResponseJson<RawInboxResponse>(response)
+    const rawList = Array.isArray(data)
+      ? data
+      : data && Array.isArray(data.messages)
+        ? data.messages
+        : []
+    return { data: rawList.map((m, i) => normalizeMailMessage(m, i)), source: 'live', error: null }
+  }
+  if (isNotDeployed(response)) return { data: demo.mail().map((m, i) => normalizeMailMessage(m, i)), source: 'demo', error: null }
+  return { data: null, source: 'live', error: await errorMessage(response) }
 }

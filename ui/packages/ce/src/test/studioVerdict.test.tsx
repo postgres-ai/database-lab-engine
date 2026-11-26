@@ -40,8 +40,8 @@ describe('deriveVerdict', () => {
 describe('resolveVerdict', () => {
   it('maps verdicts to exit codes when the engine omits one', () => {
     expect(resolveVerdict({ ...base })).toEqual({ verdict: 'PASS', exitCode: 0, tone: 'ok' })
-    expect(resolveVerdict({ ...base, locks: [lock(10)] })).toEqual({ verdict: 'WARN', exitCode: 1, tone: 'warn' })
-    expect(resolveVerdict({ ...base, locks: [lock(2000)] })).toEqual({ verdict: 'FAIL', exitCode: 2, tone: 'bad' })
+    expect(resolveVerdict({ ...base, locks: [lock(10)] })).toEqual({ verdict: 'WARN', exitCode: 0, tone: 'warn' })
+    expect(resolveVerdict({ ...base, locks: [lock(2000)] })).toEqual({ verdict: 'FAIL', exitCode: 4, tone: 'bad' })
   })
 
   it('trusts the verdict and exit code reported by the engine', () => {
@@ -87,8 +87,8 @@ describe('staticVerify', () => {
 describe('verdict rendering', () => {
   it.each([
     [{}, 'PASS', '0'],
-    [{ locks: [lock(40)] }, 'WARN', '1'],
-    [{ hazards: [{ kind: 'drop_table', object: 'events', detail: '' }] }, 'FAIL', '2'],
+    [{ locks: [lock(40)] }, 'WARN', '0'],
+    [{ hazards: [{ kind: 'drop_table', object: 'events', detail: '' }] }, 'FAIL', '4'],
   ])('renders the banner with verdict and exit code', (patch, verdict, exit) => {
     render(<VerdictBanner result={{ ...base, ...patch } as VerifyResult} />)
     expect(screen.getByTestId('verdict-banner')).toHaveTextContent(verdict)

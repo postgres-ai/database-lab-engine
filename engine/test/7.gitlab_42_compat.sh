@@ -264,10 +264,12 @@ OBS_SUMMARY_CODE=$(curl -s -o /dev/null -w '%{http_code}' \
   "${BASE_URL}/observation/summary/${CLONE_ID}/999999")
 test "${OBS_SUMMARY_CODE}" -eq 404
 
-### Step 9. Data branching lifecycle via legacy `dblab` CLI
-dblab branch | jq -e 'length >= 1' > /dev/null
+### Step 9. Data branching lifecycle via legacy `dblab` CLI and HTTP /branches
+curl -fsS -H "Verification-Token: ${VERIFICATION_TOKEN}" "${BASE_URL}/branches" | jq -e 'length >= 1 and (has("ok") | not)' > /dev/null
+dblab branch | grep -q "main"
 dblab branch create 001-gitlab-compat
-dblab branch log 001-gitlab-compat | jq -e 'length >= 1' > /dev/null
+dblab branch | grep -q "001-gitlab-compat"
+dblab log 001-gitlab-compat | grep -q .
 
 BRANCH_CLONE_ID="gitlab-branch-clone"
 dblab clone create \
@@ -276,7 +278,7 @@ dblab clone create \
   --branch 001-gitlab-compat \
   --id "${BRANCH_CLONE_ID}"
 
-dblab branch snapshot --clone-id "${BRANCH_CLONE_ID}" --message "gitlab compat commit"
+dblab commit --clone-id "${BRANCH_CLONE_ID}" --message "gitlab compat commit"
 dblab clone destroy "${BRANCH_CLONE_ID}"
 dblab branch delete 001-gitlab-compat
 

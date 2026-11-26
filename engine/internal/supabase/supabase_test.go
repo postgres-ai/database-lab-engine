@@ -1769,4 +1769,34 @@ func TestSupabasePIIIsolation_StudioPortsFailClosedRollbackReloadAndSinks(t *tes
 		require.NoError(t, orch.Down(ctx, "shared-b"))
 		assert.Equal(t, 2, rt.KongReloadCount(SharedKongContainerName), "tearing down 2nd branch while 1st remains must trigger ReloadSharedKong")
 	})
+
+	t.Run("reloads isolated per-branch Kong when updating an existing PII-isolated stack", func(t *testing.T) {
+		rt := NewMemoryRuntime()
+		orch := NewOrchestrator(rt, WithKongConfigDir(t.TempDir()), WithStorageBaseDir(t.TempDir()))
+
+		status1, err := orch.UpWithOptions(ctx, "pii-reload", models.SupabaseBranchRequest{
+			Profile:     models.SupabaseProfileAPI,
+			PIIIsolated: true,
+			DBConnStr:   "postgres://postgres:pw@127.0.0.1:6001/postgres?sslmode=disable",
+		}, StartOptions{CloneContainerName: "dblab_clone_6001"})
+		require.NoError(t, err)
+		var isoKongName string
+		for _, svc := range status1.Services {
+			if svc.Name == "kong" {
+				isoKongName = svc.ContainerName
+				break
+			}
+		}
+		require.NotEmpty(t, isoKongName)
+		assert.Equal(t, 0, rt.KongReloadCount(isoKongName), "initial isolated Kong startup reads kong-<slug>.yml directly")
+
+		_, err = orch.UpWithOptions(ctx, "pii-reload", models.SupabaseBranchRequest{
+			Profile:           models.SupabaseProfileFull,
+			PIIIsolated:       true,
+			AppContainerImage: "nginx:alpine",
+			DBConnStr:         "postgres://postgres:pw@127.0.0.1:6001/postgres?sslmode=disable",
+		}, StartOptions{CloneContainerName: "dblab_clone_6001"})
+		require.NoError(t, err)
+		assert.Equal(t, 1, rt.KongReloadCount(isoKongName), "updating routes on an existing PII-isolated stack must reload isolated Kong")
+	})
 }

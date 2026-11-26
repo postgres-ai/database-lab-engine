@@ -198,6 +198,15 @@ export const MailInbox = ({ messages }: { messages: MailInboxItem[] }) => {
 
 export const SinkBadges = ({ state, source = 'live' }: { state: SupabaseState; source?: Source | null }) => {
   const sinks = state.sinks ?? []
+  if (sinks.length === 0) {
+    return (
+      <div className={styles.notice} data-testid="sinks-summary">
+        {state.state === 'stopped'
+          ? 'No Supabase stack running on this clone yet.'
+          : 'Safe sinks are not applied on this branch.'}
+      </div>
+    )
+  }
   const summary = sinkSummary(sinks)
   const isDemo = source === 'demo'
   return (

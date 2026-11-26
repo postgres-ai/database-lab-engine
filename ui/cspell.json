@@ -236,6 +236,7 @@
     "Cond",
     "subclones",
     "sqlstate",
-    "openapi"
+    "openapi",
+    "libpq"
   ]
 }

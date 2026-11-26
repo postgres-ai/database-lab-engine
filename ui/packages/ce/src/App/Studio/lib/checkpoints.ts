@@ -77,6 +77,58 @@ export const normalizeRewindResult = (
   durationMs: raw.rewindDurationMs ?? raw.durationMs ?? 0,
 })
 
+type ParsedEndpoint = { host: string; port: string; user: string; dbname: string }
+
+const normalizeHost = (host: string) => {
+  const h = host.trim().toLowerCase()
+  return h === '127.0.0.1' || h === '::1' || h === '[::1]' ? 'localhost' : h
+}
+
+// parseDsnEndpoint extracts canonical host/port/user/dbname from either a postgresql:// URI
+// or a libpq keyword string (`host=... port=... user=... dbname=...`) returned by the engine.
+export const parseDsnEndpoint = (dsn: string): ParsedEndpoint | null => {
+  const trimmed = dsn.trim()
+  if (!trimmed) return null
+  if (/^postgres(ql)?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed)
+      return {
+        host: normalizeHost(u.hostname || 'localhost'),
+        port: u.port || '5432',
+        user: decodeURIComponent(u.username || ''),
+        dbname: decodeURIComponent(u.pathname.replace(/^\/+/, '') || 'postgres'),
+      }
+    } catch {
+      return null
+    }
+  }
+  const kv: Record<string, string> = {}
+  const re = /([a-z_]+)\s*=\s*(?:'([^']*)'|(\S+))/gi
+  let m: RegExpExecArray | null = re.exec(trimmed)
+  while (m !== null) {
+    kv[m[1].toLowerCase()] = m[2] ?? m[3] ?? ''
+    m = re.exec(trimmed)
+  }
+  if (!kv.host && !kv.port && !kv.dbname && !kv.user) return null
+  return {
+    host: normalizeHost(kv.host || 'localhost'),
+    port: kv.port || '5432',
+    user: kv.user || '',
+    dbname: kv.dbname || 'postgres',
+  }
+}
+
+export const sameDsnEndpoint = (actual: string, expected: string): boolean => {
+  if (actual.trim() === expected.trim()) return true
+  const a = parseDsnEndpoint(actual)
+  const b = parseDsnEndpoint(expected)
+  if (!a || !b) return false
+  if (a.host !== b.host || a.port !== b.port) return false
+  if (a.user && b.user && a.user !== b.user) return false
+  if (a.dbname && b.dbname && a.dbname !== b.dbname) return false
+  return true
+}
+
 const safeTimestamp = (iso: string) => {
   const ts = Date.parse(iso)
   return Number.isNaN(ts) ? 0 : ts

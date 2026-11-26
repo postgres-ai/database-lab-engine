@@ -422,7 +422,7 @@ describe('real Go engine v5 contracts (client.ts)', () => {
     const r = await verifyMigration('clone-alpha-01', 'create index idx on orders(id);')
     expect(request).toHaveBeenCalledWith('/clone/clone-alpha-01/verify-migration', {
       method: 'POST',
-      body: JSON.stringify({ sql: 'create index idx on orders(id);', max_access_exclusive_ms: 500 }),
+      body: JSON.stringify({ sql: 'create index idx on orders(id);', max_access_exclusive_ms: 500, reset_after: true }),
     })
     expect(r.source).toBe('live')
     expect(r.data?.verdict).toBe('FAIL')

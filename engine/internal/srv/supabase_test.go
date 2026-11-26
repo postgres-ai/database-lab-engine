@@ -890,3 +890,25 @@ func TestSupabaseHandlers_AuthorizeCloneAccessAndDottedID(t *testing.T) {
 	_, valid := parseSupabaseBranchID(badReq)
 	assert.False(t, valid)
 }
+
+func TestDestroyClone_CleansUpSupabaseStack(t *testing.T) {
+	rt := supabase.NewMemoryRuntime()
+	orch := supabase.NewOrchestrator(rt, supabase.WithKongConfigDir(t.TempDir()), supabase.WithStorageBaseDir(t.TempDir()))
+
+	s := &Server{}
+	s.setSupabaseController(orch, nil)
+	t.Cleanup(s.clearSupabaseController)
+
+	_, err := orch.Up(context.Background(), "orphan-check", models.SupabaseBranchRequest{
+		Profile: models.SupabaseProfileAPI,
+	})
+	require.NoError(t, err)
+
+	_, err = orch.Status(context.Background(), "orphan-check")
+	require.NoError(t, err)
+
+	s.cleanupSupabaseStackForClone(context.Background(), "orphan-check")
+
+	_, err = orch.Status(context.Background(), "orphan-check")
+	assert.ErrorIs(t, err, supabase.ErrStackNotFound)
+}

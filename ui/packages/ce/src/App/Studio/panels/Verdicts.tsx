@@ -185,7 +185,7 @@ export const DiffResults = ({ diff }: { diff: DiffResponse }) => {
           </div>
         </div>
       )}
-      {changes.length > 0 && warnings.length === 0 && (
+      {changes.length > 0 && (
         <div className={styles.stack}>
           <span className={styles.eyebrow}>Schema changes</span>
           <div className={local.diffGrid}>

@@ -3877,23 +3877,21 @@ components:
       type: object
       required:
       - checkpoint
-      - discardedCheckpoints
-      - connection
-      - durationMs
+      - dsn
+      - rewindDurationMs
       properties:
         checkpoint:
           $ref: '#/components/schemas/Checkpoint'
-        discardedCheckpoints:
-          type: array
-          description: Names of the checkpoints taken after the target. A rewind removes them.
-          items:
-            type: string
-        connection:
-          allOf:
-          - $ref: '#/components/schemas/Connection'
-          description: Same host, port and database as before the rewind.
-        durationMs:
+        dsn:
+          type: string
+          description: Libpq connection string on the same host, port, and database as before the rewind.
+        host:
+          type: string
+        port:
+          type: string
+        rewindDurationMs:
           type: integer
+          description: Time in milliseconds taken to rewind the clone to the checkpoint.
     Connection:
       type: object
       description: How to reach a database. It never holds a password.
@@ -3912,40 +3910,64 @@ components:
           type: string
     VerifyMigration:
       type: object
-      required:
-      - sql
+      description: Request payload for POST /clone/{id}/verify-migration and POST /verify-migration/analyze. Either sql or statements is required.
       properties:
         sql:
           type: string
-          description: The migration to run. One or more statements.
-          minLength: 1
-        dbName:
+          description: Migration SQL to run or analyze. One or more statements.
+        statements:
+          type: array
+          description: Pre-split SQL statements (alternative to sql).
+          items:
+            type: string
+        db_name:
           type: string
           description: 'Database to run in. Default: the database of the clone.'
-        lockTimeoutMs:
+        lock_timeout:
+          type: string
+          description: PostgreSQL lock_timeout duration (e.g. "2s"). Default is "2s".
+          default: 2s
+        statement_timeout:
+          type: string
+          description: PostgreSQL statement_timeout duration (e.g. "5m"). Default is "5m".
+          default: 5m
+        max_access_exclusive_ms:
           type: integer
-          description: 'lock_timeout for the run. Default: no limit, so the full lock time is measured.'
+          description: The verdict fails when a statement holds AccessExclusiveLock longer than this threshold (ms). Also accepts legacy alias max_lock_ms.
           minimum: 0
-        statementTimeoutMs:
-          type: integer
-          minimum: 0
-        maxAccessExclusiveLockMs:
-          type: integer
-          description: The verdict fails when a statement holds AccessExclusiveLock longer than this.
-          minimum: 0
-          default: 10000
-        rewind:
+          default: 500
+        fail_on_rewrite:
           type: boolean
-          description: Take a checkpoint before the run and rewind to it afterwards, so the clone stays unchanged.
+          description: Fail the verdict when pg_class.relfilenode changes (table rewrite).
           default: true
-      additionalProperties: false
+        fail_on_data_loss:
+          type: boolean
+          description: Fail the verdict on DROP TABLE/COLUMN or TRUNCATE hazards.
+          default: true
+        fail_on_non_concurrent_index:
+          type: boolean
+          description: Fail the verdict on non-concurrent CREATE INDEX statements.
+          default: true
+        fail_on_invalid_constraint:
+          type: boolean
+          description: Fail the verdict on constraints left NOT VALID (default false -> warn).
+          default: false
+        reset_after:
+          type: boolean
+          description: Reset the clone back to its pre-run state synchronously after verification.
+          default: false
     MigrationVerdict:
       type: object
       required:
       - verdict
-      - durationMs
-      - checks
-      - rewound
+      - exit_code
+      - execution_time_ms
+      - succeeded
+      - locks
+      - rewrites
+      - hazards
+      - invalid_constraints
+      - summary
       properties:
         verdict:
           type: string
@@ -3953,261 +3975,322 @@ components:
           - pass
           - warn
           - fail
-        durationMs:
+        exit_code:
           type: integer
-          description: Total execution time.
+          description: CLI-compatible exit code (0 = pass/warn, 2 = invalid request, 4 = policy failed or SQL error).
+        execution_time_ms:
+          type: integer
+          description: Total execution time in milliseconds.
+        succeeded:
+          type: boolean
+          description: True when all SQL statements executed without database error.
         error:
           type: object
-          description: Set when a statement failed.
+          description: Set when a statement failed during execution.
           required:
+          - statement_index
           - message
           properties:
+            statement_index:
+              type: integer
+              description: Zero-based index of the statement that failed.
             sqlstate:
               type: string
             message:
               type: string
-            statementIndex:
-              type: integer
-              description: Zero-based index of the statement that failed.
-        maxAccessExclusiveLockMs:
-          type: integer
-          description: Longest time one statement held AccessExclusiveLock.
+            detail:
+              type: string
+            hint:
+              type: string
         locks:
           type: array
           items:
             type: object
             required:
-            - object
-            - mode
-            - heldMs
+            - relation
+            - lock_mode
+            - duration_ms
+            - max_duration_ms
             properties:
-              object:
+              relation:
                 type: string
-                description: Schema-qualified name.
-              objectType:
-                type: string
-                examples:
-                - table
-              mode:
+                description: Schema-qualified relation name.
+              lock_mode:
                 type: string
                 examples:
                 - AccessExclusiveLock
-              heldMs:
+              duration_ms:
                 type: integer
-              statementIndex:
+              max_duration_ms:
                 type: integer
         rewrites:
           type: array
-          description: Tables whose `pg_class.relfilenode` changed, that is, tables the migration rewrote.
+          description: Relations whose pg_class.relfilenode changed during migration execution.
           items:
             type: object
             required:
+            - schema
             - table
+            - old_relfilenode
+            - new_relfilenode
+            - size_bytes
             properties:
-              table:
-                type: string
-              sizeBytes:
-                type: integer
-                description: Size of the table before the rewrite.
-        nonConcurrentIndexes:
-          type: array
-          description: Indexes built without `concurrently`.
-          items:
-            type: object
-            required:
-            - index
-            - table
-            properties:
-              index:
+              schema:
                 type: string
               table:
                 type: string
-              sizeBytes:
+              old_relfilenode:
                 type: integer
-        dataLossHazards:
+              new_relfilenode:
+                type: integer
+              size_bytes:
+                type: integer
+        hazards:
           type: array
+          description: Static and runtime safety findings (non-concurrent index, data loss, rewrite, lock threshold).
           items:
             type: object
             required:
-            - kind
-            - object
+            - code
+            - severity
+            - statement_index
+            - message
             properties:
-              kind:
+              code:
+                type: string
+              severity:
                 type: string
                 enum:
-                - drop_table
-                - drop_column
-                - truncate
-                - narrowing_type_change
-              object:
-                type: string
-              statementIndex:
+                - error
+                - warning
+                - info
+              statement_index:
                 type: integer
-        invalidConstraints:
+              message:
+                type: string
+              relation:
+                type: string
+              suggestion:
+                type: string
+        invalid_constraints:
           type: array
-          description: Constraints and indexes left invalid.
+          description: Constraints newly created or transitioned to convalidated = false by the migration.
           items:
             type: object
             required:
-            - name
+            - schema
             - table
+            - constraint_name
             properties:
-              name:
+              schema:
                 type: string
               table:
                 type: string
-              type:
+              constraint_name:
                 type: string
-        checks:
-          type: array
-          description: One entry per rule that was evaluated.
-          items:
-            $ref: '#/components/schemas/Check'
-        rewound:
-          type: boolean
-          description: True when the clone was put back to its state before the run.
-        checkpoint:
+        summary:
           type: string
-          description: Name of the checkpoint taken before the run.
-    Check:
-      type: object
-      required:
-      - id
-      - status
-      - message
-      properties:
-        id:
-          type: string
-          description: Stable id of the check.
-        status:
-          type: string
-          enum:
-          - pass
-          - warn
-          - fail
-        message:
-          type: string
-          description: 'One sentence: what was found.'
-    DiffTarget:
-      type: object
-      description: One side of a diff. Set cloneId (optionally with checkpoint), or branch, or snapshotId.
-      properties:
-        cloneId:
-          type: string
-        checkpoint:
-          type: string
-          description: Checkpoint of the clone. Needs cloneId.
-        branch:
-          type: string
-          description: Head snapshot of a branch.
-        snapshotId:
-          type: string
-      additionalProperties: false
+          description: Human-readable verdict summary.
     DiffRequest:
       type: object
-      required:
-      - from
-      - to
+      description: Compares two clones, branches, or a checkpoint. Also accepts snake_case aliases for clone/branch/checkpoint selectors and include_data.
       properties:
-        from:
-          $ref: '#/components/schemas/DiffTarget'
-        to:
-          $ref: '#/components/schemas/DiffTarget'
-        scope:
+        sourceCloneId:
+          type: string
+        targetCloneId:
+          type: string
+        sourceBranch:
+          type: string
+        targetBranch:
+          type: string
+        checkpointName:
+          type: string
+        schemas:
           type: array
-          description: 'What to compare. Default: both.'
+          description: Restrict comparison to listed schemas; empty compares all non-system schemas.
           items:
             type: string
-            enum:
-            - schema
-            - data
-        dbName:
-          type: string
-      additionalProperties: false
+        includeData:
+          type: boolean
+          default: false
+        includePostgREST:
+          type: boolean
+          default: false
+        postgrestSchemas:
+          type: array
+          description: Schemas exposed by PostgREST; empty defaults to ["public"].
+          items:
+            type: string
     Diff:
       type: object
       required:
-      - identical
+      - sourceCloneId
+      - targetCloneId
+      - generatedAt
+      - hasSchemaChanges
+      - hasBreakingPostgREST
+      - schemaDiff
+      - migrationSQL
+      - summary
       properties:
-        identical:
+        sourceCloneId:
+          type: string
+        targetCloneId:
+          type: string
+        sourceBranch:
+          type: string
+        targetBranch:
+          type: string
+        checkpointName:
+          type: string
+        generatedAt:
+          type: string
+          format: date-time
+        hasSchemaChanges:
           type: boolean
-        schema:
+        hasBreakingPostgREST:
+          type: boolean
+        schemaDiff:
           type: object
           required:
-          - changes
-          - migrationSql
+          - schemas
+          - tables
+          - views
+          - functions
+          - enums
           properties:
-            changes:
+            schemas:
               type: array
               items:
                 type: object
-                required:
-                - kind
-                - objectType
-                - object
-                - ddl
                 properties:
-                  kind:
+                  name:
                     type: string
-                    enum:
-                    - create
-                    - alter
-                    - drop
-                  objectType:
+                  change:
                     type: string
-                    examples:
-                    - table
-                    - index
-                    - function
-                    - policy
-                  object:
-                    type: string
-                  ddl:
-                    type: string
-                    description: Statement that applies this change to `from`.
-                  breaking:
-                    type: boolean
-                    description: True when the change can break a client of the old schema.
-            migrationSql:
-              type: string
-              description: Idempotent SQL that turns the schema of `from` into the schema of `to`.
-        postgrest:
-          type: object
-          description: Changes that break the PostgREST API generated from the schema.
-          properties:
-            breakingChanges:
-              type: array
-              items:
-                type: object
-                required:
-                - object
-                - reason
-                properties:
-                  object:
-                    type: string
-                  reason:
-                    type: string
-        data:
-          type: object
-          properties:
+                    enum: [added, dropped, modified]
             tables:
               type: array
               items:
                 type: object
-                required:
-                - table
-                - rowsFrom
-                - rowsTo
                 properties:
-                  table:
+                  schema:
                     type: string
-                  rowsFrom:
-                    type: integer
-                  rowsTo:
-                    type: integer
-                  estimated:
-                    type: boolean
-                    description: True when the row counts are planner estimates.
+                  name:
+                    type: string
+                  change:
+                    type: string
+                    enum: [added, dropped, modified]
+                  columns:
+                    type: array
+                    items:
+                      type: object
+                  indexes:
+                    type: array
+                    items:
+                      type: object
+                  constraints:
+                    type: array
+                    items:
+                      type: object
+                  policies:
+                    type: array
+                    items:
+                      type: object
+            views:
+              type: array
+              items:
+                type: object
+            functions:
+              type: array
+              items:
+                type: object
+            enums:
+              type: array
+              items:
+                type: object
+        migrationSQL:
+          type: string
+          description: Generated DDL turning source schema into target schema.
+        postgrestWarnings:
+          type: array
+          items:
+            type: object
+            required:
+            - severity
+            - code
+            - object
+            - message
+            properties:
+              severity:
+                type: string
+                enum: [breaking, warning]
+              code:
+                type: string
+              object:
+                type: string
+              message:
+                type: string
+        dataDeltas:
+          type: array
+          items:
+            type: object
+            required:
+            - schema
+            - table
+            - sourceRows
+            - targetRows
+            - rowDelta
+            - sourceBytes
+            - targetBytes
+            - byteDelta
+            - exact
+            properties:
+              schema:
+                type: string
+              table:
+                type: string
+              sourceRows:
+                type: integer
+              targetRows:
+                type: integer
+              rowDelta:
+                type: integer
+              sourceBytes:
+                type: integer
+              targetBytes:
+                type: integer
+              byteDelta:
+                type: integer
+              exact:
+                type: boolean
+        summary:
+          type: object
+          properties:
+            schemasChanged:
+              type: integer
+            tablesAdded:
+              type: integer
+            tablesDropped:
+              type: integer
+            tablesModified:
+              type: integer
+            viewsChanged:
+              type: integer
+            functionsChanged:
+              type: integer
+            enumsChanged:
+              type: integer
+            postgrestBreaking:
+              type: integer
+            postgrestWarnings:
+              type: integer
+            tablesWithDataDiff:
+              type: integer
+            totalRowDelta:
+              type: integer
+            totalByteDelta:
+              type: integer
     JoeSession:
       type: object
       description: 'A Joe session: one user or agent working on one clone.'

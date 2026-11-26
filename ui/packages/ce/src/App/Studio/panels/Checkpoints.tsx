@@ -9,6 +9,7 @@ import {
   normalizeLabel,
   relativeTime,
   RewindResult,
+  sameDsnEndpoint,
   sortTimeline,
   stableDsn,
 } from 'App/Studio/lib/checkpoints'
@@ -78,7 +79,7 @@ export const CheckpointTimeline = ({ checkpoints, headId, busyId, onRewind, onDe
 // because every connected agent would silently keep talking to the old endpoint.
 export const RewindSummary = ({ result, expectedDsn }: { result: RewindResult; expectedDsn: string }) => {
   const latency = latencyPill(result.durationMs)
-  const preserved = result.dsn === expectedDsn
+  const preserved = sameDsnEndpoint(result.dsn, expectedDsn)
   return (
     <div className={styles.stack} data-testid="rewind-summary">
       <div className={styles.row}>

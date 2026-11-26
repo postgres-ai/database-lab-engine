@@ -358,6 +358,7 @@ func (s *Server) destroySnapshotByID(snapshotID string, force bool) error {
 		}
 
 		s.getGovernance().onCloneDestroyed(cloneID)
+		s.cleanupSupabaseStackForClone(context.Background(), cloneID)
 	}
 
 	if !force {
@@ -579,6 +580,11 @@ func (s *Server) createSnapshotClone(w http.ResponseWriter, r *http.Request) {
 	clone, err := s.Cloning.GetClone(createRequest.CloneID)
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
+		return
+	}
+
+	if err := s.authorizeCloneAccess(r, clone); err != nil {
+		api.SendError(w, r, err)
 		return
 	}
 
@@ -860,12 +866,22 @@ func (s *Server) destroyClone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.Cloning != nil {
+		if existing, err := s.Cloning.GetClone(cloneID); err == nil && existing != nil {
+			if authErr := s.authorizeCloneAccess(r, existing); authErr != nil {
+				api.SendError(w, r, authErr)
+				return
+			}
+		}
+	}
+
 	if err := s.Cloning.DestroyClone(cloneID); err != nil {
 		api.SendError(w, r, errors.Wrap(err, "failed to destroy clone"))
 		return
 	}
 
 	s.getGovernance().onCloneDestroyed(cloneID)
+	s.cleanupSupabaseStackForClone(r.Context(), cloneID)
 
 	s.tm.SendEvent(context.Background(), telemetry.CloneDestroyedEvent, telemetry.CloneDestroyed{
 		ID: util.HashID(cloneID),
@@ -1007,6 +1023,15 @@ func (s *Server) patchClone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.Cloning != nil {
+		if existing, err := s.Cloning.GetClone(cloneID); err == nil && existing != nil {
+			if authErr := s.authorizeCloneAccess(r, existing); authErr != nil {
+				api.SendError(w, r, authErr)
+				return
+			}
+		}
+	}
+
 	updatedClone, err := s.Cloning.UpdateClone(cloneID, patchClone)
 	if err != nil {
 		api.SendError(w, r, errors.Wrap(err, "failed to update clone"))
@@ -1035,6 +1060,11 @@ func (s *Server) getClone(w http.ResponseWriter, r *http.Request) {
 	clone, err := s.Cloning.GetClone(cloneID)
 	if err != nil {
 		api.SendNotFoundError(w, r)
+		return
+	}
+
+	if err := s.authorizeCloneAccess(r, clone); err != nil {
+		api.SendError(w, r, err)
 		return
 	}
 
@@ -1124,6 +1154,11 @@ func (s *Server) resetClone(w http.ResponseWriter, r *http.Request) {
 
 	if s.Cloning != nil {
 		if existing, err := s.Cloning.GetClone(cloneID); err == nil && existing != nil {
+			if authErr := s.authorizeCloneAccess(r, existing); authErr != nil {
+				api.SendError(w, r, authErr)
+				return
+			}
+
 			clone = existing
 			ownerUser = existing.DB.OwnerUser
 		}
@@ -1136,6 +1171,16 @@ func (s *Server) resetClone(w http.ResponseWriter, r *http.Request) {
 		}
 
 		return
+	}
+
+	if s.hasNonIsolatedSupabaseStack(r.Context(), cloneID) {
+		if decision := s.getGovernance().evaluatePreviewIsolation(cloneID, targetSnapshotID, false); !decision.Allowed {
+			if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
+				api.SendError(w, r, err)
+			}
+
+			return
+		}
 	}
 
 	if err := s.Cloning.ResetClone(cloneID, resetOptions); err != nil {

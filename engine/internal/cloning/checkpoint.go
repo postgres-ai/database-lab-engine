@@ -7,8 +7,11 @@ package cloning
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/rs/xid"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/zfs"
@@ -236,6 +239,101 @@ func (c *Base) ListCheckpoints(_ context.Context, cloneID string) ([]models.Chec
 	}
 
 	return checkpoints, nil
+}
+
+// StartCheckpointDiffClone starts a short-lived read-only clone directly from a ZFS checkpoint
+// snapshot (<cloneDataset>@cp_<name>) so POST /diff can compare a running clone against one of
+// its checkpoints. The caller MUST invoke the returned cleanup function to stop and remove the
+// ephemeral clone and its ZFS dataset.
+func (c *Base) StartCheckpointDiffClone(_ context.Context, sourceCloneID, checkpointName string) (string, func(), error) {
+	cs, err := c.readClone(sourceCloneID, false)
+	if err != nil {
+		return "", nil, err
+	}
+
+	checkpoints, err := c.checkpoints().ListCheckpoints(cs.session, &cs.clone)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to list checkpoints for clone %q: %w", sourceCloneID, err)
+	}
+
+	var matched *models.Checkpoint
+
+	for i := range checkpoints {
+		cp := &checkpoints[i]
+		if cp.Name == checkpointName || cp.SnapshotID == checkpointName || strings.HasSuffix(cp.SnapshotID, "@"+checkpointName) {
+			matched = cp
+			break
+		}
+	}
+
+	if matched == nil {
+		return "", nil, models.New(
+			models.ErrCodeNotFound,
+			fmt.Sprintf("checkpoint %q not found on clone %q", checkpointName, sourceCloneID),
+		)
+	}
+
+	poolName := ""
+	if cs.clone.Snapshot != nil {
+		poolName = cs.clone.Snapshot.Pool
+	}
+
+	dbUser := cs.clone.DB.Username
+	if dbUser == "" {
+		dbUser = "postgres"
+	}
+
+	tempID := "diff-cp-" + xid.New().String()
+	now := time.Now()
+	tempClone := &models.Clone{
+		ID:     tempID,
+		Branch: cs.clone.Branch,
+		Snapshot: &models.Snapshot{
+			ID:     matched.SnapshotID,
+			Pool:   poolName,
+			Branch: cs.clone.Branch,
+		},
+		CreatedAt: models.NewLocalTime(now),
+		DBVersion: cs.clone.DBVersion,
+		Status: models.Status{
+			Code:    models.StatusCreating,
+			Message: models.CloneMessageCreating,
+		},
+		DB: models.Database{
+			Username:  dbUser,
+			DBName:    cs.clone.DB.DBName,
+			OwnerUser: cs.clone.DB.OwnerUser,
+		},
+	}
+
+	ephemeralUser := resources.EphemeralUser{
+		Name:        dbUser,
+		Password:    "DiffCp!" + xid.New().String(),
+		AvailableDB: cs.clone.DB.DBName,
+	}
+
+	session, err := c.provision.StartSession(tempClone, ephemeralUser, nil)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to start ephemeral checkpoint diff clone for %q: %w", checkpointName, err)
+	}
+
+	tempClone.DB.Password = ephemeralUser.Password
+
+	w := NewCloneWrapper(tempClone, now)
+	c.setWrapper(tempID, w)
+	c.fillCloneSession(tempID, session)
+
+	cleanup := func() {
+		c.cloneMutex.Lock()
+		delete(c.clones, tempID)
+		c.cloneMutex.Unlock()
+
+		if stopErr := c.provision.StopSession(session, tempClone); stopErr != nil {
+			log.Errf("failed to stop ephemeral checkpoint diff clone %s: %v", tempID, stopErr)
+		}
+	}
+
+	return tempID, cleanup, nil
 }
 
 // DeleteCheckpoint destroys a checkpoint of a clone.

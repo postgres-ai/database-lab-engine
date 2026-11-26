@@ -208,8 +208,8 @@ describe('pgprism.dev handoff', () => {
 
   it('renders an Open in pgprism.dev link with Console subtitle and copies EXPLAIN JSON on click', async () => {
     request.mockImplementation((path: string) => {
-      if (path === '/status') return Promise.resolve(new Response(null, { status: 404 }))
-      return Promise.resolve(new Response(null, { status: 404 }))
+      if (path === '/status') return Promise.resolve(new Response(null, { status: 501 }))
+      return Promise.resolve(new Response(null, { status: 501 }))
     })
 
     render(

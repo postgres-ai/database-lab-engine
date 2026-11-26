@@ -47,7 +47,7 @@ beforeEach(() => {
 
 describe('v5 client', () => {
   it.each([
-    [404, '', true],
+    [404, '', false],
     [405, '', true],
     [501, '', true],
     [500, 'Unknown error', false],
@@ -65,9 +65,15 @@ describe('v5 client', () => {
     expect(await call('/x', () => ({ ok: 0 }))).toEqual({ data: { ok: 1 }, source: 'live', error: null })
   })
 
-  it('falls back to demo data on read-only call when the endpoint is missing (404)', async () => {
-    request.mockResolvedValue(json(404, {}))
+  it('falls back to demo data on read-only call only when endpoint is not implemented (501), never on 404', async () => {
+    request.mockResolvedValue(json(501, {}))
     expect(await call('/x', () => ({ ok: 0 }))).toEqual({ data: { ok: 0 }, source: 'demo', error: null })
+
+    request.mockResolvedValue(json(404, { message: 'not found' }))
+    const notFound = await call('/x', () => ({ ok: 0 }))
+    expect(notFound.data).toBeNull()
+    expect(notFound.source).toBe('live')
+    expect(notFound.error).toContain('not found')
   })
 
   it.each([
@@ -169,7 +175,7 @@ describe('v5 client', () => {
     await verifyMigration('c1', 'select 1')
     expect(request).toHaveBeenLastCalledWith(
       '/clone/c1/verify-migration',
-      expect.objectContaining({ method: 'POST', body: JSON.stringify({ sql: 'select 1', max_access_exclusive_ms: 500 }) }),
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ sql: 'select 1', max_access_exclusive_ms: 500, reset_after: true }) }),
     )
 
     await getDiff({ from: 'main', to: 'feat' })
@@ -230,8 +236,8 @@ describe('Studio shell', () => {
     expect(shortcutTarget('x')).toBeNull()
   })
 
-  it('renders the command center on demo data and navigates with the keyboard', async () => {
-    request.mockResolvedValue(json(404, {}))
+  it('renders the command center on demo data when endpoint is 501 and navigates with the keyboard', async () => {
+    request.mockResolvedValue(json(501, {}))
     render(
       <MemoryRouter initialEntries={['/studio']}>
         <Studio />
@@ -249,7 +255,11 @@ describe('Studio shell', () => {
   })
 
   it('surfaces real error on verify 404 and only runs static demo after clicking Try Demo Mode', async () => {
-    request.mockResolvedValue(json(404, {}))
+    request.mockImplementation(async (path: string) => {
+      if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, cloning: { clones: [clone] } })
+      if (path === '/api/v5/capabilities') return json(200, { zfs: true })
+      return json(404, {})
+    })
     render(
       <MemoryRouter initialEntries={['/studio/verdicts']}>
         <Studio />

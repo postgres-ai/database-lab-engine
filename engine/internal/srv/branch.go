@@ -398,6 +398,11 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := s.authorizeCloneAccess(r, clone); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
 	if clone.Branch == "" {
 		api.SendBadRequestError(w, r, "clone was not created on branch")
 		return

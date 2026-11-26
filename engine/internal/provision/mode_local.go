@@ -233,7 +233,17 @@ func (p *Provisioner) StartSession(clone *models.Clone, user resources.Ephemeral
 	extraConfig map[string]string) (*resources.Session, error) {
 	snapshot, err := p.getSnapshot(clone.Snapshot.ID)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to get snapshots")
+		// Clone ZFS checkpoints (<dataset>@cp_<name>) are not listed in branch snapshots; allow
+		// starting an ephemeral session from them when Pool is explicitly resolved by the engine.
+		if clone.Snapshot != nil && clone.Snapshot.Pool != "" && strings.Contains(clone.Snapshot.ID, "@cp_") {
+			snapshot = &resources.Snapshot{
+				ID:     clone.Snapshot.ID,
+				Pool:   clone.Snapshot.Pool,
+				Branch: clone.Snapshot.Branch,
+			}
+		} else {
+			return nil, errors.Wrap(err, "failed to get snapshots")
+		}
 	}
 
 	fsm, err := p.pm.GetFSManager(snapshot.Pool)

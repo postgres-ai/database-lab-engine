@@ -6,6 +6,7 @@ package srv
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -336,6 +337,17 @@ func (s *Server) upsertSupabaseStack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.TrimSpace(req.AppContainerImage) != "" {
+		if _, hasPersonalUser := mw.UserIdentityFromContext(r.Context()); hasPersonalUser {
+			_ = api.WriteJSON(w, http.StatusForbidden, models.New(
+				models.ErrCodeBadRequest,
+				"custom appContainerImage requires the instance verification token",
+			))
+
+			return
+		}
+	}
+
 	// Resolve clone DSN, container name, and provenance snapshot exclusively from server-owned state;
 	// never trust client-supplied req.SnapshotID for governance checks.
 	snapshotID := ""
@@ -462,6 +474,41 @@ func (s *Server) deleteSupabaseStack(w http.ResponseWriter, r *http.Request) {
 	if err := api.WriteJSON(w, http.StatusOK, resp); err != nil {
 		api.SendError(w, r, err)
 	}
+}
+
+// cleanupSupabaseStackForClone tears down any running Supabase sidecar stack associated
+// with a destroyed clone so stacks are never orphaned when a clone is deleted first.
+func (s *Server) cleanupSupabaseStackForClone(ctx context.Context, cloneID string) {
+	s.supabaseCtrlMu.Lock()
+	ctrl := s.supabaseController
+	s.supabaseCtrlMu.Unlock()
+
+	if ctrl == nil || ctrl.orchestrator == nil || strings.TrimSpace(cloneID) == "" {
+		return
+	}
+
+	if err := ctrl.orchestrator.Down(ctx, cloneID); err != nil && !errors.Is(err, supabase.ErrStackNotFound) {
+		log.Err("failed to clean up supabase stack for destroyed clone:", cloneID, err)
+	}
+}
+
+// hasNonIsolatedSupabaseStack reports whether branchOrCloneID currently has a running Supabase
+// sidecar stack that is NOT PII network-isolated.
+func (s *Server) hasNonIsolatedSupabaseStack(ctx context.Context, branchOrCloneID string) bool {
+	s.supabaseCtrlMu.Lock()
+	ctrl := s.supabaseController
+	s.supabaseCtrlMu.Unlock()
+
+	if ctrl == nil || ctrl.orchestrator == nil || strings.TrimSpace(branchOrCloneID) == "" {
+		return false
+	}
+
+	status, err := ctrl.orchestrator.Status(ctx, branchOrCloneID)
+	if err != nil || status == nil {
+		return false
+	}
+
+	return !status.NetworkIsolated
 }
 
 func (s *Server) impersonateSupabaseAuth(w http.ResponseWriter, r *http.Request) {

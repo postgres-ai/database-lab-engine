@@ -1275,3 +1275,70 @@ func TestCatalog_MatchesOpenAPISpec(t *testing.T) {
 	dlData := dlAllOf[1].(map[string]any)["properties"].(map[string]any)["data"].(map[string]any)
 	assert.Equal(t, "array", dlData["type"])
 }
+
+func TestBridge_FailedChecksAndStructuredErrors(t *testing.T) {
+	t.Run("C1: bridged HTTP 200 MigrationVerdict with verdict=fail returns 422 ok:false exitCode:4 preserving data", func(t *testing.T) {
+		root := mux.NewRouter()
+		root.HandleFunc("/verify-migration/analyze", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"verdict":"fail","exit_code":4,"succeeded":false,"summary":"DROP TABLE detected"}`))
+		}).Methods(http.MethodPost)
+
+		Mount(root, Config{})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v5/verify-migration/analyze", strings.NewReader(`{"sql":"drop table users;"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		root.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusUnprocessableEntity, rec.Code)
+
+		var env Envelope
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+		assert.False(t, env.OK)
+		assert.Equal(t, ExitPolicy, env.ExitCode)
+		require.NotNil(t, env.Error)
+		assert.Equal(t, CodeCheckFailed, env.Error.Code)
+		assert.Contains(t, env.Error.Message, "DROP TABLE detected")
+		require.NotNil(t, env.Data)
+	})
+
+	t.Run("H8: bridged 400 plain/JSON error and 403 GovernanceDecision preserve structured details and exitCode", func(t *testing.T) {
+		root := mux.NewRouter()
+		root.HandleFunc("/bad", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"code":"BAD_REQUEST","message":"Invalid lock_timeout: invalid timeout \"abc\""}`))
+		}).Methods(http.MethodPost)
+		root.HandleFunc("/gov", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"allowed":false,"reason":"pii preview requires --pii-isolated","policy":"require_network_isolation_for_pii"}`))
+		}).Methods(http.MethodPost)
+
+		Mount(root, Config{})
+
+		recBad := httptest.NewRecorder()
+		root.ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/api/v5/bad", nil))
+		require.Equal(t, http.StatusBadRequest, recBad.Code)
+		var envBad Envelope
+		require.NoError(t, json.Unmarshal(recBad.Body.Bytes(), &envBad))
+		assert.False(t, envBad.OK)
+		assert.Equal(t, ExitValidation, envBad.ExitCode)
+		require.NotNil(t, envBad.Error)
+		assert.Contains(t, envBad.Error.Message, "Invalid lock_timeout")
+
+		recGov := httptest.NewRecorder()
+		root.ServeHTTP(recGov, httptest.NewRequest(http.MethodPost, "/api/v5/gov", nil))
+		require.Equal(t, http.StatusForbidden, recGov.Code)
+		var envGov Envelope
+		require.NoError(t, json.Unmarshal(recGov.Body.Bytes(), &envGov))
+		assert.False(t, envGov.OK)
+		assert.Equal(t, ExitPolicy, envGov.ExitCode)
+		require.NotNil(t, envGov.Error)
+		assert.Equal(t, CodePolicyDenied, envGov.Error.Code)
+		assert.Contains(t, envGov.Error.Message, "pii preview requires --pii-isolated")
+		assert.Equal(t, "require_network_isolation_for_pii", envGov.Error.Details["policy"])
+	})
+}

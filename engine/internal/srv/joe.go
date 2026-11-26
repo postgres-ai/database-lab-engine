@@ -143,7 +143,77 @@ func (s *Server) joeExec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) joeReset(w http.ResponseWriter, r *http.Request) {
-	handleJoeJSON(w, r, http.StatusOK, s.joeSvc().Reset)
+	var req *joe.ResetRequest
+	if err := api.ReadJSON(r, &req); err != nil {
+		api.SendDecodeError(w, r, err)
+		return
+	}
+
+	if req == nil {
+		api.SendBadRequestError(w, r, errEmptyRequestBody)
+		return
+	}
+
+	ctx := requestContextWithCaller(r)
+
+	cloneID := strings.TrimSpace(req.CloneID)
+	if cloneID == "" && strings.TrimSpace(req.SessionID) != "" {
+		if sess, err := s.joeSvc().GetSession(ctx, req.SessionID); err == nil && sess != nil {
+			cloneID = strings.TrimSpace(sess.CloneID)
+		}
+	}
+
+	if cloneID != "" {
+		var (
+			clone     *models.Clone
+			ownerUser string
+		)
+
+		if s.Cloning != nil {
+			if existing, err := s.Cloning.GetClone(cloneID); err == nil && existing != nil {
+				if authErr := s.authorizeCloneAccess(r, existing); authErr != nil {
+					api.SendError(w, r, authErr)
+					return
+				}
+
+				clone = existing
+				ownerUser = existing.DB.OwnerUser
+			}
+		}
+
+		targetSnap := strings.TrimSpace(req.SnapshotID)
+		if targetSnap == "" && clone != nil && clone.Snapshot != nil && !req.Latest {
+			targetSnap = clone.Snapshot.ID
+		}
+
+		if decision := s.getGovernance().evaluateCloneReset(r, cloneID, targetSnap, ownerUser); !decision.Allowed {
+			if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
+				api.SendError(w, r, err)
+			}
+
+			return
+		}
+
+		if s.hasNonIsolatedSupabaseStack(r.Context(), cloneID) {
+			if decision := s.getGovernance().evaluatePreviewIsolation(cloneID, targetSnap, false); !decision.Allowed {
+				if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
+					api.SendError(w, r, err)
+				}
+
+				return
+			}
+		}
+	}
+
+	resp, err := s.joeSvc().Reset(ctx, *req)
+	if err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
+	if err := api.WriteJSON(w, http.StatusOK, resp); err != nil {
+		api.SendError(w, r, err)
+	}
 }
 
 func (s *Server) joeFormat(w http.ResponseWriter, r *http.Request) {

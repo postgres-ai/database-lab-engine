@@ -143,8 +143,28 @@ describe('mailpit and sinks', () => {
 })
 
 describe('Supabase panel honest badges and error handling', () => {
-  it('shows demo data badges on both Mailpit and Safe sinks cards on 404 and never claims live sinks blocked', async () => {
+  it('shows honest live stopped/empty state on 404 without inventing demo OTPs or claiming sinks blocked (H2)', async () => {
     request.mockResolvedValue(json(404, {}))
+
+    render(
+      <MemoryRouter initialEntries={['/studio/supabase']}>
+        <Studio />
+      </MemoryRouter>,
+    )
+
+    const mailCard = screen.getByRole('region', { name: 'Mailpit inbox' })
+    const sinksCard = screen.getByRole('region', { name: 'Safe sinks' })
+
+    await waitFor(() => expect(within(mailCard).getByText('live')).toBeInTheDocument())
+    expect(within(mailCard).getByText('No mail captured yet.')).toBeInTheDocument()
+    expect(screen.queryByText('482913')).toBeNull()
+    expect(within(sinksCard).getByTestId('sinks-summary')).toHaveTextContent('No Supabase stack running on this clone yet.')
+    expect(within(sinksCard).getByTestId('sinks-summary')).not.toHaveTextContent('all outbound sinks blocked')
+    expect(screen.getByTestId('stack-state')).toHaveTextContent('stopped')
+  })
+
+  it('shows demo data badges on both Mailpit and Safe sinks cards on 501 not-implemented', async () => {
+    request.mockResolvedValue(json(501, {}))
 
     render(
       <MemoryRouter initialEntries={['/studio/supabase']}>

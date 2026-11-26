@@ -200,7 +200,86 @@ func (t *translator) finish() {
 		return
 	}
 
+	if msg, failed := detectFailedCheck(body); failed {
+		WriteError(t, t.req, CheckFailed(msg, json.RawMessage(body)))
+		return
+	}
+
 	Write(t, t.req, t.status, json.RawMessage(body))
+}
+
+// detectFailedCheck inspects a 2xx JSON object written by a bridged root handler and detects
+// check/verdict payloads that completed execution with a failing outcome (migration verdict fail,
+// exit_code 4, masking/upgrade validation valid=false, governance allowed=false, or
+// compatibility compatible=false). In /api/v5 those MUST NOT report ok:true, exitCode:0.
+func detectFailedCheck(body []byte) (string, bool) {
+	if len(body) == 0 || body[0] != '{' {
+		return "", false
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return "", false
+	}
+
+	failed := false
+
+	if v, ok := obj["verdict"].(string); ok && strings.EqualFold(strings.TrimSpace(v), "fail") {
+		failed = true
+	}
+
+	if code, ok := jsonIntField(obj, "exit_code"); ok && code != 0 {
+		failed = true
+	} else if code, ok := jsonIntField(obj, "exitCode"); ok && code != 0 {
+		failed = true
+	}
+
+	if valid, ok := obj["valid"].(bool); ok && !valid {
+		failed = true
+	}
+
+	if allowed, ok := obj["allowed"].(bool); ok && !allowed {
+		failed = true
+	}
+
+	if compat, ok := obj["compatible"].(bool); ok && !compat {
+		failed = true
+	}
+
+	if !failed {
+		return "", false
+	}
+
+	msg := firstNonEmptyString(obj, "summary", "reason", "message", "detail")
+	if msg == "" {
+		msg = "check failed"
+	}
+
+	return msg, true
+}
+
+func jsonIntField(obj map[string]any, key string) (int, bool) {
+	raw, exists := obj[key]
+	if !exists {
+		return 0, false
+	}
+
+	f, ok := raw.(float64)
+	if !ok {
+		return 0, false
+	}
+
+	return int(f), true
+}
+
+func firstNonEmptyString(obj map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+
+	return ""
 }
 
 // release sends a held-back response as the handler wrote it: a body with no declared content
@@ -215,16 +294,25 @@ func (t *translator) release() {
 }
 
 // translateError builds an error from a response written outside this package. The HTTP status
-// selects the code; the message comes from a {code, message} body, or from a short plain-text one.
+// selects the code; structured JSON bodies (including {code, message, detail, hint} and
+// GovernanceDecision {allowed, reason, policy, ...}) are preserved instead of discarded.
 func translateError(status int, body []byte) *Error {
 	apiErr := NewError(codeForStatus(status), http.StatusText(status))
 
-	var legacy struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		// Also accept a JSON-encoded string error body or a short plain-text body.
+		var quoted string
+		if qErr := json.Unmarshal(body, &quoted); qErr == nil && strings.TrimSpace(quoted) != "" {
+			if len(quoted) > maxLegacyMessageBytes {
+				quoted = quoted[:maxLegacyMessageBytes]
+			}
 
-	if err := json.Unmarshal(body, &legacy); err != nil {
+			apiErr.Message = strings.TrimSpace(quoted)
+
+			return apiErr
+		}
+
 		if text := plainText(body); text != "" {
 			apiErr.Message = text
 		}
@@ -232,20 +320,41 @@ func translateError(status int, body []byte) *Error {
 		return apiErr
 	}
 
-	if legacy.Message != "" {
-		apiErr.Message = legacy.Message
+	if msg := firstNonEmptyString(obj, "message", "reason", "detail", "details", "summary"); msg != "" {
+		apiErr.Message = msg
+	} else if nested, ok := obj["error"].(map[string]any); ok {
+		if msg := firstNonEmptyString(nested, "message", "detail", "reason"); msg != "" {
+			apiErr.Message = msg
+		}
+	} else if errStr, ok := obj["error"].(string); ok && strings.TrimSpace(errStr) != "" {
+		apiErr.Message = strings.TrimSpace(errStr)
 	}
 
-	if legacy.Code != "" && legacy.Code != string(apiErr.Code) {
-		return apiErr.WithDetail("sourceCode", legacy.Code)
+	// Governance denials return 403 with {"allowed": false, ...}; map them to POLICY_DENIED (exit 4).
+	if status == http.StatusForbidden {
+		if allowed, ok := obj["allowed"].(bool); ok && !allowed {
+			apiErr.Code = CodePolicyDenied
+		}
+	}
+
+	if srcCode, ok := obj["code"].(string); ok && srcCode != "" && srcCode != string(apiErr.Code) {
+		apiErr = apiErr.WithDetail("sourceCode", srcCode)
+	}
+
+	for k, v := range obj {
+		if k == "code" || k == "message" || v == nil {
+			continue
+		}
+
+		apiErr = apiErr.WithDetail(k, v)
 	}
 
 	return apiErr
 }
 
-// plainText returns a short single-line text body, or an empty string for anything else.
+// plainText returns a short single-line text body, or an empty string for HTML or oversized bodies.
 func plainText(body []byte) string {
-	if len(body) == 0 || len(body) > maxLegacyMessageBytes || bytes.ContainsAny(body, "<>{}") {
+	if len(body) == 0 || len(body) > maxLegacyMessageBytes || bytes.ContainsAny(body, "<>") {
 		return ""
 	}
 

@@ -1283,6 +1283,23 @@ func (o *Orchestrator) UpWithOptions(
 		sharedKongWasRunning = true
 	}
 
+	isolatedKongName := ""
+	isolatedKongWasRunning := false
+
+	if spec.NetworkIsolated {
+		for _, c := range spec.Containers {
+			if c.Service == serviceKong {
+				isolatedKongName = c.Name
+
+				if info, ok, inspectErr := o.runtime.Inspect(ctx, c.Name); inspectErr == nil && ok && info.Running {
+					isolatedKongWasRunning = true
+				}
+
+				break
+			}
+		}
+	}
+
 	if spec.NetworkIsolated {
 		isNewInternalNet := !exists || existing.spec == nil || existing.spec.InternalNetwork != spec.InternalNetwork
 
@@ -1420,7 +1437,11 @@ func (o *Orchestrator) UpWithOptions(
 	}
 
 	if mergedKongUpdated && sharedKongWasRunning {
-		o.reloadSharedKongLocked(ctx)
+		o.reloadKongContainerLocked(ctx, SharedKongContainerName)
+	}
+
+	if spec.NetworkIsolated && len(spec.KongRoutes) > 0 && isolatedKongName != "" && isolatedKongWasRunning {
+		o.reloadKongContainerLocked(ctx, isolatedKongName)
 	}
 
 	var proxy *StorageProxy
@@ -1887,13 +1908,17 @@ func (o *Orchestrator) AllocatedPorts() map[int]string {
 }
 
 func (o *Orchestrator) reloadSharedKongLocked(ctx context.Context) {
+	o.reloadKongContainerLocked(ctx, SharedKongContainerName)
+}
+
+func (o *Orchestrator) reloadKongContainerLocked(ctx context.Context, containerName string) {
 	reloader, ok := o.runtime.(KongReloader)
 	if !ok {
 		return
 	}
 
-	if info, exists, err := o.runtime.Inspect(ctx, SharedKongContainerName); err == nil && exists && info.Running {
-		_ = reloader.ReloadSharedKong(ctx, SharedKongContainerName)
+	if info, exists, err := o.runtime.Inspect(ctx, containerName); err == nil && exists && info.Running {
+		_ = reloader.ReloadSharedKong(ctx, containerName)
 	}
 }
 

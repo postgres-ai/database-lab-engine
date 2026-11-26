@@ -112,6 +112,12 @@ describe('RewindSummary', () => {
     expect(screen.getByTestId('rewind-latency')).toHaveTextContent('slow · 1.80 s')
   })
 
+  it('treats equivalent libpq keyword DSN from engine rewind as DSN preserved (H6)', () => {
+    const libpq = 'host=db.internal port=6001 dbname=billing user=agent'
+    render(<RewindSummary result={{ checkpointId: 'a', dsn: libpq, durationMs: 140 }} expectedDsn={dsn} />)
+    expect(screen.getByTestId('rewind-dsn')).toHaveTextContent('DSN preserved')
+  })
+
   it('calls out a changed DSN and shows the new one', () => {
     const moved = 'postgresql://agent@db.internal:6009/billing'
     render(<RewindSummary result={{ checkpointId: 'a', dsn: moved, durationMs: 200 }} expectedDsn={dsn} />)
@@ -130,7 +136,7 @@ describe('Checkpoints panel error handling and stale-response guard', () => {
     request.mockImplementation(async (path: string) => {
       if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, cloning: { clones: [clone] } })
       if (path === '/api/v5/capabilities') return json(200, { zfs: true })
-      if (path === '/clone/c1/checkpoints') return json(404, {})
+      if (path === '/clone/c1/checkpoints') return json(501, {})
       if (path.endsWith('/rewind')) return rewindReply()
       return json(404, {})
     })
@@ -155,7 +161,7 @@ describe('Checkpoints panel error handling and stale-response guard', () => {
     request.mockImplementation(async (path: string) => {
       if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, cloning: { clones: [clone] } })
       if (path === '/api/v5/capabilities') return json(200, { zfs: true })
-      if (path === '/clone/c1/checkpoints') return json(404, {})
+      if (path === '/clone/c1/checkpoints') return json(501, {})
       if (path === '/clone/c1/checkpoint') return json(504, {})
       return json(404, {})
     })

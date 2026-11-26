@@ -36,23 +36,33 @@ type cloneInspector func(ctx context.Context, cloneID string, opts diff.InspectO
 type cloneLister func() []*models.Clone
 
 type diffHandler struct {
-	inspect    cloneInspector
-	listClones cloneLister
-	getClone   func(cloneID string) (*models.Clone, error)
-	authorize  func(r *http.Request, clone *models.Clone) error
-	now        func() time.Time
+	inspect           cloneInspector
+	listClones        cloneLister
+	getClone          func(cloneID string) (*models.Clone, error)
+	authorize         func(r *http.Request, clone *models.Clone) error
+	resolveCheckpoint func(ctx context.Context, sourceCloneID, checkpointName string) (string, func(), error)
+	now               func() time.Time
 }
 
 func (s *Server) registerDiffRoutes(r *mux.Router, authMW *mw.Auth) {
 	h := &diffHandler{
-		inspect:    s.inspectClone,
-		listClones: s.listClones,
-		getClone:   s.getCloneByID,
-		authorize:  s.authorizeCloneAccess,
-		now:        time.Now,
+		inspect:           s.inspectClone,
+		listClones:        s.listClones,
+		getClone:          s.getCloneByID,
+		authorize:         s.authorizeCloneAccess,
+		resolveCheckpoint: s.startCheckpointDiffClone,
+		now:               time.Now,
 	}
 
 	r.HandleFunc("/diff", authMW.Authorized(h.diffClones)).Methods(http.MethodPost)
+}
+
+func (s *Server) startCheckpointDiffClone(ctx context.Context, sourceCloneID, checkpointName string) (string, func(), error) {
+	if s.Cloning == nil {
+		return "", nil, models.New(models.ErrCodeBadRequest, "cloning service is unavailable")
+	}
+
+	return s.Cloning.StartCheckpointDiffClone(ctx, sourceCloneID, checkpointName)
 }
 
 func (h *diffHandler) lookupClone(cloneID string) *models.Clone {
@@ -108,10 +118,49 @@ func (h *diffHandler) diffClones(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(r.Context(), diffTimeout)
+	defer cancel()
+
+	var cleanupTarget func()
+
 	resolved, err := h.resolveTargets(req)
 	if err != nil {
-		api.SendError(w, r, err)
-		return
+		if req.CheckpointName == "" || h.resolveCheckpoint == nil {
+			api.SendError(w, r, err)
+			return
+		}
+
+		sourceID := req.SourceCloneID
+		if sourceID == "" && h.listClones != nil {
+			if id, ok := findRunningCloneByBranch(h.listClones(), req.SourceBranch); ok {
+				sourceID = id
+			}
+		}
+
+		if sourceID == "" {
+			api.SendError(w, r, err)
+			return
+		}
+
+		if authErr := h.authorizeCloneByID(r, sourceID); authErr != nil {
+			api.SendError(w, r, authErr)
+			return
+		}
+
+		tempID, cleanup, cpErr := h.resolveCheckpoint(ctx, sourceID, req.CheckpointName)
+		if cpErr != nil {
+			api.SendError(w, r, cpErr)
+			return
+		}
+
+		cleanupTarget = cleanup
+		resolved = req
+		resolved.SourceCloneID = sourceID
+		resolved.TargetCloneID = tempID
+	}
+
+	if cleanupTarget != nil {
+		defer cleanupTarget()
 	}
 
 	if err := h.authorizeCloneByID(r, resolved.SourceCloneID); err != nil {
@@ -119,13 +168,12 @@ func (h *diffHandler) diffClones(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.authorizeCloneByID(r, resolved.TargetCloneID); err != nil {
-		api.SendError(w, r, err)
-		return
+	if cleanupTarget == nil {
+		if err := h.authorizeCloneByID(r, resolved.TargetCloneID); err != nil {
+			api.SendError(w, r, err)
+			return
+		}
 	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), diffTimeout)
-	defer cancel()
 
 	opts := diff.InspectOptions{Schemas: diff.InspectSchemas(resolved), IncludeData: resolved.IncludeData, Stats: diff.DefaultStatsOptions()}
 
