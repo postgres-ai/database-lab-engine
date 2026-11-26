@@ -63,6 +63,9 @@ type Base struct {
 	tm          *telemetry.Agent
 	observingCh chan string
 	webhookCh   chan webhooks.EventTyper
+
+	checkpointProv  checkpointProvisioner
+	checkpointLocks sync.Map
 }
 
 // NewBase instances a new Base service.

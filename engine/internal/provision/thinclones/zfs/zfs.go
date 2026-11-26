@@ -720,7 +720,7 @@ func (m *Manager) CleanupSnapshots(retentionLimit int, mode models.RetrievalMode
 	}
 
 	cleanupCmd := fmt.Sprintf(
-		"zfs list -t snapshot -H -o name -s %s -s creation -r %s | grep -v clone %s | head -n -%d %s"+
+		"zfs list -t snapshot -H -o name -s %s -s creation -r %s | grep -v clone | grep -v '@"+CheckpointPrefix+"' %s | head -n -%d %s"+
 			"| xargs -n1 --no-run-if-empty zfs destroy -R ",
 		dataStateAtLabel, m.Pool().Name, modeFilter, retentionLimit, excludeBusySnapshots(busySnapshots))
 
@@ -1114,6 +1114,11 @@ func (m *Manager) getSnapshots() ([]resources.Snapshot, error) {
 	for _, entry := range entries {
 		// Filter pre-snapshots, they will not be allowed to be used for cloning.
 		if strings.HasSuffix(entry.Name, cfg.PreSnapshotSuffix) {
+			continue
+		}
+
+		// checkpoints belong to a single clone and are not sources for new clones.
+		if IsCheckpointSnapshot(entry.Name) {
 			continue
 		}
 
