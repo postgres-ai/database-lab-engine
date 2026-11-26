@@ -1,0 +1,254 @@
+# Lima / Colima VM template for local DBLab Engine with OpenZFS 2.3+.
+# Supports macOS Apple Silicon (aarch64) and Intel (x86_64).
+#
+# Usage with Lima:
+#   limactl start --name=dblab engine/scripts/local/lima-dblab-zfs.yaml
+# Usage with Colima:
+#   colima start --profile dblab --vm-type vz --cpu 4 --memory 8 --disk 80
+#   (or import provision/probes from this template)
+
+vmType: "vz"
+os: "Linux"
+arch: "default"
+
+# Pinned Ubuntu 24.04 LTS (Noble) cloud images for deterministic OpenZFS kernel support.
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release-20250403/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: "aarch64"
+    digest: "sha256:6b21a5064b41dc26552f55693d9e9235022676f1c52f87918477df0e68403e2f"
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release-20250403/ubuntu-24.04-server-cloudimg-amd64.img"
+    arch: "x86_64"
+    digest: "sha256:3f49a674569e66f0c0e3281d662e8470a25a6c756d10dc2a973e9a981092e75c"
+
+cpus: 4
+memory: "8GiB"
+disk: "80GiB"
+
+mountType: "virtiofs"
+mounts:
+  - location: "~"
+    writable: true
+  - location: "/tmp/dblab"
+    writable: true
+
+containerd:
+  system: false
+  user: false
+
+env:
+  DBLAB_POOL_NAME: "dblab_pool"
+  DBLAB_POOL_SIZE: "64G"
+  DBLAB_MOUNT_DIR: "/var/lib/dblab"
+  DBLAB_DISK_FILE: "/var/lib/dblab/zfs-disk.img"
+
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -euo pipefail
+
+      export DEBIAN_FRONTEND=noninteractive
+      POOL_NAME="${DBLAB_POOL_NAME:-dblab_pool}"
+      POOL_SIZE="${DBLAB_POOL_SIZE:-64G}"
+      MOUNT_DIR="${DBLAB_MOUNT_DIR:-/var/lib/dblab}"
+      POOL_MNT="${MOUNT_DIR}/${POOL_NAME}"
+      DISK_FILE="${DBLAB_DISK_FILE:-/var/lib/dblab/zfs-disk.img}"
+
+      apt-get update -qq
+      apt-get install -y -qq \
+        ca-certificates \
+        curl \
+        gnupg \
+        jq \
+        lsb-release \
+        zfsutils-linux
+
+      # Install Docker Engine if not already present.
+      if ! command -v docker >/dev/null 2>&1; then
+        install -m 0755 -d /etc/apt/keyrings
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+        chmod a+r /etc/apt/keyrings/docker.gpg
+        ARCH="$(dpkg --print-architecture)"
+        CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME}")"
+        echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu ${CODENAME} stable" \
+          > /etc/apt/sources.list.d/docker.list
+        apt-get update -qq
+        apt-get install -y -qq docker-ce docker-ce-cli containerd.io
+        systemctl enable --now docker
+      fi
+
+      # Ensure OpenZFS kernel module is loaded.
+      modprobe zfs || true
+      ZFS_VER="$(zfs version 2>/dev/null | head -n 1 || echo 'unknown')"
+      echo "OpenZFS detected: ${ZFS_VER}"
+
+      # Prepare mount root with rshared propagation for nested clone containers.
+      mkdir -p "${MOUNT_DIR}" "${MOUNT_DIR}/configs" "${POOL_MNT}"
+      mount --bind "${MOUNT_DIR}" "${MOUNT_DIR}" 2>/dev/null || true
+      mount --make-rshared "${MOUNT_DIR}"
+
+      # Create sparse ZFS backing file with configurable max size (default 64G).
+      if [ ! -f "${DISK_FILE}" ]; then
+        truncate -s "${POOL_SIZE}" "${DISK_FILE}"
+      fi
+
+      # Attach loop device idempotently.
+      LOOP_DEV="$(losetup -j "${DISK_FILE}" | cut -d: -f1 | head -n 1 || true)"
+      if [ -z "${LOOP_DEV}" ]; then
+        LOOP_DEV="$(losetup -fP --show "${DISK_FILE}")"
+      fi
+
+      # Create or import ZFS pool with autoexpand and OpenZFS block_cloning enabled.
+      if ! zpool list -H "${POOL_NAME}" >/dev/null 2>&1; then
+        if zpool import -d /dev "${POOL_NAME}" >/dev/null 2>&1; then
+          echo "Imported existing ZFS pool ${POOL_NAME}"
+        else
+          zpool create -f \
+            -o ashift=12 \
+            -o autoexpand=on \
+            -O compression=lz4 \
+            -O atime=off \
+            -O recordsize=128k \
+            -O logbias=throughput \
+            -m "${POOL_MNT}" \
+            "${POOL_NAME}" \
+            "${LOOP_DEV}"
+        fi
+      fi
+
+      zpool set autoexpand=on "${POOL_NAME}"
+      # Enable block_cloning (OpenZFS 2.2/2.3+) when available on this kernel module.
+      if zpool get -H -o value feature@block_cloning "${POOL_NAME}" >/dev/null 2>&1; then
+        zpool set feature@block_cloning=enabled "${POOL_NAME}" 2>/dev/null || true
+      fi
+
+      for DATASET in dataset_1 dataset_2 dataset_3; do
+        if ! zfs list -H "${POOL_NAME}/${DATASET}" >/dev/null 2>&1; then
+          zfs create -o mountpoint="${POOL_MNT}/${DATASET}" "${POOL_NAME}/${DATASET}"
+        fi
+      done
+      zfs mount -a
+
+      # Install persistent sleep/wake & mount watchdog script and systemd unit.
+      cat <<'WATCHDOG_EOF' > /usr/local/bin/dblab-zfs-watchdog.sh
+      #!/bin/bash
+      set -euo pipefail
+
+      POOL_NAME="${DBLAB_POOL_NAME:-dblab_pool}"
+      MOUNT_DIR="${DBLAB_MOUNT_DIR:-/var/lib/dblab}"
+      DISK_FILE="${DBLAB_DISK_FILE:-/var/lib/dblab/zfs-disk.img}"
+      INTERVAL="${DBLAB_WATCHDOG_INTERVAL:-15}"
+      JUMP_THRESHOLD="${DBLAB_SLEEP_JUMP_SECONDS:-30}"
+
+      ensure_mounts() {
+        mkdir -p "${MOUNT_DIR}"
+
+        # Ensure rshared mount propagation so clone containers see ZFS submounts.
+        PROP="$(findmnt -no PROPAGATION "${MOUNT_DIR}" 2>/dev/null || true)"
+        if [ "${PROP}" != "shared" ]; then
+          mount --bind "${MOUNT_DIR}" "${MOUNT_DIR}" 2>/dev/null || true
+          mount --make-rshared "${MOUNT_DIR}"
+        fi
+
+        # Re-attach sparse backing image if detached after VM pause/reboot.
+        if [ -f "${DISK_FILE}" ]; then
+          LOOP_DEV="$(losetup -j "${DISK_FILE}" | cut -d: -f1 | head -n 1 || true)"
+          if [ -z "${LOOP_DEV}" ]; then
+            losetup -fP "${DISK_FILE}" || true
+          fi
+        fi
+
+        # Re-import pool if missing or degraded after macOS sleep/wake.
+        HEALTH="$(zpool list -H -o health "${POOL_NAME}" 2>/dev/null || echo 'MISSING')"
+        if [ "${HEALTH}" != "ONLINE" ]; then
+          echo "$(date -Iseconds) [dblab-zfs-watchdog] pool ${POOL_NAME} state=${HEALTH}; re-importing"
+          zpool import -f -N "${POOL_NAME}" 2>/dev/null || true
+        fi
+
+        # Mount any unmounted datasets in the pool.
+        UNMOUNTED="$(zfs list -H -o name,mounted -r "${POOL_NAME}" 2>/dev/null | awk '$2 != "yes" {print $1}' || true)"
+        if [ -n "${UNMOUNTED}" ]; then
+          echo "$(date -Iseconds) [dblab-zfs-watchdog] remounting datasets: ${UNMOUNTED}"
+          zfs mount -a || true
+        fi
+      }
+
+      if [ "${1:-}" = "--once" ]; then
+        ensure_mounts
+        exit 0
+      fi
+
+      LAST_WALL="$(date +%s)"
+      ensure_mounts
+
+      while true; do
+        sleep "${INTERVAL}"
+        NOW_WALL="$(date +%s)"
+        DELTA="$((NOW_WALL - LAST_WALL))"
+        LAST_WALL="${NOW_WALL}"
+
+        if [ "${DELTA}" -gt "$((INTERVAL + JUMP_THRESHOLD))" ]; then
+          echo "$(date -Iseconds) [dblab-zfs-watchdog] sleep/wake clock jump detected (${DELTA}s); verifying ZFS mounts"
+        fi
+        ensure_mounts
+      done
+      WATCHDOG_EOF
+      chmod +x /usr/local/bin/dblab-zfs-watchdog.sh
+
+      cat <<UNIT_EOF > /etc/systemd/system/dblab-zfs-watchdog.service
+      [Unit]
+      Description=DBLab ZFS sleep/wake mount watchdog
+      After=local-fs.target zfs-import.target zfs-mount.service
+      Before=docker.service
+
+      [Service]
+      Type=simple
+      Environment=DBLAB_POOL_NAME=${POOL_NAME}
+      Environment=DBLAB_MOUNT_DIR=${MOUNT_DIR}
+      Environment=DBLAB_DISK_FILE=${DISK_FILE}
+      ExecStartPre=/usr/local/bin/dblab-zfs-watchdog.sh --once
+      ExecStart=/usr/local/bin/dblab-zfs-watchdog.sh
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+      UNIT_EOF
+
+      systemctl daemon-reload
+      systemctl enable --now dblab-zfs-watchdog.service
+
+probes:
+  - description: "Docker daemon is running"
+    script: |
+      #!/bin/bash
+      set -euo pipefail
+      docker info >/dev/null 2>&1
+    hint: |
+      Check Docker service status inside the VM: systemctl status docker
+  - description: "ZFS pool dblab_pool is ONLINE and mounted with rshared propagation"
+    script: |
+      #!/bin/bash
+      set -euo pipefail
+      [ "$(zpool list -H -o health dblab_pool)" = "ONLINE" ]
+      [ "$(zfs get -H -o value mounted dblab_pool/dataset_1)" = "yes" ]
+      [ "$(findmnt -no PROPAGATION /var/lib/dblab)" = "shared" ]
+    hint: |
+      Check watchdog logs inside the VM: journalctl -u dblab-zfs-watchdog.service
+  - description: "Sleep/wake ZFS mount watchdog is active"
+    script: |
+      #!/bin/bash
+      set -euo pipefail
+      systemctl is-active --quiet dblab-zfs-watchdog.service
+    hint: |
+      Restart the watchdog: sudo systemctl restart dblab-zfs-watchdog.service
+
+portForwards:
+  - guestSocket: "/var/run/docker.sock"
+    hostSocket: "{{.Dir}}/sock/docker.sock"
+  - guestPort: 2345
+    hostPort: 2345
+  - guestPort: 2346
+    hostPort: 2346
+  - guestPortRange: [6000, 6099]
+    hostPortRange: [6000, 6099]
