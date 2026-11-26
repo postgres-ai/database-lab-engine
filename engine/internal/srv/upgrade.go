@@ -70,11 +70,29 @@ func (s *Server) upgradeClone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	plan, err := s.startCloneUpgrade(clone, upgradeRequest.DockerImage)
+	if err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
+	if err := api.WriteJSON(w, http.StatusOK, plan); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+}
+
+// startCloneUpgrade validates and starts the in-place pg_upgrade of a clone to the instance's
+// target major. Validation failures are returned as bad-request model errors.
+func (s *Server) startCloneUpgrade(clone *models.Clone, requestedImage string) (models.CloneUpgradePlan, error) {
+	badRequest := func(msg string) (models.CloneUpgradePlan, error) {
+		return models.CloneUpgradePlan{}, models.New(models.ErrCodeBadRequest, msg)
+	}
+
 	// An observation session reads the clone's log directory and expects a live server, both of
 	// which the upgrade takes away.
-	if _, err := s.Observer.GetObservingClone(cloneID); err == nil {
-		api.SendBadRequestError(w, r, "clone is under observation; stop the observation session before upgrading")
-		return
+	if _, err := s.Observer.GetObservingClone(clone.ID); err == nil {
+		return badRequest("clone is under observation; stop the observation session before upgrading")
 	}
 
 	// The target is a property of the instance, not of the request: the configured upgrade image
@@ -82,13 +100,11 @@ func (s *Server) upgradeClone(w http.ResponseWriter, r *http.Request) {
 	// answered by failing.
 	targetVersion, err := s.provisioner.UpgradeTargetVersion()
 	if err != nil {
-		api.SendBadRequestError(w, r, err.Error())
-		return
+		return badRequest(err.Error())
 	}
 
 	if err := checkDefaultConfigDir(targetVersion); err != nil {
-		api.SendBadRequestError(w, r, err.Error())
-		return
+		return badRequest(err.Error())
 	}
 
 	// A clone that has never been upgraded carries no override, so the engine-wide image and
@@ -97,32 +113,24 @@ func (s *Server) upgradeClone(w http.ResponseWriter, r *http.Request) {
 		CurrentImage:   firstNonEmpty(clone.DockerImage, s.provisioner.ContainerOptions().DockerImage),
 		CurrentVersion: firstNonEmpty(clone.DBVersion, s.provisioner.DetectDBVersion()),
 		TargetVersion:  targetVersion,
-		RequestedImage: upgradeRequest.DockerImage,
+		RequestedImage: requestedImage,
 		AllowedRepositories: allowedUpgradeRepositories(s.provisioner.UpgradeImageAllowList(),
 			clone.DockerImage, s.provisioner.ContainerOptions().DockerImage),
 	})
 	if err != nil {
-		api.SendBadRequestError(w, r, err.Error())
-		return
+		return badRequest(err.Error())
 	}
 
-	if err := s.Cloning.UpgradeClone(cloneID, cloning.UpgradeRequest{
+	if err := s.Cloning.UpgradeClone(clone.ID, cloning.UpgradeRequest{
 		TargetVersion: targetVersion,
 		TargetImage:   targetImage,
 	}); err != nil {
-		api.SendError(w, r, errors.Wrap(err, "failed to upgrade clone"))
-		return
+		return models.CloneUpgradePlan{}, errors.Wrap(err, "failed to upgrade clone")
 	}
 
-	log.Dbg(fmt.Sprintf("Clone ID=%s is being upgraded to PostgreSQL %d", cloneID, targetVersion))
+	log.Dbg(fmt.Sprintf("Clone ID=%s is being upgraded to PostgreSQL %d", clone.ID, targetVersion))
 
-	if err := api.WriteJSON(w, http.StatusOK, models.CloneUpgradePlan{
-		TargetVersion: targetVersion,
-		DockerImage:   targetImage,
-	}); err != nil {
-		api.SendError(w, r, err)
-		return
-	}
+	return models.CloneUpgradePlan{TargetVersion: targetVersion, DockerImage: targetImage}, nil
 }
 
 // cloneUpgradeStatus reports what the upgrade endpoint would accept right now. Everything it

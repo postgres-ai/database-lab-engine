@@ -281,6 +281,36 @@ The response holds:
   up to 100 tables per clone.
 
 Both clones are read in read-only repeatable read transactions with a 60 s statement timeout.
+### Skip-release upgrades and verification
+
+- `POST /clone/{id}/upgrade/preflight` checks a jump across several majors (PG14 → PG18, PG14 →
+  PG19), the extensions you name against a compatibility matrix, a glibc change, and that the
+  clone's dataset is separate from the pool and from sibling clones. It picks `pg_upgrade` while
+  the upgrade image covers the jump (four majors) and falls back to `logical` dump/restore
+  otherwise. Majors you leave out are taken from the clone and the instance.
+- `POST /clone/{id}/upgrade/skip-release` returns the step-by-step plan when called with `"dryRun": true`.
+  Without it, the engine can execute only the in-place `pg_upgrade --link` to the instance
+  target described above. A logical plan, a `--clone` plan, or another target is refused, and
+  you get the reason.
+- `POST /clone/{id}/upgrade/verify` runs on a running upgraded clone. If glibc changed, it first
+  runs `reindex database concurrently` and `reindex system`. Then it runs amcheck
+  (`bt_index_check`, or `bt_index_parent_check` with `parentCheck`) on every valid B-tree index.
+  With `baselineCloneId` and `queries`, it runs `explain (analyze, buffers, format json)` for each
+  query on both clones, with bound parameters, inside a read-only transaction that is rolled
+  back. It flags index → seq scan flips and time/buffer regressions. When it finds corruption or
+  a major regression, the report has `exitCode: 4`.
+
+### Cloud planning and plan history
+
+- `POST /cloud/plan-config` takes a cloud profile (`aws`/`gcp`/`hetzner`, `amd64`/`arm64`, NVMe
+  mode `reseed`/`l2arc_slog`/`none`, multi-disk vdevs, private network `privatelink`/`psc`/`tunnel`).
+  It returns the instance type, the ZFS pool layout, the reseed plan and the network
+  resources. Pools over the 64 TiB single-volume limit are striped or built as RAIDZ across
+  several volumes. Profiles without `noCustomerSsh: true` are refused.
+- `POST /plans/history` stores a before/after plan pair under a fingerprint of the normalized query,
+  linked to monitoring metrics (calls/s, total and mean time, shared hit/read, top wait event,
+  pg_stat_statements rank). `GET /plans/history?fingerprint=…|query=…&limit=…` lists the stored pairs.
+  History is kept in memory and is lost when the engine restarts.
 
 ## How to contribute
 ### Support us on GitHub/GitLab
