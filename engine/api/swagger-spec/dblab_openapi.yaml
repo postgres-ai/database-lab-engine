@@ -2014,6 +2014,17 @@ paths:
         listed as snapshots, are never removed by snapshot retention, and are destroyed with the
         clone. Supported on ZFS pools only."
       operationId: createCheckpoint
+  /diff:
+      summary: Compare the schema and data of two clones
+      description: "Compares the source clone (baseline) with the target clone (changed side).
+        The response lists structural differences (schemas, tables, columns, indexes, constraints,
+        row level security policies, views, functions, enums), idempotent migration SQL that turns
+        the source schema into the target schema, and optionally PostgREST breaking-change warnings
+        and per-table row and size deltas. Both clones must be in the OK state; they are read in
+        read-only transactions. System schemas are always excluded, and so are objects that belong
+        to extensions. Small tables (up to 10000 estimated rows, at most 100 per clone) are counted
+        exactly; larger ones use planner estimates."
+      operationId: diffClones
       parameters:
       - in: header
         name: Verification-Token
@@ -2027,6 +2038,7 @@ paths:
           type: string
         description: Clone ID
       requestBody:
+        description: Diff request
         required: true
         content:
           application/json:
@@ -2090,6 +2102,9 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/Checkpoint'
+              $ref: '#/components/schemas/DiffRequest'
+          description: Successful operation
+                $ref: '#/components/schemas/DiffResponse'
         400:
           description: Bad request
           content:
@@ -2104,6 +2119,7 @@ paths:
                 $ref: '#/components/schemas/Error'
         404:
           description: Not found
+          description: A clone was not found
           content:
             application/json:
               schema:
@@ -2278,10 +2294,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         500:
           description: Internal server error
+          description: A clone could not be inspected
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+
   /observation/start:
     post:
       tags:
@@ -3186,6 +3204,69 @@ components:
           type: string
         status:
           $ref: '#/components/schemas/Status'
+    DiffRequest:
+      - sourceCloneId
+      - targetCloneId
+        sourceCloneId:
+          description: Baseline clone
+        targetCloneId:
+          description: Changed clone
+        schemas:
+          type: array
+          description: "Schemas to compare; empty compares every non-system schema. When
+            includePostgREST is set, the exposed schemas are added."
+          items:
+            type: string
+        includeData:
+          description: Report per-table row and size deltas
+        includePostgREST:
+          description: Detect changes that break a PostgREST API
+        postgrestSchemas:
+          description: Schemas exposed by PostgREST; defaults to ["public"]
+    DiffResponse:
+        generatedAt:
+        hasSchemaChanges:
+        hasBreakingPostgREST:
+        schemaDiff:
+          type: object
+          description: "Differences grouped by object kind; every entry carries a change of
+            added, dropped or modified."
+          properties:
+            schemas:
+              type: array
+              items:
+                type: object
+            tables:
+            views:
+            functions:
+            enums:
+        migrationSQL:
+          description: "Idempotent migration from the source to the target schema; empty when the
+            schemas match. Destructive statements are preceded by a warning comment."
+        postgrestWarnings:
+            type: object
+            properties:
+              severity:
+                type: string
+                enum: [breaking, warning]
+              code:
+              object:
+              message:
+        dataDeltas:
+              schema:
+              table:
+              sourceRows:
+                type: integer
+              targetRows:
+              rowDelta:
+              sourceBytes:
+              targetBytes:
+              byteDelta:
+              exact:
+                type: boolean
+        summary:
+          additionalProperties:
+            type: integer
     Error:
       type: object
       properties:

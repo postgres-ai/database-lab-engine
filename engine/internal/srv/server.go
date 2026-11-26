@@ -359,6 +359,7 @@ func (s *Server) newRouter() *mux.Router {
 	s.registerParityRoutes(r, authMW)
 
 	s.registerJoeRoutes(r, authMW)
+	s.registerDiffRoutes(r, authMW)
 
 	// Sub-route /admin
 	adminR := r.PathPrefix("/admin").Subrouter()

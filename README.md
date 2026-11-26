@@ -249,6 +249,39 @@ because a reset re-provisions from the origin snapshot using the engine-wide ima
   version, so clones created from that snapshot start on the instance-wide image and will fail to
   start. Avoid snapshotting upgraded clones until snapshot-level version resolution lands.
 
+## Schema and data diff
+
+`POST /diff` compares two clones: the source clone is the baseline, the target clone holds the
+changes.
+
+```bash
+curl -X POST -H "Verification-Token: $TOKEN" http://localhost:2345/diff -d '{
+  "sourceCloneId": "before", "targetCloneId": "after",
+  "includeData": true, "includePostgREST": true, "postgrestSchemas": ["api"]
+}'
+```
+
+The response holds:
+
+- `schemaDiff`: the schemas, tables, columns (type, nullability, default, identity), indexes,
+  constraints, row level security settings and policies, views, functions and enums that were
+  added, dropped or modified. System schemas and objects owned by extensions are skipped.
+- `migrationSQL`: a deterministic script that turns the source schema into the target schema.
+  Every statement is guarded (`if not exists`, `if exists`, `create or replace`, a catalog check
+  for constraints), so the script can be re-run. Indexes are built `concurrently`, so run the
+  script outside a transaction block. Destructive statements (dropped columns, tables, types,
+  schemas) come last, each with a `-- warning:` comment above it.
+- `postgrestWarnings` (with `includePostgREST`): changes that break a PostgREST API on the exposed
+  schemas (`public` by default). This covers dropped tables, views and columns, narrowed or changed
+  column types, dropped RPC functions and functions whose arguments or return type changed,
+  removed or tightened policies, and RLS enabled without a permissive policy. Exposed tables with
+  RLS disabled get a `warning`.
+- `dataDeltas` (with `includeData`): per-table row and size deltas. Row counts come from
+  `pg_class` and `pg_stat_user_tables`. Tables with up to 10000 estimated rows are counted exactly,
+  up to 100 tables per clone.
+
+Both clones are read in read-only repeatable read transactions with a 60 s statement timeout.
+
 ## How to contribute
 ### Support us on GitHub/GitLab
 The simplest way to show your support is by giving us a star on GitHub or GitLab! ⭐

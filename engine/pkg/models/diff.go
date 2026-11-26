@@ -1,0 +1,238 @@
+/*
+2026 © Postgres.ai
+*/
+
+package models
+
+import "time"
+
+// DiffChange describes how an object differs between the source and the target clone.
+type DiffChange string
+
+const (
+	// DiffAdded marks an object that exists only in the target clone.
+	DiffAdded DiffChange = "added"
+	// DiffDropped marks an object that exists only in the source clone.
+	DiffDropped DiffChange = "dropped"
+	// DiffModified marks an object that exists in both clones with a different definition.
+	DiffModified DiffChange = "modified"
+)
+
+// PostgRESTSeverity ranks a PostgREST warning.
+type PostgRESTSeverity string
+
+const (
+	// PostgRESTBreaking marks a change that breaks existing PostgREST clients.
+	PostgRESTBreaking PostgRESTSeverity = "breaking"
+	// PostgRESTWarn marks a change that deserves review but does not break existing requests by itself.
+	PostgRESTWarn PostgRESTSeverity = "warning"
+)
+
+// DiffRequest asks for the schema (and optionally data) difference between two clones.
+// The source clone is the baseline, the target clone holds the changes: the migration SQL
+// turns the source schema into the target schema.
+type DiffRequest struct {
+	SourceCloneID string `json:"sourceCloneId"`
+	TargetCloneID string `json:"targetCloneId"`
+	// Schemas restricts the comparison; empty means every non-system schema.
+	Schemas     []string `json:"schemas,omitempty"`
+	IncludeData bool     `json:"includeData"`
+	// IncludePostgREST enables the PostgREST breaking-change detector.
+	IncludePostgREST bool `json:"includePostgREST"`
+	// PostgRESTSchemas lists the schemas PostgREST exposes; empty means ["public"].
+	PostgRESTSchemas []string `json:"postgrestSchemas,omitempty"`
+}
+
+// SchemaDiff holds every structural difference between two clones, sorted by schema and name.
+type SchemaDiff struct {
+	Schemas   []SchemaObjectDiff `json:"schemas"`
+	Tables    []TableDiff        `json:"tables"`
+	Views     []ViewDiff         `json:"views"`
+	Functions []FunctionDiff     `json:"functions"`
+	Enums     []EnumDiff         `json:"enums"`
+}
+
+// IsEmpty reports whether the diff holds no change at all.
+func (d SchemaDiff) IsEmpty() bool {
+	return len(d.Schemas) == 0 && len(d.Tables) == 0 && len(d.Views) == 0 && len(d.Functions) == 0 && len(d.Enums) == 0
+}
+
+// SchemaObjectDiff describes an added or dropped schema (namespace).
+type SchemaObjectDiff struct {
+	Name   string     `json:"name"`
+	Change DiffChange `json:"change"`
+}
+
+// TableDiff describes the difference of one table. An added table lists all its columns,
+// indexes, constraints and policies as added; a dropped table lists none of them.
+type TableDiff struct {
+	Schema      string           `json:"schema"`
+	Name        string           `json:"name"`
+	Change      DiffChange       `json:"change"`
+	Columns     []ColumnDiff     `json:"columns,omitempty"`
+	Indexes     []IndexDiff      `json:"indexes,omitempty"`
+	Constraints []ConstraintDiff `json:"constraints,omitempty"`
+	Policies    []PolicyDiff     `json:"policies,omitempty"`
+	// RLS is set when row level security settings differ, or for an added table that uses them.
+	RLS *RLSChange `json:"rls,omitempty"`
+}
+
+// RLSChange describes row level security settings on both sides.
+type RLSChange struct {
+	SourceEnabled bool `json:"sourceEnabled"`
+	TargetEnabled bool `json:"targetEnabled"`
+	SourceForced  bool `json:"sourceForced"`
+	TargetForced  bool `json:"targetForced"`
+}
+
+// ColumnSpec is the definition of a column.
+type ColumnSpec struct {
+	Type    string `json:"type"`
+	NotNull bool   `json:"notNull"`
+	Default string `json:"default,omitempty"`
+	// Identity is "always" or "by default" for an identity column.
+	Identity string `json:"identity,omitempty"`
+	// Generated is the expression of a stored generated column.
+	Generated string `json:"generated,omitempty"`
+}
+
+// Column change attributes reported in ColumnDiff.Changed.
+const (
+	ColumnTypeChanged      = "type"
+	ColumnNullableChanged  = "nullability"
+	ColumnDefaultChanged   = "default"
+	ColumnIdentityChanged  = "identity"
+	ColumnGeneratedChanged = "generated"
+)
+
+// ColumnDiff describes the difference of one column. Source is nil for an added column,
+// Target is nil for a dropped one.
+type ColumnDiff struct {
+	Name    string      `json:"name"`
+	Change  DiffChange  `json:"change"`
+	Source  *ColumnSpec `json:"source,omitempty"`
+	Target  *ColumnSpec `json:"target,omitempty"`
+	Changed []string    `json:"changed,omitempty"`
+}
+
+// IndexDiff describes the difference of one index that does not back a constraint.
+type IndexDiff struct {
+	Name      string     `json:"name"`
+	Change    DiffChange `json:"change"`
+	SourceDef string     `json:"sourceDef,omitempty"`
+	TargetDef string     `json:"targetDef,omitempty"`
+}
+
+// ConstraintDiff describes the difference of one table constraint.
+type ConstraintDiff struct {
+	Name      string     `json:"name"`
+	Change    DiffChange `json:"change"`
+	Type      string     `json:"type"`
+	SourceDef string     `json:"sourceDef,omitempty"`
+	TargetDef string     `json:"targetDef,omitempty"`
+}
+
+// PolicySpec is the definition of a row level security policy.
+type PolicySpec struct {
+	Command    string   `json:"command"`
+	Permissive bool     `json:"permissive"`
+	Roles      []string `json:"roles"`
+	Using      string   `json:"using,omitempty"`
+	WithCheck  string   `json:"withCheck,omitempty"`
+}
+
+// PolicyDiff describes the difference of one row level security policy.
+type PolicyDiff struct {
+	Name   string      `json:"name"`
+	Change DiffChange  `json:"change"`
+	Source *PolicySpec `json:"source,omitempty"`
+	Target *PolicySpec `json:"target,omitempty"`
+}
+
+// FunctionDiff describes the difference of one function or procedure, identified by its
+// name and identity arguments: a changed argument list shows up as a dropped and an added entry.
+type FunctionDiff struct {
+	Schema       string     `json:"schema"`
+	Name         string     `json:"name"`
+	Arguments    string     `json:"arguments"`
+	Kind         string     `json:"kind"`
+	Change       DiffChange `json:"change"`
+	SourceResult string     `json:"sourceResult,omitempty"`
+	TargetResult string     `json:"targetResult,omitempty"`
+	SourceDef    string     `json:"sourceDef,omitempty"`
+	TargetDef    string     `json:"targetDef,omitempty"`
+}
+
+// ViewDiff describes the difference of one view or materialized view.
+type ViewDiff struct {
+	Schema       string       `json:"schema"`
+	Name         string       `json:"name"`
+	Change       DiffChange   `json:"change"`
+	Materialized bool         `json:"materialized"`
+	SourceDef    string       `json:"sourceDef,omitempty"`
+	TargetDef    string       `json:"targetDef,omitempty"`
+	Columns      []ColumnDiff `json:"columns,omitempty"`
+}
+
+// EnumDiff describes the difference of one enum type.
+type EnumDiff struct {
+	Schema        string     `json:"schema"`
+	Name          string     `json:"name"`
+	Change        DiffChange `json:"change"`
+	SourceLabels  []string   `json:"sourceLabels,omitempty"`
+	TargetLabels  []string   `json:"targetLabels,omitempty"`
+	AddedLabels   []string   `json:"addedLabels,omitempty"`
+	RemovedLabels []string   `json:"removedLabels,omitempty"`
+}
+
+// PostgRESTWarning describes a change that affects clients of a PostgREST API.
+type PostgRESTWarning struct {
+	Severity PostgRESTSeverity `json:"severity"`
+	Code     string            `json:"code"`
+	Object   string            `json:"object"`
+	Message  string            `json:"message"`
+}
+
+// TableDataDelta compares the size of one table in both clones. Rows are exact counts when
+// Exact is set and planner estimates otherwise.
+type TableDataDelta struct {
+	Schema      string `json:"schema"`
+	Table       string `json:"table"`
+	SourceRows  int64  `json:"sourceRows"`
+	TargetRows  int64  `json:"targetRows"`
+	RowDelta    int64  `json:"rowDelta"`
+	SourceBytes int64  `json:"sourceBytes"`
+	TargetBytes int64  `json:"targetBytes"`
+	ByteDelta   int64  `json:"byteDelta"`
+	Exact       bool   `json:"exact"`
+}
+
+// DiffSummary counts the differences reported in a DiffResponse.
+type DiffSummary struct {
+	SchemasChanged     int   `json:"schemasChanged"`
+	TablesAdded        int   `json:"tablesAdded"`
+	TablesDropped      int   `json:"tablesDropped"`
+	TablesModified     int   `json:"tablesModified"`
+	ViewsChanged       int   `json:"viewsChanged"`
+	FunctionsChanged   int   `json:"functionsChanged"`
+	EnumsChanged       int   `json:"enumsChanged"`
+	PostgRESTBreaking  int   `json:"postgrestBreaking"`
+	PostgRESTWarnings  int   `json:"postgrestWarnings"`
+	TablesWithDataDiff int   `json:"tablesWithDataDiff"`
+	TotalRowDelta      int64 `json:"totalRowDelta"`
+	TotalByteDelta     int64 `json:"totalByteDelta"`
+}
+
+// DiffResponse is the result of comparing two clones.
+type DiffResponse struct {
+	SourceCloneID        string             `json:"sourceCloneId"`
+	TargetCloneID        string             `json:"targetCloneId"`
+	GeneratedAt          time.Time          `json:"generatedAt"`
+	HasSchemaChanges     bool               `json:"hasSchemaChanges"`
+	HasBreakingPostgREST bool               `json:"hasBreakingPostgREST"`
+	SchemaDiff           SchemaDiff         `json:"schemaDiff"`
+	MigrationSQL         string             `json:"migrationSQL"`
+	PostgRESTWarnings    []PostgRESTWarning `json:"postgrestWarnings,omitempty"`
+	DataDeltas           []TableDataDelta   `json:"dataDeltas,omitempty"`
+	Summary              DiffSummary        `json:"summary"`
+}
