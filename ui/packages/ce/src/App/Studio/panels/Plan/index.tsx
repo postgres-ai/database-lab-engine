@@ -4,7 +4,7 @@ import copyToClipboard from 'copy-to-clipboard'
 import { ExplainPass, explainQuery, PassMode, Source } from 'api/v5/client'
 import { useStudio } from 'App/Studio/context'
 import { buildPgprismPayload, parsePlan, PGPRISM_URL, planToText, PlanSummary } from 'App/Studio/lib/plan'
-import { btn, Card, CopyButton, ErrorNotice, isSubmitShortcut, Segmented, SourceBadge } from 'App/Studio/components'
+import { btn, Card, CodeBlock, CopyButton, ErrorNotice, isSubmitShortcut, Segmented, SourceBadge } from 'App/Studio/components'
 import { CloneSelect } from 'App/Studio/components/CloneSelect'
 
 import { Breakdown, Flamegraph, PlanTotals, PlanTree } from './PlanViews'
@@ -101,7 +101,11 @@ export const PlanVisualizer = () => {
     setSource(r.source)
     setError(r.error)
     setResult(r.data?.passes ?? [])
-    setActive(r.data?.passes[0]?.name ?? 'cold')
+    const defaultActive =
+      passes === 'warm'
+        ? r.data?.passes.find((p) => p.name === 'warm')?.name ?? r.data?.passes[0]?.name ?? 'cold'
+        : r.data?.passes[0]?.name ?? 'cold'
+    setActive(defaultActive)
     setSelectedId(null)
   }
 
@@ -188,6 +192,11 @@ export const PlanVisualizer = () => {
             <Breakdown summary={parsed.summary} />
             <Flamegraph summary={parsed.summary} onSelect={setSelectedId} />
           </div>
+        </Card>
+      )}
+      {!parsed.summary && pass?.planText && (
+        <Card title="Plan" description="Text execution plan returned by Joe.">
+          <CodeBlock title={`EXPLAIN (${pass.name})`} code={pass.planText} />
         </Card>
       )}
     </div>

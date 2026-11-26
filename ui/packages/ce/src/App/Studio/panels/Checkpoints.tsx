@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import cn from 'classnames'
 
-import { createCheckpoint, listCheckpoints, rewindCheckpoint, Source } from 'api/v5/client'
+import { createCheckpoint, deleteCheckpoint, listCheckpoints, rewindCheckpoint, Source } from 'api/v5/client'
 import { useStudio } from 'App/Studio/context'
 import {
   Checkpoint,
@@ -23,35 +23,53 @@ type TimelineProps = {
   headId: string | null
   busyId: string | null
   onRewind: (id: string) => void
+  onDelete?: (id: string) => void
 }
 
-export const CheckpointTimeline = ({ checkpoints, headId, busyId, onRewind }: TimelineProps) => {
+export const CheckpointTimeline = ({ checkpoints, headId, busyId, onRewind, onDelete }: TimelineProps) => {
   if (checkpoints.length === 0) return <div className={styles.notice}>No checkpoints yet. Create one before a risky step.</div>
   return (
     <ol className={local.timeline} aria-label="checkpoint timeline">
-      {sortTimeline(checkpoints).map((cp) => (
-        <li key={cp.id} className={cn(local.item, cp.id === headId && local.head)}>
-          <span className={local.dot} aria-hidden />
-          <div className={local.body}>
-            <div className={styles.row}>
-              <strong>{cp.label}</strong>
-              {cp.id === headId && <Pill tone="info">current</Pill>}
+      {sortTimeline(checkpoints).map((cp) => {
+        const display = cp.label || cp.name || cp.id
+        return (
+          <li key={cp.id} className={cn(local.item, cp.id === headId && local.head)}>
+            <span className={local.dot} aria-hidden />
+            <div className={local.body}>
+              <div className={styles.row}>
+                <strong>{display}</strong>
+                {cp.id === headId && <Pill tone="info">current</Pill>}
+              </div>
+              {cp.message && cp.message !== display && <span className={styles.muted}>{cp.message}</span>}
+              <span className={cn(styles.muted, styles.num)} title={cp.createdAt}>
+                {relativeTime(cp.createdAt)}
+              </span>
             </div>
-            <span className={cn(styles.muted, styles.num)} title={cp.createdAt}>
-              {relativeTime(cp.createdAt)}
-            </span>
-          </div>
-          <button
-            type="button"
-            className={btn(undefined, 'small')}
-            onClick={() => onRewind(cp.id)}
-            disabled={busyId !== null}
-            aria-label={`Rewind to ${cp.label}`}
-          >
-            {busyId === cp.id ? 'Rewinding…' : 'Rewind'}
-          </button>
-        </li>
-      ))}
+            <div className={styles.row}>
+              <button
+                type="button"
+                className={btn(undefined, 'small')}
+                onClick={() => onRewind(cp.id)}
+                disabled={busyId !== null}
+                aria-label={`Rewind to ${display}`}
+              >
+                {busyId === cp.id ? 'Rewinding…' : 'Rewind'}
+              </button>
+              {onDelete && (
+                <button
+                  type="button"
+                  className={btn(undefined, 'small')}
+                  onClick={() => onDelete(cp.id)}
+                  disabled={busyId !== null}
+                  aria-label={`Delete ${display}`}
+                >
+                  Delete
+                </button>
+              )}
+            </div>
+          </li>
+        )
+      })}
     </ol>
   )
 }
@@ -145,6 +163,23 @@ export const Checkpoints = () => {
     setRewind(r.data)
   }
 
+  const onDelete = async (checkpointId: string) => {
+    if (!clone || busyId !== null) return
+    const targetCloneId = clone.id
+    const gen = generationRef.current
+    setBusyId(checkpointId)
+    setError(null)
+    const r = await deleteCheckpoint(targetCloneId, checkpointId, { demo: demoMode })
+    if (generationRef.current !== gen || activeCloneIdRef.current !== targetCloneId) return
+    setBusyId(null)
+    setSource(r.source)
+    setError(r.error)
+    if (r.error === null) {
+      setItems((prev) => prev.filter((c) => c.id !== checkpointId))
+      setRewind((prev) => (prev?.checkpointId === checkpointId ? null : prev))
+    }
+  }
+
   const headId = rewind?.checkpointId ?? sortTimeline(items).at(-1)?.id ?? null
 
   return (
@@ -168,7 +203,7 @@ export const Checkpoints = () => {
           <input
             className={styles.input}
             style={{ flex: 1 }}
-            placeholder="Label, e.g. before-migration"
+            placeholder="Name, e.g. before-migration"
             aria-label="Checkpoint label"
             value={label}
             onChange={(e) => setLabel(e.target.value)}
@@ -179,7 +214,7 @@ export const Checkpoints = () => {
           </button>
         </form>
         <ErrorNotice error={error} onTryDemo={!demoMode ? () => setDemoMode(true) : undefined} />
-        <CheckpointTimeline checkpoints={items} headId={headId} busyId={busyId} onRewind={onRewind} />
+        <CheckpointTimeline checkpoints={items} headId={headId} busyId={busyId} onRewind={onRewind} onDelete={onDelete} />
       </Card>
       <Card title="Connection" description="Host, port and user stay fixed for the life of the clone.">
         {clone ? <CodeBlock title={`${clone.id} · DSN`} code={stableDsn(clone)} /> : <div className={styles.notice}>Pick a clone.</div>}

@@ -184,11 +184,11 @@ describe('Supabase panel honest badges and error handling', () => {
     request.mockImplementation(async (path: string, init?: RequestInit) => {
       if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, cloning: { clones: [clone] } })
       if (path === '/api/v5/capabilities') return json(200, { supabase: true })
-      if (path === '/supabase/branch/main/stack' && init?.method === 'POST') return json(504, {})
-      if (path === '/supabase/branch/main/stack') {
+      if (path === '/supabase/branch/c1/stack' && init?.method === 'POST') return json(504, {})
+      if (path === '/supabase/branch/c1/stack') {
         return json(200, { budgetMiB: 1024, profile: 'api', sinks: [{ name: 'pg_net', blocked: true, captured: 1 }] })
       }
-      if (path === '/supabase/branch/main/inbox') return json(200, [])
+      if (path === '/supabase/branch/c1/inbox') return json(200, [])
       return json(404, {})
     })
 
