@@ -1,0 +1,783 @@
+/*
+2026 © Postgres.ai
+*/
+
+package supabase
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/AlekSi/pointer"
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/jackc/pgx/v5"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
+
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+)
+
+const defaultContainerStopTimeoutSec = 10
+
+// ErrStackNotFound indicates no Supabase companion stack is registered for the requested branch.
+var ErrStackNotFound = errors.New("supabase stack not found for branch")
+
+// ContainerInfo reports minimal runtime inspection state for a managed companion container.
+type ContainerInfo struct {
+	ID      string
+	Name    string
+	State   string
+	Running bool
+}
+
+// ContainerRuntime abstracts container and network operations so the orchestrator
+// runs against Docker in production and against an in-memory mock in tests.
+type ContainerRuntime interface {
+	EnsureNetwork(ctx context.Context, name string) error
+	EnsureRunning(ctx context.Context, spec ContainerSpec) (ContainerInfo, error)
+	StopAndRemove(ctx context.Context, name string) error
+	Inspect(ctx context.Context, name string) (ContainerInfo, bool, error)
+}
+
+// SQLExecutor runs branch-local SQL statements (such as installing safe side-effect sinks).
+type SQLExecutor interface {
+	ExecSQL(ctx context.Context, connStr, sql string) error
+}
+
+// PGXExecutor executes SQL directly against a Postgres branch clone via pgx/v5.
+type PGXExecutor struct{}
+
+// ExecSQL opens a short-lived Postgres connection and executes the SQL script.
+func (PGXExecutor) ExecSQL(ctx context.Context, connStr, sql string) error {
+	if strings.TrimSpace(connStr) == "" {
+		return fmt.Errorf("database connection string must not be empty")
+	}
+
+	conn, err := pgx.Connect(ctx, connStr)
+	if err != nil {
+		return fmt.Errorf("connect to branch database: %w", err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+
+	if _, err := conn.Exec(ctx, sql); err != nil {
+		return fmt.Errorf("execute branch sql: %w", err)
+	}
+
+	return nil
+}
+
+// DockerRuntime implements ContainerRuntime using the Moby/Docker Engine client.
+type DockerRuntime struct {
+	cli *client.Client
+}
+
+// NewDockerRuntime wraps a Docker Engine client.
+func NewDockerRuntime(cli *client.Client) *DockerRuntime {
+	return &DockerRuntime{cli: cli}
+}
+
+// EnsureNetwork creates the Docker bridge network if it does not already exist.
+func (d *DockerRuntime) EnsureNetwork(ctx context.Context, name string) error {
+	if d == nil || d.cli == nil {
+		return fmt.Errorf("docker client is not initialized")
+	}
+
+	if _, err := d.cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{}); err == nil {
+		return nil
+	}
+
+	_, err := d.cli.NetworkCreate(ctx, name, client.NetworkCreateOptions{
+		Attachable: true,
+		Labels: map[string]string{
+			"dblab.supabase.managed": "true",
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("create docker network %q: %w", name, err)
+	}
+
+	return nil
+}
+
+// EnsureRunning creates (if missing) and starts a container with the exact memory limits
+// and environment configured in spec.
+func (d *DockerRuntime) EnsureRunning(ctx context.Context, spec ContainerSpec) (ContainerInfo, error) {
+	if d == nil || d.cli == nil {
+		return ContainerInfo{}, fmt.Errorf("docker client is not initialized")
+	}
+
+	if info, exists, err := d.Inspect(ctx, spec.Name); err == nil && exists {
+		if !info.Running {
+			if _, err := d.cli.ContainerStart(ctx, info.ID, client.ContainerStartOptions{}); err != nil {
+				return ContainerInfo{}, fmt.Errorf("start container %q: %w", spec.Name, err)
+			}
+			info.Running = true
+			info.State = "running"
+		}
+		return info, nil
+	}
+
+	portBindings := network.PortMap{}
+	exposedPorts := network.PortSet{}
+	if spec.ExposedPort > 0 {
+		p := network.MustParsePort(fmt.Sprintf("%d/tcp", spec.ExposedPort))
+		exposedPorts[p] = struct{}{}
+		if spec.HostPort > 0 {
+			portBindings[p] = []network.PortBinding{
+				{
+					HostIP:   netip.MustParseAddr("127.0.0.1"),
+					HostPort: strconv.Itoa(spec.HostPort),
+				},
+			}
+		}
+	}
+
+	cfg := &container.Config{
+		Image:        spec.Image,
+		Env:          sortedEnvSlice(spec.Env),
+		Cmd:          spec.Cmd,
+		Labels:       spec.Labels,
+		ExposedPorts: exposedPorts,
+	}
+
+	hostCfg := &container.HostConfig{
+		PortBindings: portBindings,
+		Resources: container.Resources{
+			Memory:     spec.MemoryLimitBytes,
+			MemorySwap: spec.MemoryLimitBytes,
+		},
+	}
+
+	netCfg := &network.NetworkingConfig{}
+	if spec.Network != "" {
+		netCfg.EndpointsConfig = map[string]*network.EndpointSettings{
+			spec.Network: {
+				Aliases: spec.NetworkAliases,
+			},
+		}
+	}
+
+	created, err := d.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Name:             spec.Name,
+		Config:           cfg,
+		HostConfig:       hostCfg,
+		NetworkingConfig: netCfg,
+	})
+	if err != nil {
+		return ContainerInfo{}, fmt.Errorf("create container %q: %w", spec.Name, err)
+	}
+
+	if _, err := d.cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
+		return ContainerInfo{}, fmt.Errorf("start container %q: %w", spec.Name, err)
+	}
+
+	return ContainerInfo{
+		ID:      created.ID,
+		Name:    spec.Name,
+		State:   "running",
+		Running: true,
+	}, nil
+}
+
+// StopAndRemove stops and force-removes a container if it exists.
+func (d *DockerRuntime) StopAndRemove(ctx context.Context, name string) error {
+	if d == nil || d.cli == nil {
+		return fmt.Errorf("docker client is not initialized")
+	}
+
+	_, err := d.cli.ContainerStop(ctx, name, client.ContainerStopOptions{
+		Timeout: pointer.ToInt(defaultContainerStopTimeoutSec),
+	})
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("stop container %q: %w", name, err)
+	}
+
+	_, err = d.cli.ContainerRemove(ctx, name, client.ContainerRemoveOptions{
+		RemoveVolumes: true,
+		Force:         true,
+	})
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("remove container %q: %w", name, err)
+	}
+
+	return nil
+}
+
+// Inspect checks whether a container exists and whether it is running.
+func (d *DockerRuntime) Inspect(ctx context.Context, name string) (ContainerInfo, bool, error) {
+	if d == nil || d.cli == nil {
+		return ContainerInfo{}, false, fmt.Errorf("docker client is not initialized")
+	}
+
+	res, err := d.cli.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
+	if err != nil {
+		if cerrdefs.IsNotFound(err) {
+			return ContainerInfo{}, false, nil
+		}
+		return ContainerInfo{}, false, fmt.Errorf("inspect container %q: %w", name, err)
+	}
+
+	state := "unknown"
+	running := false
+	if res.Container.State != nil {
+		state = string(res.Container.State.Status)
+		running = res.Container.State.Running
+	}
+
+	return ContainerInfo{
+		ID:      res.Container.ID,
+		Name:    name,
+		State:   state,
+		Running: running,
+	}, true, nil
+}
+
+// MemoryRuntime is a thread-safe in-memory ContainerRuntime used by unit tests and dry-run modes.
+type MemoryRuntime struct {
+	mu           sync.RWMutex
+	networks     map[string]bool
+	containers   map[string]memoryContainer
+	FailOnStart  map[string]error
+	FailOnRemove map[string]error
+}
+
+type memoryContainer struct {
+	spec ContainerSpec
+	info ContainerInfo
+}
+
+// NewMemoryRuntime creates a fresh in-memory ContainerRuntime.
+func NewMemoryRuntime() *MemoryRuntime {
+	return &MemoryRuntime{
+		networks:     make(map[string]bool),
+		containers:   make(map[string]memoryContainer),
+		FailOnStart:  make(map[string]error),
+		FailOnRemove: make(map[string]error),
+	}
+}
+
+// EnsureNetwork records the network in memory.
+func (m *MemoryRuntime) EnsureNetwork(_ context.Context, name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.networks[name] = true
+	return nil
+}
+
+// EnsureRunning creates or starts the container in memory.
+func (m *MemoryRuntime) EnsureRunning(_ context.Context, spec ContainerSpec) (ContainerInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if err := m.FailOnStart[spec.Service]; err != nil {
+		return ContainerInfo{}, err
+	}
+
+	info := ContainerInfo{
+		ID:      "mem-" + spec.Name,
+		Name:    spec.Name,
+		State:   "running",
+		Running: true,
+	}
+	m.containers[spec.Name] = memoryContainer{spec: spec, info: info}
+	return info, nil
+}
+
+// StopAndRemove deletes the container from memory.
+func (m *MemoryRuntime) StopAndRemove(_ context.Context, name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if err := m.FailOnRemove[name]; err != nil {
+		return err
+	}
+
+	delete(m.containers, name)
+	return nil
+}
+
+// Inspect returns the in-memory container state.
+func (m *MemoryRuntime) Inspect(_ context.Context, name string) (ContainerInfo, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	c, ok := m.containers[name]
+	if !ok {
+		return ContainerInfo{}, false, nil
+	}
+	return c.info, true, nil
+}
+
+// ContainerNames returns a sorted slice of currently active container names.
+func (m *MemoryRuntime) ContainerNames() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	names := make([]string, 0, len(m.containers))
+	for name := range m.containers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// SpecFor returns the last ContainerSpec passed to EnsureRunning for name.
+func (m *MemoryRuntime) SpecFor(name string) (ContainerSpec, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	c, ok := m.containers[name]
+	if !ok {
+		return ContainerSpec{}, false
+	}
+	return c.spec, true
+}
+
+// SetState updates a container's state in memory (for degraded-state tests).
+func (m *MemoryRuntime) SetState(name, state string, running bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if c, ok := m.containers[name]; ok {
+		c.info.State = state
+		c.info.Running = running
+		m.containers[name] = c
+	}
+}
+
+type managedStack struct {
+	branchID     string
+	req          models.SupabaseBranchRequest
+	spec         *StackSpec
+	jwtSecret    string
+	anonKey      string
+	serviceKey   string
+	sinksApplied bool
+	storageProxy *StorageProxy
+	updatedAt    time.Time
+}
+
+// OrchestratorOption configures an Orchestrator.
+type OrchestratorOption func(*Orchestrator)
+
+// WithStorageBaseDir configures the parent directory for branch CoW storage overlays.
+func WithStorageBaseDir(dir string) OrchestratorOption {
+	return func(o *Orchestrator) {
+		o.storageBaseDir = dir
+	}
+}
+
+// WithSQLExecutor injects a custom SQL executor for applying safe sink guards.
+func WithSQLExecutor(exec SQLExecutor) OrchestratorOption {
+	return func(o *Orchestrator) {
+		if exec != nil {
+			o.sqlExecutor = exec
+		}
+	}
+}
+
+// WithDefaultKongURL configures the default shared Kong base URL.
+func WithDefaultKongURL(u string) OrchestratorOption {
+	return func(o *Orchestrator) {
+		o.defaultKongURL = strings.TrimRight(strings.TrimSpace(u), "/")
+	}
+}
+
+// Orchestrator manages per-branch Supabase companion stacks across profiles (db, api, full).
+type Orchestrator struct {
+	runtime        ContainerRuntime
+	sqlExecutor    SQLExecutor
+	defaultKongURL string
+	storageBaseDir string
+
+	mu     sync.RWMutex
+	stacks map[string]*managedStack
+}
+
+// NewOrchestrator creates a new Supabase stack orchestrator.
+func NewOrchestrator(runtime ContainerRuntime, opts ...OrchestratorOption) *Orchestrator {
+	o := &Orchestrator{
+		runtime:        runtime,
+		sqlExecutor:    PGXExecutor{},
+		defaultKongURL: DefaultKongBaseURL,
+		stacks:         make(map[string]*managedStack),
+	}
+	for _, opt := range opts {
+		opt(o)
+	}
+	return o
+}
+
+// Up starts or reconciles a per-branch Supabase companion stack for the requested profile.
+func (o *Orchestrator) Up(ctx context.Context, branchID string, req models.SupabaseBranchRequest) (*models.SupabaseStackStatus, error) {
+	if o.runtime == nil {
+		return nil, fmt.Errorf("container runtime is not configured")
+	}
+
+	if strings.TrimSpace(req.KongBaseURL) == "" && o.defaultKongURL != "" {
+		req.KongBaseURL = o.defaultKongURL
+	}
+
+	jwtSecret := strings.TrimSpace(req.JWTSecret)
+	if jwtSecret == "" {
+		jwtSecret = DefaultJWTSecret
+		req.JWTSecret = jwtSecret
+	}
+
+	spec, err := BuildStackSpec(branchID, req)
+	if err != nil {
+		return nil, err
+	}
+
+	anonKey, _, err := MintJWT(jwtSecret, SupabaseClaims{Role: RoleAnon})
+	if err != nil {
+		return nil, fmt.Errorf("mint anon key: %w", err)
+	}
+	serviceKey, _, err := MintJWT(jwtSecret, SupabaseClaims{Role: RoleServiceRole})
+	if err != nil {
+		return nil, fmt.Errorf("mint service role key: %w", err)
+	}
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	if len(spec.Containers) > 0 {
+		if err := o.runtime.EnsureNetwork(ctx, spec.Network); err != nil {
+			return nil, fmt.Errorf("ensure supabase network: %w", err)
+		}
+	}
+
+	// Reconcile previously running containers when switching or updating a branch stack.
+	var prevSinksApplied bool
+	var prevProxy *StorageProxy
+	if existing, ok := o.stacks[branchID]; ok {
+		prevSinksApplied = existing.sinksApplied
+		prevProxy = existing.storageProxy
+
+		desired := make(map[string]struct{}, len(spec.Containers))
+		for _, c := range spec.Containers {
+			desired[c.Name] = struct{}{}
+		}
+		for _, oldC := range existing.spec.Containers {
+			if _, keep := desired[oldC.Name]; keep {
+				continue
+			}
+			if oldC.Shared && o.isSharedContainerReferencedLocked(oldC.Name, branchID) {
+				continue
+			}
+			if err := o.runtime.StopAndRemove(ctx, oldC.Name); err != nil {
+				return nil, fmt.Errorf("stop obsolete container %q: %w", oldC.Name, err)
+			}
+		}
+	}
+
+	startedThisCall := make([]ContainerSpec, 0, len(spec.Containers))
+	for _, c := range spec.Containers {
+		if _, err := o.runtime.EnsureRunning(ctx, c); err != nil {
+			// Best-effort rollback of non-shared containers started during this call.
+			for _, s := range startedThisCall {
+				if !s.Shared {
+					_ = o.runtime.StopAndRemove(ctx, s.Name)
+				}
+			}
+			return nil, fmt.Errorf("start supabase service %q: %w", c.Service, err)
+		}
+		startedThisCall = append(startedThisCall, c)
+	}
+
+	proxy := prevProxy
+	if spec.Profile == models.SupabaseProfileFull {
+		var proxyCfg models.StorageProxyConfig
+		if req.StorageProxy != nil {
+			proxyCfg = *req.StorageProxy
+		}
+		if strings.TrimSpace(proxyCfg.OverlayDir) == "" && o.storageBaseDir != "" {
+			proxyCfg.OverlayDir = filepath.Join(o.storageBaseDir, spec.SanitizedBranch)
+		}
+		if strings.TrimSpace(proxyCfg.OverlayDir) != "" {
+			sp, err := NewStorageProxy(proxyCfg, nil)
+			if err != nil {
+				return nil, fmt.Errorf("initialize storage proxy: %w", err)
+			}
+			proxy = sp
+		}
+	}
+
+	managed := &managedStack{
+		branchID:     branchID,
+		req:          req,
+		spec:         spec,
+		jwtSecret:    jwtSecret,
+		anonKey:      anonKey,
+		serviceKey:   serviceKey,
+		sinksApplied: prevSinksApplied,
+		storageProxy: proxy,
+		updatedAt:    time.Now().UTC(),
+	}
+	o.stacks[branchID] = managed
+
+	return o.buildStatusLocked(ctx, managed), nil
+}
+
+// Down stops and removes all containers owned by the branch stack.
+// Shared containers (Kong, Studio) are stopped only when no other branch references them.
+func (o *Orchestrator) Down(ctx context.Context, branchID string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	managed, ok := o.stacks[branchID]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrStackNotFound, branchID)
+	}
+
+	for _, c := range managed.spec.Containers {
+		if c.Shared && o.isSharedContainerReferencedLocked(c.Name, branchID) {
+			continue
+		}
+		if err := o.runtime.StopAndRemove(ctx, c.Name); err != nil {
+			return fmt.Errorf("remove container %q: %w", c.Name, err)
+		}
+	}
+
+	delete(o.stacks, branchID)
+	return nil
+}
+
+// Status inspects live container states and returns the current Supabase stack status for a branch.
+func (o *Orchestrator) Status(ctx context.Context, branchID string) (*models.SupabaseStackStatus, error) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	managed, ok := o.stacks[branchID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrStackNotFound, branchID)
+	}
+
+	return o.buildStatusLocked(ctx, managed), nil
+}
+
+// List returns the live status of all active Supabase branch stacks sorted by branch ID.
+func (o *Orchestrator) List(ctx context.Context) ([]*models.SupabaseStackStatus, error) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	ids := make([]string, 0, len(o.stacks))
+	for id := range o.stacks {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	out := make([]*models.SupabaseStackStatus, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, o.buildStatusLocked(ctx, o.stacks[id]))
+	}
+	return out, nil
+}
+
+// SwitchProfile transitions an existing branch stack between db, api, and full profiles.
+func (o *Orchestrator) SwitchProfile(ctx context.Context, branchID string, target models.SupabaseProfile) (*models.SupabaseStackStatus, error) {
+	if !target.IsValid() {
+		return nil, fmt.Errorf("invalid supabase profile %q: expected one of db, api, full", target)
+	}
+
+	o.mu.RLock()
+	existing, ok := o.stacks[branchID]
+	if !ok {
+		o.mu.RUnlock()
+		return nil, fmt.Errorf("%w: %s", ErrStackNotFound, branchID)
+	}
+	reqCopy := existing.req
+	o.mu.RUnlock()
+
+	reqCopy.Profile = target
+	return o.Up(ctx, branchID, reqCopy)
+}
+
+// ApplySinks generates and optionally executes the safe side-effect sink SQL guard on a branch.
+func (o *Orchestrator) ApplySinks(ctx context.Context, branchID string, req models.SinkApplyRequest) (*models.SinkApplyResponse, error) {
+	sqlScript := BuildSafeSinkSQL(req.AllowHosts...)
+
+	if req.DryRun {
+		return &models.SinkApplyResponse{
+			BranchID:   branchID,
+			Applied:    false,
+			DryRun:     true,
+			AllowHosts: req.AllowHosts,
+			SQL:        sqlScript,
+			Message:    "dry run: sql generated without executing against branch database",
+		}, nil
+	}
+
+	connStr := strings.TrimSpace(req.DBConnStr)
+	if connStr == "" {
+		connStr = o.DBConnStrForBranch(branchID)
+	}
+	if connStr == "" {
+		return nil, fmt.Errorf("no branch database connection string available for %q; provide dbConnStr or set dryRun=true", branchID)
+	}
+
+	if err := o.sqlExecutor.ExecSQL(ctx, connStr, sqlScript); err != nil {
+		return nil, fmt.Errorf("apply safe side-effect sinks: %w", err)
+	}
+
+	o.MarkSinksApplied(branchID)
+
+	return &models.SinkApplyResponse{
+		BranchID:   branchID,
+		Applied:    true,
+		DryRun:     false,
+		AllowHosts: req.AllowHosts,
+		SQL:        sqlScript,
+		Message:    "safe side-effect sinks installed (pg_net and supabase_functions webhooks blocked by default)",
+	}, nil
+}
+
+// JWTSecretForBranch returns the configured JWT secret for a branch stack, or DefaultJWTSecret.
+func (o *Orchestrator) JWTSecretForBranch(branchID string) string {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	if m, ok := o.stacks[branchID]; ok && m.jwtSecret != "" {
+		return m.jwtSecret
+	}
+	return DefaultJWTSecret
+}
+
+// MailpitURLForBranch returns the Mailpit API base URL for a running branch stack, if any.
+func (o *Orchestrator) MailpitURLForBranch(branchID string) string {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	if m, ok := o.stacks[branchID]; ok {
+		return m.spec.URLs.MailpitAPI
+	}
+	return ""
+}
+
+// DBConnStrForBranch returns the database connection string recorded for a branch stack.
+func (o *Orchestrator) DBConnStrForBranch(branchID string) string {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	if m, ok := o.stacks[branchID]; ok {
+		return m.spec.URLs.Postgres
+	}
+	return ""
+}
+
+// StorageProxyForBranch returns the active CoW storage proxy for a branch when running profile "full".
+func (o *Orchestrator) StorageProxyForBranch(branchID string) (*StorageProxy, bool) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	if m, ok := o.stacks[branchID]; ok && m.storageProxy != nil {
+		return m.storageProxy, true
+	}
+	return nil, false
+}
+
+// MarkSinksApplied records that the safe sink SQL has been applied to the branch database.
+func (o *Orchestrator) MarkSinksApplied(branchID string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	if m, ok := o.stacks[branchID]; ok {
+		m.sinksApplied = true
+		m.updatedAt = time.Now().UTC()
+	}
+}
+
+func (o *Orchestrator) isSharedContainerReferencedLocked(containerName, excludingBranch string) bool {
+	for id, stack := range o.stacks {
+		if id == excludingBranch {
+			continue
+		}
+		for _, c := range stack.spec.Containers {
+			if c.Name == containerName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) buildStatusLocked(ctx context.Context, m *managedStack) *models.SupabaseStackStatus {
+	services := make([]models.SupabaseServiceStatus, 0, len(m.spec.Containers))
+	allRunning := true
+
+	for _, c := range m.spec.Containers {
+		state := "stopped"
+		if info, exists, err := o.runtime.Inspect(ctx, c.Name); err == nil && exists {
+			state = info.State
+			if !info.Running {
+				allRunning = false
+			}
+		} else {
+			allRunning = false
+		}
+
+		services = append(services, models.SupabaseServiceStatus{
+			Name:          c.Service,
+			ContainerName: c.Name,
+			Image:         c.Image,
+			State:         state,
+			Shared:        c.Shared,
+			MemoryLimitMB: c.MemoryLimitMB,
+			Port:          c.ExposedPort,
+			URL:           serviceURLForSpec(m.spec.URLs, c.Service),
+		})
+	}
+
+	stackState := "running"
+	if len(services) > 0 && !allRunning {
+		stackState = "degraded"
+	}
+
+	return &models.SupabaseStackStatus{
+		BranchID:          m.branchID,
+		Profile:           m.spec.Profile,
+		State:             stackState,
+		PerBranchMemoryMB: m.spec.PerBranchMemoryMB,
+		SharedMemoryMB:    m.spec.SharedMemoryMB,
+		Services:          services,
+		URLs:              m.spec.URLs,
+		AnonKey:           m.anonKey,
+		ServiceRoleKey:    m.serviceKey,
+		SafeSinksEnabled:  m.spec.BlockExternalWebhooks && m.spec.BlockExternalEmail,
+		SinksApplied:      m.sinksApplied,
+		IssueRef:          m.req.IssueRef,
+		UpdatedAt:         m.updatedAt,
+	}
+}
+
+func serviceURLForSpec(urls models.SupabaseURLs, service string) string {
+	switch service {
+	case "kong":
+		return urls.API
+	case "postgrest":
+		return urls.REST
+	case "auth":
+		return urls.Auth
+	case "mailpit":
+		return urls.MailpitUI
+	case "realtime":
+		return urls.Realtime
+	case "storage":
+		return urls.Storage
+	case "functions":
+		return urls.EdgeFunctions
+	case "studio":
+		return urls.Studio
+	default:
+		return ""
+	}
+}

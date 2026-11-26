@@ -331,6 +331,7 @@ func (s *Server) newRouter() *mux.Router {
 	r.HandleFunc("/branch/snapshot/{id:.*}", authMW.Authorized(s.getCommit)).Methods(http.MethodGet)
 	r.HandleFunc("/branch/{branchName}", authMW.Authorized(s.deleteBranch)).Methods(http.MethodDelete)
 	r.HandleFunc("/branch/{branchName}", authMW.Authorized(s.patchBranch)).Methods(http.MethodPatch)
+	s.registerSupabaseRoutes(r, authMW)
 
 	// Sub-route /admin
 	adminR := r.PathPrefix("/admin").Subrouter()
