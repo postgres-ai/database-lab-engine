@@ -131,9 +131,10 @@ func GenerateReseedPlan(p models.CloudProfileConfig, nvmeDevices []string) (Rese
 	return plan, nil
 }
 
-// GenerateL2ARCSLOGPlan keeps data on the durable network disks of pool and adds local NVMe as
-// read cache and intent log. Losing the SLOG on a stop loses at most the last few seconds of
-// synchronous writes, which a disposable clone pool tolerates; the pool is then imported with -m.
+// GenerateL2ARCSLOGPlan keeps data on durable network disks and adds local NVMe as optional read
+// cache and intent log. L2ARC/SLOG is postponed for standard deployments: prefer direct ephemeral
+// NVMe with fast automated reseed for smaller databases, or a 3-node DBLab cluster (1 primary +
+// 2 standbys) for production HA setups. Keep this mode strictly optional for specialized setups.
 func GenerateL2ARCSLOGPlan(pool PoolPlan, nvmeDevices []string) (PoolPlan, error) {
 	if len(pool.DataDevices) == 0 {
 		return PoolPlan{}, errors.New("l2arc_slog needs at least one durable data device")
@@ -156,6 +157,7 @@ func GenerateL2ARCSLOGPlan(pool PoolPlan, nvmeDevices []string) (PoolPlan, error
 	}
 
 	pool.Warnings = append(pool.Warnings,
+		"l2arc/slog is optional and postponed for most setups; prefer ephemeral nvme with fast reseed for smaller dbs, or a 3-node cluster (2 standbys) for ha",
 		"after a stop the cache and log devices come back empty; import with zpool import -m and re-add them")
 
 	return pool, nil
