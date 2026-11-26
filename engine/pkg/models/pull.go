@@ -1,0 +1,111 @@
+/*
+2026 © Postgres.ai
+*/
+
+package models
+
+import "time"
+
+// PullMode describes how a ZFS pull transfer will be performed.
+type PullMode string
+
+const (
+	// PullModeFull sends a full snapshot stream (zfs send -c <target>).
+	PullModeFull PullMode = "full"
+	// PullModeIncremental sends an incremental stream from a common GUID base (zfs send -c -i <base> <target>).
+	PullModeIncremental PullMode = "incremental"
+	// PullModeResume resumes an interrupted receive using a ZFS receive_resume_token (zfs send -t <token>).
+	PullModeResume PullMode = "resume"
+	// PullModeNoop indicates the target snapshot GUID is already present locally.
+	PullModeNoop PullMode = "noop"
+)
+
+// RemoteConfig defines a configured cloud/upstream DBLab remote for ZFS pull.
+type RemoteConfig struct {
+	Name     string    `json:"name"`
+	URL      string    `json:"url"`
+	TokenEnv string    `json:"token_env,omitempty"`
+	AddedAt  time.Time `json:"added_at"`
+}
+
+// SnapshotEntry identifies an available snapshot by its portable ZFS GUID.
+type SnapshotEntry struct {
+	GUID         string `json:"guid"`
+	SnapshotName string `json:"snapshot_name"`
+	DataStateAt  string `json:"data_state_at,omitempty"`
+	Creation     int64  `json:"creation,omitempty"`
+}
+
+// SnapshotManifest describes a remote snapshot along with compatibility, provenance, and DLE metadata.
+type SnapshotManifest struct {
+	GUID               string            `json:"guid"`
+	SnapshotName       string            `json:"snapshot_name"`
+	Branch             string            `json:"branch"`
+	DataStateAt        string            `json:"data_state_at"`
+	Arch               string            `json:"arch"`
+	PGMajor            int               `json:"pg_major"`
+	PGMinor            int               `json:"pg_minor"`
+	GlibcVersion       string            `json:"glibc_version"`
+	CollationVersion   string            `json:"collation_version"`
+	ZFSFeatures        []string          `json:"zfs_features,omitempty"`
+	MaskingPolicySHA   string            `json:"masking_policy_sha,omitempty"`
+	MaskedOnly         bool              `json:"masked_only"`
+	HasBRTSubclones    bool              `json:"has_brt_subclones"`
+	DLEProperties      map[string]string `json:"dle_properties,omitempty"`
+	RepoMetadata       *Repo             `json:"repo_metadata,omitempty"`
+	AvailableSnapshots []SnapshotEntry   `json:"available_snapshots,omitempty"`
+}
+
+// CompatibilityIssue describes a single compatibility or provenance check finding.
+type CompatibilityIssue struct {
+	Check    string `json:"check"`
+	Severity string `json:"severity"`
+	Local    string `json:"local,omitempty"`
+	Remote   string `json:"remote,omitempty"`
+	Message  string `json:"message"`
+}
+
+// CompatibilityReport summarizes all pre-transfer compatibility checks.
+type CompatibilityReport struct {
+	Compatible bool                 `json:"compatible"`
+	Issues     []CompatibilityIssue `json:"issues,omitempty"`
+}
+
+// PullRequest requests a pull sync from a configured remote.
+type PullRequest struct {
+	Remote        string `json:"remote"`
+	Branch        string `json:"branch"`
+	TargetDataset string `json:"target_dataset,omitempty"`
+	RequireMasked bool   `json:"require_masked,omitempty"`
+	Resume        bool   `json:"resume,omitempty"`
+	DryRun        bool   `json:"dry_run,omitempty"`
+}
+
+// PullPlan describes the negotiated transfer strategy before streaming bytes.
+type PullPlan struct {
+	Remote         string              `json:"remote"`
+	Branch         string              `json:"branch"`
+	Mode           PullMode            `json:"mode"`
+	BaseGUID       string              `json:"base_guid,omitempty"`
+	BaseSnapshot   string              `json:"base_snapshot,omitempty"`
+	TargetGUID     string              `json:"target_guid"`
+	TargetSnapshot string              `json:"target_snapshot"`
+	ResumeToken    string              `json:"resume_token,omitempty"`
+	Compatibility  CompatibilityReport `json:"compatibility"`
+}
+
+// PullResult summarizes the outcome of a pull operation.
+type PullResult struct {
+	Remote            string    `json:"remote"`
+	Branch            string    `json:"branch"`
+	Mode              PullMode  `json:"mode"`
+	BaseGUID          string    `json:"base_guid,omitempty"`
+	TargetGUID        string    `json:"target_guid"`
+	LocalSnapshot     string    `json:"local_snapshot"`
+	BytesTransferred  int64     `json:"bytes_transferred"`
+	Resumed           bool      `json:"resumed"`
+	PropertiesApplied int       `json:"properties_applied"`
+	HoldTag           string    `json:"hold_tag,omitempty"`
+	DurationMS        int64     `json:"duration_ms"`
+	Plan              *PullPlan `json:"plan,omitempty"`
+}
