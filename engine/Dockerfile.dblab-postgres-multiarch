@@ -1,0 +1,119 @@
+# 2026 © Postgres.ai
+#
+# Multi-architecture PostgreSQL container image for DBLab 5 (linux/amd64 and linux/arm64).
+# Supports PostgreSQL 14–19 (including PG19 pre-releases), exact minor version pinning,
+# and selectable LTS OS/glibc bases (Debian 12 bookworm / glibc 2.36, Debian 13 trixie /
+# glibc 2.41, Ubuntu 24.04 noble / glibc 2.39).
+#
+# Build examples (context is engine/):
+#   docker buildx build --platform linux/amd64,linux/arm64 \
+#     --file Dockerfile.dblab-postgres-multiarch \
+#     --build-arg PG_MAJOR=19 \
+#     --build-arg OS_DISTRO=trixie \
+#     --tag postgresai/dblab-postgres:19-glibc241 .
+#
+#   docker buildx build --platform linux/amd64,linux/arm64 \
+#     --file Dockerfile.dblab-postgres-multiarch \
+#     --build-arg PG_MAJOR=17 \
+#     --build-arg PG_MINOR=6 \
+#     --build-arg OS_DISTRO=bookworm \
+#     --tag postgresai/dblab-postgres:17.6-glibc236 .
+
+ARG OS_DISTRO=trixie
+ARG PG_MAJOR=19
+ARG PG_MINOR=""
+
+FROM debian:bookworm-slim AS base-bookworm
+FROM debian:trixie-slim AS base-trixie
+FROM ubuntu:24.04 AS base-noble
+
+FROM base-${OS_DISTRO} AS final
+
+ARG OS_DISTRO
+ARG PG_MAJOR
+ARG PG_MINOR
+ARG TARGETARCH
+
+LABEL org.opencontainers.image.title="DBLab Multi-Arch PostgreSQL" \
+      org.opencontainers.image.vendor="Postgres.ai" \
+      ai.postgres.pg_major="${PG_MAJOR}" \
+      ai.postgres.pg_minor="${PG_MINOR}" \
+      ai.postgres.os_distro="${OS_DISTRO}" \
+      ai.postgres.arch="${TARGETARCH}"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PG_MAJOR="${PG_MAJOR}" \
+    PG_MINOR="${PG_MINOR}" \
+    OS_DISTRO="${OS_DISTRO}" \
+    PGDATA="/var/lib/postgresql/data" \
+    PGPORT="5432" \
+    PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:${PATH}"
+
+RUN set -eux; \
+    case "${PG_MAJOR}" in \
+        14|15|16|17|18|19) ;; \
+        *) echo "Unsupported PG_MAJOR=${PG_MAJOR} (supported: 14-19)" >&2; exit 1 ;; \
+    esac; \
+    case "${OS_DISTRO}" in \
+        bookworm|trixie|noble) ;; \
+        *) echo "Unsupported OS_DISTRO=${OS_DISTRO} (supported: bookworm, trixie, noble)" >&2; exit 1 ;; \
+    esac; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        gnupg \
+        gosu \
+        locales \
+        lsb-release \
+        procps \
+        sudo \
+        tzdata; \
+    sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen; \
+    locale-gen en_US.UTF-8; \
+    install -d -m 0755 /usr/share/postgresql-common/pgdg; \
+    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+        -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc; \
+    arch="$(dpkg --print-architecture)"; \
+    suite="$(. /etc/os-release && echo "${VERSION_CODENAME}")"; \
+    echo "deb [arch=${arch} signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${suite}-pgdg main ${PG_MAJOR}" \
+        > /etc/apt/sources.list.d/pgdg.list; \
+    mkdir -p /etc/postgresql-common; \
+    echo "create_main_cluster = false" > /etc/postgresql-common/createcluster.conf; \
+    apt-get update; \
+    if [ -n "${PG_MINOR}" ]; then \
+        pkg_ver="${PG_MAJOR}.${PG_MINOR}"; \
+        apt-get install -y --no-install-recommends \
+            "postgresql-${PG_MAJOR}=${pkg_ver}*" \
+            "postgresql-client-${PG_MAJOR}=${pkg_ver}*" \
+            "postgresql-contrib=${PG_MAJOR}+*" || \
+        apt-get install -y --no-install-recommends \
+            "postgresql-${PG_MAJOR}=${pkg_ver}*" \
+            "postgresql-client-${PG_MAJOR}=${pkg_ver}*"; \
+    else \
+        apt-get install -y --no-install-recommends \
+            "postgresql-${PG_MAJOR}" \
+            "postgresql-client-${PG_MAJOR}"; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*; \
+    mkdir -p /var/run/postgresql "${PGDATA}"; \
+    chown -R postgres:postgres /var/run/postgresql "${PGDATA}"; \
+    chmod 2775 /var/run/postgresql; \
+    echo "postgres ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/postgres; \
+    chmod 0440 /etc/sudoers.d/postgres; \
+    test -x "/usr/lib/postgresql/${PG_MAJOR}/bin/postgres"; \
+    test -x "/usr/lib/postgresql/${PG_MAJOR}/bin/pg_isready"; \
+    "/usr/lib/postgresql/${PG_MAJOR}/bin/postgres" --version; \
+    ldd --version | head -n 1
+
+COPY scripts/pg_start.sh /usr/local/bin/pg_start.sh
+RUN chmod 0755 /usr/local/bin/pg_start.sh
+
+EXPOSE 5432
+
+# Healthcheck fails immediately if pg_start.sh recorded an unexpected exit
+# or if PostgreSQL stops listening on the local Unix socket.
+HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 \
+    CMD [ ! -f /tmp/pg_unhealthy ] && pg_isready -h /var/run/postgresql -p "${PGPORT:-5432}" -U "${POSTGRES_USER:-postgres}"
+
+ENTRYPOINT ["/usr/local/bin/pg_start.sh"]

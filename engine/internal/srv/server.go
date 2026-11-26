@@ -332,6 +332,8 @@ func (s *Server) newRouter() *mux.Router {
 	r.HandleFunc("/branch/{branchName}", authMW.Authorized(s.deleteBranch)).Methods(http.MethodDelete)
 	r.HandleFunc("/branch/{branchName}", authMW.Authorized(s.patchBranch)).Methods(http.MethodPatch)
 
+	s.registerParityRoutes(r, authMW)
+
 	// Sub-route /admin
 	adminR := r.PathPrefix("/admin").Subrouter()
 	adminR.Use(authMW.AdminMW)
