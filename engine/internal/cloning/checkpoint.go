@@ -331,6 +331,10 @@ func (c *Base) StartCheckpointDiffClone(_ context.Context, sourceCloneID, checkp
 		if stopErr := c.provision.StopSession(session, tempClone); stopErr != nil {
 			log.Errf("failed to stop ephemeral checkpoint diff clone %s: %v", tempID, stopErr)
 		}
+
+		if dsErr := c.provision.CleanupCloneDataset(tempClone, poolName); dsErr != nil {
+			log.Errf("failed to cleanup ephemeral checkpoint diff dataset %s: %v", tempID, dsErr)
+		}
 	}
 
 	return tempID, cleanup, nil

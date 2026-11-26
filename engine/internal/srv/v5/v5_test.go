@@ -1304,6 +1304,33 @@ func TestBridge_FailedChecksAndStructuredErrors(t *testing.T) {
 		require.NotNil(t, env.Data)
 	})
 
+	t.Run("C1: bridged HTTP 200 upgrade preflight with ready=false returns 422 ok:false exitCode:4", func(t *testing.T) {
+		root := mux.NewRouter()
+		root.HandleFunc("/clone/{id}/upgrade/preflight", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ready":false,"summary":"unsupported extension blocker"}`))
+		}).Methods(http.MethodPost)
+
+		Mount(root, Config{})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v5/clone/c1/upgrade/preflight", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		root.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusUnprocessableEntity, rec.Code)
+
+		var env Envelope
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+		assert.False(t, env.OK)
+		assert.Equal(t, ExitPolicy, env.ExitCode)
+		require.NotNil(t, env.Error)
+		assert.Equal(t, CodeCheckFailed, env.Error.Code)
+		assert.Contains(t, env.Error.Message, "unsupported extension blocker")
+		require.NotNil(t, env.Data)
+	})
+
 	t.Run("H8: bridged 400 plain/JSON error and 403 GovernanceDecision preserve structured details and exitCode", func(t *testing.T) {
 		root := mux.NewRouter()
 		root.HandleFunc("/bad", func(w http.ResponseWriter, _ *http.Request) {

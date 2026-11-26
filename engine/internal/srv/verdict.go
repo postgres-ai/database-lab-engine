@@ -12,6 +12,7 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/pkg/errors"
+	"github.com/rs/xid"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/observer"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
@@ -185,24 +186,55 @@ func (s *Server) verifyMigration(w http.ResponseWriter, r *http.Request) {
 		clone.DB.DBName = req.DBName
 	}
 
+	// When reset_after is requested, prefer taking a lightweight ZFS checkpoint before the
+	// migration and rewinding + deleting it afterwards so existing clone state and user
+	// checkpoints are preserved. Only fall back to a full clone reset if checkpoints are unavailable.
+	preVerifyCP := ""
+
+	if req.ResetAfter && s.Cloning != nil {
+		cpName := "pre-verify-" + xid.New().String()
+		if _, cpErr := s.Cloning.CreateCheckpoint(r.Context(), cloneID, models.CheckpointCreateRequest{
+			Name:    cpName,
+			Message: "ephemeral pre-migration checkpoint (reset_after)",
+		}); cpErr == nil {
+			preVerifyCP = cpName
+		}
+	}
+
 	migDB, err := openVerdictDB(r.Context(), clone, socketDir)
 	if err != nil {
+		if preVerifyCP != "" {
+			_ = s.Cloning.DeleteCheckpoint(context.Background(), cloneID, preVerifyCP)
+		}
+
 		api.SendError(w, r, errors.Wrap(err, "cannot connect to clone database"))
+
 		return
 	}
 
 	verifier := observer.NewMigrationVerifier()
 	verdict := verifier.Verify(r.Context(), migDB, *req)
 
-	// close database sessions before an optional clone reset.
+	// close database sessions before rewinding or resetting the clone.
 	if err := migDB.Close(context.Background()); err != nil {
 		log.Warn(fmt.Sprintf("failed to close migration verifier connections for clone %s: %v", cloneID, err))
 	}
 
 	if req.ResetAfter {
-		if err := resetVerdictClone(s, cloneID); err != nil {
-			log.Err(fmt.Sprintf("failed to reset clone %s after migration verification: %v", cloneID, err))
-			recordCloneResetFailure(&verdict, err)
+		if preVerifyCP != "" {
+			if _, rwErr := s.Cloning.RewindCheckpoint(context.Background(), cloneID, preVerifyCP); rwErr != nil {
+				log.Err(fmt.Sprintf("failed to rewind clone %s to checkpoint %s after migration verification: %v", cloneID, preVerifyCP, rwErr))
+				recordCloneResetFailure(&verdict, rwErr)
+			} else if delErr := s.Cloning.DeleteCheckpoint(context.Background(), cloneID, preVerifyCP); delErr != nil {
+				log.Warn(fmt.Sprintf("failed to delete ephemeral checkpoint %s on clone %s: %v", preVerifyCP, cloneID, delErr))
+			}
+		} else {
+			if decision := s.getGovernance().evaluateCloneReset(r, cloneID, "", clone.DB.OwnerUser); !decision.Allowed {
+				recordCloneResetFailure(&verdict, errors.New(decision.Reason))
+			} else if err := resetVerdictClone(s, cloneID); err != nil {
+				log.Err(fmt.Sprintf("failed to reset clone %s after migration verification: %v", cloneID, err))
+				recordCloneResetFailure(&verdict, err)
+			}
 		}
 	}
 

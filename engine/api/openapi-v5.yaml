@@ -4091,6 +4091,25 @@ components:
         summary:
           type: string
           description: Human-readable verdict summary.
+    Check:
+      type: object
+      required:
+      - id
+      - status
+      - message
+      properties:
+        id:
+          type: string
+          description: Stable id of the check.
+        status:
+          type: string
+          enum:
+          - pass
+          - warn
+          - fail
+        message:
+          type: string
+          description: 'One sentence: what was found.'
     DiffRequest:
       type: object
       description: Compares two clones, branches, or a checkpoint. Also accepts snake_case aliases for clone/branch/checkpoint selectors and include_data.

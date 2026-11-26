@@ -647,14 +647,6 @@ const normalizeDiffResponse = (raw: RawDiffResponse): DiffResponse => {
   let changes: ApiDiffChange[] = Array.isArray(raw.changes) ? raw.changes : []
   if (changes.length === 0) {
     const derived: ApiDiffChange[] = []
-    postgrestWarnings.forEach((w) => {
-      derived.push({
-        kind: w.severity === 'breaking' ? 'removed' : 'changed',
-        object: w.object,
-        detail: w.message,
-        breaking: w.severity === 'breaking',
-      })
-    })
     schemaDiff.tables.forEach((t) => {
       const fq = t.schema ? `${t.schema}.${t.name}` : t.name
       if (t.columns && t.columns.length > 0 && t.change === 'modified') {

@@ -26,6 +26,8 @@
 
   display: flex;
   flex-direction: column;
+  flex: 1 0 auto;
+  width: 100%;
   min-height: 100vh;
   background: var(--bg);
   color: var(--text);

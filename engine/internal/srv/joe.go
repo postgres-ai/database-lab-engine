@@ -19,6 +19,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/joe"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi/types"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -181,10 +182,10 @@ func (s *Server) joeReset(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		targetSnap := strings.TrimSpace(req.SnapshotID)
-		if targetSnap == "" && clone != nil && clone.Snapshot != nil && !req.Latest {
-			targetSnap = clone.Snapshot.ID
-		}
+		targetSnap := s.resolveResetTargetSnapshot(clone, types.ResetCloneRequest{
+			SnapshotID: strings.TrimSpace(req.SnapshotID),
+			Latest:     req.Latest,
+		})
 
 		if decision := s.getGovernance().evaluateCloneReset(r, cloneID, targetSnap, ownerUser); !decision.Allowed {
 			if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {

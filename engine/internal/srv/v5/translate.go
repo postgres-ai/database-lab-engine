@@ -246,6 +246,10 @@ func detectFailedCheck(body []byte) (string, bool) {
 		failed = true
 	}
 
+	if ready, ok := obj["ready"].(bool); ok && !ready {
+		failed = true
+	}
+
 	if !failed {
 		return "", false
 	}
