@@ -62,6 +62,12 @@ type ContainerRuntime interface {
 	Inspect(ctx context.Context, name string) (ContainerInfo, bool, error)
 }
 
+// InternalNetworkRuntime is an optional ContainerRuntime capability for creating
+// zero-egress Docker bridge networks (internal: true).
+type InternalNetworkRuntime interface {
+	EnsureInternalNetwork(ctx context.Context, name string) error
+}
+
 // SQLExecutor runs branch-local SQL statements (such as installing safe side-effect sinks).
 type SQLExecutor interface {
 	ExecSQL(ctx context.Context, connStr, sql string) error
@@ -100,8 +106,33 @@ func NewDockerRuntime(cli *client.Client) *DockerRuntime {
 	return &DockerRuntime{cli: cli}
 }
 
+func buildDockerNetworkCreateOptions(internal bool) client.NetworkCreateOptions {
+	labels := map[string]string{
+		"dblab.supabase.managed": strTrue,
+	}
+	if internal {
+		labels["dblab.pii.isolated"] = strTrue
+	}
+
+	return client.NetworkCreateOptions{
+		Driver:     "bridge",
+		Internal:   internal,
+		Attachable: true,
+		Labels:     labels,
+	}
+}
+
 // EnsureNetwork creates the Docker bridge network if it does not already exist.
 func (d *DockerRuntime) EnsureNetwork(ctx context.Context, name string) error {
+	return d.ensureNetwork(ctx, name, false)
+}
+
+// EnsureInternalNetwork creates a zero-egress Docker bridge network (internal: true) if it does not exist.
+func (d *DockerRuntime) EnsureInternalNetwork(ctx context.Context, name string) error {
+	return d.ensureNetwork(ctx, name, true)
+}
+
+func (d *DockerRuntime) ensureNetwork(ctx context.Context, name string, internal bool) error {
 	if d == nil || d.cli == nil {
 		return fmt.Errorf("docker client is not initialized")
 	}
@@ -110,12 +141,7 @@ func (d *DockerRuntime) EnsureNetwork(ctx context.Context, name string) error {
 		return nil
 	}
 
-	_, err := d.cli.NetworkCreate(ctx, name, client.NetworkCreateOptions{
-		Attachable: true,
-		Labels: map[string]string{
-			"dblab.supabase.managed": strTrue,
-		},
-	})
+	_, err := d.cli.NetworkCreate(ctx, name, buildDockerNetworkCreateOptions(internal))
 	if err != nil {
 		return fmt.Errorf("create docker network %q: %w", name, err)
 	}
@@ -161,10 +187,16 @@ func buildDockerContainerCreateOptions(spec ContainerSpec) client.ContainerCreat
 		ExposedPorts: exposedPorts,
 	}
 
+	extraHosts := spec.ExtraHosts
+	if spec.Internal {
+		extraHosts = nil
+	}
+
 	hostCfg := &container.HostConfig{
 		PortBindings: portBindings,
 		Mounts:       mounts,
-		ExtraHosts:   spec.ExtraHosts,
+		ExtraHosts:   extraHosts,
+		Privileged:   false,
 		Resources: container.Resources{
 			Memory:     spec.MemoryLimitBytes,
 			MemorySwap: spec.MemoryLimitBytes,
@@ -282,11 +314,12 @@ func (d *DockerRuntime) Inspect(ctx context.Context, name string) (ContainerInfo
 
 // MemoryRuntime is a thread-safe in-memory ContainerRuntime used by unit tests and dry-run modes.
 type MemoryRuntime struct {
-	mu           sync.RWMutex
-	networks     map[string]bool
-	containers   map[string]memoryContainer
-	FailOnStart  map[string]error
-	FailOnRemove map[string]error
+	mu               sync.RWMutex
+	networks         map[string]bool
+	internalNetworks map[string]bool
+	containers       map[string]memoryContainer
+	FailOnStart      map[string]error
+	FailOnRemove     map[string]error
 }
 
 type memoryContainer struct {
@@ -297,10 +330,11 @@ type memoryContainer struct {
 // NewMemoryRuntime creates a fresh in-memory ContainerRuntime.
 func NewMemoryRuntime() *MemoryRuntime {
 	return &MemoryRuntime{
-		networks:     make(map[string]bool),
-		containers:   make(map[string]memoryContainer),
-		FailOnStart:  make(map[string]error),
-		FailOnRemove: make(map[string]error),
+		networks:         make(map[string]bool),
+		internalNetworks: make(map[string]bool),
+		containers:       make(map[string]memoryContainer),
+		FailOnStart:      make(map[string]error),
+		FailOnRemove:     make(map[string]error),
 	}
 }
 
@@ -312,6 +346,25 @@ func (m *MemoryRuntime) EnsureNetwork(_ context.Context, name string) error {
 	m.networks[name] = true
 
 	return nil
+}
+
+// EnsureInternalNetwork records a zero-egress internal network in memory.
+func (m *MemoryRuntime) EnsureInternalNetwork(_ context.Context, name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.networks[name] = true
+	m.internalNetworks[name] = true
+
+	return nil
+}
+
+// IsInternalNetwork reports whether name was created as a zero-egress internal network.
+func (m *MemoryRuntime) IsInternalNetwork(name string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return m.internalNetworks[name]
 }
 
 // EnsureRunning creates or starts the container in memory.
@@ -663,16 +716,33 @@ func (o *Orchestrator) Up(
 		return nil, err
 	}
 
-	if len(spec.Containers) > 0 {
+	if spec.NetworkIsolated {
+		if irt, ok := o.runtime.(InternalNetworkRuntime); ok {
+			if err := irt.EnsureInternalNetwork(ctx, spec.InternalNetwork); err != nil {
+				return nil, fmt.Errorf("ensure isolated pii network: %w", err)
+			}
+		} else if err := o.runtime.EnsureNetwork(ctx, spec.InternalNetwork); err != nil {
+			return nil, fmt.Errorf("ensure isolated pii network: %w", err)
+		}
+	} else if len(spec.Containers) > 0 {
 		if err := o.runtime.EnsureNetwork(ctx, spec.Network); err != nil {
 			return nil, fmt.Errorf("ensure supabase network: %w", err)
 		}
 	}
 
 	if len(spec.KongRoutes) > 0 {
-		kongFilePath, err := o.writeMergedKongConfigLocked(branchID, spec)
-		if err != nil {
-			return nil, fmt.Errorf("write merged kong declarative config: %w", err)
+		var kongFilePath string
+
+		if spec.NetworkIsolated {
+			kongFilePath, err = o.writeIsolatedKongConfigLocked(spec)
+			if err != nil {
+				return nil, fmt.Errorf("write isolated kong declarative config: %w", err)
+			}
+		} else {
+			kongFilePath, err = o.writeMergedKongConfigLocked(branchID, spec)
+			if err != nil {
+				return nil, fmt.Errorf("write merged kong declarative config: %w", err)
+			}
 		}
 
 		attachKongMount(spec, kongFilePath)
@@ -723,7 +793,7 @@ func (o *Orchestrator) Up(
 
 	var proxy *StorageProxy
 
-	if spec.Profile == models.SupabaseProfileFull {
+	if spec.Profile == models.SupabaseProfileFull && !spec.NetworkIsolated {
 		proxyCfg := o.storageProxyConfig
 		proxyCfg.SensitiveBuckets = append([]string(nil), o.storageProxyConfig.SensitiveBuckets...)
 
@@ -1017,7 +1087,7 @@ func (o *Orchestrator) writeMergedKongConfigLocked(pendingBranchID string, pendi
 	specs := make([]*StackSpec, 0, len(o.stacks)+1)
 
 	for id, st := range o.stacks {
-		if id == pendingBranchID {
+		if id == pendingBranchID || (st.spec != nil && st.spec.NetworkIsolated) {
 			continue
 		}
 
@@ -1051,6 +1121,29 @@ func (o *Orchestrator) writeMergedKongConfigLocked(pendingBranchID string, pendi
 
 	o.kongConfigFile = target
 	o.mergedKongYAML = rendered
+
+	return target, nil
+}
+
+func (o *Orchestrator) writeIsolatedKongConfigLocked(spec *StackSpec) (string, error) {
+	rendered, err := RenderKongDeclarativeYAML(spec.KongRoutes)
+	if err != nil {
+		return "", err
+	}
+
+	dir := strings.TrimSpace(o.kongConfigDir)
+	if dir == "" {
+		dir = defaultSupabaseStateDir("supabase-kong")
+	}
+
+	if err := os.MkdirAll(dir, overlayDirPerm); err != nil {
+		return "", fmt.Errorf("create kong config dir: %w", err)
+	}
+
+	target := filepath.Join(dir, fmt.Sprintf("kong-%s.yml", spec.SanitizedBranch))
+	if err := os.WriteFile(target, []byte(rendered), kongConfigFilePerm); err != nil {
+		return "", fmt.Errorf("write isolated kong declarative config: %w", err)
+	}
 
 	return target, nil
 }
@@ -1133,6 +1226,8 @@ func (o *Orchestrator) buildStatusLocked(ctx context.Context, m *managedStack) *
 		ServiceRoleKey:    m.serviceKey,
 		SafeSinksEnabled:  m.spec.BlockExternalWebhooks && m.spec.BlockExternalEmail,
 		SinksApplied:      m.sinksApplied,
+		NetworkIsolated:   m.spec.NetworkIsolated,
+		InternalNetwork:   m.spec.InternalNetwork,
 		IssueRef:          m.req.IssueRef,
 		UpdatedAt:         m.updatedAt,
 	}
@@ -1156,6 +1251,8 @@ func serviceURLForSpec(urls models.SupabaseURLs, service string) string {
 		return urls.EdgeFunctions
 	case "studio":
 		return urls.Studio
+	case ServicePreviewApp:
+		return urls.App
 	default:
 		return ""
 	}

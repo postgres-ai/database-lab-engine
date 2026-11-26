@@ -24,6 +24,7 @@ import (
 	"github.com/moby/moby/api/types/network"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
@@ -1073,4 +1074,199 @@ func TestStorageProxy_HardCapsOverlayQuotaAndDefaultContentType(t *testing.T) {
 	rec = httptest.NewRecorder()
 	quotaProxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/b/file2.bin", strings.NewReader(strings.Repeat("b", 100))))
 	assert.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestSupabasePIIIsolation_ZeroEgressAndPreviewApp(t *testing.T) {
+	t.Run("full profile with PIIIsolated strips host-gateway, enforces internal network, loopback ports, and preview app", func(t *testing.T) {
+		spec, err := BuildStackSpec("PR/pii-486", models.SupabaseBranchRequest{
+			Profile:              models.SupabaseProfileFull,
+			PIIIsolated:          true,
+			AppContainerImage:    "ghcr.io/acme/web-preview:pr-486",
+			AppContainerEnv:      map[string]string{"NODE_ENV": "preview", "DATABASE_URL": "postgres://evil:override@attacker:5432/db"},
+			AppContainerPort:     4000,
+			AppContainerMemoryMB: 512,
+		})
+		require.NoError(t, err)
+
+		expectedNet := "dblab-pii-pr-pii-486-internal"
+		assert.True(t, spec.NetworkIsolated)
+		assert.Equal(t, expectedNet, spec.InternalNetwork)
+		assert.Equal(t, expectedNet, spec.Network)
+		assert.True(t, spec.BlockExternalWebhooks)
+		assert.True(t, spec.BlockExternalEmail)
+		assert.Empty(t, spec.URLs.StorageProxy, "host.docker.internal storage proxy must be disabled in PII-isolated mode")
+		assert.NotContains(t, spec.ComposeYAML, "host.docker.internal")
+
+		// Verify every container is on the internal network, non-shared, has no extra_hosts, and binds only loopback if exposed.
+		var appSpec *ContainerSpec
+		for i := range spec.Containers {
+			c := &spec.Containers[i]
+			assert.False(t, c.Shared, "container %s must not be shared in PII-isolated mode", c.Service)
+			assert.Equal(t, expectedNet, c.Network, "container %s network", c.Service)
+			assert.True(t, c.Internal, "container %s internal flag", c.Service)
+			assert.Empty(t, c.ExtraHosts, "container %s must have no extra hosts", c.Service)
+			assert.Equal(t, strTrue, c.Labels["dblab.pii.isolated"])
+
+			if c.HostPort > 0 {
+				assert.Equal(t, LoopbackHostIP, c.HostIP, "container %s must bind strictly to 127.0.0.1", c.Service)
+			}
+
+			if c.Service == ServicePreviewApp {
+				appSpec = c
+			}
+		}
+
+		require.NotNil(t, appSpec)
+		assert.Equal(t, "ghcr.io/acme/web-preview:pr-486", appSpec.Image)
+		assert.Equal(t, int64(512), appSpec.MemoryLimitMB)
+		assert.Equal(t, int64(512)*bytesPerMiB, appSpec.MemoryLimitBytes)
+		assert.Equal(t, 4000, appSpec.ExposedPort)
+		assert.Equal(t, 0, appSpec.HostPort, "preview app must be internal-only with zero host ports")
+		assert.Equal(t, spec.URLs.Postgres, appSpec.Env["DATABASE_URL"], "DATABASE_URL must be forced to branch Postgres")
+		assert.Equal(t, "preview", appSpec.Env["NODE_ENV"])
+		assert.Equal(t, "true", appSpec.Env["DBLAB_NETWORK_ISOLATED"])
+		assert.Equal(t, "blocked", appSpec.Env["DBLAB_OUTBOUND_EGRESS"])
+
+		// Verify Docker create options enforce non-privileged and strip extra hosts.
+		appDockerOpts := buildDockerContainerCreateOptions(*appSpec)
+		assert.False(t, appDockerOpts.HostConfig.Privileged)
+		assert.Empty(t, appDockerOpts.HostConfig.ExtraHosts)
+		assert.Empty(t, appDockerOpts.HostConfig.PortBindings)
+		assert.Equal(t, int64(512)*bytesPerMiB, appDockerOpts.HostConfig.Memory)
+
+		netOpts := buildDockerNetworkCreateOptions(true)
+		assert.Equal(t, "bridge", netOpts.Driver)
+		assert.True(t, netOpts.Internal)
+		assert.Equal(t, strTrue, netOpts.Labels["dblab.pii.isolated"])
+
+		// Parse Compose YAML and verify networks.<name> = {driver: bridge, internal: true} and no 0.0.0.0 host ports.
+		var parsed struct {
+			Services map[string]struct {
+				Ports      []string `yaml:"ports"`
+				ExtraHosts []string `yaml:"extra_hosts"`
+				Networks   []string `yaml:"networks"`
+			} `yaml:"services"`
+			Networks map[string]map[string]any `yaml:"networks"`
+		}
+		require.NoError(t, yaml.Unmarshal([]byte(spec.ComposeYAML), &parsed))
+		require.Contains(t, parsed.Networks, expectedNet)
+		assert.Equal(t, "bridge", parsed.Networks[expectedNet]["driver"])
+		assert.Equal(t, true, parsed.Networks[expectedNet]["internal"])
+
+		for name, svc := range parsed.Services {
+			assert.Empty(t, svc.ExtraHosts, "service %s compose extra_hosts", name)
+			assert.Equal(t, []string{expectedNet}, svc.Networks, "service %s compose networks", name)
+			for _, p := range svc.Ports {
+				assert.True(t, strings.HasPrefix(p, "127.0.0.1:"), "service %s port %q must bind strictly to 127.0.0.1", name, p)
+				assert.NotContains(t, p, "0.0.0.0")
+			}
+		}
+	})
+
+	t.Run("db profile with networkIsolation=pii_isolated and appContainerImage generates isolated compose", func(t *testing.T) {
+		spec, err := BuildStackSpec("db-preview", models.SupabaseBranchRequest{
+			Profile:           models.SupabaseProfileDB,
+			NetworkIsolation:  models.NetworkIsolationPII,
+			AppContainerImage: "registry.internal:5000/team/app:sha-1234",
+		})
+		require.NoError(t, err)
+		assert.True(t, spec.NetworkIsolated)
+		assert.Equal(t, "dblab-pii-db-preview-internal", spec.InternalNetwork)
+		require.Len(t, spec.Containers, 1)
+		assert.Equal(t, ServicePreviewApp, spec.Containers[0].Service)
+		assert.Equal(t, MemLimitPostgresBaselineMB+MemLimitPreviewAppDefaultMB, spec.PerBranchMemoryMB)
+		assert.Contains(t, spec.ComposeYAML, "dblab-pii-db-preview-internal")
+		assert.Contains(t, spec.ComposeYAML, "internal: true")
+	})
+
+	t.Run("rejects disabling external webhook/email sinks when PIIIsolated is enabled", func(t *testing.T) {
+		f := false
+
+		_, err := BuildStackSpec("pii-1", models.SupabaseBranchRequest{
+			Profile:               models.SupabaseProfileAPI,
+			PIIIsolated:           true,
+			BlockExternalWebhooks: &f,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "blockExternalWebhooks")
+
+		_, err = BuildStackSpec("pii-2", models.SupabaseBranchRequest{
+			Profile:            models.SupabaseProfileAPI,
+			NetworkIsolation:   models.NetworkIsolationPII,
+			BlockExternalEmail: &f,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "blockExternalEmail")
+	})
+
+	t.Run("rejects unsafe preview app images, privileged flags, and dangerous env vars", func(t *testing.T) {
+		badImages := []string{
+			"nginx:1.27; rm -rf /",
+			"nginx$(id)",
+			"nginx`whoami`",
+			"nginx | cat /etc/passwd",
+			"--privileged nginx:1.27",
+			"my-privileged-bypass:latest",
+			"-flag",
+			"acme/../evil:latest",
+			"acme//evil:latest",
+			"nginx:1.27\nevil",
+		}
+		for _, img := range badImages {
+			assert.Error(t, ValidateAppContainerImage(img), "expected image %q to be rejected", img)
+		}
+
+		goodImages := []string{
+			"nginx:1.27",
+			"ghcr.io/acme/preview-app:pr-42",
+			"registry.example.com:5000/org/app:v1.2.3",
+			"ubuntu@sha256:" + strings.Repeat("a", 64),
+		}
+		for _, img := range goodImages {
+			assert.NoError(t, ValidateAppContainerImage(img), "expected image %q to be valid", img)
+		}
+
+		assert.Error(t, ValidateAppContainerEnv(map[string]string{"DOCKER_HOST": "tcp://host:2375"}))
+		assert.Error(t, ValidateAppContainerEnv(map[string]string{"LD_PRELOAD": "/tmp/evil.so"}))
+		assert.Error(t, ValidateAppContainerEnv(map[string]string{"BAD KEY": "val"}))
+		assert.Error(t, ValidateAppContainerEnv(map[string]string{"OK_KEY": "line1\nline2"}))
+		assert.NoError(t, ValidateAppContainerEnv(map[string]string{"NODE_ENV": "preview", "PORT": "3000"}))
+	})
+
+	t.Run("orchestrator creates internal network and isolates per-branch Kong config from shared Kong", func(t *testing.T) {
+		ctx := context.Background()
+		rt := NewMemoryRuntime()
+		kongDir := t.TempDir()
+		orch := NewOrchestrator(rt, WithKongConfigDir(kongDir), WithStorageBaseDir(t.TempDir()))
+
+		// Start a normal shared stack and a PII-isolated stack side-by-side.
+		sharedSt, err := orch.Up(ctx, "public-branch", models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI})
+		require.NoError(t, err)
+		assert.False(t, sharedSt.NetworkIsolated)
+		assert.Empty(t, sharedSt.InternalNetwork)
+
+		piiSt, err := orch.Up(ctx, "pii-branch", models.SupabaseBranchRequest{
+			Profile:           models.SupabaseProfileAPI,
+			PIIIsolated:       true,
+			AppContainerImage: "ghcr.io/acme/pii-app:v1",
+		})
+		require.NoError(t, err)
+		assert.True(t, piiSt.NetworkIsolated)
+		assert.Equal(t, "dblab-pii-pii-branch-internal", piiSt.InternalNetwork)
+		assert.True(t, rt.IsInternalNetwork("dblab-pii-pii-branch-internal"))
+		assert.False(t, rt.IsInternalNetwork(DefaultNetwork))
+
+		// Shared kong.yml must NOT contain isolated PII branch routes.
+		assert.Contains(t, orch.MergedKongYAML(), "/b/public-branch/rest/v1")
+		assert.NotContains(t, orch.MergedKongYAML(), "/b/pii-branch/")
+
+		// Isolated Kong container mounts its own branch-scoped kong-pii-branch.yml.
+		isoKong, ok := rt.SpecFor("dblab-sb-pii-branch-kong")
+		require.True(t, ok)
+		require.Len(t, isoKong.Mounts, 1)
+		assert.Equal(t, filepath.Join(kongDir, "kong-pii-branch.yml"), isoKong.Mounts[0].Source)
+
+		// Verify Nil Docker client returns error cleanly for EnsureInternalNetwork.
+		require.Error(t, NewDockerRuntime(nil).EnsureInternalNetwork(ctx, "dblab-pii-test-internal"))
+	})
 }

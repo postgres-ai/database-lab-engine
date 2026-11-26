@@ -24,11 +24,12 @@ const (
 
 // Rules a decision can be denied by.
 const (
-	RuleMaskedForAgents = "requireMaskedForAgents"
-	RuleMaskedForPull   = "requireMaskedForPull"
-	RuleClonesPerUser   = "maxClonesPerUser"
-	RuleClonesPerAgent  = "maxClonesPerAgent"
-	RuleStoragePerUser  = "maxStorageBytesPerUser"
+	RuleMaskedForAgents        = "requireMaskedForAgents"
+	RuleMaskedForPull          = "requireMaskedForPull"
+	RuleNetworkIsolationForPII = "require_network_isolation_for_pii"
+	RuleClonesPerUser          = "maxClonesPerUser"
+	RuleClonesPerAgent         = "maxClonesPerAgent"
+	RuleStoragePerUser         = "maxStorageBytesPerUser"
 )
 
 const maskingSHALength = 64
@@ -123,6 +124,27 @@ func checkMasking(policy models.QuotaPolicy, req Request) Decision {
 	}
 
 	return allow()
+}
+
+// CheckPreviewIsolation enforces require_network_isolation_for_pii for preview stacks.
+// When RequireNetworkIsolationForPII is enabled and the source/branch data is unmasked,
+// preview environments must enable zero-egress PII network isolation.
+func CheckPreviewIsolation(policy models.QuotaPolicy, isUnmasked bool, piiIsolated bool) Decision {
+	if !policy.RequireNetworkIsolationForPII || !isUnmasked || piiIsolated {
+		return allow()
+	}
+
+	return deny(
+		RuleNetworkIsolationForPII,
+		"unmasked preview environments require zero-egress PII network isolation; set piiIsolated=true (or networkIsolation=\"pii_isolated\") or use a masked snapshot",
+	)
+}
+
+// IsMaskedProvenance reports whether provenance proves the data is masked under policy.
+func IsMaskedProvenance(policy models.QuotaPolicy, p *models.Provenance) bool {
+	ok, _ := maskedSnapshot(policy, p)
+
+	return ok
 }
 
 // maskedSnapshot reports whether provenance proves the data is masked by an allowed policy.
@@ -287,4 +309,9 @@ func (s *PolicyStore) Set(policy models.QuotaPolicy) (models.QuotaPolicy, error)
 	s.mu.Unlock()
 
 	return s.Get(), nil
+}
+
+// CheckPreviewIsolation evaluates the active policy's preview network isolation requirement.
+func (s *PolicyStore) CheckPreviewIsolation(isUnmasked bool, piiIsolated bool) Decision {
+	return CheckPreviewIsolation(s.Get(), isUnmasked, piiIsolated)
 }

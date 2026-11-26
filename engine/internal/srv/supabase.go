@@ -126,7 +126,7 @@ func parseSupabaseBranchID(r *http.Request) (string, bool) {
 	return id, true
 }
 
-func (s *Server) resolveCloneDSN(branchID string) (string, error) {
+func (s *Server) resolveClone(branchID string) (*models.Clone, error) {
 	ctrl := s.supabaseCtrl()
 
 	supabaseControllersMu.RLock()
@@ -135,7 +135,7 @@ func (s *Server) resolveCloneDSN(branchID string) (string, error) {
 
 	if getClone == nil {
 		if s.Cloning == nil {
-			return "", errCloningUnavailable
+			return nil, errCloningUnavailable
 		}
 
 		getClone = s.Cloning.GetClone
@@ -143,7 +143,16 @@ func (s *Server) resolveCloneDSN(branchID string) (string, error) {
 
 	clone, err := getClone(branchID)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", errCloneNotFound, err)
+		return nil, fmt.Errorf("%w: %w", errCloneNotFound, err)
+	}
+
+	return clone, nil
+}
+
+func (s *Server) resolveCloneDSN(branchID string) (string, error) {
+	clone, err := s.resolveClone(branchID)
+	if err != nil {
+		return "", err
 	}
 
 	return buildCloneDSN(clone)
@@ -278,8 +287,17 @@ func (s *Server) upsertSupabaseStack(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	piiIsolated, err := req.IsPIIIsolated()
+	if err != nil {
+		api.SendBadRequestError(w, r, err.Error())
+
+		return
+	}
+
 	// Resolve clone DSN exclusively from server cloning state; require an existing clone when cloning is active.
-	dsn, err := s.resolveCloneDSN(branchID)
+	snapshotID := strings.TrimSpace(req.SnapshotID)
+
+	clone, err := s.resolveClone(branchID)
 	if err != nil {
 		if errors.Is(err, errCloneNotFound) {
 			api.SendNotFoundError(w, r)
@@ -288,13 +306,35 @@ func (s *Server) upsertSupabaseStack(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if !errors.Is(err, errCloningUnavailable) {
-			log.Err("failed to resolve clone dsn for supabase stack:", err)
+			log.Err("failed to resolve clone for supabase stack:", err)
 			api.SendError(w, r, errors.New("failed to resolve branch clone database"))
 
 			return
 		}
-	} else if dsn != "" {
-		req.DBConnStr = dsn
+	} else {
+		if snapshotID == "" && clone != nil && clone.Snapshot != nil {
+			snapshotID = strings.TrimSpace(clone.Snapshot.ID)
+		}
+
+		dsn, dsnErr := buildCloneDSN(clone)
+		if dsnErr != nil {
+			log.Err("failed to resolve clone dsn for supabase stack:", dsnErr)
+			api.SendError(w, r, errors.New("failed to resolve branch clone database"))
+
+			return
+		}
+
+		if dsn != "" {
+			req.DBConnStr = dsn
+		}
+	}
+
+	if decision := s.getGovernance().evaluatePreviewIsolation(branchID, snapshotID, piiIsolated); !decision.Allowed {
+		if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
+			api.SendError(w, r, err)
+		}
+
+		return
 	}
 
 	status, err := s.supabaseCtrl().orchestrator.Up(r.Context(), branchID, req)
