@@ -1,9 +1,12 @@
 package command
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAnalyzePrefix(t *testing.T) {
@@ -37,4 +40,14 @@ func TestAnalyzePrefix(t *testing.T) {
 		output := analyzePrefix(tc.input)
 		assert.Equal(t, tc.expectedOutput, output)
 	}
+}
+
+func TestConnAcquireTimeoutDefault(t *testing.T) {
+	require.Equal(t, time.Minute, connAcquireTimeout)
+	require.Error(t, errNoFreeConn)
+	assert.Contains(t, errNoFreeConn.Error(), "all database connections of the session are busy")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.ErrorIs(t, ctx.Err(), context.Canceled)
 }
