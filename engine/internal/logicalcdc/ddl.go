@@ -16,7 +16,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
-// DDLMessagePrefix is the pg_logical_emit_message prefix used by the pure-SQL DDL event trigger.
+// DDLMessagePrefix is the pg_logical_emit_message prefix used by the pure-SQL DDL event triggers.
 const DDLMessagePrefix = "dblab_ddl"
 
 // DDL capture modes reported in CDCStatus.
@@ -25,9 +25,16 @@ const (
 	DDLCaptureModeCatalogDiff  = "catalog_diff"
 )
 
+const (
+	replicaIdentityDefault = "default"
+	replicaIdentityFull    = "full"
+	replicaIdentityNothing = "nothing"
+)
+
 // DDLClassification determines whether a DDL change can be applied inline or requires table resync.
 type DDLClassification string
 
+// Supported DDL classifications.
 const (
 	DDLClassSafe     DDLClassification = "safe"
 	DDLClassBreaking DDLClassification = "breaking"
@@ -73,8 +80,20 @@ type CatalogDiffResult struct {
 // BuildDDLEventTriggerSQL returns a pure-SQL DDL capture installer requiring zero C extensions
 // and zero shared_preload_libraries changes (compatible with RDS, Aurora, Supabase, Cloud SQL,
 // and self-managed PostgreSQL).
+//
+// Installs BOTH:
+//   - ddl_command_end (via pg_event_trigger_ddl_commands()) for CREATE/ALTER DDL;
+//   - sql_drop (via pg_event_trigger_dropped_objects()) for DROP TABLE / DROP COLUMN.
+//
+// Note: PostgreSQL event triggers do not fire for TRUNCATE; TRUNCATE events are handled via
+// logical replication publication settings (publish = 'insert, update, delete, truncate') and
+// catalog-diff resync fallback.
 func BuildDDLEventTriggerSQL() string {
 	return strings.TrimSpace(`
+-- Pure-SQL DDL capture (ddl_command_end + sql_drop).
+-- TRUNCATE is not emitted by PostgreSQL event triggers and is handled via
+-- logical replication publication (publish = 'insert, update, delete, truncate')
+-- and catalog-diff fallback.
 create schema if not exists _dblab_cdc;
 
 create or replace function _dblab_cdc.emit_ddl_message()
@@ -109,19 +128,58 @@ begin
 end;
 $$;
 
+create or replace function _dblab_cdc.emit_sql_drop_message()
+returns event_trigger
+language plpgsql
+as $$
+declare
+    obj record;
+begin
+    for obj in
+        select
+            object_type,
+            schema_name,
+            object_identity
+        from pg_event_trigger_dropped_objects()
+        where original
+    loop
+        perform pg_logical_emit_message(
+            true,
+            'dblab_ddl',
+            jsonb_build_object(
+                'command_tag', tg_tag,
+                'object_type', obj.object_type,
+                'schema_name', obj.schema_name,
+                'object_identity', obj.object_identity,
+                'in_extension', false,
+                'emitted_at', clock_timestamp()
+            )::text
+        );
+    end loop;
+end;
+$$;
+
 drop event trigger if exists dblab_ddl_capture;
 
 create event trigger dblab_ddl_capture
     on ddl_command_end
     execute function _dblab_cdc.emit_ddl_message();
+
+drop event trigger if exists dblab_ddl_drop_capture;
+
+create event trigger dblab_ddl_drop_capture
+    on sql_drop
+    execute function _dblab_cdc.emit_sql_drop_message();
 `) + "\n"
 }
 
-// BuildDDLEventTriggerUninstallSQL removes the pure-SQL DDL event trigger cleanly.
+// BuildDDLEventTriggerUninstallSQL removes both pure-SQL DDL event triggers and functions cleanly.
 func BuildDDLEventTriggerUninstallSQL() string {
 	return strings.TrimSpace(`
 drop event trigger if exists dblab_ddl_capture;
+drop event trigger if exists dblab_ddl_drop_capture;
 drop function if exists _dblab_cdc.emit_ddl_message();
+drop function if exists _dblab_cdc.emit_sql_drop_message();
 `) + "\n"
 }
 
@@ -145,7 +203,9 @@ func ParseDDLMessage(prefix, content string) (*DDLEvent, error) {
 		return nil, fmt.Errorf("DDL logical message missing command_tag")
 	}
 
-	ev.Classification, ev.RequiresResync = classifyDDLCommand(ev.CommandTag, ev.ObjectType, ev.InExtension)
+	ev.Classification, ev.RequiresResync = classifyDDLCommand(
+		ev.CommandTag, ev.ObjectType, ev.InExtension,
+	)
 
 	return &ev, nil
 }
@@ -161,18 +221,22 @@ func classifyDDLCommand(commandTag, objectType string, inExtension bool) (DDLCla
 	switch tag {
 	case "COMMENT", "CREATE INDEX", "DROP INDEX", "GRANT", "REVOKE", "CREATE SEQUENCE", "ALTER SEQUENCE":
 		return DDLClassSafe, false
+
 	case "CREATE TABLE":
 		return DDLClassSafe, false
+
 	case "ALTER TABLE":
-		// Without full statement text from ddl_command_end, ALTER TABLE on a replicated table
-		// must be verified via catalog diff or resynced if breaking; treat column/table alters
-		// conservatively as requiring catalog check / resync.
-		if obj == "table" || obj == "" {
+		// Both ddl_command_end (object_type="table") and sql_drop on DROP COLUMN
+		// (object_type="table column") require catalog verification or table resync.
+		if obj == "table" || obj == "table column" || obj == "" {
 			return DDLClassBreaking, true
 		}
+
 		return DDLClassSafe, false
+
 	case "DROP TABLE", "TRUNCATE TABLE", "ALTER TYPE":
 		return DDLClassBreaking, true
+
 	default:
 		return DDLClassSafe, false
 	}
@@ -188,19 +252,7 @@ func CatalogDiffFallback(prevSchema, currSchema *models.DatabaseSchema) *Catalog
 	prevTables := indexSchemaTables(prevSchema)
 	currTables := indexSchemaTables(currSchema)
 
-	allNames := make(map[string]bool, len(prevTables)+len(currTables))
-	for k := range prevTables {
-		allNames[k] = true
-	}
-	for k := range currTables {
-		allNames[k] = true
-	}
-
-	sortedNames := make([]string, 0, len(allNames))
-	for k := range allNames {
-		sortedNames = append(sortedNames, k)
-	}
-	sort.Strings(sortedNames)
+	sortedNames := unionSortedTableNames(prevTables, currTables)
 
 	for _, qn := range sortedNames {
 		prevTbl, hadPrev := prevTables[qn]
@@ -214,9 +266,11 @@ func CatalogDiffFallback(prevSchema, currSchema *models.DatabaseSchema) *Catalog
 				RequiresResync: false,
 				Detail:         fmt.Sprintf("new table %s added", qn),
 			})
+
 			for _, col := range currTbl.Columns {
 				res.NewColumns = append(res.NewColumns, NewColumnChange{Table: qn, Column: col})
 			}
+
 			continue
 		}
 
@@ -229,119 +283,176 @@ func CatalogDiffFallback(prevSchema, currSchema *models.DatabaseSchema) *Catalog
 				Detail:         fmt.Sprintf("table %s dropped", qn),
 			})
 			resyncSet[qn] = true
+
 			continue
 		}
 
-		// Table exists in both snapshots: compare PK, replica identity, and columns.
-		if !sameStringSliceCI(prevTbl.PrimaryKey, currTbl.PrimaryKey) {
-			res.Changes = append(res.Changes, DDLChange{
-				Table:          qn,
-				Kind:           "alter_primary_key",
-				Classification: DDLClassBreaking,
-				RequiresResync: true,
-				Detail:         fmt.Sprintf("primary key changed from (%s) to (%s)", strings.Join(prevTbl.PrimaryKey, ","), strings.Join(currTbl.PrimaryKey, ",")),
-			})
-			resyncSet[qn] = true
-		}
-
-		prevRI := normalizeReplicaIdentity(prevTbl.ReplicaIdentity)
-		currRI := normalizeReplicaIdentity(currTbl.ReplicaIdentity)
-		if prevRI != currRI {
-			breaking := currRI == "nothing" || (prevRI == "full" && currRI == "default")
-			cls := DDLClassSafe
-			if breaking {
-				cls = DDLClassBreaking
-				resyncSet[qn] = true
-			}
-			res.Changes = append(res.Changes, DDLChange{
-				Table:          qn,
-				Kind:           "alter_replica_identity",
-				Classification: cls,
-				RequiresResync: breaking,
-				Detail:         fmt.Sprintf("replica identity changed from %s to %s", prevRI, currRI),
-			})
-		}
-
-		prevCols := indexColumns(prevTbl.Columns)
-		currCols := indexColumns(currTbl.Columns)
-
-		colNames := make(map[string]bool, len(prevCols)+len(currCols))
-		for c := range prevCols {
-			colNames[c] = true
-		}
-		for c := range currCols {
-			colNames[c] = true
-		}
-
-		sortedCols := make([]string, 0, len(colNames))
-		for c := range colNames {
-			sortedCols = append(sortedCols, c)
-		}
-		sort.Strings(sortedCols)
-
-		for _, colName := range sortedCols {
-			prevCol, hadCol := prevCols[colName]
-			currCol, hasCol := currCols[colName]
-
-			if !hadCol && hasCol {
-				res.NewColumns = append(res.NewColumns, NewColumnChange{Table: qn, Column: currCol})
-
-				if !currCol.Nullable && !currCol.HasDefault {
-					res.Changes = append(res.Changes, DDLChange{
-						Table:          qn,
-						Column:         colName,
-						Kind:           "add_column_not_null_no_default",
-						Classification: DDLClassBreaking,
-						RequiresResync: true,
-						Detail:         fmt.Sprintf("NOT NULL column %s.%s added without default; table resync required", qn, colName),
-					})
-					resyncSet[qn] = true
-				} else {
-					res.Changes = append(res.Changes, DDLChange{
-						Table:          qn,
-						Column:         colName,
-						Kind:           "add_column",
-						Classification: DDLClassSafe,
-						RequiresResync: false,
-						Detail:         fmt.Sprintf("column %s.%s (%s) added", qn, colName, currCol.DataType),
-					})
-				}
-				continue
-			}
-
-			if hadCol && !hasCol {
-				res.Changes = append(res.Changes, DDLChange{
-					Table:          qn,
-					Column:         colName,
-					Kind:           "drop_column",
-					Classification: DDLClassBreaking,
-					RequiresResync: true,
-					Detail:         fmt.Sprintf("column %s.%s dropped; table resync required", qn, colName),
-				})
-				resyncSet[qn] = true
-				continue
-			}
-
-			if !strings.EqualFold(strings.TrimSpace(prevCol.DataType), strings.TrimSpace(currCol.DataType)) {
-				res.Changes = append(res.Changes, DDLChange{
-					Table:          qn,
-					Column:         colName,
-					Kind:           "alter_column_type",
-					Classification: DDLClassBreaking,
-					RequiresResync: true,
-					Detail:         fmt.Sprintf("column %s.%s type changed from %s to %s; table resync required", qn, colName, prevCol.DataType, currCol.DataType),
-				})
-				resyncSet[qn] = true
-			}
-		}
+		diffExistingTable(qn, prevTbl, currTbl, res, resyncSet)
 	}
 
 	for tbl := range resyncSet {
 		res.ResyncTables = append(res.ResyncTables, tbl)
 	}
+
 	sort.Strings(res.ResyncTables)
 
 	return res
+}
+
+func unionSortedTableNames(
+	prevTables, currTables map[string]models.TableSchema,
+) []string {
+	allNames := make(map[string]bool, len(prevTables)+len(currTables))
+	for k := range prevTables {
+		allNames[k] = true
+	}
+
+	for k := range currTables {
+		allNames[k] = true
+	}
+
+	sortedNames := make([]string, 0, len(allNames))
+	for k := range allNames {
+		sortedNames = append(sortedNames, k)
+	}
+
+	sort.Strings(sortedNames)
+
+	return sortedNames
+}
+
+func diffExistingTable(
+	qn string,
+	prevTbl, currTbl models.TableSchema,
+	res *CatalogDiffResult,
+	resyncSet map[string]bool,
+) {
+	if !sameStringSliceCI(prevTbl.PrimaryKey, currTbl.PrimaryKey) {
+		res.Changes = append(res.Changes, DDLChange{
+			Table:          qn,
+			Kind:           "alter_primary_key",
+			Classification: DDLClassBreaking,
+			RequiresResync: true,
+			Detail: fmt.Sprintf("primary key changed from (%s) to (%s)",
+				strings.Join(prevTbl.PrimaryKey, ","), strings.Join(currTbl.PrimaryKey, ",")),
+		})
+		resyncSet[qn] = true
+	}
+
+	prevRI := normalizeReplicaIdentity(prevTbl.ReplicaIdentity)
+	currRI := normalizeReplicaIdentity(currTbl.ReplicaIdentity)
+
+	if prevRI != currRI {
+		breaking := currRI == replicaIdentityNothing ||
+			(prevRI == replicaIdentityFull && currRI == replicaIdentityDefault)
+		cls := DDLClassSafe
+
+		if breaking {
+			cls = DDLClassBreaking
+			resyncSet[qn] = true
+		}
+
+		res.Changes = append(res.Changes, DDLChange{
+			Table:          qn,
+			Kind:           "alter_replica_identity",
+			Classification: cls,
+			RequiresResync: breaking,
+			Detail:         fmt.Sprintf("replica identity changed from %s to %s", prevRI, currRI),
+		})
+	}
+
+	diffTableColumns(qn, prevTbl.Columns, currTbl.Columns, res, resyncSet)
+}
+
+func diffTableColumns(
+	qn string,
+	prevColList, currColList []models.ColumnSchema,
+	res *CatalogDiffResult,
+	resyncSet map[string]bool,
+) {
+	prevCols := indexColumns(prevColList)
+	currCols := indexColumns(currColList)
+
+	colNames := make(map[string]bool, len(prevCols)+len(currCols))
+	for c := range prevCols {
+		colNames[c] = true
+	}
+
+	for c := range currCols {
+		colNames[c] = true
+	}
+
+	sortedCols := make([]string, 0, len(colNames))
+	for c := range colNames {
+		sortedCols = append(sortedCols, c)
+	}
+
+	sort.Strings(sortedCols)
+
+	for _, colName := range sortedCols {
+		prevCol, hadCol := prevCols[colName]
+		currCol, hasCol := currCols[colName]
+
+		if !hadCol && hasCol {
+			res.NewColumns = append(res.NewColumns, NewColumnChange{Table: qn, Column: currCol})
+
+			if !currCol.Nullable && !currCol.HasDefault {
+				res.Changes = append(res.Changes, DDLChange{
+					Table:          qn,
+					Column:         colName,
+					Kind:           "add_column_not_null_no_default",
+					Classification: DDLClassBreaking,
+					RequiresResync: true,
+					Detail: fmt.Sprintf(
+						"NOT NULL column %s.%s added without default; table resync required", qn, colName,
+					),
+				})
+				resyncSet[qn] = true
+
+				continue
+			}
+
+			res.Changes = append(res.Changes, DDLChange{
+				Table:          qn,
+				Column:         colName,
+				Kind:           "add_column",
+				Classification: DDLClassSafe,
+				RequiresResync: false,
+				Detail:         fmt.Sprintf("column %s.%s (%s) added", qn, colName, currCol.DataType),
+			})
+
+			continue
+		}
+
+		if hadCol && !hasCol {
+			res.Changes = append(res.Changes, DDLChange{
+				Table:          qn,
+				Column:         colName,
+				Kind:           "drop_column",
+				Classification: DDLClassBreaking,
+				RequiresResync: true,
+				Detail:         fmt.Sprintf("column %s.%s dropped; table resync required", qn, colName),
+			})
+			resyncSet[qn] = true
+
+			continue
+		}
+
+		if !strings.EqualFold(strings.TrimSpace(prevCol.DataType), strings.TrimSpace(currCol.DataType)) {
+			res.Changes = append(res.Changes, DDLChange{
+				Table:          qn,
+				Column:         colName,
+				Kind:           "alter_column_type",
+				Classification: DDLClassBreaking,
+				RequiresResync: true,
+				Detail: fmt.Sprintf(
+					"column %s.%s type changed from %s to %s; table resync required",
+					qn, colName, prevCol.DataType, currCol.DataType,
+				),
+			})
+			resyncSet[qn] = true
+		}
+	}
 }
 
 func indexSchemaTables(schema *models.DatabaseSchema) map[string]models.TableSchema {
@@ -349,9 +460,11 @@ func indexSchemaTables(schema *models.DatabaseSchema) map[string]models.TableSch
 	if schema == nil {
 		return out
 	}
+
 	for _, t := range schema.Tables {
 		out[t.QualifiedName()] = t
 	}
+
 	return out
 }
 
@@ -360,6 +473,7 @@ func indexColumns(cols []models.ColumnSchema) map[string]models.ColumnSchema {
 	for _, c := range cols {
 		out[strings.ToLower(strings.TrimSpace(c.Name))] = c
 	}
+
 	return out
 }
 
@@ -367,18 +481,21 @@ func sameStringSliceCI(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
 	}
+
 	for i := range a {
 		if !strings.EqualFold(a[i], b[i]) {
 			return false
 		}
 	}
+
 	return true
 }
 
 func normalizeReplicaIdentity(ri string) string {
 	s := strings.ToLower(strings.TrimSpace(ri))
 	if s == "" {
-		return "default"
+		return replicaIdentityDefault
 	}
+
 	return s
 }

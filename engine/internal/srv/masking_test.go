@@ -165,33 +165,76 @@ rules:
 		assert.Equal(t, []string{"public.users", "public.orders"}, plan.LoadOrder)
 	})
 
-	t.Run("GET /cdc/status exposes slot lag and DDL capture state", func(t *testing.T) {
-		guard := logicalcdc.NewSlotGuard(logicalcdc.SlotGuardConfig{SlotName: "dblab_v5_slot", WarnPct: 60, PausePct: 80})
-		guard.Evaluate(logicalcdc.SlotLagSnapshot{
+	t.Run("GET /cdc/status uses persistent server-owned tracker with sample recording and pause/alert state", func(t *testing.T) {
+		fetchStatus := func() models.CDCStatus {
+			req := httptest.NewRequest(http.MethodGet, "/cdc/status", nil)
+			req.Header.Set(mw.VerificationTokenHeader, "secret-token")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+
+			var st models.CDCStatus
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &st))
+			return st
+		}
+
+		// Configure persistent server-owned guard.
+		s.CDCTracker().ConfigureGuard(logicalcdc.SlotGuardConfig{
+			SlotName: "dblab_v5_slot",
+			WarnPct:  60,
+			PausePct: 80,
+		})
+
+		// Before any samples are recorded -> awaiting_samples (not hardcoded "idle").
+		st0 := fetchStatus()
+		assert.Equal(t, "awaiting_samples", st0.State)
+		assert.Equal(t, "dblab_v5_slot", st0.SlotName)
+		assert.Equal(t, 0, st0.SamplesRecorded)
+
+		// Sample 1: healthy lag -> streaming.
+		s.RecordCDCSlotSample(logicalcdc.SlotLagSnapshot{
 			SlotName:            "dblab_v5_slot",
 			Active:              true,
+			RestartLSN:          "0/16B3748",
+			LagBytes:            200,
+			MaxSlotWALKeepBytes: 1000,
+		})
+		st1 := fetchStatus()
+		assert.Equal(t, "streaming", st1.State)
+		assert.Equal(t, 1, st1.SamplesRecorded)
+		assert.Equal(t, "0/16B3748", st1.RestartLSN)
+		assert.False(t, st1.Paused)
+		assert.False(t, st1.SlotLost)
+		assert.NotNil(t, st1.LastSampleAt)
+
+		// Sample 2: lag exceeds pause threshold -> paused + alert persisted.
+		s.RecordCDCSlotSample(logicalcdc.SlotLagSnapshot{
+			SlotName:            "dblab_v5_slot",
+			Active:              true,
+			RestartLSN:          "0/16B3800",
 			LagBytes:            850,
 			MaxSlotWALKeepBytes: 1000,
 		})
+		st2 := fetchStatus()
+		assert.Equal(t, "paused", st2.State)
+		assert.True(t, st2.Paused)
+		assert.Equal(t, 2, st2.SamplesRecorded)
+		assert.NotEmpty(t, st2.Alerts)
+		assert.Equal(t, logicalcdc.DDLCaptureModeEventTrigger, st2.DDLCaptureMode)
 
-		SetCDCStatusProvider(s, func() models.CDCStatus {
-			st := guard.Status()
-			st.DDLCaptureMode = logicalcdc.DDLCaptureModeEventTrigger
-			return st
+		// Sample 3: lost slot (NULL/empty restart_lsn) -> critical + slot_lost.
+		s.RecordCDCSlotSample(logicalcdc.SlotLagSnapshot{
+			SlotName:            "dblab_v5_slot",
+			Active:              false,
+			RestartLSN:          "",
+			LagBytes:            0,
+			MaxSlotWALKeepBytes: 1000,
 		})
-		defer SetCDCStatusProvider(s, nil)
-
-		req := httptest.NewRequest(http.MethodGet, "/cdc/status", nil)
-		req.Header.Set(mw.VerificationTokenHeader, "secret-token")
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
-
-		assert.Equal(t, http.StatusOK, rec.Code)
-
-		var st models.CDCStatus
-		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &st))
-		assert.Equal(t, "dblab_v5_slot", st.SlotName)
-		assert.True(t, st.Paused)
-		assert.Equal(t, logicalcdc.DDLCaptureModeEventTrigger, st.DDLCaptureMode)
+		st3 := fetchStatus()
+		assert.Equal(t, "critical", st3.State)
+		assert.True(t, st3.SlotLost)
+		assert.True(t, st3.Paused)
+		assert.Equal(t, 3, st3.SamplesRecorded)
+		assert.GreaterOrEqual(t, len(st3.Alerts), 2)
 	})
 }

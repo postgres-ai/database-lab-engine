@@ -19,8 +19,23 @@ import (
 )
 
 // ErrReplicationPaused is returned when SlotGuard has paused logical replication
-// to prevent replication slot WAL retention from filling the source disk.
+// to prevent replication slot WAL retention from filling the source disk or when
+// the replication slot has been lost/invalidated.
 var ErrReplicationPaused = errors.New("logical replication paused by slot lag guard")
+
+const (
+	defaultLockTimeout    = 2 * time.Second
+	defaultMaxAttempts    = 5
+	defaultInitialBackoff = 100 * time.Millisecond
+	defaultMaxBackoff     = 2 * time.Second
+	defaultBackoffFactor  = 2.0
+
+	defaultWarnPct   = 60.0
+	defaultPausePct  = 80.0
+	warnToPauseRatio = 0.75
+	pctRoundScale    = 10000
+	pctDivisor       = 100
+)
 
 // LockTimeoutRetryConfig configures low lock_timeout execution with exponential backoff (C2).
 type LockTimeoutRetryConfig struct {
@@ -34,23 +49,29 @@ type LockTimeoutRetryConfig struct {
 
 func (c LockTimeoutRetryConfig) withDefaults() LockTimeoutRetryConfig {
 	if c.LockTimeout <= 0 {
-		c.LockTimeout = 2 * time.Second
+		c.LockTimeout = defaultLockTimeout
 	}
+
 	if c.MaxAttempts <= 0 {
-		c.MaxAttempts = 5
+		c.MaxAttempts = defaultMaxAttempts
 	}
+
 	if c.InitialBackoff <= 0 {
-		c.InitialBackoff = 100 * time.Millisecond
+		c.InitialBackoff = defaultInitialBackoff
 	}
+
 	if c.MaxBackoff <= 0 {
-		c.MaxBackoff = 2 * time.Second
+		c.MaxBackoff = defaultMaxBackoff
 	}
+
 	if c.BackoffFactor <= 1.0 {
-		c.BackoffFactor = 2.0
+		c.BackoffFactor = defaultBackoffFactor
 	}
+
 	if c.Sleep == nil {
 		c.Sleep = sleepWithContext
 	}
+
 	return c
 }
 
@@ -79,6 +100,7 @@ func IsLockTimeoutError(err error) bool {
 	}
 
 	msg := strings.ToLower(err.Error())
+
 	return strings.Contains(msg, "55p03") ||
 		strings.Contains(msg, "lock timeout") ||
 		strings.Contains(msg, "lock_not_available")
@@ -126,6 +148,7 @@ func RunWithLockTimeoutRetry(
 		if next > c.MaxBackoff {
 			next = c.MaxBackoff
 		}
+
 		backoff = next
 	}
 
@@ -147,7 +170,10 @@ type ReplicaIdentityIssue struct {
 // CheckReplicaIdentity inspects schema tables for TOASTable columns under replica identity
 // default/nothing, where PostgreSQL omits unchanged TOAST values from logical WAL UPDATE records
 // and can break production-boundary masking transforms (C2).
-func CheckReplicaIdentity(schema *models.DatabaseSchema, maskedColsByTable map[string][]string) []ReplicaIdentityIssue {
+func CheckReplicaIdentity(
+	schema *models.DatabaseSchema,
+	maskedColsByTable map[string][]string,
+) []ReplicaIdentityIssue {
 	if schema == nil {
 		return nil
 	}
@@ -156,9 +182,11 @@ func CheckReplicaIdentity(schema *models.DatabaseSchema, maskedColsByTable map[s
 	for tbl, cols := range maskedColsByTable {
 		qn := models.NormalizeTableName("", tbl)
 		colSet := make(map[string]bool, len(cols))
+
 		for _, c := range cols {
 			colSet[strings.ToLower(strings.TrimSpace(c))] = true
 		}
+
 		normMasked[qn] = colSet
 	}
 
@@ -167,19 +195,23 @@ func CheckReplicaIdentity(schema *models.DatabaseSchema, maskedColsByTable map[s
 	for _, tbl := range schema.Tables {
 		qn := tbl.QualifiedName()
 		ri := normalizeReplicaIdentity(tbl.ReplicaIdentity)
-		if ri == "full" {
+
+		if ri == replicaIdentityFull {
 			continue
 		}
 
 		var toastCols []string
+
 		var maskedToastCols []string
 
 		for _, col := range tbl.Columns {
 			if !isColumnTOASTable(col) {
 				continue
 			}
+
 			colLower := strings.ToLower(col.Name)
 			toastCols = append(toastCols, col.Name)
+
 			if normMasked[qn][colLower] {
 				maskedToastCols = append(maskedToastCols, col.Name)
 			}
@@ -190,7 +222,7 @@ func CheckReplicaIdentity(schema *models.DatabaseSchema, maskedColsByTable map[s
 		}
 
 		severity := "warning"
-		if len(maskedToastCols) > 0 || ri == "nothing" {
+		if len(maskedToastCols) > 0 || ri == replicaIdentityNothing {
 			severity = "error"
 		}
 
@@ -198,7 +230,8 @@ func CheckReplicaIdentity(schema *models.DatabaseSchema, maskedColsByTable map[s
 		remediation := fmt.Sprintf(`alter table "%s"."%s" replica identity full;`, s, t)
 
 		msg := fmt.Sprintf(
-			"table %s has replica identity %q with TOASTable column(s) [%s]; unchanged TOAST values are omitted from logical UPDATE records and may break masking transforms",
+			"table %s has replica identity %q with TOASTable column(s) [%s]; "+
+				"unchanged TOAST values are omitted from logical UPDATE records and may break masking transforms",
 			qn, ri, strings.Join(toastCols, ", "),
 		)
 
@@ -222,6 +255,7 @@ func isColumnTOASTable(col models.ColumnSchema) bool {
 	}
 
 	dt := strings.ToLower(strings.TrimSpace(col.DataType))
+
 	switch {
 	case dt == "text",
 		strings.HasPrefix(dt, "varchar"),
@@ -241,6 +275,7 @@ func isColumnTOASTable(col models.ColumnSchema) bool {
 // SlotAction is the operational action emitted by SlotGuard.
 type SlotAction string
 
+// Supported slot guard operational actions.
 const (
 	SlotActionOK    SlotAction = "ok"
 	SlotActionWarn  SlotAction = "warn"
@@ -256,9 +291,13 @@ type SlotGuardConfig struct {
 }
 
 // SlotLagSnapshot is a point-in-time observation from pg_replication_slots.
+// If RestartLSN is empty/"NULL" or SlotLost is true, SlotGuard treats the slot as
+// invalidated/lost (CRITICAL), never as 0 lag / healthy.
 type SlotLagSnapshot struct {
 	SlotName            string
 	Active              bool
+	RestartLSN          string
+	SlotLost            bool
 	LagBytes            int64
 	MaxSlotWALKeepBytes int64 // <= 0 means PostgreSQL max_slot_wal_keep_size is disabled (-1)
 	ObservedAt          time.Time
@@ -268,6 +307,7 @@ type SlotLagSnapshot struct {
 type SlotGuardDecision struct {
 	Action              SlotAction `json:"action"`
 	Paused              bool       `json:"paused"`
+	SlotLost            bool       `json:"slot_lost"`
 	LagBytes            int64      `json:"lag_bytes"`
 	EffectiveLimitBytes int64      `json:"effective_limit_bytes"`
 	LagPercent          float64    `json:"lag_percent"`
@@ -275,28 +315,32 @@ type SlotGuardDecision struct {
 }
 
 // SlotGuard monitors logical replication slot lag vs max_slot_wal_keep_size and automatically
-// pauses replication before WAL accumulation can exhaust source disk space (C2).
+// pauses replication before WAL accumulation can exhaust source disk space or when a slot is lost (C2).
 type SlotGuard struct {
-	mu          sync.RWMutex
-	cfg         SlotGuardConfig
-	paused      bool
-	pauseReason string
-	lastLag     int64
-	lastLimit   int64
-	lastPct     float64
-	lastAction  SlotAction
+	mu             sync.RWMutex
+	cfg            SlotGuardConfig
+	paused         bool
+	slotLost       bool
+	pauseReason    string
+	lastRestartLSN string
+	lastLag        int64
+	lastLimit      int64
+	lastPct        float64
+	lastAction     SlotAction
 }
 
 // NewSlotGuard creates a SlotGuard with safe defaults (warn at 60%, pause at 80%).
 func NewSlotGuard(cfg SlotGuardConfig) *SlotGuard {
 	if cfg.WarnPct <= 0 {
-		cfg.WarnPct = 60.0
+		cfg.WarnPct = defaultWarnPct
 	}
+
 	if cfg.PausePct <= 0 {
-		cfg.PausePct = 80.0
+		cfg.PausePct = defaultPausePct
 	}
+
 	if cfg.WarnPct >= cfg.PausePct {
-		cfg.WarnPct = cfg.PausePct * 0.75
+		cfg.WarnPct = cfg.PausePct * warnToPauseRatio
 	}
 
 	return &SlotGuard{
@@ -305,26 +349,60 @@ func NewSlotGuard(cfg SlotGuardConfig) *SlotGuard {
 	}
 }
 
-// BuildSlotLagQuery returns a lowercase PostgreSQL query to inspect slot WAL lag and
-// max_slot_wal_keep_size safely.
+// BuildSlotLagQuery returns a lowercase PostgreSQL query to inspect slot WAL lag,
+// restart_lsn invalidation (slot_lost), and max_slot_wal_keep_size safely.
+// It deliberately does NOT coalesce NULL restart_lsn lag to 0 so invalidated slots
+// are always surfaced as slot_lost = true.
 func BuildSlotLagQuery(slotName string) string {
 	escaped := strings.ReplaceAll(slotName, "'", "''")
+
 	return fmt.Sprintf(`select
     slot_name,
     active,
-    coalesce(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn), 0)::bigint as lag_bytes,
+    coalesce(restart_lsn::text, '') as restart_lsn,
+    (restart_lsn is null) as slot_lost,
+    pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint as lag_bytes,
     pg_size_bytes(nullif(current_setting('max_slot_wal_keep_size'), '-1'))::bigint as max_slot_wal_keep_bytes
 from pg_replication_slots
 where slot_name = '%s';`, escaped)
 }
 
 // Evaluate updates internal state from snap and returns whether replication should continue,
-// warn, or auto-pause to protect source disk.
+// warn, or auto-pause to protect source disk or react to a lost/invalidated slot.
 func (g *SlotGuard) Evaluate(snap SlotLagSnapshot) SlotGuardDecision {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	limit := effectiveSlotLimit(snap.MaxSlotWALKeepBytes, g.cfg.MaxLagBytes)
+	restartLSN := strings.TrimSpace(snap.RestartLSN)
+	slotName := g.slotNameLocked(snap.SlotName)
+
+	if snap.SlotLost || restartLSN == "" || strings.EqualFold(restartLSN, "null") {
+		g.slotLost = true
+		g.paused = true
+		g.lastRestartLSN = ""
+		g.lastLimit = limit
+		g.lastAction = SlotActionPause
+		g.pauseReason = fmt.Sprintf(
+			"CRITICAL: replication slot %q has NULL/empty restart_lsn (slot invalidated or lost); "+
+				"logical replication paused — slot recreation and full resync required",
+			slotName,
+		)
+
+		return SlotGuardDecision{
+			Action:              SlotActionPause,
+			Paused:              true,
+			SlotLost:            true,
+			LagBytes:            g.lastLag,
+			EffectiveLimitBytes: limit,
+			LagPercent:          g.lastPct,
+			Alert:               g.pauseReason,
+		}
+	}
+
+	g.slotLost = false
+	g.lastRestartLSN = restartLSN
+
 	lag := snap.LagBytes
 	if lag < 0 {
 		lag = 0
@@ -332,7 +410,7 @@ func (g *SlotGuard) Evaluate(snap SlotLagSnapshot) SlotGuardDecision {
 
 	var pct float64
 	if limit > 0 {
-		pct = math.Round((float64(lag)/float64(limit))*10000) / 100
+		pct = math.Round((float64(lag)/float64(limit))*pctRoundScale) / pctDivisor
 	}
 
 	g.lastLag = lag
@@ -349,13 +427,15 @@ func (g *SlotGuard) Evaluate(snap SlotLagSnapshot) SlotGuardDecision {
 	if limit > 0 && pct >= g.cfg.PausePct {
 		g.paused = true
 		g.pauseReason = fmt.Sprintf(
-			"replication slot %q lag reached %.2f%% (%d / %d bytes), exceeding pause threshold %.1f%%; paused to protect source disk",
-			g.slotNameLocked(snap.SlotName), pct, lag, limit, g.cfg.PausePct,
+			"replication slot %q lag reached %.2f%% (%d / %d bytes), exceeding pause threshold %.1f%%; "+
+				"paused to protect source disk",
+			slotName, pct, lag, limit, g.cfg.PausePct,
 		)
 		g.lastAction = SlotActionPause
 		decision.Action = SlotActionPause
 		decision.Paused = true
 		decision.Alert = g.pauseReason
+
 		return decision
 	}
 
@@ -366,6 +446,7 @@ func (g *SlotGuard) Evaluate(snap SlotLagSnapshot) SlotGuardDecision {
 			decision.Action = SlotActionPause
 			decision.Paused = true
 			decision.Alert = g.pauseReason
+
 			return decision
 		}
 
@@ -373,8 +454,9 @@ func (g *SlotGuard) Evaluate(snap SlotLagSnapshot) SlotGuardDecision {
 		decision.Action = SlotActionWarn
 		decision.Alert = fmt.Sprintf(
 			"replication slot %q lag reached %.2f%% (%d / %d bytes), exceeding warning threshold %.1f%%",
-			g.slotNameLocked(snap.SlotName), pct, lag, limit, g.cfg.WarnPct,
+			slotName, pct, lag, limit, g.cfg.WarnPct,
 		)
+
 		return decision
 	}
 
@@ -382,6 +464,7 @@ func (g *SlotGuard) Evaluate(snap SlotLagSnapshot) SlotGuardDecision {
 	g.paused = false
 	g.pauseReason = ""
 	g.lastAction = SlotActionOK
+
 	return decision
 }
 
@@ -389,6 +472,7 @@ func (g *SlotGuard) Evaluate(snap SlotLagSnapshot) SlotGuardDecision {
 func (g *SlotGuard) IsPaused() (bool, string) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+
 	return g.paused, g.pauseReason
 }
 
@@ -398,15 +482,21 @@ func (g *SlotGuard) Status() models.CDCStatus {
 	defer g.mu.RUnlock()
 
 	state := "streaming"
-	if g.paused {
+
+	switch {
+	case g.slotLost:
+		state = "critical"
+	case g.paused:
 		state = "paused"
-	} else if g.lastAction == SlotActionWarn {
+	case g.lastAction == SlotActionWarn:
 		state = "warning"
 	}
 
 	return models.CDCStatus{
 		SlotName:            g.cfg.SlotName,
 		State:               state,
+		RestartLSN:          g.lastRestartLSN,
+		SlotLost:            g.slotLost,
 		LagBytes:            g.lastLag,
 		MaxSlotWALKeepBytes: g.lastLimit,
 		LagPercent:          g.lastPct,
@@ -419,6 +509,7 @@ func (g *SlotGuard) slotNameLocked(observed string) string {
 	if observed != "" {
 		return observed
 	}
+
 	return g.cfg.SlotName
 }
 
@@ -428,6 +519,7 @@ func effectiveSlotLimit(pgKeepBytes, cfgMaxLagBytes int64) int64 {
 		if pgKeepBytes < cfgMaxLagBytes {
 			return pgKeepBytes
 		}
+
 		return cfgMaxLagBytes
 	case pgKeepBytes > 0:
 		return pgKeepBytes

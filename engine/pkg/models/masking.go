@@ -37,6 +37,8 @@ const (
 	SubsettingModeTenantSample = "tenant_sample"
 )
 
+const defaultSchemaName = "public"
+
 // MaskingConfig defines the declarative GitOps YAML configuration for production-boundary
 // masking and referentially-intact data subsetting.
 type MaskingConfig struct {
@@ -107,28 +109,37 @@ func (t TableSchema) QualifiedName() string {
 	return NormalizeTableName(t.Schema, t.Name)
 }
 
-// NormalizeTableName returns a canonical "schema.table" identifier. If table already contains
-// a dot and schema is empty, the embedded schema is preserved; otherwise schema defaults to "public".
+// NormalizeTableName returns a canonical "schema.table" identifier. If table is already
+// schema-qualified (contains "."), its embedded schema is preserved without double-qualifying.
+// Otherwise schema defaults to "public" when empty.
 func NormalizeTableName(schema, table string) string {
-	s := strings.TrimSpace(schema)
+	s := trimIdentPart(schema)
 	n := strings.TrimSpace(table)
 
+	if idx := strings.IndexByte(n, '.'); idx > 0 {
+		embeddedSchema := trimIdentPart(n[:idx])
+		embeddedTable := trimIdentPart(n[idx+1:])
+
+		return strings.ToLower(embeddedSchema) + "." + strings.ToLower(embeddedTable)
+	}
+
+	n = trimIdentPart(n)
 	if s == "" {
-		if idx := strings.IndexByte(n, '.'); idx > 0 {
-			s = n[:idx]
-			n = n[idx+1:]
-		} else {
-			s = "public"
-		}
+		s = defaultSchemaName
 	}
 
 	return strings.ToLower(s) + "." + strings.ToLower(n)
+}
+
+func trimIdentPart(part string) string {
+	return strings.Trim(strings.TrimSpace(part), `"`)
 }
 
 // SplitTableName splits a possibly schema-qualified table name into (schema, table).
 func SplitTableName(name string) (string, string) {
 	norm := NormalizeTableName("", name)
 	idx := strings.IndexByte(norm, '.')
+
 	return norm[:idx], norm[idx+1:]
 }
 
@@ -192,11 +203,16 @@ type MaskingProvenance struct {
 type CDCStatus struct {
 	SlotName            string             `json:"slot_name"`
 	State               string             `json:"state"`
+	RestartLSN          string             `json:"restart_lsn,omitempty"`
+	SlotLost            bool               `json:"slot_lost"`
 	LagBytes            int64              `json:"lag_bytes"`
 	MaxSlotWALKeepBytes int64              `json:"max_slot_wal_keep_bytes"`
 	LagPercent          float64            `json:"lag_percent"`
 	Paused              bool               `json:"paused"`
 	PauseReason         string             `json:"pause_reason,omitempty"`
+	Alerts              []string           `json:"alerts,omitempty"`
+	SamplesRecorded     int                `json:"samples_recorded"`
+	LastSampleAt        *time.Time         `json:"last_sample_at,omitempty"`
 	DDLCaptureMode      string             `json:"ddl_capture_mode"`
 	LastDDLAt           *time.Time         `json:"last_ddl_at,omitempty"`
 	PendingResyncTables []string           `json:"pending_resync_tables,omitempty"`
