@@ -1,0 +1,326 @@
+/*
+2026 © Postgres.ai
+*/
+
+package srv
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"gitlab.com/postgres-ai/database-lab/v3/internal/joe"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
+	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi/types"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+)
+
+type stubJoeClones struct {
+	clones     map[string]*models.Clone
+	resetCount int
+}
+
+func (c *stubJoeClones) GetClone(id string) (*models.Clone, error) {
+	clone, ok := c.clones[id]
+	if !ok {
+		return nil, errors.New("clone not found")
+	}
+
+	return clone, nil
+}
+
+func (c *stubJoeClones) ResetClone(cloneID string, _ types.ResetCloneRequest) error {
+	if _, ok := c.clones[cloneID]; !ok {
+		return models.New(models.ErrCodeNotFound, "clone not found")
+	}
+
+	c.resetCount++
+
+	return nil
+}
+
+type stubJoeExecutor struct {
+	lastExplain joe.ExplainQueryInput
+	lastExec    string
+}
+
+const httpTestPlanJSON = `[{
+  "Plan": {
+    "Node Type": "Index Scan",
+    "Index Name": "idx_items_id",
+    "Relation Name": "items",
+    "Startup Cost": 0.15,
+    "Total Cost": 8.17,
+    "Plan Rows": 1,
+    "Plan Width": 32,
+    "Actual Startup Time": 0.050,
+    "Actual Total Time": 0.120,
+    "Actual Rows": 1,
+    "Actual Loops": 1,
+    "Shared Hit Blocks": 4,
+    "Shared Read Blocks": 1
+  },
+  "Planning Time": 0.080,
+  "Execution Time": 0.160
+}]`
+
+func (e *stubJoeExecutor) QueryExplain(_ context.Context, _ *models.Clone, input joe.ExplainQueryInput) (string, error) {
+	e.lastExplain = input
+	return httpTestPlanJSON, nil
+}
+
+func (e *stubJoeExecutor) ExecQuery(_ context.Context, _ *models.Clone, query string) (joe.ExecQueryResult, error) {
+	e.lastExec = query
+	return joe.ExecQueryResult{
+		CommandTag:   "CREATE INDEX",
+		RowsAffected: 0,
+		Duration:     12 * time.Millisecond,
+	}, nil
+}
+
+func newJoeTestServer(t *testing.T, token string) (*Server, *stubJoeClones, *stubJoeExecutor) {
+	t.Helper()
+
+	pl, err := platform.New(context.Background(), platform.Config{}, "test-instance")
+	require.NoError(t, err)
+
+	clones := &stubJoeClones{
+		clones: map[string]*models.Clone{
+			"c-main": {ID: "c-main", Branch: "main"},
+			"c-exp":  {ID: "c-exp", Branch: "exp-branch"},
+		},
+	}
+	exec := &stubJoeExecutor{}
+	s := &Server{
+		Config:     &srvCfg.Config{VerificationToken: token},
+		Platform:   pl,
+		joeService: joe.NewService(clones, exec),
+	}
+
+	return s, clones, exec
+}
+
+func doJoeRequest(router http.Handler, method, path, token, body string, extraHeaders ...[2]string) *httptest.ResponseRecorder {
+	var bodyReader *strings.Reader
+	if body != "" {
+		bodyReader = strings.NewReader(body)
+	} else {
+		bodyReader = strings.NewReader("")
+	}
+
+	req := httptest.NewRequest(method, path, bodyReader)
+	if token != "" {
+		req.Header.Set(mw.VerificationTokenHeader, token)
+	}
+
+	for _, hdr := range extraHeaders {
+		req.Header.Set(hdr[0], hdr[1])
+	}
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	return rec
+}
+
+func TestJoeHTTPRoutes_AuthEnforcement(t *testing.T) {
+	const secret = "secret-joe-token"
+	s, _, _ := newJoeTestServer(t, secret)
+	router := s.newRouter()
+
+	endpoints := [][2]string{
+		{http.MethodPost, "/joe/sessions"},
+		{http.MethodGet, "/joe/sessions"},
+		{http.MethodGet, "/joe/sessions/joe-123"},
+		{http.MethodPatch, "/joe/sessions/joe-123"},
+		{http.MethodDelete, "/joe/sessions/joe-123"},
+		{http.MethodPost, "/joe/explain"},
+		{http.MethodPost, "/joe/plan"},
+		{http.MethodPost, "/joe/exec"},
+		{http.MethodPost, "/joe/reset"},
+		{http.MethodPost, "/joe/format"},
+		{http.MethodGet, "/joe/history"},
+	}
+
+	for _, ep := range endpoints {
+		rec := doJoeRequest(router, ep[0], ep[1], "", `{}`)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, "%s %s must enforce auth", ep[0], ep[1])
+
+		recWrong := doJoeRequest(router, ep[0], ep[1], "wrong-token", `{}`)
+		assert.Equal(t, http.StatusUnauthorized, recWrong.Code, "%s %s must reject invalid token", ep[0], ep[1])
+	}
+
+	// Valid token + forwarded user email creates session with that user.
+	rec := doJoeRequest(router, http.MethodPost, "/joe/sessions", secret, `{"clone_id":"c-main","name":"rls-test"}`,
+		[2]string{mw.ForwardedUserEmailHeader, "nik@postgres.ai"})
+	require.Equal(t, http.StatusCreated, rec.Code)
+
+	var sess joe.Session
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &sess))
+	assert.Equal(t, "nik@postgres.ai", sess.User)
+	assert.Equal(t, "main", sess.Branch)
+}
+
+func TestJoeHTTPRoutes_SessionsLifecycleAndCloneSwitch(t *testing.T) {
+	const token = "tok"
+	s, _, _ := newJoeTestServer(t, token)
+	router := s.newRouter()
+
+	// Null body -> 400.
+	recNull := doJoeRequest(router, http.MethodPost, "/joe/sessions", token, "null")
+	assert.Equal(t, http.StatusBadRequest, recNull.Code)
+
+	// Missing clone_id -> 400.
+	recBad := doJoeRequest(router, http.MethodPost, "/joe/sessions", token, `{"name":"no-clone"}`)
+	assert.Equal(t, http.StatusBadRequest, recBad.Code)
+
+	// Nonexistent clone -> 404.
+	recMissingClone := doJoeRequest(router, http.MethodPost, "/joe/sessions", token, `{"clone_id":"nope"}`)
+	assert.Equal(t, http.StatusNotFound, recMissingClone.Code)
+
+	// Create session.
+	recCreate := doJoeRequest(router, http.MethodPost, "/joe/sessions", token, `{"clone_id":"c-main","name":"exp-1","user":"alice"}`)
+	require.Equal(t, http.StatusCreated, recCreate.Code)
+
+	var created joe.Session
+	require.NoError(t, json.Unmarshal(recCreate.Body.Bytes(), &created))
+	require.NotEmpty(t, created.ID)
+	assert.Equal(t, "c-main", created.CloneID)
+
+	// List sessions.
+	recList := doJoeRequest(router, http.MethodGet, "/joe/sessions", token, "")
+	require.Equal(t, http.StatusOK, recList.Code)
+
+	var listed []joe.Session
+	require.NoError(t, json.Unmarshal(recList.Body.Bytes(), &listed))
+	require.Len(t, listed, 1)
+
+	// Get session.
+	recGet := doJoeRequest(router, http.MethodGet, "/joe/sessions/"+created.ID, token, "")
+	require.Equal(t, http.StatusOK, recGet.Code)
+
+	// Switch clone via PATCH.
+	recPatch := doJoeRequest(router, http.MethodPatch, "/joe/sessions/"+created.ID, token, `{"clone_id":"c-exp"}`)
+	require.Equal(t, http.StatusOK, recPatch.Code)
+
+	var patched joe.Session
+	require.NoError(t, json.Unmarshal(recPatch.Body.Bytes(), &patched))
+	assert.Equal(t, "c-exp", patched.CloneID)
+	assert.Equal(t, "exp-branch", patched.Branch)
+
+	// Delete session.
+	recDel := doJoeRequest(router, http.MethodDelete, "/joe/sessions/"+created.ID, token, "")
+	assert.Equal(t, http.StatusNoContent, recDel.Code)
+
+	// Subsequent GET returns 404.
+	recGone := doJoeRequest(router, http.MethodGet, "/joe/sessions/"+created.ID, token, "")
+	assert.Equal(t, http.StatusNotFound, recGone.Code)
+}
+
+func TestJoeHTTPRoutes_ExplainPlanExecResetFormatHistory(t *testing.T) {
+	const token = "tok"
+	s, clones, exec := newJoeTestServer(t, token)
+	router := s.newRouter()
+
+	// Create a session bound to c-main.
+	recSess := doJoeRequest(router, http.MethodPost, "/joe/sessions", token, `{"clone_id":"c-main","name":"bench"}`)
+	require.Equal(t, http.StatusCreated, recSess.Code)
+
+	var sess joe.Session
+	require.NoError(t, json.Unmarshal(recSess.Body.Bytes(), &sess))
+
+	// 1. POST /joe/explain with 2 passes + impersonate_jwt_claims.
+	explainBody := `{"session_id":"` + sess.ID + `","query":"select * from items where id = 1","passes":2,"impersonate_jwt_claims":{"sub":"u1","role":"authenticated"}}`
+	recExp := doJoeRequest(router, http.MethodPost, "/joe/explain", token, explainBody)
+	require.Equal(t, http.StatusOK, recExp.Code)
+
+	var expResp joe.ExplainResponse
+	require.NoError(t, json.Unmarshal(recExp.Body.Bytes(), &expResp))
+	assert.Equal(t, sess.ID, expResp.SessionID)
+	assert.Equal(t, "c-main", expResp.CloneID)
+	assert.Len(t, expResp.Passes, 2)
+	assert.Equal(t, uint64(4), expResp.Summary.SharedHitBlocks)
+	assert.Equal(t, uint64(1), expResp.Summary.SharedReadBlocks)
+	assert.Contains(t, expResp.PlanText, "Index Scan using idx_items_id on items")
+	require.Len(t, exec.lastExplain.SetupStatements, 1)
+	assert.Contains(t, exec.lastExplain.SetupStatements[0], "set local request.jwt.claims =")
+
+	// 2. POST /joe/plan.
+	recPlan := doJoeRequest(router, http.MethodPost, "/joe/plan", token, `{"session_id":"`+sess.ID+`","query":"SELECT * FROM items WHERE id = 99"}`)
+	require.Equal(t, http.StatusOK, recPlan.Code)
+
+	var planResp joe.PlanResponse
+	require.NoError(t, json.Unmarshal(recPlan.Body.Bytes(), &planResp))
+	assert.Equal(t, expResp.Fingerprint, planResp.Fingerprint)
+
+	// 3. POST /joe/exec.
+	recExec := doJoeRequest(router, http.MethodPost, "/joe/exec", token, `{"session_id":"`+sess.ID+`","query":"create index idx_items_name on items (name)"}`)
+	require.Equal(t, http.StatusOK, recExec.Code)
+
+	var execResp joe.ExecResponse
+	require.NoError(t, json.Unmarshal(recExec.Body.Bytes(), &execResp))
+	assert.Equal(t, "ok", execResp.Status)
+	assert.Equal(t, "create index idx_items_name on items (name)", exec.lastExec)
+
+	// 4. POST /joe/reset.
+	recReset := doJoeRequest(router, http.MethodPost, "/joe/reset", token, `{"session_id":"`+sess.ID+`"}`)
+	require.Equal(t, http.StatusOK, recReset.Code)
+	assert.Equal(t, 1, clones.resetCount)
+
+	// 5. POST /joe/format — raw JSON array AND wrapped {"plan_json": ...} envelope AND raw single object.
+	recFmtRaw := doJoeRequest(router, http.MethodPost, "/joe/format", token, httpTestPlanJSON)
+	require.Equal(t, http.StatusOK, recFmtRaw.Code)
+
+	var fmtResp joe.FormatResponse
+	require.NoError(t, json.Unmarshal(recFmtRaw.Body.Bytes(), &fmtResp))
+	assert.Contains(t, fmtResp.PlanText, "Index Scan")
+	require.NotNil(t, fmtResp.Tree)
+	assert.Equal(t, uint64(5), fmtResp.Tree.Buffers.TotalShared)
+
+	envelopeBody, err := json.Marshal(map[string]any{"plan_json": json.RawMessage(httpTestPlanJSON)})
+	require.NoError(t, err)
+	recFmtEnv := doJoeRequest(router, http.MethodPost, "/joe/format", token, string(envelopeBody))
+	require.Equal(t, http.StatusOK, recFmtEnv.Code)
+
+	// Raw single object must NOT lose Planning Time / Execution Time.
+	singleObj := `{"Plan":{"Node Type":"Seq Scan","Relation Name":"t","Shared Hit Blocks":7},"Planning Time":0.5,"Execution Time":2.5}`
+	recFmtSingle := doJoeRequest(router, http.MethodPost, "/joe/format", token, singleObj)
+	require.Equal(t, http.StatusOK, recFmtSingle.Code)
+
+	var fmtSingle joe.FormatResponse
+	require.NoError(t, json.Unmarshal(recFmtSingle.Body.Bytes(), &fmtSingle))
+	assert.InDelta(t, 2.5, fmtSingle.Summary.ExecutionTimeMS, 0.001)
+	assert.InDelta(t, 0.5, fmtSingle.Summary.PlanningTimeMS, 0.001)
+	assert.Equal(t, uint64(7), fmtSingle.Summary.SharedHitBlocks)
+
+	// Invalid format payload -> 400.
+	recFmtBad := doJoeRequest(router, http.MethodPost, "/joe/format", token, `{invalid`)
+	assert.Equal(t, http.StatusBadRequest, recFmtBad.Code)
+
+	// 6. GET /joe/history filtered by fingerprint and session_id.
+	recHist := doJoeRequest(router, http.MethodGet, "/joe/history?session_id="+sess.ID+"&fingerprint="+expResp.Fingerprint, token, "")
+	require.Equal(t, http.StatusOK, recHist.Code)
+
+	var histResp joe.HistoryResponse
+	require.NoError(t, json.Unmarshal(recHist.Body.Bytes(), &histResp))
+	assert.Equal(t, 2, histResp.Total)
+	assert.Len(t, histResp.Entries, 2)
+
+	// Invalid limit -> 400.
+	recBadLimit := doJoeRequest(router, http.MethodGet, "/joe/history?limit=abc", token, "")
+	assert.Equal(t, http.StatusBadRequest, recBadLimit.Code)
+
+	// Ensure body bytes are valid JSON.
+	assert.True(t, json.Valid(bytes.TrimSpace(recHist.Body.Bytes())))
+}

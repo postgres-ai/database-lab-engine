@@ -24,6 +24,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/billing"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/cloning"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/embeddedui"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/joe"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/observer"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision"
@@ -82,6 +83,7 @@ type Server struct {
 	syncMonitorOnce  sync.Once
 	governanceOnce   sync.Once
 	governance       *governanceAPI
+	joeService       *joe.Service
 }
 
 // WSService defines a service to manage web-sockets.
@@ -137,6 +139,7 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 		metricsRegistry: metricsRegistry,
 		imageRegistry:   probe.NewRegistry(),
 		syncMonitor:     syncMonitor,
+		joeService:      joe.NewService(cloning, nil),
 	}
 
 	collector, err := metrics.NewCollector(m, cloning, retrievalSvc, pm, engineProps, dockerClient, startedAt)
@@ -354,6 +357,8 @@ func (s *Server) newRouter() *mux.Router {
 	s.registerGovernanceRoutes(r, authMW)
 
 	s.registerParityRoutes(r, authMW)
+
+	s.registerJoeRoutes(r, authMW)
 
 	// Sub-route /admin
 	adminR := r.PathPrefix("/admin").Subrouter()
