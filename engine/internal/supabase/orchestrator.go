@@ -45,6 +45,8 @@ var (
 	ErrStackNotFound = errors.New("supabase stack not found for branch")
 	// ErrMaxActiveStacksReached indicates the server-side cap on concurrent active Supabase stacks was reached.
 	ErrMaxActiveStacksReached = errors.New("maximum concurrent active supabase stacks reached")
+
+	errDockerClientNotInit = errors.New("docker client is not initialized")
 )
 
 // ContainerInfo reports minimal runtime inspection state for a managed companion container.
@@ -68,9 +70,16 @@ type ContainerRuntime interface {
 }
 
 // InternalNetworkRuntime is an optional ContainerRuntime capability for creating
-// zero-egress Docker bridge networks (internal: true).
+// zero-egress Docker bridge networks (internal: true) and attaching/detaching
+// existing containers (such as the branch Postgres clone) to them.
 type InternalNetworkRuntime interface {
 	EnsureInternalNetwork(ctx context.Context, name string) error
+	ConnectContainerToNetwork(ctx context.Context, containerName, networkName string, aliases []string) error
+	DisconnectContainerFromNetwork(ctx context.Context, containerName, networkName string) error
+}
+
+type networkRemover interface {
+	RemoveNetwork(ctx context.Context, name string) error
 }
 
 // SQLExecutor runs branch-local SQL statements (such as installing safe side-effect sinks).
@@ -139,7 +148,7 @@ func (d *DockerRuntime) EnsureInternalNetwork(ctx context.Context, name string) 
 
 func (d *DockerRuntime) ensureNetwork(ctx context.Context, name string, internal bool) error {
 	if d == nil || d.cli == nil {
-		return fmt.Errorf("docker client is not initialized")
+		return errDockerClientNotInit
 	}
 
 	if _, err := d.cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{}); err == nil {
@@ -152,6 +161,108 @@ func (d *DockerRuntime) ensureNetwork(ctx context.Context, name string, internal
 	}
 
 	return nil
+}
+
+// ConnectContainerToNetwork attaches an existing container (such as a branch Postgres clone)
+// to networkName with optional DNS aliases. Existing attachments are tolerated idempotently.
+func (d *DockerRuntime) ConnectContainerToNetwork(
+	ctx context.Context,
+	containerName, networkName string,
+	aliases []string,
+) error {
+	if d == nil || d.cli == nil {
+		return errDockerClientNotInit
+	}
+
+	if strings.TrimSpace(containerName) == "" || strings.TrimSpace(networkName) == "" {
+		return fmt.Errorf("container name and network name must not be empty")
+	}
+
+	var endpointCfg *network.EndpointSettings
+	if len(aliases) > 0 {
+		endpointCfg = &network.EndpointSettings{
+			Aliases: append([]string(nil), aliases...),
+		}
+	}
+
+	_, err := d.cli.NetworkConnect(ctx, networkName, client.NetworkConnectOptions{
+		Container:      containerName,
+		EndpointConfig: endpointCfg,
+	})
+	if err != nil {
+		if isAlreadyConnectedToNetworkErr(err) {
+			return nil
+		}
+
+		return fmt.Errorf("connect container %q to network %q: %w", containerName, networkName, err)
+	}
+
+	return nil
+}
+
+// DisconnectContainerFromNetwork detaches containerName from networkName.
+// Missing containers, missing networks, or already-detached containers are tolerated idempotently.
+func (d *DockerRuntime) DisconnectContainerFromNetwork(
+	ctx context.Context,
+	containerName, networkName string,
+) error {
+	if d == nil || d.cli == nil {
+		return errDockerClientNotInit
+	}
+
+	if strings.TrimSpace(containerName) == "" || strings.TrimSpace(networkName) == "" {
+		return fmt.Errorf("container name and network name must not be empty")
+	}
+
+	_, err := d.cli.NetworkDisconnect(ctx, networkName, client.NetworkDisconnectOptions{
+		Container: containerName,
+		Force:     false,
+	})
+	if err != nil {
+		if cerrdefs.IsNotFound(err) || isNotConnectedToNetworkErr(err) {
+			return nil
+		}
+
+		return fmt.Errorf("disconnect container %q from network %q: %w", containerName, networkName, err)
+	}
+
+	return nil
+}
+
+// RemoveNetwork deletes an existing Docker bridge network if present.
+func (d *DockerRuntime) RemoveNetwork(ctx context.Context, name string) error {
+	if d == nil || d.cli == nil {
+		return errDockerClientNotInit
+	}
+
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("network name must not be empty")
+	}
+
+	_, err := d.cli.NetworkRemove(ctx, name, client.NetworkRemoveOptions{})
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("remove docker network %q: %w", name, err)
+	}
+
+	return nil
+}
+
+func isAlreadyConnectedToNetworkErr(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	return strings.Contains(strings.ToLower(err.Error()), "already exists in network")
+}
+
+func isNotConnectedToNetworkErr(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	lower := strings.ToLower(err.Error())
+
+	return strings.Contains(lower, "is not connected to network") || strings.Contains(lower, "not found")
 }
 
 func ensureContainerLabels(spec ContainerSpec) map[string]string {
@@ -413,14 +524,15 @@ func (d *DockerRuntime) Inspect(ctx context.Context, name string) (ContainerInfo
 
 // MemoryRuntime is a thread-safe in-memory ContainerRuntime used by unit tests and dry-run modes.
 type MemoryRuntime struct {
-	mu               sync.RWMutex
-	networks         map[string]bool
-	internalNetworks map[string]bool
-	containers       map[string]memoryContainer
-	recreated        map[string]int
-	nextSeq          int
-	FailOnStart      map[string]error
-	FailOnRemove     map[string]error
+	mu                 sync.RWMutex
+	networks           map[string]bool
+	internalNetworks   map[string]bool
+	networkAttachments map[string]map[string][]string
+	containers         map[string]memoryContainer
+	recreated          map[string]int
+	nextSeq            int
+	FailOnStart        map[string]error
+	FailOnRemove       map[string]error
 }
 
 type memoryContainer struct {
@@ -431,12 +543,13 @@ type memoryContainer struct {
 // NewMemoryRuntime creates a fresh in-memory ContainerRuntime.
 func NewMemoryRuntime() *MemoryRuntime {
 	return &MemoryRuntime{
-		networks:         make(map[string]bool),
-		internalNetworks: make(map[string]bool),
-		containers:       make(map[string]memoryContainer),
-		recreated:        make(map[string]int),
-		FailOnStart:      make(map[string]error),
-		FailOnRemove:     make(map[string]error),
+		networks:           make(map[string]bool),
+		internalNetworks:   make(map[string]bool),
+		networkAttachments: make(map[string]map[string][]string),
+		containers:         make(map[string]memoryContainer),
+		recreated:          make(map[string]int),
+		FailOnStart:        make(map[string]error),
+		FailOnRemove:       make(map[string]error),
 	}
 }
 
@@ -467,6 +580,94 @@ func (m *MemoryRuntime) IsInternalNetwork(name string) bool {
 	defer m.mu.RUnlock()
 
 	return m.internalNetworks[name]
+}
+
+// ConnectContainerToNetwork records an attached container and its DNS aliases on networkName.
+func (m *MemoryRuntime) ConnectContainerToNetwork(
+	_ context.Context,
+	containerName, networkName string,
+	aliases []string,
+) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if strings.TrimSpace(containerName) == "" || strings.TrimSpace(networkName) == "" {
+		return fmt.Errorf("container name and network name must not be empty")
+	}
+
+	if m.networkAttachments[networkName] == nil {
+		m.networkAttachments[networkName] = make(map[string][]string)
+	}
+
+	m.networkAttachments[networkName][containerName] = append([]string(nil), aliases...)
+
+	return nil
+}
+
+// DisconnectContainerFromNetwork removes containerName's attachment from networkName.
+func (m *MemoryRuntime) DisconnectContainerFromNetwork(_ context.Context, containerName, networkName string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if attached, ok := m.networkAttachments[networkName]; ok {
+		delete(attached, containerName)
+
+		if len(attached) == 0 {
+			delete(m.networkAttachments, networkName)
+		}
+	}
+
+	return nil
+}
+
+// RemoveNetwork deletes an in-memory network and its attachment table.
+func (m *MemoryRuntime) RemoveNetwork(_ context.Context, name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	delete(m.networks, name)
+	delete(m.internalNetworks, name)
+	delete(m.networkAttachments, name)
+
+	return nil
+}
+
+// NetworkAliasesFor reports whether containerName is attached to networkName and returns a copy of its aliases.
+func (m *MemoryRuntime) NetworkAliasesFor(networkName, containerName string) ([]string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	attached, ok := m.networkAttachments[networkName]
+	if !ok {
+		return nil, false
+	}
+
+	aliases, exists := attached[containerName]
+	if !exists {
+		return nil, false
+	}
+
+	return append([]string(nil), aliases...), true
+}
+
+// ConnectedContainers returns a sorted list of external containers currently attached to networkName.
+func (m *MemoryRuntime) ConnectedContainers(networkName string) []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	attached := m.networkAttachments[networkName]
+	if len(attached) == 0 {
+		return nil
+	}
+
+	names := make([]string, 0, len(attached))
+	for name := range attached {
+		names = append(names, name)
+	}
+
+	sort.Strings(names)
+
+	return names
 }
 
 // EnsureRunning creates or starts the container in memory, recreating it cleanly when an
@@ -601,16 +802,23 @@ func (m *MemoryRuntime) SetState(name, state string, running bool) {
 	}
 }
 
+// StartOptions carries server-controlled runtime metadata passed to Orchestrator.UpWithOptions.
+type StartOptions struct {
+	CloneContainerName string
+}
+
 type managedStack struct {
-	branchID     string
-	req          models.SupabaseBranchRequest
-	spec         *StackSpec
-	jwtSecret    string
-	anonKey      string
-	serviceKey   string
-	sinksApplied bool
-	storageProxy *StorageProxy
-	updatedAt    time.Time
+	branchID               string
+	req                    models.SupabaseBranchRequest
+	spec                   *StackSpec
+	cloneContainerName     string
+	attachedCloneContainer string
+	jwtSecret              string
+	anonKey                string
+	serviceKey             string
+	sinksApplied           bool
+	storageProxy           *StorageProxy
+	updatedAt              time.Time
 }
 
 // OrchestratorOption configures an Orchestrator.
@@ -766,6 +974,17 @@ func (o *Orchestrator) Up(
 	branchID string,
 	req models.SupabaseBranchRequest,
 ) (*models.SupabaseStackStatus, error) {
+	return o.UpWithOptions(ctx, branchID, req, StartOptions{})
+}
+
+// UpWithOptions starts or reconciles a per-branch Supabase companion stack with server-controlled
+// runtime options such as the branch Postgres clone container name.
+func (o *Orchestrator) UpWithOptions(
+	ctx context.Context,
+	branchID string,
+	req models.SupabaseBranchRequest,
+	opts StartOptions,
+) (*models.SupabaseStackStatus, error) {
 	if o.runtime == nil {
 		return nil, fmt.Errorf("container runtime is not configured")
 	}
@@ -796,13 +1015,20 @@ func (o *Orchestrator) Up(
 		}
 	}
 
+	piiIsolated, err := req.IsPIIIsolated()
+	if err != nil {
+		return nil, err
+	}
+
 	kongBase := o.defaultKongURL
 	if kongBase == "" {
 		kongBase = DefaultKongBaseURL
 	}
 
-	if err := ValidateInternalServiceURL(kongBase); err != nil {
-		return nil, fmt.Errorf("invalid server kong url: %w", err)
+	if !piiIsolated {
+		if err := ValidateInternalServiceURL(kongBase); err != nil {
+			return nil, fmt.Errorf("invalid server kong url: %w", err)
+		}
 	}
 
 	o.mu.Lock()
@@ -852,21 +1078,55 @@ func (o *Orchestrator) Up(
 
 	slug := o.resolveBranchSlugLocked(branchID)
 
+	cloneContainer := strings.TrimSpace(opts.CloneContainerName)
+	if cloneContainer == "" {
+		cloneContainer = extractContainerHostFromDSN(req.DBConnStr)
+	}
+
+	if cloneContainer == "" && exists {
+		cloneContainer = existing.cloneContainerName
+	}
+
+	isolatedKongPort := 0
+	if piiIsolated {
+		isolatedKongPort = o.resolveIsolatedKongPortLocked(branchID, slug)
+	}
+
 	specReq := req
-	specReq.KongBaseURL = kongBase
+	if !piiIsolated {
+		specReq.KongBaseURL = kongBase
+	}
 
 	spec, err := BuildStackSpecWithOptions(branchID, specReq, StackBuildOptions{
-		Slug:       slug,
-		EnginePort: o.enginePort,
+		Slug:               slug,
+		EnginePort:         o.enginePort,
+		IsolatedKongPort:   isolatedKongPort,
+		CloneContainerName: cloneContainer,
 	})
 	if err != nil {
 		return nil, err
 	}
 
+	attachedClone := ""
+	newlyAttachedClone := false
+
 	if spec.NetworkIsolated {
 		if irt, ok := o.runtime.(InternalNetworkRuntime); ok {
 			if err := irt.EnsureInternalNetwork(ctx, spec.InternalNetwork); err != nil {
 				return nil, fmt.Errorf("ensure isolated pii network: %w", err)
+			}
+
+			if cloneContainer != "" {
+				aliases := []string{CloneNetworkAlias(slug)}
+				if err := irt.ConnectContainerToNetwork(ctx, cloneContainer, spec.InternalNetwork, aliases); err != nil {
+					return nil, fmt.Errorf("attach clone container %q to %q: %w", cloneContainer, spec.InternalNetwork, err)
+				}
+
+				attachedClone = cloneContainer
+				newlyAttachedClone = !exists ||
+					existing.attachedCloneContainer != cloneContainer ||
+					existing.spec == nil ||
+					existing.spec.InternalNetwork != spec.InternalNetwork
 			}
 		} else if err := o.runtime.EnsureNetwork(ctx, spec.InternalNetwork); err != nil {
 			return nil, fmt.Errorf("ensure isolated pii network: %w", err)
@@ -924,16 +1184,40 @@ func (o *Orchestrator) Up(
 				return nil, fmt.Errorf("stop obsolete container %q: %w", oldC.Name, err)
 			}
 		}
+
+		if existing.spec != nil && existing.spec.NetworkIsolated && existing.spec.InternalNetwork != "" {
+			oldNet := existing.spec.InternalNetwork
+			netChanged := !spec.NetworkIsolated || oldNet != spec.InternalNetwork
+			cloneChanged := existing.attachedCloneContainer != "" && (netChanged || existing.attachedCloneContainer != attachedClone)
+
+			if cloneChanged {
+				if irt, ok := o.runtime.(InternalNetworkRuntime); ok {
+					_ = irt.DisconnectContainerFromNetwork(ctx, existing.attachedCloneContainer, oldNet)
+				}
+			}
+
+			if netChanged {
+				if nr, ok := o.runtime.(networkRemover); ok {
+					_ = nr.RemoveNetwork(ctx, oldNet)
+				}
+			}
+		}
 	}
 
 	startedThisCall := make([]ContainerSpec, 0, len(spec.Containers))
 
 	for _, c := range spec.Containers {
 		if _, err := o.runtime.EnsureRunning(ctx, c); err != nil {
-			// Best-effort rollback of non-shared containers started during this call.
+			// Best-effort rollback of non-shared containers and clone attachment started during this call.
 			for _, s := range startedThisCall {
 				if !s.Shared {
 					_ = o.runtime.StopAndRemove(ctx, s.Name)
+				}
+			}
+
+			if newlyAttachedClone && attachedClone != "" {
+				if irt, ok := o.runtime.(InternalNetworkRuntime); ok {
+					_ = irt.DisconnectContainerFromNetwork(ctx, attachedClone, spec.InternalNetwork)
 				}
 			}
 
@@ -967,15 +1251,17 @@ func (o *Orchestrator) Up(
 	storedReq.KongBaseURL = ""
 
 	managed := &managedStack{
-		branchID:     branchID,
-		req:          storedReq,
-		spec:         spec,
-		jwtSecret:    jwtSecret,
-		anonKey:      anonKey,
-		serviceKey:   serviceKey,
-		sinksApplied: prevSinksApplied,
-		storageProxy: proxy,
-		updatedAt:    time.Now().UTC(),
+		branchID:               branchID,
+		req:                    storedReq,
+		spec:                   spec,
+		cloneContainerName:     cloneContainer,
+		attachedCloneContainer: attachedClone,
+		jwtSecret:              jwtSecret,
+		anonKey:                anonKey,
+		serviceKey:             serviceKey,
+		sinksApplied:           prevSinksApplied,
+		storageProxy:           proxy,
+		updatedAt:              time.Now().UTC(),
 	}
 	o.stacks[branchID] = managed
 
@@ -1000,6 +1286,29 @@ func (o *Orchestrator) Down(ctx context.Context, branchID string) error {
 
 		if err := o.runtime.StopAndRemove(ctx, c.Name); err != nil {
 			return fmt.Errorf("remove container %q: %w", c.Name, err)
+		}
+	}
+
+	if managed.spec.NetworkIsolated && managed.spec.InternalNetwork != "" {
+		if managed.attachedCloneContainer != "" {
+			if irt, ok := o.runtime.(InternalNetworkRuntime); ok {
+				if err := irt.DisconnectContainerFromNetwork(
+					ctx,
+					managed.attachedCloneContainer,
+					managed.spec.InternalNetwork,
+				); err != nil {
+					return fmt.Errorf(
+						"disconnect clone container %q from %q: %w",
+						managed.attachedCloneContainer,
+						managed.spec.InternalNetwork,
+						err,
+					)
+				}
+			}
+		}
+
+		if nr, ok := o.runtime.(networkRemover); ok {
+			_ = nr.RemoveNetwork(ctx, managed.spec.InternalNetwork)
 		}
 	}
 
@@ -1065,11 +1374,14 @@ func (o *Orchestrator) SwitchProfile(
 	}
 
 	reqCopy := existing.req
+	cloneContainer := existing.cloneContainerName
 	o.mu.RUnlock()
 
 	reqCopy.Profile = target
 
-	return o.Up(ctx, branchID, reqCopy)
+	return o.UpWithOptions(ctx, branchID, reqCopy, StartOptions{
+		CloneContainerName: cloneContainer,
+	})
 }
 
 // ApplySinks generates and optionally executes the safe side-effect sink SQL guard on a branch,
@@ -1150,6 +1462,10 @@ func (o *Orchestrator) MailpitURLForBranch(branchID string) string {
 	}
 
 	kongBase := strings.TrimRight(strings.TrimSpace(o.defaultKongURL), "/")
+	if m.spec.NetworkIsolated && strings.TrimSpace(m.spec.KongBaseURL) != "" {
+		kongBase = strings.TrimRight(strings.TrimSpace(m.spec.KongBaseURL), "/")
+	}
+
 	if kongBase == "" {
 		kongBase = DefaultKongBaseURL
 	}
@@ -1233,6 +1549,43 @@ func (o *Orchestrator) resolveBranchSlugLocked(branchID string) string {
 	}
 
 	return UniqueBranchSlug(branchID, used)
+}
+
+func (o *Orchestrator) resolveIsolatedKongPortLocked(branchID, slug string) int {
+	if existing, ok := o.stacks[branchID]; ok && existing.spec != nil && existing.spec.NetworkIsolated {
+		for _, c := range existing.spec.Containers {
+			if c.Service == serviceKong && c.HostPort > 0 && c.HostPort != PortKong {
+				return c.HostPort
+			}
+		}
+	}
+
+	used := map[int]bool{
+		PortKong: true,
+	}
+
+	for id, st := range o.stacks {
+		if id == branchID || st.spec == nil {
+			continue
+		}
+
+		for _, c := range st.spec.Containers {
+			if c.Service == serviceKong && c.HostPort > 0 {
+				used[c.HostPort] = true
+			}
+		}
+	}
+
+	candidate := IsolatedKongPort(slug)
+	for i := 0; i < IsolatedKongPortRange; i++ {
+		if !used[candidate] {
+			return candidate
+		}
+
+		candidate = IsolatedKongPortBase + ((candidate - IsolatedKongPortBase + 1) % IsolatedKongPortRange)
+	}
+
+	return IsolatedKongPort(slug)
 }
 
 func (o *Orchestrator) writeMergedKongConfigLocked(pendingBranchID string, pendingSpec *StackSpec) (string, error) {

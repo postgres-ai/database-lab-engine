@@ -105,6 +105,14 @@ yq eval -i '
   .databaseContainer.dockerImage = "registry.gitlab.com/postgres-ai/custom-images/extended-postgres:" + strenv(POSTGRES_VERSION)
 ' "${configDir}/server.yml"
 
+# Edit the following options for PostgreSQL 15
+if [ "${POSTGRES_VERSION}" = "15" ]; then
+  yq eval -i '
+  .databaseConfigs.configs.shared_preload_libraries = "pg_stat_statements, auto_explain, logerrors, pg_stat_kcache" |
+  .databaseConfigs.configs.log_directory = "log"
+  ' "${configDir}/server.yml"
+fi
+
 ### Step 3. Launch DBLab 5 server
 sudo docker rm -f "${DLE_SERVER_NAME}" || true
 
@@ -281,3 +289,11 @@ dblab teleport --help > /dev/null
 dblab teleport serve --help > /dev/null
 
 echo "SUCCESS: All GitLab DBLab 4.2 compatibility checks passed on DBLab 5!"
+
+## Stop DLE and clean up test resources.
+dblab config remove gitlab-compat || true
+sudo docker stop "${DLE_SERVER_NAME}"
+
+### Finish. clean up
+# shellcheck source=_cleanup.sh
+source "${DIR}/_cleanup.sh"

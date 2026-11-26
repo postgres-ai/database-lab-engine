@@ -8,8 +8,10 @@ package supabase
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -47,6 +49,7 @@ const (
 	MemLimitPreviewAppMaxMB     int64 = 2048
 
 	// Default ports for companion services.
+	PortPostgres          = 5432
 	PortKong              = 8000
 	PortPostgREST         = 3000
 	PortGoTrue            = 9999
@@ -58,6 +61,14 @@ const (
 	PortStudio            = 3000
 	PortStudioHost        = 3001
 	PortPreviewAppDefault = 3000
+
+	// IsolatedKongPortBase and IsolatedKongPortRange define the loopback host-port range (18000..18999)
+	// allocated to per-branch Kong containers when piiIsolated is enabled, avoiding PortKong (8000).
+	IsolatedKongPortBase  = 18000
+	IsolatedKongPortRange = 1000
+
+	// CloneAliasPrefix prefixes the per-branch Postgres DNS alias inside a PII-isolated network.
+	CloneAliasPrefix = "dblab-clone-"
 
 	// DefaultEnginePort is the default Database Lab Engine HTTP port reachable from containers.
 	DefaultEnginePort = 2345
@@ -123,6 +134,120 @@ var (
 // InternalNetworkName returns the dedicated zero-egress Docker network name for a PII-isolated branch.
 func InternalNetworkName(slug string) string {
 	return InternalNetworkPrefix + slug + InternalNetworkSuffix
+}
+
+// CloneNetworkAlias returns the internal Docker DNS alias attached to a branch's Postgres clone
+// container inside its PII-isolated bridge network.
+func CloneNetworkAlias(slug string) string {
+	return CloneAliasPrefix + slug
+}
+
+// IsolatedKongPort returns a deterministic loopback host port in 18000..18999 for a PII-isolated
+// branch's dedicated Kong container, avoiding collisions with shared Kong on PortKong (8000).
+func IsolatedKongPort(slug string) int {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(slug)))
+	offset := int(binary.BigEndian.Uint32(sum[:]) % IsolatedKongPortRange)
+
+	return IsolatedKongPortBase + offset
+}
+
+// rewriteIsolatedDBConnStr rewrites a Postgres connection string so isolated containers connect
+// directly to internalHost:5432 over the zero-egress internal bridge instead of loopback/host IPs.
+func rewriteIsolatedDBConnStr(rawDSN, internalHost string) string {
+	trimmed := strings.TrimSpace(rawDSN)
+	defaultDSN := fmt.Sprintf(
+		"postgres://postgres:postgres@%s:%d/postgres?sslmode=disable",
+		internalHost,
+		PortPostgres,
+	)
+
+	if trimmed == "" {
+		return defaultDSN
+	}
+
+	portStr := strconv.Itoa(PortPostgres)
+
+	if strings.HasPrefix(trimmed, "postgres://") || strings.HasPrefix(trimmed, "postgresql://") {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return defaultDSN
+		}
+
+		u.Host = net.JoinHostPort(internalHost, portStr)
+
+		return u.String()
+	}
+
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return defaultDSN
+	}
+
+	replacedHost := false
+	replacedPort := false
+
+	for i, field := range fields {
+		lower := strings.ToLower(field)
+
+		switch {
+		case strings.HasPrefix(lower, "host="):
+			fields[i] = "host=" + internalHost
+			replacedHost = true
+		case strings.HasPrefix(lower, "port="):
+			fields[i] = "port=" + portStr
+			replacedPort = true
+		}
+	}
+
+	if !replacedHost {
+		fields = append(fields, "host="+internalHost)
+	}
+
+	if !replacedPort {
+		fields = append(fields, "port="+portStr)
+	}
+
+	return strings.Join(fields, " ")
+}
+
+// extractContainerHostFromDSN returns the container hostname embedded in rawDSN when it refers to
+// a Docker container rather than loopback, host.docker.internal, or a literal IP address.
+func extractContainerHostFromDSN(rawDSN string) string {
+	trimmed := strings.TrimSpace(rawDSN)
+	if trimmed == "" {
+		return ""
+	}
+
+	var host string
+
+	if strings.HasPrefix(trimmed, "postgres://") || strings.HasPrefix(trimmed, "postgresql://") {
+		if u, err := url.Parse(trimmed); err == nil {
+			host = strings.TrimSpace(u.Hostname())
+		}
+	} else {
+		for _, field := range strings.Fields(trimmed) {
+			if strings.HasPrefix(strings.ToLower(field), "host=") {
+				host = strings.Trim(strings.TrimSpace(field[len("host="):]), "'\"")
+
+				break
+			}
+		}
+	}
+
+	if host == "" {
+		return ""
+	}
+
+	lower := strings.ToLower(host)
+	if lower == "localhost" || lower == "host.docker.internal" {
+		return ""
+	}
+
+	if _, err := netip.ParseAddr(host); err == nil {
+		return ""
+	}
+
+	return host
 }
 
 // ValidateAppContainerImage ensures a preview application container image reference is a safe OCI ref
@@ -240,9 +365,11 @@ type StackSpec struct {
 
 // StackBuildOptions holds server-controlled options applied when building a StackSpec.
 type StackBuildOptions struct {
-	Slug           string
-	EnginePort     int
-	KongConfigFile string
+	Slug               string
+	EnginePort         int
+	KongConfigFile     string
+	IsolatedKongPort   int
+	CloneContainerName string
 }
 
 // SanitizeBranchName converts an arbitrary branch identifier into a Docker- and DNS-safe slug.
@@ -404,14 +531,25 @@ func BuildStackSpecWithOptions(
 	}
 
 	internalNet := ""
+	isolatedKongPort := 0
+
 	if piiIsolated {
 		internalNet = InternalNetworkName(slug)
 		network = internalNet
+		isolatedKongPort = opts.IsolatedKongPort
+
+		if isolatedKongPort <= 0 || isolatedKongPort > maxPortNumber {
+			isolatedKongPort = IsolatedKongPort(slug)
+		}
 	}
 
 	kongBase := strings.TrimRight(strings.TrimSpace(req.KongBaseURL), "/")
 	if kongBase == "" {
-		kongBase = DefaultKongBaseURL
+		if piiIsolated {
+			kongBase = fmt.Sprintf("http://%s:%d", LoopbackHostIP, isolatedKongPort)
+		} else {
+			kongBase = DefaultKongBaseURL
+		}
 	}
 
 	if err := ValidateInternalServiceURL(kongBase); err != nil {
@@ -438,12 +576,17 @@ func BuildStackSpecWithOptions(
 		jwtSecret = generated
 	}
 
+	cloneAlias := CloneNetworkAlias(slug)
+
 	dbConnStr := strings.TrimSpace(req.DBConnStr)
 	if dbConnStr == "" {
 		dbConnStr = fmt.Sprintf(
-			"postgres://postgres:postgres@dblab-clone-%s:5432/postgres?sslmode=disable",
-			slug,
+			"postgres://postgres:postgres@%s:%d/postgres?sslmode=disable",
+			cloneAlias,
+			PortPostgres,
 		)
+	} else if piiIsolated {
+		dbConnStr = rewriteIsolatedDBConnStr(dbConnStr, cloneAlias)
 	}
 
 	blockWebhooks := true
@@ -542,11 +685,13 @@ func BuildStackSpecWithOptions(
 	kongName := SharedKongContainerName
 	kongShared := true
 	kongHostIP := ""
+	kongHostPort := PortKong
 
 	if piiIsolated {
 		kongName = branchPrefix + "-kong"
 		kongShared = false
 		kongHostIP = LoopbackHostIP
+		kongHostPort = isolatedKongPort
 	}
 
 	kongSpec := ContainerSpec{
@@ -557,7 +702,7 @@ func BuildStackSpecWithOptions(
 		MemoryLimitMB:    MemLimitKongSharedMB,
 		MemoryLimitBytes: MemLimitKongSharedMB * bytesPerMiB,
 		ExposedPort:      PortKong,
-		HostPort:         PortKong,
+		HostPort:         kongHostPort,
 		HostIP:           kongHostIP,
 		Network:          network,
 		NetworkAliases:   []string{serviceKong},

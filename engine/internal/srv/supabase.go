@@ -312,9 +312,10 @@ func (s *Server) upsertSupabaseStack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Resolve clone DSN and provenance snapshot exclusively from server-owned state;
+	// Resolve clone DSN, container name, and provenance snapshot exclusively from server-owned state;
 	// never trust client-supplied req.SnapshotID for governance checks.
 	snapshotID := ""
+	cloneContainerName := ""
 	req.SnapshotID = ""
 
 	clone, err := s.resolveClone(branchID)
@@ -334,8 +335,12 @@ func (s *Server) upsertSupabaseStack(w http.ResponseWriter, r *http.Request) {
 
 		snapshotID = s.resolveBranchHeadSnapshotID(branchID)
 	} else {
-		if clone != nil && clone.Snapshot != nil {
-			snapshotID = strings.TrimSpace(clone.Snapshot.ID)
+		if clone != nil {
+			cloneContainerName = strings.TrimSpace(clone.ID)
+
+			if clone.Snapshot != nil {
+				snapshotID = strings.TrimSpace(clone.Snapshot.ID)
+			}
 		}
 
 		dsn, dsnErr := buildCloneDSN(clone)
@@ -359,7 +364,12 @@ func (s *Server) upsertSupabaseStack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	status, err := s.supabaseCtrl().orchestrator.Up(r.Context(), branchID, req)
+	status, err := s.supabaseCtrl().orchestrator.UpWithOptions(
+		r.Context(),
+		branchID,
+		req,
+		supabase.StartOptions{CloneContainerName: cloneContainerName},
+	)
 	if err != nil {
 		if errors.Is(err, supabase.ErrMaxActiveStacksReached) {
 			_ = api.WriteJSON(w, http.StatusTooManyRequests, models.New(models.ErrCodeBadRequest, err.Error()))

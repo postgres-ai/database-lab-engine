@@ -1417,3 +1417,193 @@ func TestSupabasePIIIsolation_RecreatesDriftedExistingContainers(t *testing.T) {
 	wrongImage.Image = "postgrest/postgrest:v11.0.0"
 	assert.False(t, containerMatchesSpec(wrongImage, baseSpec))
 }
+
+func TestSupabasePIIIsolation_NonCollidingLoopbackKongPorts(t *testing.T) {
+	ctx := context.Background()
+	rt := NewMemoryRuntime()
+	orch := NewOrchestrator(rt, WithKongConfigDir(t.TempDir()), WithStorageBaseDir(t.TempDir()))
+
+	// Deterministic helper stays strictly within 18000..18999 and never returns PortKong (8000).
+	p1 := IsolatedKongPort("pii-alpha")
+	assert.Equal(t, p1, IsolatedKongPort("pii-alpha"))
+	assert.GreaterOrEqual(t, p1, IsolatedKongPortBase)
+	assert.Less(t, p1, IsolatedKongPortBase+IsolatedKongPortRange)
+	assert.NotEqual(t, PortKong, p1)
+
+	// Start 1 shared non-isolated branch + 2 simultaneous PII-isolated branches on the same host.
+	sharedSt, err := orch.Up(ctx, "public-shared", models.SupabaseBranchRequest{
+		Profile: models.SupabaseProfileAPI,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, DefaultKongBaseURL+"/b/public-shared", sharedSt.URLs.API)
+
+	piiAlpha, err := orch.Up(ctx, "pii-alpha", models.SupabaseBranchRequest{
+		Profile:     models.SupabaseProfileAPI,
+		PIIIsolated: true,
+	})
+	require.NoError(t, err)
+
+	piiBeta, err := orch.Up(ctx, "pii-beta", models.SupabaseBranchRequest{
+		Profile:           models.SupabaseProfileFull,
+		PIIIsolated:       true,
+		AppContainerImage: "ghcr.io/acme/beta-app:v1",
+	})
+	require.NoError(t, err)
+
+	sharedKong, ok := rt.SpecFor(SharedKongContainerName)
+	require.True(t, ok)
+	assert.Equal(t, PortKong, sharedKong.HostPort)
+
+	alphaKong, ok := rt.SpecFor("dblab-sb-pii-alpha-kong")
+	require.True(t, ok)
+	betaKong, ok := rt.SpecFor("dblab-sb-pii-beta-kong")
+	require.True(t, ok)
+
+	// All three Kong containers must have strictly distinct host ports.
+	assert.Equal(t, LoopbackHostIP, alphaKong.HostIP)
+	assert.Equal(t, LoopbackHostIP, betaKong.HostIP)
+	assert.NotEqual(t, PortKong, alphaKong.HostPort)
+	assert.NotEqual(t, PortKong, betaKong.HostPort)
+	assert.NotEqual(t, alphaKong.HostPort, betaKong.HostPort)
+	assert.GreaterOrEqual(t, alphaKong.HostPort, IsolatedKongPortBase)
+	assert.Less(t, alphaKong.HostPort, IsolatedKongPortBase+IsolatedKongPortRange)
+	assert.GreaterOrEqual(t, betaKong.HostPort, IsolatedKongPortBase)
+	assert.Less(t, betaKong.HostPort, IsolatedKongPortBase+IsolatedKongPortRange)
+
+	// All spec URLs and MailpitURLForBranch must reflect each branch's own loopback Kong port.
+	alphaBase := "http://127.0.0.1:" + strings.TrimPrefix(strings.TrimSuffix(piiAlpha.URLs.API, "/b/pii-alpha"), "http://127.0.0.1:")
+	assert.Equal(t, alphaBase+"/b/pii-alpha", piiAlpha.URLs.API)
+	assert.Equal(t, alphaBase+"/b/pii-alpha/rest/v1", piiAlpha.URLs.REST)
+	assert.Equal(t, alphaBase+"/b/pii-alpha/auth/v1", piiAlpha.URLs.Auth)
+	assert.Equal(t, alphaBase+"/b/pii-alpha/mailpit", piiAlpha.URLs.MailpitUI)
+	assert.Equal(t, alphaBase+"/b/pii-alpha/mailpit/api/v1", piiAlpha.URLs.MailpitAPI)
+	assert.Equal(t, piiAlpha.URLs.MailpitAPI, orch.MailpitURLForBranch("pii-alpha"))
+	assert.NotContains(t, piiAlpha.URLs.API, ":8000")
+
+	betaBase := strings.TrimSuffix(piiBeta.URLs.API, "/b/pii-beta")
+	assert.True(t, strings.HasPrefix(betaBase, "http://127.0.0.1:"))
+	assert.NotEqual(t, alphaBase, betaBase)
+	assert.Equal(t, betaBase+"/b/pii-beta/rest/v1", piiBeta.URLs.REST)
+	assert.Equal(t, betaBase+"/b/pii-beta/auth/v1", piiBeta.URLs.Auth)
+	assert.Equal(t, betaBase+"/b/pii-beta/realtime/v1", piiBeta.URLs.Realtime)
+	assert.Equal(t, betaBase+"/b/pii-beta/storage/v1", piiBeta.URLs.Storage)
+	assert.Equal(t, betaBase+"/b/pii-beta/functions/v1", piiBeta.URLs.EdgeFunctions)
+	assert.Equal(t, betaBase+"/b/pii-beta/app", piiBeta.URLs.App)
+	assert.Equal(t, piiBeta.URLs.MailpitAPI, orch.MailpitURLForBranch("pii-beta"))
+
+	// Re-applying Up keeps the exact same port for pii-alpha.
+	piiAlphaAgain, err := orch.Up(ctx, "pii-alpha", models.SupabaseBranchRequest{
+		Profile:     models.SupabaseProfileAPI,
+		PIIIsolated: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, piiAlpha.URLs.API, piiAlphaAgain.URLs.API)
+
+	// Forced hash-collision avoidance: pre-occupy IsolatedKongPort("pii-gamma") in active stacks
+	// and verify pii-gamma probes to a distinct free port.
+	gammaPreferred := IsolatedKongPort("pii-gamma")
+	orch.mu.Lock()
+	orch.stacks["synthetic-occupant"] = &managedStack{
+		branchID: "synthetic-occupant",
+		spec: &StackSpec{
+			BranchID:        "synthetic-occupant",
+			SanitizedBranch: "synthetic-occupant",
+			NetworkIsolated: true,
+			Containers: []ContainerSpec{
+				{Service: serviceKong, Name: "dblab-sb-synthetic-occupant-kong", HostPort: gammaPreferred},
+			},
+		},
+	}
+	orch.mu.Unlock()
+
+	_, err = orch.Up(ctx, "pii-gamma", models.SupabaseBranchRequest{
+		Profile:     models.SupabaseProfileAPI,
+		PIIIsolated: true,
+	})
+	require.NoError(t, err)
+
+	gammaKong, ok := rt.SpecFor("dblab-sb-pii-gamma-kong")
+	require.True(t, ok)
+	assert.NotEqual(t, gammaPreferred, gammaKong.HostPort, "orchestrator must probe past occupied isolated Kong port")
+	assert.NotEqual(t, PortKong, gammaKong.HostPort)
+	assert.NotEqual(t, alphaKong.HostPort, gammaKong.HostPort)
+	assert.NotEqual(t, betaKong.HostPort, gammaKong.HostPort)
+}
+
+func TestSupabasePIIIsolation_CloneContainerNetworkAttachAndDetach(t *testing.T) {
+	ctx := context.Background()
+	rt := NewMemoryRuntime()
+	orch := NewOrchestrator(rt, WithKongConfigDir(t.TempDir()), WithStorageBaseDir(t.TempDir()))
+
+	// 1. UpWithOptions connects the branch's real Postgres clone container to dblab-pii-<slug>-internal
+	//    with alias dblab-clone-<slug> and rewrites DBConnStr to dblab-clone-<slug>:5432.
+	st, err := orch.UpWithOptions(ctx, "pii/clone-1", models.SupabaseBranchRequest{
+		Profile:           models.SupabaseProfileAPI,
+		PIIIsolated:       true,
+		DBConnStr:         "postgres://postgres:secret@127.0.0.1:6011/appdb?sslmode=disable",
+		AppContainerImage: "ghcr.io/acme/pii-app:v1",
+	}, StartOptions{
+		CloneContainerName: "dblab_clone_6011",
+	})
+	require.NoError(t, err)
+
+	expectedNet := "dblab-pii-pii-clone-1-internal"
+	expectedAlias := "dblab-clone-pii-clone-1"
+	expectedInternalDSN := "postgres://postgres:secret@dblab-clone-pii-clone-1:5432/appdb?sslmode=disable"
+
+	assert.Equal(t, expectedNet, st.InternalNetwork)
+	assert.Equal(t, expectedInternalDSN, st.URLs.Postgres)
+
+	aliases, connected := rt.NetworkAliasesFor(expectedNet, "dblab_clone_6011")
+	require.True(t, connected, "clone container must be attached to the PII internal network")
+	assert.Equal(t, []string{expectedAlias}, aliases)
+	assert.Equal(t, []string{"dblab_clone_6011"}, rt.ConnectedContainers(expectedNet))
+
+	// Every isolated companion container must receive the internal Docker DNS hostname + port 5432 (no 127.0.0.1).
+	pgrstSpec, ok := rt.SpecFor("dblab-sb-pii-clone-1-postgrest")
+	require.True(t, ok)
+	assert.Equal(t, expectedInternalDSN, pgrstSpec.Env["PGRST_DB_URI"])
+
+	authSpec, ok := rt.SpecFor("dblab-sb-pii-clone-1-auth")
+	require.True(t, ok)
+	assert.Equal(t, expectedInternalDSN, authSpec.Env["GOTRUE_DB_DATABASE_URL"])
+
+	appSpec, ok := rt.SpecFor("dblab-sb-pii-clone-1-app")
+	require.True(t, ok)
+	assert.Equal(t, expectedInternalDSN, appSpec.Env["DATABASE_URL"])
+
+	// 2. SwitchProfile preserves clone container attachment cleanly.
+	_, err = orch.SwitchProfile(ctx, "pii/clone-1", models.SupabaseProfileFull)
+	require.NoError(t, err)
+	aliases, connected = rt.NetworkAliasesFor(expectedNet, "dblab_clone_6011")
+	require.True(t, connected)
+	assert.Equal(t, []string{expectedAlias}, aliases)
+
+	// 3. Down disconnects the clone container and cleans up the internal network.
+	require.NoError(t, orch.Down(ctx, "pii/clone-1"))
+	_, connected = rt.NetworkAliasesFor(expectedNet, "dblab_clone_6011")
+	assert.False(t, connected, "clone container must be disconnected on stack teardown")
+	assert.False(t, rt.IsInternalNetwork(expectedNet), "internal network should be removed on stack teardown")
+
+	// 4. Direct Up() with a container hostname in DBConnStr auto-detects and attaches the clone container,
+	//    and rolls back the attachment when a companion service fails to start.
+	rt.FailOnStart["mailpit"] = errors.New("oom")
+	_, err = orch.Up(ctx, "pii-rollback", models.SupabaseBranchRequest{
+		Profile:     models.SupabaseProfileAPI,
+		PIIIsolated: true,
+		DBConnStr:   "postgres://postgres:pw@my-pg-clone:5432/postgres?sslmode=disable",
+	})
+	require.Error(t, err)
+	_, connectedAfterRollback := rt.NetworkAliasesFor("dblab-pii-pii-rollback-internal", "my-pg-clone")
+	assert.False(t, connectedAfterRollback, "clone attachment must be rolled back when stack start fails")
+	delete(rt.FailOnStart, "mailpit")
+
+	// 5. Nil Docker client returns errors cleanly for network attach/detach/remove helpers.
+	nilRT := NewDockerRuntime(nil)
+	require.Error(t, nilRT.ConnectContainerToNetwork(ctx, "dblab_clone_6011", expectedNet, []string{expectedAlias}))
+	require.Error(t, nilRT.DisconnectContainerFromNetwork(ctx, "dblab_clone_6011", expectedNet))
+	require.Error(t, nilRT.RemoveNetwork(ctx, expectedNet))
+	assert.True(t, isAlreadyConnectedToNetworkErr(errors.New("endpoint with name dblab_clone_6011 already exists in network dblab-pii-x-internal")))
+	assert.True(t, isNotConnectedToNetworkErr(errors.New("container dblab_clone_6011 is not connected to network dblab-pii-x-internal")))
+	assert.Equal(t, "host=dblab-clone-s port=5432 user=postgres dbname=test", rewriteIsolatedDBConnStr("host=127.0.0.1 port=6011 user=postgres dbname=test", "dblab-clone-s"))
+}

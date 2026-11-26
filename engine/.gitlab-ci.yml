@@ -768,6 +768,7 @@ publish-binary-client-rc:
         echo "ERROR: this job must run a clone upgrade, but no UPGRADE_TEST_RESULT: executed was reported" >&2
         exit 1
       fi
+    - bash engine/test/7.gitlab_42_compat.sh
   after_script:
     - bash engine/test/_cleanup.sh
   # A dedicated shell runner per host with `limit = 1`. The scripts own the host while they run - one

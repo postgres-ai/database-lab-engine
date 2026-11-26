@@ -671,6 +671,13 @@ func TestSupabaseHTTPHandlers_PIIIsolationAndGovernance(t *testing.T) {
 	assert.True(t, status.SafeSinksEnabled)
 	assert.True(t, rt.IsInternalNetwork("dblab-pii-pii-unmasked-internal"))
 	assert.NotEmpty(t, status.URLs.App)
+	assert.True(t, strings.HasPrefix(status.URLs.API, "http://127.0.0.1:"))
+	assert.NotContains(t, status.URLs.API, ":8000")
+	assert.Equal(t, "postgres://postgres:pw@dblab-clone-pii-unmasked:5432/postgres?sslmode=disable", status.URLs.Postgres)
+
+	cloneAliases, cloneConnected := rt.NetworkAliasesFor("dblab-pii-pii-unmasked-internal", "pii-unmasked")
+	require.True(t, cloneConnected, "clone container must be attached to the PII internal network")
+	assert.Equal(t, []string{"dblab-clone-pii-unmasked"}, cloneAliases)
 
 	appFound := false
 	for _, svc := range status.Services {
@@ -767,4 +774,10 @@ func TestSupabaseHTTPHandlers_PIIIsolationAndGovernance(t *testing.T) {
 		"appContainerImage": "evil/exfil:latest"
 	}`, true)
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+
+	// 10. Deleting the PII-isolated stack cleanly disconnects its clone container from the internal network.
+	rec = doSupabaseReq(router, http.MethodDelete, "/supabase/branch/pii-unmasked/stack", "", true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	_, stillConnected := rt.NetworkAliasesFor("dblab-pii-pii-unmasked-internal", "pii-unmasked")
+	assert.False(t, stillConnected)
 }

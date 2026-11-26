@@ -55,6 +55,8 @@ sudo rm -f "${ZFS_FILE}" \
 # Remove CLI configuration
 dblab config remove test \
   || echo "Removing CLI configuration finished with errors but it is OK to ignore them."
+dblab config remove gitlab-compat \
+  || echo "Removing gitlab-compat CLI configuration finished with errors but it is OK to ignore them."
 
 # Remove the source database directories of 2.logical_generic.sh and 4.physical_basebackup.sh. They
 # are rebuilt on every run and must not outlive the job. Only these subdirectories go: the override

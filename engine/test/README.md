@@ -15,6 +15,7 @@ on one host destroy each other, so the `dle-e2e` runner on each host is configur
 | `2.logical_generic.sh` | logical dump/restore from a local source | `.bash-test-base` |
 | `4.physical_basebackup.sh` | physical restore via `pg_basebackup` | `.bash-test-base` |
 | `6.clone_upgrade.sh` | clone major-version upgrade | `.bash-test-base` |
+| `7.gitlab_42_compat.sh` | DBLab 4.2 API/CLI compatibility checks on DBLab 5 | `.bash-test-base` |
 
 The helpers are shared: `_prerequisites.ubuntu.sh` installs Docker, ZFS and the CLI tools,
 `_zfs.file.sh` creates a file-backed pool, and `_cleanup.sh` tears containers, datasets and source
