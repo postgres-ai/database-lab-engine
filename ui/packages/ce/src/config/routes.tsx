@@ -7,6 +7,12 @@ export const ROUTES = {
     path: '/auth',
   },
 
+  STUDIO: {
+    name: 'Agent Studio',
+    path: '/studio',
+    createPath: (panel = ':panel') => `/studio/${panel}`,
+  },
+
   INSTANCE: {
     path: `/instance`,
     name: 'Instance',

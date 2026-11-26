@@ -15,6 +15,8 @@ import {
   Docs,
   ExitIcon,
   Github,
+  InstanceIcon,
+  StudioIcon,
 } from './icons'
 
 import styles from './styles.module.scss'
@@ -45,6 +47,30 @@ export const Menu = observer(
       <div className={cn(styles.root, isCollapsed && styles.collapsed)}>
         <div className={styles.content}>
           <Header isCollapsed={isCollapsed} />
+          {isValidToken && (
+            <nav className={styles.nav} aria-label="main">
+              <Button
+                type="link"
+                to={ROUTES.INSTANCE.path}
+                activeClassName={styles.navActive}
+                className={styles.navLink}
+                icon={<InstanceIcon />}
+                isCollapsed={isCollapsed}
+              >
+                Instance
+              </Button>
+              <Button
+                type="link"
+                to={ROUTES.STUDIO.path}
+                activeClassName={styles.navActive}
+                className={styles.navLink}
+                icon={<StudioIcon />}
+                isCollapsed={isCollapsed}
+              >
+                Agent Studio
+              </Button>
+            </nav>
+          )}
         </div>
         <footer className={styles.footer}>
           <Button
