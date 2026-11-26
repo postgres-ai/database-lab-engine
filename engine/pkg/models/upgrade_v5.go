@@ -203,13 +203,14 @@ type CloudProfileConfig struct {
 
 // MonitoringMacroMetrics are the workload metrics a plan is linked to, taken from pg_stat_statements deltas.
 type MonitoringMacroMetrics struct {
-	CallsPerSec    float64 `json:"callsPerSec"`
-	TotalTimeMs    float64 `json:"totalTimeMs"`
-	MeanTimeMs     float64 `json:"meanTimeMs"`
-	SharedBlksHit  int64   `json:"sharedBlksHit"`
-	SharedBlksRead int64   `json:"sharedBlksRead"`
-	TopWaitEvent   string  `json:"topWaitEvent,omitempty"`
-	PGSSRank       int     `json:"pgssRank,omitempty"`
+	CallsPerSec        float64 `json:"callsPerSec"`
+	TotalTimeMs        float64 `json:"totalTimeMs"`
+	MeanTimeMs         float64 `json:"meanTimeMs"`
+	SharedBlksHit      int64   `json:"sharedBlksHit"`
+	SharedBlksRead     int64   `json:"sharedBlksRead"`
+	TopWaitEvent       string  `json:"topWaitEvent,omitempty"`
+	PGSSRank           int     `json:"pgssRank,omitempty"`
+	StatsResetDetected bool    `json:"stats_reset_detected,omitempty"`
 }
 
 // LinkedPlanEntry is one recorded before/after plan pair for a normalized query.

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -35,9 +36,10 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (string
 }
 
 type fakePG struct {
-	execs    []string
-	execErrs map[string]error
-	queries  map[string][][]string
+	execs      []string
+	execErrs   map[string]error
+	queries    map[string][][]string
+	queryCalls []string
 }
 
 func (f *fakePG) Exec(_ context.Context, sql string, args ...any) error {
@@ -53,6 +55,8 @@ func (f *fakePG) Exec(_ context.Context, sql string, args ...any) error {
 }
 
 func (f *fakePG) QueryStrings(_ context.Context, sql string, _ ...any) ([][]string, error) {
+	f.queryCalls = append(f.queryCalls, sql)
+
 	for needle, rows := range f.queries {
 		if strings.Contains(sql, needle) {
 			return rows, nil
@@ -394,6 +398,27 @@ func TestAmcheck_ReindexFailureIsAnError(t *testing.T) {
 	require.ErrorContains(t, err, "failed to reindex database concurrently")
 }
 
+func TestAmcheck_ExcludesPartitionedIndexShells(t *testing.T) {
+	db := &fakePG{queries: map[string][][]string{"pg_am": indexRows()}}
+
+	_, err := (&Verifier{}).Amcheck(context.Background(), db, VerifyInput{Database: "app"})
+	require.NoError(t, err)
+	require.Len(t, db.queryCalls, 1)
+	assert.Contains(t, db.queryCalls[0], "c.relkind = 'i'")
+	assert.Contains(t, listBTreeIndexesSQL, "c.relkind = 'i'")
+}
+
+func TestPgxExecutor_UsesExtendedProtocol(t *testing.T) {
+	args := extended([]any{"42", "abc"})
+	require.Len(t, args, 3)
+
+	mode, ok := args[0].(pgx.QueryExecMode)
+	require.True(t, ok)
+	assert.Equal(t, pgx.QueryExecModeExec, mode)
+	assert.NotEqual(t, pgx.QueryExecModeSimpleProtocol, mode)
+	assert.Equal(t, []any{"42", "abc"}, args[1:])
+}
+
 const indexScanPlan = `[{"Plan": {"Node Type": "Index Scan", "Relation Name": "orders", "Alias": "orders", "Index Name": "orders_pkey",
  "Total Cost": 8.44, "Actual Total Time": 0.04, "Actual Loops": 1, "Shared Hit Blocks": 4, "Shared Read Blocks": 0},
  "Planning Time": 0.1, "Execution Time": 0.05}]`
@@ -488,7 +513,22 @@ func TestPlanRegression_ValidateQuery(t *testing.T) {
 		{query: "  (select 1)"},
 		{query: "select ';' as s, $tag$ ; $tag$ as d -- ; comment\n"},
 		{query: `select "a;b" from t /* ; */`},
+		{query: `select E'it\'s;ok', e'a''b;c', $$x;y$$, $t1$z;w$t1$ from t`},
+		{query: `select /* outer /* inner ; */ still comment */ 1`},
+		{query: `select E'\''; commit; delete from users;`, wantErr: "single statement"},
+		{query: `select E'\\'; commit; delete from users;`, wantErr: "single statement"},
+		{query: `select e'\\\''; commit; delete from users;`, wantErr: "single statement"},
+		{query: `select a$b$; commit; delete from users; $b$`, wantErr: "unterminated dollar-quoted"},
+		{query: `select a$b$; commit; delete from users; $b$x$b$`, wantErr: "single statement"},
+		{query: `select a$$; commit; delete from users; $$`, wantErr: "unterminated dollar-quoted"},
+		{query: `select a$$; commit; delete from users; $$x$$`, wantErr: "single statement"},
+		{query: `select $tag$ unterminated; commit; delete from users;`, wantErr: "unterminated dollar-quoted"},
+		{query: `select E'unterminated\`, wantErr: "unterminated escape"},
+		{query: `select 'unterminated`, wantErr: "unterminated quoted"},
+		{query: `select /* outer /* inner */ 1`, wantErr: "unterminated block comment"},
+		{query: "select 1;;", wantErr: "single statement"},
 		{query: "select 1; drop table orders", wantErr: "single statement"},
+		{query: "selectivity from orders", wantErr: "must be a select"},
 		{query: "delete from orders", wantErr: "must be a select"},
 		{query: " ; ", wantErr: "empty"},
 	}

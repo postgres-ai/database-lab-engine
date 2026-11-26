@@ -289,6 +289,24 @@ func TestAmcheckRoute_VerifyReportsFlipAndExitCode(t *testing.T) {
 	assert.NotContains(t, h.baseline.execs, `reindex database concurrently "app"`)
 }
 
+func TestAmcheckRoute_VerifyRejectsSQLInjectionBypass(t *testing.T) {
+	h := newV5Harness(t)
+
+	body := `{"baselineCloneId": "c0", "skipAmcheck": true,
+ "queries": [{"queryId": "sqli", "query": "select E'\\''; commit; delete from users;"}]}`
+
+	rec := h.do(t, http.MethodPost, "/clone/c1/upgrade/verify", body)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	report := decodeV5[models.UpgradeVerificationReport](t, rec)
+	assert.Equal(t, upgrade.ExitCodeRegression, report.ExitCode)
+	require.Len(t, report.PlanRegressions, 1)
+	assert.Equal(t, models.RegressionMajor, report.PlanRegressions[0].RegressionSeverity)
+	assert.Contains(t, report.PlanRegressions[0].Error, "single statement")
+	assert.Empty(t, h.baseline.execs)
+	assert.Empty(t, h.upgraded.execs)
+}
+
 func TestAmcheckRoute_VerifyRejectsUnavailableClones(t *testing.T) {
 	h := newV5Harness(t)
 
@@ -317,6 +335,16 @@ func TestMultiCloudRoute_PlanConfig(t *testing.T) {
 	rec = h.do(t, http.MethodPost, "/cloud/plan-config", `{"provider": "aws", "arch": "amd64", "privateNetwork": "privatelink"}`)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Contains(t, rec.Body.String(), "noCustomerSsh")
+
+	rec = h.do(t, http.MethodPost, "/cloud/plan-config", `{"provider": "aws", "arch": "amd64", "nvmeMode": "none",
+ "multiDiskVdevs": {"targetTiB": 999999}, "privateNetwork": "privatelink", "noCustomerSsh": true}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "exceeds maximum")
+
+	rec = h.do(t, http.MethodPost, "/cloud/plan-config", `{"provider": "aws", "arch": "amd64", "nvmeMode": "none",
+ "multiDiskVdevs": {"targetTiB": 100, "diskSizeTiB": 0.001}, "privateNetwork": "privatelink", "noCustomerSsh": true}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "must be at least")
 }
 
 func TestPlanHistoryRoutes_RecordAndList(t *testing.T) {

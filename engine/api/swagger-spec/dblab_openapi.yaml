@@ -2025,6 +2025,10 @@ paths:
         to extensions. Small tables (up to 10000 estimated rows, at most 100 per clone) are counted
         exactly; larger ones use planner estimates."
       operationId: diffClones
+  /clone/{id}/upgrade/preflight:
+      summary: Run skip-release upgrade preflight checks
+      description: Validate multi-major PostgreSQL upgrade readiness, extension compatibility, glibc changes, strategy selection, and clone dataset isolation.
+      operationId: upgradeClonePreflight
       parameters:
       - in: header
         name: Verification-Token
@@ -2105,6 +2109,10 @@ paths:
               $ref: '#/components/schemas/DiffRequest'
           description: Successful operation
                 $ref: '#/components/schemas/DiffResponse'
+        required: false
+              $ref: '#/components/schemas/SkipReleaseUpgradeRequest'
+          description: Preflight evaluation result
+                $ref: '#/components/schemas/UpgradePreflightResult'
         400:
           description: Bad request
           content:
@@ -2295,6 +2303,66 @@ paths:
         500:
           description: Internal server error
           description: A clone could not be inspected
+          description: Clone not found
+
+  /clone/{id}/upgrade/skip-release:
+      summary: Plan or start a skip-release PostgreSQL upgrade
+      description: Generate a multi-major upgrade plan (dryRun) or start an in-place pg_upgrade through the engine.
+      operationId: upgradeCloneSkipRelease
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SkipReleaseUpgradeRequest'
+          description: Dry-run upgrade plan
+                $ref: '#/components/schemas/SkipReleaseUpgradeResponse'
+        202:
+          description: Upgrade accepted and started in the background
+          description: Bad request or preflight blocked
+
+  /clone/{id}/upgrade/verify:
+      summary: Verify an upgraded clone with amcheck and query plan comparison
+      description: Run optional glibc reindex, amcheck B-tree index verification (leaf indexes only), and read-only side-by-side EXPLAIN plan regression checks against a baseline clone.
+      operationId: verifyCloneUpgrade
+        description: Upgraded clone ID
+              $ref: '#/components/schemas/UpgradeVerifyRequest'
+          description: Structured upgrade verification report
+                $ref: '#/components/schemas/UpgradeVerificationReport'
+          description: Bad request or clone not running
+
+  /cloud/plan-config:
+      - DBLab
+      summary: Plan a Cloud DBLab deployment configuration
+      description: Validate a Cloud DBLab profile and generate instance selection, ZFS/NVMe storage layout, private connectivity templates, and zero-customer-SSH access policy.
+      operationId: planCloudConfig
+              $ref: '#/components/schemas/CloudProfileConfig'
+          description: Generated cloud deployment plan
+                type: object
+          description: Invalid profile or bounds exceeded
+
+  /plans/history:
+      summary: List recorded query plan history entries
+      operationId: listPlanHistory
+      - in: query
+        name: fingerprint
+        description: Normalized query fingerprint
+        name: query
+        description: Raw SQL query to fingerprint and filter by
+        name: limit
+          type: integer
+          minimum: 0
+        description: Maximum number of entries to return
+          description: Matching plan history entries, newest first
+                  $ref: '#/components/schemas/LinkedPlanEntry'
+          description: Invalid query parameter
+      summary: Record a before/after query plan entry
+      operationId: recordPlanHistory
+              $ref: '#/components/schemas/PlanHistoryRecordInput'
+        201:
+          description: Recorded plan history entry
+                $ref: '#/components/schemas/LinkedPlanEntry'
+          description: Invalid payload or size cap exceeded
           content:
             application/json:
               schema:
@@ -3592,6 +3660,16 @@ components:
           type: string
         target_glibc_version:
           type: string
+    SkipReleaseUpgradeRequest:
+        cloneId:
+        sourcePgMajor:
+        targetPgMajor:
+        sourceGlibc:
+        targetGlibc:
+        strategy:
+          enum: [pg_upgrade, logical, auto]
+        transferMode:
+          enum: [link, clone]
         extensions:
           type: array
           items:
@@ -3652,3 +3730,92 @@ components:
             type: object
         tuning_recommendation:
           type: object
+        runVerification:
+        dryRun:
+    UpgradePreflightResult:
+        ready:
+        strategy:
+        extensionChecks:
+        warnings:
+            type: string
+        blockers:
+        glibcChanged:
+    SkipReleaseUpgradeResponse:
+        plan:
+        started:
+        upgrade:
+          $ref: '#/components/schemas/CloneUpgradePlan'
+        notes:
+    UpgradeVerifyRequest:
+        baselineCloneId:
+        sourceVersion:
+        targetVersion:
+        sourceGlibc:
+        targetGlibc:
+        parentCheck:
+        skipAmcheck:
+        queries:
+            properties:
+              queryId:
+                type: string
+              query:
+              params:
+                type: array
+                items:
+                  type: string
+    UpgradeVerificationReport:
+        cloneId:
+        amcheck:
+        planRegressions:
+        hasRegressions:
+        exitCode:
+    CloudProfileConfig:
+          enum: [aws, gcp, hetzner]
+        region:
+          enum: [amd64, arm64]
+        minVcpu:
+        minMemoryGib:
+        nvmeMode:
+          enum: [reseed, l2arc_slog, none]
+        backupTool:
+          enum: [walg, pgbackrest]
+        dataSizeTiB:
+          minimum: 0
+          maximum: 10000
+        multiDiskVdevs:
+          properties:
+            layout:
+              type: string
+              enum: [stripe, mirror, raidz1, raidz2]
+            targetTiB:
+              type: number
+              maximum: 10000
+            diskSizeTiB:
+              minimum: 0.1
+            vdevWidth:
+              type: integer
+              maximum: 32
+        privateNetwork:
+          enum: [privatelink, psc, tunnel]
+        noCustomerSsh:
+    MonitoringMacroMetrics:
+        callsPerSec:
+        totalTimeMs:
+        meanTimeMs:
+        sharedBlksHit:
+        sharedBlksRead:
+        topWaitEvent:
+        pgssRank:
+        stats_reset_detected:
+    PlanHistoryRecordInput:
+      required: [query]
+        query:
+        beforePlan:
+        afterPlan:
+        label:
+        metrics:
+          $ref: '#/components/schemas/MonitoringMacroMetrics'
+    LinkedPlanEntry:
+        fingerprint:
+        normalizedSql:
+        capturedAt:
