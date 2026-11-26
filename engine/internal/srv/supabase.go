@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,12 +22,21 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/supabase"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
+
+var (
+	errCloneNotFound      = errors.New("clone not found")
+	errCloningUnavailable = errors.New("cloning service is not initialized")
+)
+
+type cloneGetter func(id string) (*models.Clone, error)
 
 type supabaseController struct {
 	orchestrator  *supabase.Orchestrator
 	mailpitClient *supabase.MailpitClient
+	getClone      cloneGetter
 }
 
 var (
@@ -37,6 +48,7 @@ func (s *Server) supabaseCtrl() *supabaseController {
 	supabaseControllersMu.RLock()
 	ctrl, ok := supabaseControllers[s]
 	supabaseControllersMu.RUnlock()
+
 	if ok {
 		return ctrl
 	}
@@ -48,11 +60,17 @@ func (s *Server) supabaseCtrl() *supabaseController {
 		return ctrl
 	}
 
+	var opts []supabase.OrchestratorOption
+	if s.Config != nil && s.Config.Port > 0 {
+		opts = append(opts, supabase.WithEnginePort(int(s.Config.Port)))
+	}
+
 	ctrl = &supabaseController{
-		orchestrator:  supabase.NewOrchestrator(supabase.NewDockerRuntime(s.docker)),
+		orchestrator:  supabase.NewOrchestrator(supabase.NewDockerRuntime(s.docker), opts...),
 		mailpitClient: supabase.NewMailpitClient(nil),
 	}
 	supabaseControllers[s] = ctrl
+
 	return ctrl
 }
 
@@ -70,6 +88,15 @@ func (s *Server) setSupabaseController(orch *supabase.Orchestrator, mailpit *sup
 	supabaseControllersMu.Unlock()
 }
 
+// setSupabaseCloneGetter overrides clone lookup for tests that simulate s.Cloning.GetClone.
+func (s *Server) setSupabaseCloneGetter(fn cloneGetter) {
+	ctrl := s.supabaseCtrl()
+
+	supabaseControllersMu.Lock()
+	ctrl.getClone = fn
+	supabaseControllersMu.Unlock()
+}
+
 // clearSupabaseController removes the server's Supabase controller entry (for test cleanup).
 func (s *Server) clearSupabaseController() {
 	supabaseControllersMu.Lock()
@@ -84,6 +111,10 @@ func (s *Server) registerSupabaseRoutes(r *mux.Router, authMW *mw.Auth) {
 	r.HandleFunc("/supabase/branch/{id}/auth-as", authMW.Authorized(s.impersonateSupabaseAuth)).Methods(http.MethodPost)
 	r.HandleFunc("/supabase/branch/{id}/inbox", authMW.Authorized(s.getSupabaseInbox)).Methods(http.MethodGet)
 	r.HandleFunc("/supabase/branch/{id}/sinks/apply", authMW.Authorized(s.applySupabaseSinks)).Methods(http.MethodPost)
+	r.HandleFunc(
+		"/supabase/branch/{id}/storage/{bucket}/{key:.*}",
+		authMW.Authorized(s.proxySupabaseStorage),
+	).Methods(http.MethodGet, http.MethodHead, http.MethodPut, http.MethodPost, http.MethodDelete)
 }
 
 func parseSupabaseBranchID(r *http.Request) (string, bool) {
@@ -93,6 +124,68 @@ func parseSupabaseBranchID(r *http.Request) (string, bool) {
 	}
 
 	return id, true
+}
+
+func (s *Server) resolveCloneDSN(branchID string) (string, error) {
+	ctrl := s.supabaseCtrl()
+
+	supabaseControllersMu.RLock()
+	getClone := ctrl.getClone
+	supabaseControllersMu.RUnlock()
+
+	if getClone == nil {
+		if s.Cloning == nil {
+			return "", errCloningUnavailable
+		}
+
+		getClone = s.Cloning.GetClone
+	}
+
+	clone, err := getClone(branchID)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", errCloneNotFound, err)
+	}
+
+	return buildCloneDSN(clone)
+}
+
+func buildCloneDSN(clone *models.Clone) (string, error) {
+	if clone == nil {
+		return "", fmt.Errorf("%w: nil clone", errCloneNotFound)
+	}
+
+	host := strings.TrimSpace(clone.DB.Host)
+	port := strings.TrimSpace(clone.DB.Port)
+
+	if host != "" && port != "" {
+		dbName := strings.TrimSpace(clone.DB.DBName)
+		if dbName == "" {
+			dbName = "postgres"
+		}
+
+		u := &url.URL{
+			Scheme:   "postgres",
+			Host:     net.JoinHostPort(host, port),
+			Path:     "/" + dbName,
+			RawQuery: "sslmode=disable",
+		}
+
+		if user := strings.TrimSpace(clone.DB.Username); user != "" {
+			if clone.DB.Password != "" {
+				u.User = url.UserPassword(user, clone.DB.Password)
+			} else {
+				u.User = url.User(user)
+			}
+		}
+
+		return u.String(), nil
+	}
+
+	if connStr := strings.TrimSpace(clone.DB.ConnStr); connStr != "" {
+		return connStr, nil
+	}
+
+	return "", fmt.Errorf("clone %q has no database connection parameters", clone.ID)
 }
 
 func readOptionalJSON(r *http.Request, v any) error {
@@ -106,6 +199,7 @@ func readOptionalJSON(r *http.Request, v any) error {
 		if errors.As(err, &maxBytesErr) {
 			return fmt.Errorf("%w: %w", api.ErrBodyTooLarge, maxBytesErr)
 		}
+
 		return fmt.Errorf("failed to read a request body: %w", err)
 	}
 
@@ -113,6 +207,7 @@ func readOptionalJSON(r *http.Request, v any) error {
 	if len(trimmed) == 0 {
 		return nil
 	}
+
 	if bytes.Equal(trimmed, []byte("null")) {
 		return errors.New(errEmptyRequestBody)
 	}
@@ -128,18 +223,44 @@ func (s *Server) upsertSupabaseStack(w http.ResponseWriter, r *http.Request) {
 	branchID, ok := parseSupabaseBranchID(r)
 	if !ok {
 		api.SendBadRequestError(w, r, "invalid branch id")
+
 		return
 	}
 
 	var req models.SupabaseBranchRequest
 	if err := readOptionalJSON(r, &req); err != nil {
 		api.SendDecodeError(w, r, err)
+
 		return
+	}
+
+	if strings.TrimSpace(req.KongBaseURL) != "" {
+		api.SendBadRequestError(w, r, "client-supplied kongBaseUrl is not allowed")
+
+		return
+	}
+
+	if strings.TrimSpace(req.DBConnStr) != "" {
+		api.SendBadRequestError(w, r, "client-supplied dbConnStr is not allowed")
+
+		return
+	}
+
+	if req.StorageProxy != nil && strings.TrimSpace(req.StorageProxy.OverlayDir) != "" {
+		api.SendBadRequestError(w, r, "client-supplied storage overlayDir is not allowed")
+
+		return
+	}
+
+	// Resolve clone DSN exclusively from server cloning state when available.
+	if dsn, err := s.resolveCloneDSN(branchID); err == nil && dsn != "" {
+		req.DBConnStr = dsn
 	}
 
 	status, err := s.supabaseCtrl().orchestrator.Up(r.Context(), branchID, req)
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
+
 		return
 	}
 
@@ -152,6 +273,7 @@ func (s *Server) getSupabaseStack(w http.ResponseWriter, r *http.Request) {
 	branchID, ok := parseSupabaseBranchID(r)
 	if !ok {
 		api.SendBadRequestError(w, r, "invalid branch id")
+
 		return
 	}
 
@@ -159,9 +281,12 @@ func (s *Server) getSupabaseStack(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, supabase.ErrStackNotFound) {
 			api.SendNotFoundError(w, r)
+
 			return
 		}
+
 		api.SendError(w, r, err)
+
 		return
 	}
 
@@ -174,15 +299,19 @@ func (s *Server) deleteSupabaseStack(w http.ResponseWriter, r *http.Request) {
 	branchID, ok := parseSupabaseBranchID(r)
 	if !ok {
 		api.SendBadRequestError(w, r, "invalid branch id")
+
 		return
 	}
 
 	if err := s.supabaseCtrl().orchestrator.Down(r.Context(), branchID); err != nil {
 		if errors.Is(err, supabase.ErrStackNotFound) {
 			api.SendNotFoundError(w, r)
+
 			return
 		}
+
 		api.SendError(w, r, err)
+
 		return
 	}
 
@@ -190,6 +319,7 @@ func (s *Server) deleteSupabaseStack(w http.ResponseWriter, r *http.Request) {
 		"branchId": branchID,
 		"state":    "stopped",
 	}
+
 	if err := api.WriteJSON(w, http.StatusOK, resp); err != nil {
 		api.SendError(w, r, err)
 	}
@@ -199,19 +329,23 @@ func (s *Server) impersonateSupabaseAuth(w http.ResponseWriter, r *http.Request)
 	branchID, ok := parseSupabaseBranchID(r)
 	if !ok {
 		api.SendBadRequestError(w, r, "invalid branch id")
+
 		return
 	}
 
 	var req models.AuthImpersonateRequest
 	if err := api.ReadJSON(r, &req); err != nil {
 		api.SendDecodeError(w, r, err)
+
 		return
 	}
 
 	secret := s.supabaseCtrl().orchestrator.JWTSecretForBranch(branchID)
+
 	resp, err := supabase.Impersonate(branchID, secret, req)
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
+
 		return
 	}
 
@@ -224,31 +358,46 @@ func (s *Server) getSupabaseInbox(w http.ResponseWriter, r *http.Request) {
 	branchID, ok := parseSupabaseBranchID(r)
 	if !ok {
 		api.SendBadRequestError(w, r, "invalid branch id")
+
+		return
+	}
+
+	q := r.URL.Query()
+	if q.Get("mailpitUrl") != "" || q.Get("mailpit_url") != "" {
+		api.SendBadRequestError(w, r, "client-supplied mailpitUrl is not allowed")
+
 		return
 	}
 
 	ctrl := s.supabaseCtrl()
+
 	mailpitURL := ctrl.orchestrator.MailpitURLForBranch(branchID)
 	if mailpitURL == "" {
 		api.SendNotFoundError(w, r)
+
 		return
 	}
 
-	latestOnly := strings.EqualFold(r.URL.Query().Get("latest"), "true") || r.URL.Query().Get("latest") == "1"
+	latestOnly := strings.EqualFold(q.Get("latest"), "true") || q.Get("latest") == "1"
 
 	limit := 0
-	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
 		parsed, err := strconv.Atoi(rawLimit)
 		if err != nil || parsed <= 0 {
 			api.SendBadRequestError(w, r, "limit must be a positive integer")
+
 			return
 		}
+
 		limit = parsed
 	}
 
 	messages, err := ctrl.mailpitClient.GetInboxContext(r.Context(), mailpitURL, limit, latestOnly)
 	if err != nil {
-		api.SendError(w, r, err)
+		log.Err("failed to fetch supabase mailpit inbox:", err)
+		api.SendError(w, r, errors.New("failed to fetch branch mailpit inbox"))
+
 		return
 	}
 
@@ -261,22 +410,107 @@ func (s *Server) applySupabaseSinks(w http.ResponseWriter, r *http.Request) {
 	branchID, ok := parseSupabaseBranchID(r)
 	if !ok {
 		api.SendBadRequestError(w, r, "invalid branch id")
+
 		return
 	}
 
 	var req models.SinkApplyRequest
 	if err := readOptionalJSON(r, &req); err != nil {
 		api.SendDecodeError(w, r, err)
+
 		return
 	}
 
-	resp, err := s.supabaseCtrl().orchestrator.ApplySinks(r.Context(), branchID, req)
+	if strings.TrimSpace(req.DBConnStr) != "" {
+		api.SendBadRequestError(w, r, "client-supplied dbConnStr is not allowed")
+
+		return
+	}
+
+	var resolvedDSN string
+
+	if !req.DryRun {
+		dsn, err := s.resolveCloneDSN(branchID)
+		if err != nil {
+			if errors.Is(err, errCloneNotFound) {
+				api.SendNotFoundError(w, r)
+
+				return
+			}
+
+			log.Err("failed to resolve clone dsn for supabase sinks:", err)
+			api.SendError(w, r, errors.New("failed to resolve branch clone database"))
+
+			return
+		}
+
+		resolvedDSN = dsn
+	}
+
+	resp, err := s.supabaseCtrl().orchestrator.ApplySinksWithDSN(r.Context(), branchID, resolvedDSN, req)
 	if err != nil {
-		api.SendBadRequestError(w, r, err.Error())
+		log.Err("failed to apply supabase safe sinks:", err)
+		api.SendError(w, r, errors.New("failed to apply safe side-effect sinks"))
+
 		return
 	}
 
 	if err := api.WriteJSON(w, http.StatusOK, resp); err != nil {
 		api.SendError(w, r, err)
 	}
+}
+
+func (s *Server) proxySupabaseStorage(w http.ResponseWriter, r *http.Request) {
+	branchID, ok := parseSupabaseBranchID(r)
+	if !ok {
+		api.SendBadRequestError(w, r, "invalid branch id")
+
+		return
+	}
+
+	if hasSuspiciousStoragePath(r.URL.RawPath) || hasSuspiciousStoragePath(r.RequestURI) {
+		api.SendBadRequestError(w, r, "invalid storage object path")
+
+		return
+	}
+
+	vars := mux.Vars(r)
+	bucket := vars["bucket"]
+	key := vars["key"]
+
+	if hasSuspiciousStoragePath(bucket) || hasSuspiciousStoragePath(key) {
+		api.SendBadRequestError(w, r, "invalid storage object path")
+
+		return
+	}
+
+	proxy, exists := s.supabaseCtrl().orchestrator.StorageProxyForBranch(branchID)
+	if !exists {
+		api.SendNotFoundError(w, r)
+
+		return
+	}
+
+	proxyReq := r.Clone(r.Context())
+	proxyReq.URL.Path = "/" + bucket + "/" + key
+	proxyReq.URL.RawPath = ""
+
+	proxy.ServeHTTP(w, proxyReq)
+}
+
+func hasSuspiciousStoragePath(raw string) bool {
+	if raw == "" {
+		return false
+	}
+
+	lower := strings.ToLower(raw)
+
+	return strings.Contains(lower, "..") ||
+		strings.Contains(lower, "%2e%2e") ||
+		strings.Contains(lower, "%2e.") ||
+		strings.Contains(lower, ".%2e") ||
+		strings.Contains(lower, "%5c") ||
+		strings.ContainsRune(raw, '\\') ||
+		strings.ContainsRune(raw, '\x00') ||
+		strings.Contains(lower, "%00")
 }

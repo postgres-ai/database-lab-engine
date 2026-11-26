@@ -12,12 +12,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/network"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -39,9 +43,13 @@ func TestSupabaseProfiles_MemoryBudgetsAndSpecs(t *testing.T) {
 		assert.True(t, spec.BlockExternalEmail)
 	})
 
-	t.Run("api profile stays within 250 MB per branch with shared Kong and Mailpit SMTP", func(t *testing.T) {
-		spec, err := BuildStackSpec("fix/checkout-500", models.SupabaseBranchRequest{
+	t.Run("api profile stays within 250 MB per branch with shared Kong and branch Mailpit SMTP", func(t *testing.T) {
+		kongFile := filepath.Join(t.TempDir(), "kong.yml")
+
+		spec, err := BuildStackSpecWithOptions("fix/checkout-500", models.SupabaseBranchRequest{
 			Profile: models.SupabaseProfileAPI,
+		}, StackBuildOptions{
+			KongConfigFile: kongFile,
 		})
 		require.NoError(t, err)
 		assert.Equal(t, models.SupabaseProfileAPI, spec.Profile)
@@ -59,15 +67,23 @@ func TestSupabaseProfiles_MemoryBudgetsAndSpecs(t *testing.T) {
 		}
 
 		assert.True(t, byService["kong"].Shared)
+		assert.Equal(t, KongDeclarativeConfigPath, byService["kong"].Env["KONG_DECLARATIVE_CONFIG"])
+		require.Len(t, byService["kong"].Mounts, 1)
+		assert.Equal(t, kongFile, byService["kong"].Mounts[0].Source)
+		assert.Equal(t, KongDeclarativeConfigPath, byService["kong"].Mounts[0].Target)
+		assert.True(t, byService["kong"].Mounts[0].ReadOnly)
+
 		assert.False(t, byService["postgrest"].Shared)
 		assert.False(t, byService["auth"].Shared)
 		assert.False(t, byService["mailpit"].Shared)
 
-		// Verify GoTrue SMTP wiring and safe webhook/email blocking defaults.
+		// Verify GoTrue SMTP points at the actual per-branch Mailpit container name on the shared Docker network.
+		expectedMailpitHost := "dblab-sb-fix-checkout-500-mailpit"
 		authEnv := byService["auth"].Env
-		assert.Equal(t, "mailpit", authEnv["GOTRUE_SMTP_HOST"])
+		assert.Equal(t, expectedMailpitHost, authEnv["GOTRUE_SMTP_HOST"])
 		assert.Equal(t, "1025", authEnv["GOTRUE_SMTP_PORT"])
 		assert.Equal(t, "false", authEnv["GOTRUE_HOOK_SEND_EMAIL_ENABLED"])
+		assert.Equal(t, "false", authEnv["GOTRUE_HOOK_SEND_SMS_ENABLED"])
 		assert.Equal(t, "true", authEnv["DBLAB_BLOCK_EXTERNAL_WEBHOOKS"])
 		assert.Equal(t, "true", authEnv["DBLAB_BLOCK_EXTERNAL_EMAIL"])
 		assert.Equal(t, "", authEnv["GOTRUE_WEBHOOK_URL"])
@@ -79,16 +95,17 @@ func TestSupabaseProfiles_MemoryBudgetsAndSpecs(t *testing.T) {
 		assert.Contains(t, spec.KongDeclarativeYAML, "/b/fix-checkout-500/auth/v1")
 		assert.Contains(t, spec.KongDeclarativeYAML, "/b/fix-checkout-500/mailpit")
 
-		// Verify Compose YAML contains explicit mem_limit caps.
+		// Verify Compose YAML contains explicit mem_limit caps and Kong config mount.
 		assert.Contains(t, spec.ComposeYAML, "mem_limit: 96m")
 		assert.Contains(t, spec.ComposeYAML, "mem_limit: 58m")
 		assert.Contains(t, spec.ComposeYAML, "mem_limit: 128m")
+		assert.Contains(t, spec.ComposeYAML, kongFile+":/kong/declarative/kong.yml:ro")
 	})
 
-	t.Run("full profile adds Realtime, Storage with CoW proxy, Edge Functions, and shared Studio", func(t *testing.T) {
-		spec, err := BuildStackSpec("prod-bug-99", models.SupabaseBranchRequest{
+	t.Run("full profile adds Realtime, Storage with CoW proxy, host-gateway, Edge Functions, and shared Studio", func(t *testing.T) {
+		spec, err := BuildStackSpecWithOptions("prod-bug-99", models.SupabaseBranchRequest{
 			Profile: models.SupabaseProfileFull,
-		})
+		}, StackBuildOptions{EnginePort: 2346})
 		require.NoError(t, err)
 		assert.Equal(t, models.SupabaseProfileFull, spec.Profile)
 		require.Len(t, spec.Containers, 8)
@@ -106,30 +123,355 @@ func TestSupabaseProfiles_MemoryBudgetsAndSpecs(t *testing.T) {
 		assert.True(t, byService["studio"].Shared)
 		assert.Equal(t, "true", byService["studio"].Env["STUDIO_BRANCH_SWITCHER_ENABLED"])
 		assert.Equal(t, "s3", byService["storage"].Env["STORAGE_BACKEND"])
-		assert.Contains(t, byService["storage"].Env["GLOBAL_S3_ENDPOINT"], "/supabase/branch/prod-bug-99/storage-proxy")
+		assert.Equal(
+			t,
+			"http://host.docker.internal:2346/supabase/branch/prod-bug-99/storage",
+			byService["storage"].Env["GLOBAL_S3_ENDPOINT"],
+		)
+		assert.Equal(t, []string{HostGatewayExtraHost}, byService["storage"].ExtraHosts)
+		assert.Contains(t, spec.ComposeYAML, HostGatewayExtraHost)
 		assert.Equal(t, "blocked", byService["functions"].Env["DBLAB_OUTBOUND_EGRESS"])
 
 		assert.Equal(t, MemLimitKongSharedMB+MemLimitStudioSharedMB, spec.SharedMemoryMB)
 		assert.NotEmpty(t, spec.URLs.Realtime)
 		assert.NotEmpty(t, spec.URLs.Storage)
-		assert.NotEmpty(t, spec.URLs.StorageProxy)
+		assert.Equal(t, "http://host.docker.internal:2346/supabase/branch/prod-bug-99/storage", spec.URLs.StorageProxy)
 		assert.NotEmpty(t, spec.URLs.EdgeFunctions)
 		assert.NotEmpty(t, spec.URLs.Studio)
 	})
 
-	t.Run("invalid profile and empty branch are rejected", func(t *testing.T) {
+	t.Run("invalid profile, empty branch, and non-DNS branch are rejected", func(t *testing.T) {
 		_, err := BuildStackSpec("main", models.SupabaseBranchRequest{Profile: "mega"})
 		require.Error(t, err)
 
 		_, err = BuildStackSpec("", models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI})
 		require.Error(t, err)
+
+		_, err = BuildStackSpec("///", models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI})
+		require.Error(t, err)
+	})
+}
+
+func TestDockerRuntime_BuildContainerCreateOptions(t *testing.T) {
+	kongPath := filepath.Join(t.TempDir(), "kong.yml")
+
+	spec, err := BuildStackSpecWithOptions("pr-42", models.SupabaseBranchRequest{
+		Profile: models.SupabaseProfileFull,
+	}, StackBuildOptions{
+		KongConfigFile: kongPath,
+		EnginePort:     2345,
+	})
+	require.NoError(t, err)
+
+	byService := make(map[string]ContainerSpec, len(spec.Containers))
+	for _, c := range spec.Containers {
+		byService[c.Service] = c
+	}
+
+	// Kong Docker options include bind mount, memory limit, loopback port binding, and network alias.
+	kongOpts := buildDockerContainerCreateOptions(byService["kong"])
+	assert.Equal(t, SharedKongContainerName, kongOpts.Name)
+	assert.Equal(t, ImageKong, kongOpts.Config.Image)
+	assert.Contains(t, kongOpts.Config.Env, "KONG_DECLARATIVE_CONFIG="+KongDeclarativeConfigPath)
+	assert.Equal(t, MemLimitKongSharedMB*bytesPerMiB, kongOpts.HostConfig.Memory)
+	assert.Equal(t, MemLimitKongSharedMB*bytesPerMiB, kongOpts.HostConfig.MemorySwap)
+	require.Len(t, kongOpts.HostConfig.Mounts, 1)
+	assert.Equal(t, mount.TypeBind, kongOpts.HostConfig.Mounts[0].Type)
+	assert.Equal(t, kongPath, kongOpts.HostConfig.Mounts[0].Source)
+	assert.Equal(t, KongDeclarativeConfigPath, kongOpts.HostConfig.Mounts[0].Target)
+	assert.True(t, kongOpts.HostConfig.Mounts[0].ReadOnly)
+
+	kongPort := network.MustParsePort("8000/tcp")
+	require.Contains(t, kongOpts.HostConfig.PortBindings, kongPort)
+	assert.Equal(t, "127.0.0.1", kongOpts.HostConfig.PortBindings[kongPort][0].HostIP.String())
+	assert.Equal(t, "8000", kongOpts.HostConfig.PortBindings[kongPort][0].HostPort)
+	require.Contains(t, kongOpts.NetworkingConfig.EndpointsConfig, DefaultNetwork)
+	assert.Equal(t, []string{"kong"}, kongOpts.NetworkingConfig.EndpointsConfig[DefaultNetwork].Aliases)
+
+	// GoTrue Docker options wire SMTP to the per-branch Mailpit container on port 1025.
+	authOpts := buildDockerContainerCreateOptions(byService["auth"])
+	assert.Contains(t, authOpts.Config.Env, "GOTRUE_SMTP_HOST=dblab-sb-pr-42-mailpit")
+	assert.Contains(t, authOpts.Config.Env, "GOTRUE_SMTP_PORT=1025")
+
+	// Storage Docker options include host-gateway ExtraHosts for Linux container-to-host reachability.
+	storageOpts := buildDockerContainerCreateOptions(byService["storage"])
+	assert.Equal(t, []string{HostGatewayExtraHost}, storageOpts.HostConfig.ExtraHosts)
+	assert.Contains(
+		t,
+		storageOpts.Config.Env,
+		"GLOBAL_S3_ENDPOINT=http://host.docker.internal:2345/supabase/branch/pr-42/storage",
+	)
+
+	// Nil Docker client returns errors cleanly instead of panicking.
+	nilRT := NewDockerRuntime(nil)
+	ctx := context.Background()
+	require.Error(t, nilRT.EnsureNetwork(ctx, DefaultNetwork))
+	_, err = nilRT.EnsureRunning(ctx, byService["kong"])
+	require.Error(t, err)
+	require.Error(t, nilRT.StopAndRemove(ctx, SharedKongContainerName))
+	_, _, err = nilRT.Inspect(ctx, SharedKongContainerName)
+	require.Error(t, err)
+}
+
+func TestSupabaseOrchestrator_APIKeyTTLAndMultiBranchKongMerging(t *testing.T) {
+	ctx := context.Background()
+	rt := NewMemoryRuntime()
+	kongDir := t.TempDir()
+	storageDir := t.TempDir()
+
+	orch := NewOrchestrator(
+		rt,
+		WithKongConfigDir(kongDir),
+		WithStorageBaseDir(storageDir),
+	)
+
+	// Start branch-a (api profile) and verify 1-year API key TTLs.
+	stA, err := orch.Up(ctx, "branch-a", models.SupabaseBranchRequest{
+		Profile: models.SupabaseProfileAPI,
+	})
+	require.NoError(t, err)
+
+	anonClaims, err := VerifyJWT(DefaultJWTSecret, stA.AnonKey)
+	require.NoError(t, err)
+	assert.Equal(t, RoleAnon, anonClaims["role"])
+	assert.InDelta(
+		t,
+		DefaultAPIKeyTTL.Seconds(),
+		anonClaims["exp"].(float64)-anonClaims["iat"].(float64),
+		1.0,
+		"anon key must default to 1-year TTL",
+	)
+
+	svcClaims, err := VerifyJWT(DefaultJWTSecret, stA.ServiceRoleKey)
+	require.NoError(t, err)
+	assert.Equal(t, RoleServiceRole, svcClaims["role"])
+	assert.InDelta(
+		t,
+		DefaultAPIKeyTTL.Seconds(),
+		svcClaims["exp"].(float64)-svcClaims["iat"].(float64),
+		1.0,
+		"service_role key must default to 1-year TTL",
+	)
+
+	// Start branch-b (full profile) and verify merged Kong config contains BOTH branches.
+	_, err = orch.Up(ctx, "branch-b", models.SupabaseBranchRequest{
+		Profile: models.SupabaseProfileFull,
+	})
+	require.NoError(t, err)
+
+	kongPath := orch.KongConfigPath()
+	require.Equal(t, filepath.Join(kongDir, "kong.yml"), kongPath)
+
+	rawYAML, err := os.ReadFile(kongPath)
+	require.NoError(t, err)
+	merged := string(rawYAML)
+	assert.Equal(t, merged, orch.MergedKongYAML())
+
+	assert.Contains(t, merged, "/b/branch-a/rest/v1")
+	assert.Contains(t, merged, "/b/branch-a/auth/v1")
+	assert.Contains(t, merged, "/b/branch-a/mailpit")
+	assert.Contains(t, merged, "/b/branch-b/rest/v1")
+	assert.Contains(t, merged, "/b/branch-b/storage/v1")
+	assert.Contains(t, merged, "/b/branch-b/realtime/v1")
+	assert.Contains(t, merged, "/b/branch-b/functions/v1")
+
+	// Kong container passed to runtime must mount the shared kong.yml at /kong/declarative/kong.yml.
+	kongSpec, ok := rt.SpecFor(SharedKongContainerName)
+	require.True(t, ok)
+	require.Len(t, kongSpec.Mounts, 1)
+	assert.Equal(t, kongPath, kongSpec.Mounts[0].Source)
+	assert.Equal(t, KongDeclarativeConfigPath, kongSpec.Mounts[0].Target)
+	assert.True(t, kongSpec.Mounts[0].ReadOnly)
+
+	// Bringing down branch-a updates kong.yml to remove branch-a routes while keeping branch-b routes.
+	require.NoError(t, orch.Down(ctx, "branch-a"))
+	rawAfterDown, err := os.ReadFile(kongPath)
+	require.NoError(t, err)
+	assert.NotContains(t, string(rawAfterDown), "/b/branch-a/")
+	assert.Contains(t, string(rawAfterDown), "/b/branch-b/rest/v1")
+
+	// Custom API key TTL via WithAPIKeyTTL.
+	customTTL := 90 * 24 * time.Hour
+	customOrch := NewOrchestrator(NewMemoryRuntime(), WithAPIKeyTTL(customTTL), WithKongConfigDir(t.TempDir()))
+	stCustom, err := customOrch.Up(ctx, "custom-ttl", models.SupabaseBranchRequest{Profile: models.SupabaseProfileDB})
+	require.NoError(t, err)
+
+	customClaims, err := VerifyJWT(DefaultJWTSecret, stCustom.AnonKey)
+	require.NoError(t, err)
+	assert.InDelta(t, customTTL.Seconds(), customClaims["exp"].(float64)-customClaims["iat"].(float64), 1.0)
+}
+
+func TestSupabaseProfiles_CollisionFreeSlugs(t *testing.T) {
+	used := map[string]string{}
+	slug1 := UniqueBranchSlug("feat_auth", used)
+	assert.Equal(t, "feat-auth", slug1)
+	used[slug1] = "feat_auth"
+
+	// Same branch keeps its slug.
+	assert.Equal(t, "feat-auth", UniqueBranchSlug("feat_auth", used))
+
+	// Different branch sanitizing to same base gets deterministic short hash suffix.
+	slug2 := UniqueBranchSlug("feat-auth", used)
+	assert.NotEqual(t, slug1, slug2)
+	assert.True(t, strings.HasPrefix(slug2, "feat-auth-"))
+	assert.LessOrEqual(t, len(slug2), maxBranchSlugLen)
+	used[slug2] = "feat-auth"
+
+	// Two long branch IDs with identical 40-char prefix also get distinct slugs within maxBranchSlugLen.
+	longPrefix := strings.Repeat("a", 40)
+	longSlug1 := UniqueBranchSlug(longPrefix+"-one", used)
+	used[longSlug1] = longPrefix + "-one"
+	longSlug2 := UniqueBranchSlug(longPrefix+"-two", used)
+	assert.NotEqual(t, longSlug1, longSlug2)
+	assert.LessOrEqual(t, len(longSlug2), maxBranchSlugLen)
+
+	// Orchestrator assigns collision-free slugs, container names, and Kong routes to colliding branches.
+	ctx := context.Background()
+	rt := NewMemoryRuntime()
+	orch := NewOrchestrator(rt, WithKongConfigDir(t.TempDir()), WithStorageBaseDir(t.TempDir()))
+
+	st1, err := orch.Up(ctx, "feat_auth", models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI})
+	require.NoError(t, err)
+	st2, err := orch.Up(ctx, "feat-auth", models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI})
+	require.NoError(t, err)
+
+	assert.NotEqual(t, st1.URLs.REST, st2.URLs.REST)
+	assert.NotEqual(t, st1.URLs.MailpitAPI, st2.URLs.MailpitAPI)
+	assert.Contains(t, orch.MergedKongYAML(), "/b/feat-auth/rest/v1")
+	assert.Contains(t, orch.MergedKongYAML(), strings.TrimPrefix(st2.URLs.REST, DefaultKongBaseURL))
+}
+
+func TestSupabaseSecurity_SSRFAndArbitraryDBRejection(t *testing.T) {
+	t.Run("ValidateInternalServiceURL blocks SSRF targets and allows loopback and managed Docker hosts", func(t *testing.T) {
+		blocked := []string{
+			"http://169.254.169.254/latest/meta-data",
+			"http://10.0.0.1:8000",
+			"http://192.168.1.50:8000",
+			"http://172.16.0.10:8000",
+			"https://evil.example.com",
+			"http://metadata.google.internal/computeMetadata/v1/",
+			"file:///etc/passwd",
+			"gopher://127.0.0.1:6379/_INFO",
+			"http://user:pass@localhost:8000",
+			"http://0.0.0.0:8000",
+			"",
+		}
+		for _, raw := range blocked {
+			assert.Error(t, ValidateInternalServiceURL(raw), "expected %q to be blocked", raw)
+		}
+
+		allowed := []string{
+			"http://localhost:8000",
+			"http://127.0.0.1:8000",
+			"http://[::1]:8000",
+			"http://kong:8000",
+			"http://dblab-sb-main-mailpit:8025",
+			"http://dblab-supa-main-mailpit:8025",
+			"http://mailpit-main:8025",
+		}
+		for _, raw := range allowed {
+			assert.NoError(t, ValidateInternalServiceURL(raw), "expected %q to be allowed", raw)
+		}
+	})
+
+	t.Run("BuildStackSpec and Orchestrator reject untrusted kongBaseUrl, overlayDir, and dbConnStr", func(t *testing.T) {
+		_, err := BuildStackSpec("ssrf", models.SupabaseBranchRequest{
+			Profile:     models.SupabaseProfileAPI,
+			KongBaseURL: "http://169.254.169.254",
+		})
+		require.Error(t, err)
+
+		orch := NewOrchestrator(NewMemoryRuntime(), WithKongConfigDir(t.TempDir()), WithStorageBaseDir(t.TempDir()))
+		_, err = orch.Up(context.Background(), "ssrf", models.SupabaseBranchRequest{
+			Profile:     models.SupabaseProfileAPI,
+			KongBaseURL: "http://127.0.0.1:9999",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "kongBaseUrl")
+
+		_, err = orch.Up(context.Background(), "traversal", models.SupabaseBranchRequest{
+			Profile: models.SupabaseProfileFull,
+			StorageProxy: &models.StorageProxyConfig{
+				OverlayDir: "/etc/evil",
+			},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "overlayDir")
+
+		_, err = orch.ApplySinks(context.Background(), "ssrf", models.SinkApplyRequest{
+			DBConnStr: "postgres://attacker:pw@evil.example.com:5432/db",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "dbConnStr")
+	})
+
+	t.Run("MailpitClient blocks SSRF URLs, blocks external redirects, and never echoes upstream error bodies", func(t *testing.T) {
+		client := NewMailpitClient(nil)
+
+		_, err := client.GetInboxContext(context.Background(), "http://169.254.169.254/latest", 5, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid mailpit url")
+
+		// Redirect from loopback to cloud metadata IP must be blocked.
+		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusFound)
+		}))
+		defer redirectSrv.Close()
+
+		_, err = NewMailpitClient(redirectSrv.Client()).GetInboxContext(context.Background(), redirectSrv.URL, 5, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "redirect blocked")
+
+		// Non-200 error must NOT echo upstream response body.
+		errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("SENSITIVE-UPSTREAM-STACKTRACE-SECRET-42"))
+		}))
+		defer errSrv.Close()
+
+		_, err = NewMailpitClient(errSrv.Client()).GetInboxContext(context.Background(), errSrv.URL, 5, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "status 500")
+		assert.NotContains(t, err.Error(), "SENSITIVE-UPSTREAM-STACKTRACE-SECRET-42")
+	})
+
+	t.Run("StorageProxy rejects cloud metadata upstreams and external redirects to metadata", func(t *testing.T) {
+		for _, bad := range []string{
+			"http://169.254.169.254/latest",
+			"http://metadata.google.internal/computeMetadata",
+			"file:///etc/passwd",
+			"http://user:pass@127.0.0.1:9000",
+		} {
+			_, err := NewStorageProxy(models.StorageProxyConfig{
+				OverlayDir:  t.TempDir(),
+				UpstreamURL: bad,
+			}, nil)
+			require.Error(t, err, "expected %q to be rejected", bad)
+		}
+
+		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusFound)
+		}))
+		defer redirectSrv.Close()
+
+		proxy, err := NewStorageProxy(models.StorageProxyConfig{
+			OverlayDir:         t.TempDir(),
+			UpstreamURL:        redirectSrv.URL,
+			ReadThroughEnabled: true,
+		}, redirectSrv.Client())
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/test.txt", nil))
+		assert.Equal(t, http.StatusBadGateway, rec.Code)
+		assert.NotContains(t, rec.Body.String(), "169.254.169.254")
 	})
 }
 
 func TestSupabaseOrchestrator_LifecycleAndSharedContainers(t *testing.T) {
 	ctx := context.Background()
 	rt := NewMemoryRuntime()
-	orch := NewOrchestrator(rt, WithStorageBaseDir(t.TempDir()))
+	orch := NewOrchestrator(rt, WithStorageBaseDir(t.TempDir()), WithKongConfigDir(t.TempDir()))
 
 	// Start branch-a with api profile.
 	stA, err := orch.Up(ctx, "branch-a", models.SupabaseBranchRequest{
@@ -167,6 +509,8 @@ func TestSupabaseOrchestrator_LifecycleAndSharedContainers(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, models.SupabaseProfileAPI, stBAPI.Profile)
 	assert.Len(t, stBAPI.Services, 4)
+	_, hasProxyAfterDowngrade := orch.StorageProxyForBranch("branch-b")
+	assert.False(t, hasProxyAfterDowngrade)
 	_, studioExists, err := rt.Inspect(ctx, SharedStudioContainerName)
 	require.NoError(t, err)
 	assert.False(t, studioExists, "shared studio should stop once no full branch remains")
@@ -196,7 +540,7 @@ func TestSupabaseOrchestrator_RollbackOnStartFailure(t *testing.T) {
 	ctx := context.Background()
 	rt := NewMemoryRuntime()
 	rt.FailOnStart["mailpit"] = errors.New("oom")
-	orch := NewOrchestrator(rt)
+	orch := NewOrchestrator(rt, WithKongConfigDir(t.TempDir()))
 
 	_, err := orch.Up(ctx, "broken", models.SupabaseBranchRequest{
 		Profile: models.SupabaseProfileAPI,
@@ -356,14 +700,26 @@ func TestSupabaseSinks_BuildSafeSinkSQLAndApply(t *testing.T) {
 	assert.Contains(t, sqlScript, "create table if not exists dblab_sinks.captured_http_requests")
 	assert.Contains(t, sqlScript, "create or replace function net.http_post(")
 	assert.Contains(t, sqlScript, "create or replace function net.http_get(")
+	assert.Contains(t, sqlScript, "create or replace function net.http_delete(")
 	assert.Contains(t, sqlScript, "create or replace function supabase_functions.http_request()")
 	assert.Contains(t, sqlScript, "'internal.dblab.local'")
 	assert.Contains(t, sqlScript, "'o''clock.local'")
+
+	// Every security definer function MUST pin search_path = pg_catalog, dblab_sinks.
+	secDefCount := strings.Count(sqlScript, "security definer")
+	pinnedCount := strings.Count(sqlScript, "security definer\nset search_path = pg_catalog, dblab_sinks")
+	assert.Equal(t, 5, secDefCount, "expected 5 security definer functions (record, http_post, http_get, http_delete, http_request)")
+	assert.Equal(t, secDefCount, pinnedCount, "every security definer function must pin search_path = pg_catalog, dblab_sinks")
 
 	// Ensure generated DDL statements use lowercase SQL keywords.
 	assert.NotContains(t, sqlScript, "CREATE SCHEMA")
 	assert.NotContains(t, sqlScript, "CREATE TABLE")
 	assert.NotContains(t, sqlScript, "CREATE OR REPLACE FUNCTION")
+
+	// QueryCapturedSideEffectsSQL clamps limits cleanly.
+	assert.Contains(t, QueryCapturedSideEffectsSQL(0), "limit 50;")
+	assert.Contains(t, QueryCapturedSideEffectsSQL(5000), "limit 1000;")
+	assert.Contains(t, QueryCapturedSideEffectsSQL(25), "limit 25;")
 
 	// Test orchestrator ApplySinks with a mock SQL executor.
 	var capturedConn, capturedSQL string
@@ -373,7 +729,7 @@ func TestSupabaseSinks_BuildSafeSinkSQLAndApply(t *testing.T) {
 		return nil
 	})
 
-	orch := NewOrchestrator(NewMemoryRuntime(), WithSQLExecutor(execFn))
+	orch := NewOrchestrator(NewMemoryRuntime(), WithSQLExecutor(execFn), WithKongConfigDir(t.TempDir()))
 	_, err := orch.Up(context.Background(), "bug-55", models.SupabaseBranchRequest{
 		Profile:   models.SupabaseProfileDB,
 		DBConnStr: "postgres://postgres:postgres@127.0.0.1:6001/postgres",
@@ -387,12 +743,13 @@ func TestSupabaseSinks_BuildSafeSinkSQLAndApply(t *testing.T) {
 	assert.True(t, dryResp.DryRun)
 	assert.Empty(t, capturedSQL)
 
-	// Real apply executes against branch DB and updates status.
+	// Real apply executes against server-resolved branch DB and updates status.
 	applyResp, err := orch.ApplySinks(context.Background(), "bug-55", models.SinkApplyRequest{})
 	require.NoError(t, err)
 	assert.True(t, applyResp.Applied)
 	assert.Equal(t, "postgres://postgres:postgres@127.0.0.1:6001/postgres", capturedConn)
 	assert.Contains(t, capturedSQL, "dblab_sinks.captured_http_requests")
+	assert.Contains(t, capturedSQL, "net.http_delete(")
 
 	st, err := orch.Status(context.Background(), "bug-55")
 	require.NoError(t, err)
@@ -438,6 +795,7 @@ func TestStorageProxy_CoWOverlayTombstonesAndSensitiveBuckets(t *testing.T) {
 		UpstreamURL:        upstream.URL,
 		SensitiveBuckets:   []string{"kyc-docs", "invoices"},
 		ReadThroughEnabled: true,
+		MaxObjectBytes:     1024,
 	}, upstream.Client())
 	require.NoError(t, err)
 
@@ -464,6 +822,16 @@ func TestStorageProxy_CoWOverlayTombstonesAndSensitiveBuckets(t *testing.T) {
 	assert.Equal(t, "BRANCH-LOCAL-PNG", rec.Body.String())
 	assert.Equal(t, storageSourceOverlay, rec.Header().Get(headerStorageSource))
 	assert.Equal(t, int32(1), upstreamHits.Load(), "overlay hit must not query upstream")
+
+	// Oversized PUT returns 413.
+	rec = httptest.NewRecorder()
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/public-assets/huge.bin", strings.NewReader(strings.Repeat("x", 2048))))
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+
+	// Unsupported HTTP method returns 405.
+	rec = httptest.NewRecorder()
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPatch, "/public-assets/logo.png", nil))
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
 
 	// 3. DELETE creates a local tombstone masking upstream without deleting upstream.
 	rec = httptest.NewRecorder()
@@ -495,9 +863,15 @@ func TestStorageProxy_CoWOverlayTombstonesAndSensitiveBuckets(t *testing.T) {
 		wantContains string
 	}{
 		{path: "/kyc-docs/passport.png", wantMIME: "image/png", wantContains: "\x89PNG"},
+		{path: "/kyc-docs/photo.jpg", wantMIME: "image/jpeg", wantContains: "\xff\xd8"},
+		{path: "/kyc-docs/anim.gif", wantMIME: "image/gif", wantContains: "GIF89a"},
+		{path: "/kyc-docs/pic.webp", wantMIME: "image/webp", wantContains: "WEBP"},
+		{path: "/kyc-docs/icon.svg", wantMIME: "image/svg+xml", wantContains: "<svg"},
 		{path: "/invoices/2026/inv-01.pdf", wantMIME: "application/pdf", wantContains: "%PDF-1.4"},
 		{path: "/kyc-docs/meta.json", wantMIME: "application/json", wantContains: `"synthetic":true`},
 		{path: "/invoices/report.csv", wantMIME: "text/csv; charset=utf-8", wantContains: "synthetic,placeholder"},
+		{path: "/invoices/notes.txt", wantMIME: "text/plain; charset=utf-8", wantContains: "dblab synthetic placeholder"},
+		{path: "/invoices/raw.bin", wantMIME: "application/octet-stream", wantContains: "dblab-synthetic-placeholder"},
 	}
 
 	for _, tc := range sensitiveCases {
@@ -511,9 +885,17 @@ func TestStorageProxy_CoWOverlayTombstonesAndSensitiveBuckets(t *testing.T) {
 	assert.Equal(t, hitsBeforeSensitive, upstreamHits.Load(), "sensitive buckets must never contact upstream")
 
 	// 5. Path traversal is blocked.
-	rec = httptest.NewRecorder()
-	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/public-assets/../../etc/passwd", nil))
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	for _, badPath := range []string{
+		"/public-assets/../../etc/passwd",
+		"/../etc/passwd",
+		"/public-assets/a\\b",
+		"/",
+		"/onlybucket",
+	} {
+		rec = httptest.NewRecorder()
+		proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, badPath, nil))
+		assert.Equal(t, http.StatusBadRequest, rec.Code, badPath)
+	}
 
 	// 6. Concurrent PUT/GET/DELETE operations remain race-free.
 	var wg sync.WaitGroup
@@ -522,13 +904,14 @@ func TestStorageProxy_CoWOverlayTombstonesAndSensitiveBuckets(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			key := "/public-assets/concurrent.txt"
-			if idx%3 == 0 {
+			switch idx % 3 {
+			case 0:
 				r := httptest.NewRecorder()
 				proxy.ServeHTTP(r, httptest.NewRequest(http.MethodPut, key, bytes.NewBufferString("payload")))
-			} else if idx%3 == 1 {
+			case 1:
 				r := httptest.NewRecorder()
 				proxy.ServeHTTP(r, httptest.NewRequest(http.MethodDelete, key, nil))
-			} else {
+			default:
 				r := httptest.NewRecorder()
 				proxy.ServeHTTP(r, httptest.NewRequest(http.MethodGet, key, nil))
 				_, _ = io.ReadAll(r.Body)

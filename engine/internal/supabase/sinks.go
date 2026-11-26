@@ -21,14 +21,20 @@ import (
 )
 
 const (
-	defaultMailpitTimeout = 10 * time.Second
-	defaultInboxLimit     = 20
-	maxInboxLimit         = 200
+	defaultMailpitTimeout     = 10 * time.Second
+	defaultInboxLimit         = 20
+	maxInboxLimit             = 200
+	maxMailpitResponseBytes   = 4 << 20
+	maxMailpitErrorDrainBytes = 4096
+	defaultCapturedQueryLimit = 50
+	maxCapturedQueryLimit     = 1000
 )
 
 var (
-	// Matches labeled OTP / verification codes (e.g. "code: 482910", "OTP is 123456", "token: 991024").
-	labeledOTPRegexp = regexp.MustCompile(`(?i)\b(?:otp|code|token|pin|passcode|verification(?:\s+code)?)\s*(?:is|:|=|-|\s)\s*([0-9]{6,8})\b`)
+	// Matches labeled OTP / verification codes (e.g. "code: 482910", "OTP is 123456").
+	labeledOTPRegexp = regexp.MustCompile(
+		`(?i)\b(?:otp|code|token|pin|passcode|verification(?:\s+code)?)\s*(?:is|:|=|-|\s)\s*([0-9]{6,8})\b`,
+	)
 	// Matches standalone 6-digit codes when not part of a longer number or hex/URL sequence.
 	standaloneOTPRegexp = regexp.MustCompile(`(?:^|[\s>(\[:])([0-9]{6})(?:$|[\s<.,)\]])`)
 	// Matches HTTP/HTTPS links in plain text or HTML attributes.
@@ -42,13 +48,29 @@ type MailpitClient struct {
 	httpClient *http.Client
 }
 
-// NewMailpitClient creates a Mailpit HTTP API client.
+// NewMailpitClient creates a Mailpit HTTP API client with strict SSRF redirect validation.
 func NewMailpitClient(httpClient *http.Client) *MailpitClient {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultMailpitTimeout}
+	var clientCopy http.Client
+	if httpClient != nil {
+		clientCopy = *httpClient
+	} else {
+		clientCopy = http.Client{Timeout: defaultMailpitTimeout}
 	}
 
-	return &MailpitClient{httpClient: httpClient}
+	origCheckRedirect := clientCopy.CheckRedirect
+	clientCopy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := ValidateInternalServiceURL(req.URL.String()); err != nil {
+			return fmt.Errorf("mailpit redirect blocked: %w", err)
+		}
+
+		if origCheckRedirect != nil {
+			return origCheckRedirect(req, via)
+		}
+
+		return nil
+	}
+
+	return &MailpitClient{httpClient: &clientCopy}
 }
 
 type mailpitAddressPayload struct {
@@ -89,6 +111,8 @@ func GetInbox(mailpitURL string, limit int, latestOnly bool) ([]models.MailpitMe
 }
 
 // GetInboxContext fetches messages from Mailpit using the provided context.
+// It validates that mailpitURL targets an allowed loopback or managed Docker service host
+// and never echoes upstream error bodies in returned errors.
 func (c *MailpitClient) GetInboxContext(
 	ctx context.Context,
 	mailpitURL string,
@@ -100,15 +124,21 @@ func (c *MailpitClient) GetInboxContext(
 		return nil, fmt.Errorf("mailpit url must not be empty")
 	}
 
-	if latestOnly {
+	if err := ValidateInternalServiceURL(base); err != nil {
+		return nil, fmt.Errorf("invalid mailpit url: %w", err)
+	}
+
+	switch {
+	case latestOnly:
 		limit = 1
-	} else if limit <= 0 {
+	case limit <= 0:
 		limit = defaultInboxLimit
-	} else if limit > maxInboxLimit {
+	case limit > maxInboxLimit:
 		limit = maxInboxLimit
 	}
 
 	messagesEndpoint := mailpitAPIBase(base) + "/messages?limit=" + strconv.Itoa(limit)
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, messagesEndpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build mailpit request: %w", err)
@@ -118,15 +148,17 @@ func (c *MailpitClient) GetInboxContext(
 	if err != nil {
 		return nil, fmt.Errorf("request mailpit inbox: %w", err)
 	}
+
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("mailpit inbox returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxMailpitErrorDrainBytes))
+
+		return nil, fmt.Errorf("mailpit inbox returned status %d", resp.StatusCode)
 	}
 
 	var list mailpitMessagesResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&list); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMailpitResponseBytes)).Decode(&list); err != nil {
 		return nil, fmt.Errorf("decode mailpit inbox response: %w", err)
 	}
 
@@ -135,6 +167,7 @@ func (c *MailpitClient) GetInboxContext(
 	}
 
 	results := make([]models.MailpitMessage, 0, len(list.Messages))
+
 	for _, summary := range list.Messages {
 		msg := models.MailpitMessage{
 			ID:        summary.ID,
@@ -152,6 +185,7 @@ func (c *MailpitClient) GetInboxContext(
 		if detail, err := c.fetchMessageDetail(ctx, base, summary.ID); err == nil && detail != nil {
 			msg.Text = detail.Text
 			msg.HTML = detail.HTML
+
 			if msg.Created.IsZero() && !detail.Created.IsZero() {
 				msg.Created = detail.Created
 			}
@@ -161,6 +195,7 @@ func (c *MailpitClient) GetInboxContext(
 		if scanText == "" {
 			scanText = msg.Snippet
 		}
+
 		msg.OTPCodes = ExtractOTPCodes(scanText, msg.HTML)
 		msg.MagicLinks = ExtractMagicLinks(scanText, msg.HTML)
 
@@ -176,6 +211,7 @@ func (c *MailpitClient) fetchMessageDetail(ctx context.Context, base, id string)
 	}
 
 	endpoint := mailpitAPIBase(base) + "/message/" + url.PathEscape(id)
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -185,14 +221,17 @@ func (c *MailpitClient) fetchMessageDetail(ctx context.Context, base, id string)
 	if err != nil {
 		return nil, err
 	}
+
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxMailpitErrorDrainBytes))
+
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
 
 	var detail mailpitMessageDetail
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&detail); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMailpitResponseBytes)).Decode(&detail); err != nil {
 		return nil, err
 	}
 
@@ -223,16 +262,20 @@ func convertMailpitAddresses(in []mailpitAddressPayload) []models.MailpitAddress
 // ExtractOTPCodes extracts 6-to-8 digit one-time codes from plain text and HTML email bodies.
 func ExtractOTPCodes(text, htmlBody string) []string {
 	seen := make(map[string]struct{})
+
 	var codes []string
 
 	add := func(code string) {
 		if code == "" {
 			return
 		}
+
 		if _, exists := seen[code]; exists {
 			return
 		}
+
 		seen[code] = struct{}{}
+
 		codes = append(codes, code)
 	}
 
@@ -264,6 +307,7 @@ func ExtractOTPCodes(text, htmlBody string) []string {
 // ExtractMagicLinks extracts Supabase auth verification, recovery, invite, and magic links.
 func ExtractMagicLinks(text, htmlBody string) []string {
 	seen := make(map[string]struct{})
+
 	var links []string
 
 	add := func(raw string) {
@@ -271,13 +315,17 @@ func ExtractMagicLinks(text, htmlBody string) []string {
 		if cleaned == "" {
 			return
 		}
+
 		if !isLikelyAuthLink(cleaned) {
 			return
 		}
+
 		if _, exists := seen[cleaned]; exists {
 			return
 		}
+
 		seen[cleaned] = struct{}{}
+
 		links = append(links, cleaned)
 	}
 
@@ -322,21 +370,29 @@ func isLikelyAuthLink(rawURL string) bool {
 }
 
 // BuildSafeSinkSQL generates idempotent lowercase SQL that installs branch-local interception
-// stubs for pg_net (net.http_post, net.http_get) and Supabase database webhooks
-// (supabase_functions.http_request). Outbound calls are blocked by default and logged into
+// stubs for pg_net (net.http_post, net.http_get, net.http_delete) and Supabase database webhooks
+// (supabase_functions.http_request). Every security definer function pins search_path to
+// pg_catalog, dblab_sinks. Outbound calls are blocked by default and logged into
 // dblab_sinks.captured_http_requests.
 func BuildSafeSinkSQL(allowHosts ...string) string {
 	var allowInsert strings.Builder
+
 	for _, h := range allowHosts {
 		trimmed := strings.ToLower(strings.TrimSpace(h))
 		if trimmed == "" {
 			continue
 		}
+
 		escaped, err := escapeSQLStringLiteral(trimmed)
 		if err != nil {
 			continue
 		}
-		fmt.Fprintf(&allowInsert, "insert into dblab_sinks.allowed_hosts (host) values ('%s') on conflict (host) do nothing;\n", escaped)
+
+		fmt.Fprintf(
+			&allowInsert,
+			"insert into dblab_sinks.allowed_hosts (host) values ('%s') on conflict (host) do nothing;\n",
+			escaped,
+		)
 	}
 
 	return fmt.Sprintf(`create schema if not exists dblab_sinks;
@@ -368,6 +424,7 @@ create or replace function dblab_sinks.record_http_request(
 returns bigint
 language plpgsql
 security definer
+set search_path = pg_catalog, dblab_sinks
 as $$
 declare
     v_id bigint;
@@ -408,6 +465,7 @@ create or replace function net.http_post(
 returns bigint
 language plpgsql
 security definer
+set search_path = pg_catalog, dblab_sinks
 as $$
 begin
     return dblab_sinks.record_http_request(
@@ -430,6 +488,7 @@ create or replace function net.http_get(
 returns bigint
 language plpgsql
 security definer
+set search_path = pg_catalog, dblab_sinks
 as $$
 begin
     return dblab_sinks.record_http_request(
@@ -443,12 +502,36 @@ begin
 end;
 $$;
 
+create or replace function net.http_delete(
+    url text,
+    params jsonb default '{}'::jsonb,
+    headers jsonb default '{}'::jsonb,
+    timeout_milliseconds int default 5000
+)
+returns bigint
+language plpgsql
+security definer
+set search_path = pg_catalog, dblab_sinks
+as $$
+begin
+    return dblab_sinks.record_http_request(
+        'pg_net',
+        'DELETE',
+        url,
+        coalesce(headers, '{}'::jsonb),
+        coalesce(params::text, ''),
+        'blocked outbound pg_net http_delete on branch'
+    );
+end;
+$$;
+
 create schema if not exists supabase_functions;
 
 create or replace function supabase_functions.http_request()
 returns trigger
 language plpgsql
 security definer
+set search_path = pg_catalog, dblab_sinks
 as $$
 declare
     v_url text := coalesce(tg_argv[0], '');
@@ -493,11 +576,11 @@ $$;
 
 // QueryCapturedSideEffectsSQL returns lowercase SQL to inspect blocked outbound calls.
 func QueryCapturedSideEffectsSQL(limit int) string {
-	if limit <= 0 {
-		limit = 50
-	}
-	if limit > 1000 {
-		limit = 1000
+	switch {
+	case limit <= 0:
+		limit = defaultCapturedQueryLimit
+	case limit > maxCapturedQueryLimit:
+		limit = maxCapturedQueryLimit
 	}
 
 	return fmt.Sprintf(

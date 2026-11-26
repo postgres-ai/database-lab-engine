@@ -14,6 +14,8 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -34,6 +36,7 @@ const (
 	storageSourceUpstream        = "upstream"
 	storageSourceTombstone       = "tombstone"
 	storageSourceSynthetic       = "synthetic-placeholder"
+	overlayDirPerm               = 0o750
 )
 
 var (
@@ -49,10 +52,13 @@ var (
 	)
 	// Valid minimal 1x1 JPEG.
 	syntheticJPEGBytes, _ = base64.StdEncoding.DecodeString(
-		"/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==",
+		"/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5" +
+			"PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==",
 	)
 	// Minimal WebP RIFF container.
-	syntheticWebPBytes = []byte("RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00\x2f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+	syntheticWebPBytes = []byte(
+		"RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00\x2f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+	)
 	// Minimal valid PDF-1.4 document.
 	syntheticPDFBytes = []byte("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")
 	// Minimal SVG image.
@@ -87,16 +93,13 @@ func NewStorageProxy(cfg models.StorageProxyConfig, httpClient *http.Client) (*S
 	if err != nil {
 		return nil, fmt.Errorf("resolve overlay dir: %w", err)
 	}
+
 	cfg.OverlayDir = absOverlay
 
-	if err := os.MkdirAll(filepath.Join(cfg.OverlayDir, "objects"), 0o750); err != nil {
-		return nil, fmt.Errorf("create overlay objects dir: %w", err)
-	}
-	if err := os.MkdirAll(filepath.Join(cfg.OverlayDir, "meta"), 0o750); err != nil {
-		return nil, fmt.Errorf("create overlay meta dir: %w", err)
-	}
-	if err := os.MkdirAll(filepath.Join(cfg.OverlayDir, "tombstones"), 0o750); err != nil {
-		return nil, fmt.Errorf("create overlay tombstones dir: %w", err)
+	for _, sub := range []string{"objects", "meta", "tombstones"} {
+		if err := os.MkdirAll(filepath.Join(cfg.OverlayDir, sub), overlayDirPerm); err != nil {
+			return nil, fmt.Errorf("create overlay %s dir: %w", sub, err)
+		}
 	}
 
 	if cfg.MaxObjectBytes <= 0 {
@@ -104,16 +107,39 @@ func NewStorageProxy(cfg models.StorageProxyConfig, httpClient *http.Client) (*S
 	}
 
 	cfg.UpstreamURL = strings.TrimRight(strings.TrimSpace(cfg.UpstreamURL), "/")
-	if cfg.UpstreamURL != "" && !cfg.ReadThroughEnabled {
-		// ReadThroughEnabled defaults to true whenever UpstreamURL is configured, unless explicitly used without upstream.
-		cfg.ReadThroughEnabled = true
+	if cfg.UpstreamURL != "" {
+		if err := validateStorageUpstreamURL(cfg.UpstreamURL); err != nil {
+			return nil, fmt.Errorf("invalid storage upstreamUrl: %w", err)
+		}
+
+		if !cfg.ReadThroughEnabled {
+			// ReadThroughEnabled defaults to true whenever UpstreamURL is configured.
+			cfg.ReadThroughEnabled = true
+		}
 	}
 
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultUpstreamTimeout}
+	var clientCopy http.Client
+	if httpClient != nil {
+		clientCopy = *httpClient
+	} else {
+		clientCopy = http.Client{Timeout: defaultUpstreamTimeout}
+	}
+
+	origCheckRedirect := clientCopy.CheckRedirect
+	clientCopy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := validateStorageUpstreamURL(req.URL.String()); err != nil {
+			return fmt.Errorf("storage upstream redirect blocked: %w", err)
+		}
+
+		if origCheckRedirect != nil {
+			return origCheckRedirect(req, via)
+		}
+
+		return nil
 	}
 
 	sensitive := make(map[string]struct{}, len(cfg.SensitiveBuckets))
+
 	for _, b := range cfg.SensitiveBuckets {
 		normalized := strings.ToLower(strings.TrimSpace(b))
 		if normalized != "" {
@@ -123,7 +149,7 @@ func NewStorageProxy(cfg models.StorageProxyConfig, httpClient *http.Client) (*S
 
 	return &StorageProxy{
 		cfg:        cfg,
-		httpClient: httpClient,
+		httpClient: &clientCopy,
 		sensitive:  sensitive,
 	}, nil
 }
@@ -133,6 +159,7 @@ func (p *StorageProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	bucket, key, err := parseBucketAndKey(r.URL.Path)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+
 		return
 	}
 
@@ -150,16 +177,30 @@ func (p *StorageProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *StorageProxy) handleRead(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	tombstonePath, ok := p.tombstonePath(bucket, key)
+	if !ok {
+		http.Error(w, "invalid object path", http.StatusBadRequest)
+
+		return
+	}
+
+	objPath, ok := p.objectPath(bucket, key)
+	if !ok {
+		http.Error(w, "invalid object path", http.StatusBadRequest)
+
+		return
+	}
+
 	p.mu.RLock()
-	tombstonePath := p.tombstonePath(bucket, key)
+
 	if fileExists(tombstonePath) {
 		p.mu.RUnlock()
 		w.Header().Set(headerStorageSource, storageSourceTombstone)
 		http.NotFound(w, r)
+
 		return
 	}
 
-	objPath := p.objectPath(bucket, key)
 	if data, err := os.ReadFile(objPath); err == nil {
 		meta := p.readMeta(bucket, key)
 		p.mu.RUnlock()
@@ -168,18 +209,24 @@ func (p *StorageProxy) handleRead(w http.ResponseWriter, r *http.Request, bucket
 		if ct == "" {
 			ct = detectContentType(key, data)
 		}
+
 		w.Header().Set("Content-Type", ct)
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+
 		if meta.ETag != "" {
 			w.Header().Set("ETag", meta.ETag)
 		}
+
 		w.Header().Set(headerStorageSource, storageSourceOverlay)
 		w.WriteHeader(http.StatusOK)
+
 		if r.Method == http.MethodGet {
 			_, _ = w.Write(data)
 		}
+
 		return
 	}
+
 	p.mu.RUnlock()
 
 	// Sensitive buckets never contact upstream; they serve MIME-matched synthetic placeholders.
@@ -189,14 +236,17 @@ func (p *StorageProxy) handleRead(w http.ResponseWriter, r *http.Request, bucket
 		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 		w.Header().Set(headerStorageSource, storageSourceSynthetic)
 		w.WriteHeader(http.StatusOK)
+
 		if r.Method == http.MethodGet {
 			_, _ = w.Write(payload)
 		}
+
 		return
 	}
 
 	if p.cfg.UpstreamURL == "" || !p.cfg.ReadThroughEnabled {
 		http.NotFound(w, r)
+
 		return
 	}
 
@@ -205,9 +255,11 @@ func (p *StorageProxy) handleRead(w http.ResponseWriter, r *http.Request, bucket
 
 func (p *StorageProxy) proxyUpstreamRead(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	upstreamTarget := p.cfg.UpstreamURL + "/" + bucket + "/" + key
+
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamTarget, nil)
 	if err != nil {
 		http.Error(w, "invalid upstream target", http.StatusBadGateway)
+
 		return
 	}
 
@@ -217,20 +269,25 @@ func (p *StorageProxy) proxyUpstreamRead(w http.ResponseWriter, r *http.Request,
 
 	resp, err := p.httpClient.Do(upReq)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("upstream storage unreachable: %v", err), http.StatusBadGateway)
+		http.Error(w, "upstream storage unreachable", http.StatusBadGateway)
+
 		return
 	}
+
 	defer func() { _ = resp.Body.Close() }()
 
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
+
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
 		w.Header().Set("Content-Length", cl)
 	}
+
 	if etag := resp.Header.Get("ETag"); etag != "" {
 		w.Header().Set("ETag", etag)
 	}
+
 	w.Header().Set(headerStorageSource, storageSourceUpstream)
 	w.WriteHeader(resp.StatusCode)
 
@@ -240,14 +297,28 @@ func (p *StorageProxy) proxyUpstreamRead(w http.ResponseWriter, r *http.Request,
 }
 
 func (p *StorageProxy) handleWrite(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	limited := io.LimitReader(r.Body, p.cfg.MaxObjectBytes+1)
-	data, err := io.ReadAll(limited)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("read object body: %v", err), http.StatusBadRequest)
+	objPath, okObj := p.objectPath(bucket, key)
+	metaPath, okMeta := p.metaPath(bucket, key)
+	tombstonePath, okTomb := p.tombstonePath(bucket, key)
+
+	if !okObj || !okMeta || !okTomb {
+		http.Error(w, "invalid object path", http.StatusBadRequest)
+
 		return
 	}
+
+	limited := io.LimitReader(r.Body, p.cfg.MaxObjectBytes+1)
+
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		http.Error(w, "failed to read object body", http.StatusBadRequest)
+
+		return
+	}
+
 	if int64(len(data)) > p.cfg.MaxObjectBytes {
 		http.Error(w, "object exceeds maxObjectBytes", http.StatusRequestEntityTooLarge)
+
 		return
 	}
 
@@ -262,9 +333,9 @@ func (p *StorageProxy) handleWrite(w http.ResponseWriter, r *http.Request, bucke
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	objPath := p.objectPath(bucket, key)
 	if err := writeFileAtomic(objPath, data); err != nil {
-		http.Error(w, fmt.Sprintf("write overlay object: %v", err), http.StatusInternalServerError)
+		http.Error(w, "failed to write overlay object", http.StatusInternalServerError)
+
 		return
 	}
 
@@ -275,11 +346,11 @@ func (p *StorageProxy) handleWrite(w http.ResponseWriter, r *http.Request, bucke
 		UpdatedAt:   time.Now().UTC(),
 	})
 	if err == nil {
-		_ = writeFileAtomic(p.metaPath(bucket, key), metaBytes)
+		_ = writeFileAtomic(metaPath, metaBytes)
 	}
 
 	// Clear any prior tombstone so the newly written object is visible.
-	_ = os.Remove(p.tombstonePath(bucket, key))
+	_ = os.Remove(tombstonePath)
 
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Content-Type", ct)
@@ -288,15 +359,26 @@ func (p *StorageProxy) handleWrite(w http.ResponseWriter, r *http.Request, bucke
 }
 
 func (p *StorageProxy) handleDelete(w http.ResponseWriter, _ *http.Request, bucket, key string) {
+	objPath, okObj := p.objectPath(bucket, key)
+	metaPath, okMeta := p.metaPath(bucket, key)
+	tombstonePath, okTomb := p.tombstonePath(bucket, key)
+
+	if !okObj || !okMeta || !okTomb {
+		http.Error(w, "invalid object path", http.StatusBadRequest)
+
+		return
+	}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	_ = os.Remove(p.objectPath(bucket, key))
-	_ = os.Remove(p.metaPath(bucket, key))
+	_ = os.Remove(objPath)
+	_ = os.Remove(metaPath)
 
 	marker := []byte(time.Now().UTC().Format(time.RFC3339Nano))
-	if err := writeFileAtomic(p.tombstonePath(bucket, key), marker); err != nil {
-		http.Error(w, fmt.Sprintf("write tombstone: %v", err), http.StatusInternalServerError)
+	if err := writeFileAtomic(tombstonePath, marker); err != nil {
+		http.Error(w, "failed to write tombstone", http.StatusInternalServerError)
+
 		return
 	}
 
@@ -306,23 +388,38 @@ func (p *StorageProxy) handleDelete(w http.ResponseWriter, _ *http.Request, buck
 
 func (p *StorageProxy) isSensitiveBucket(bucket string) bool {
 	_, ok := p.sensitive[strings.ToLower(bucket)]
+
 	return ok
 }
 
-func (p *StorageProxy) objectPath(bucket, key string) string {
-	return filepath.Join(p.cfg.OverlayDir, "objects", bucket, filepath.FromSlash(key))
+func (p *StorageProxy) objectPath(bucket, key string) (string, bool) {
+	base := filepath.Join(p.cfg.OverlayDir, "objects")
+	target := filepath.Join(base, bucket, filepath.FromSlash(key))
+
+	return target, isPathWithinBase(base, target)
 }
 
-func (p *StorageProxy) metaPath(bucket, key string) string {
-	return filepath.Join(p.cfg.OverlayDir, "meta", bucket, filepath.FromSlash(key)+".json")
+func (p *StorageProxy) metaPath(bucket, key string) (string, bool) {
+	base := filepath.Join(p.cfg.OverlayDir, "meta")
+	target := filepath.Join(base, bucket, filepath.FromSlash(key)+".json")
+
+	return target, isPathWithinBase(base, target)
 }
 
-func (p *StorageProxy) tombstonePath(bucket, key string) string {
-	return filepath.Join(p.cfg.OverlayDir, "tombstones", bucket, filepath.FromSlash(key)+".deleted")
+func (p *StorageProxy) tombstonePath(bucket, key string) (string, bool) {
+	base := filepath.Join(p.cfg.OverlayDir, "tombstones")
+	target := filepath.Join(base, bucket, filepath.FromSlash(key)+".deleted")
+
+	return target, isPathWithinBase(base, target)
 }
 
 func (p *StorageProxy) readMeta(bucket, key string) objectMetadata {
-	raw, err := os.ReadFile(p.metaPath(bucket, key))
+	mp, ok := p.metaPath(bucket, key)
+	if !ok {
+		return objectMetadata{}
+	}
+
+	raw, err := os.ReadFile(mp)
 	if err != nil {
 		return objectMetadata{}
 	}
@@ -333,6 +430,48 @@ func (p *StorageProxy) readMeta(bucket, key string) objectMetadata {
 	}
 
 	return meta
+}
+
+func isPathWithinBase(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// validateStorageUpstreamURL blocks cloud metadata endpoints and non-HTTP schemes on upstream S3 URLs.
+func validateStorageUpstreamURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("parse url: %w", err)
+	}
+
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("unsupported scheme %q: must be http or https", u.Scheme)
+	}
+
+	if u.User != nil {
+		return fmt.Errorf("userinfo is not allowed in upstream url")
+	}
+
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return fmt.Errorf("upstream url host must not be empty")
+	}
+
+	if host == "metadata.google.internal" || host == "metadata" || host == "metadata.goog" {
+		return fmt.Errorf("upstream host %q is blocked", host)
+	}
+
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() {
+			return fmt.Errorf("upstream address %q is blocked", host)
+		}
+	}
+
+	return nil
 }
 
 // parseBucketAndKey parses /<bucket>/<key> and blocks path traversal.
@@ -399,6 +538,7 @@ func detectContentType(key string, data []byte) string {
 			return ct
 		}
 	}
+
 	if len(data) > 0 {
 		return http.DetectContentType(data)
 	}
@@ -408,12 +548,13 @@ func detectContentType(key string, data []byte) string {
 
 func fileExists(p string) bool {
 	info, err := os.Stat(p)
+
 	return err == nil && !info.IsDir()
 }
 
 func writeFileAtomic(target string, data []byte) error {
 	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	if err := os.MkdirAll(dir, overlayDirPerm); err != nil {
 		return err
 	}
 
@@ -421,20 +562,25 @@ func writeFileAtomic(target string, data []byte) error {
 	if err != nil {
 		return err
 	}
+
 	tmpName := tmp.Name()
 
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
+
 		return err
 	}
+
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
+
 		return err
 	}
 
 	if err := os.Rename(tmpName, target); err != nil {
 		_ = os.Remove(tmpName)
+
 		return err
 	}
 
