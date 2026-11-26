@@ -1,6 +1,8 @@
 # DBLab with Colima (ARM64/Apple Silicon)
 
-This guide explains how to run DBLab Engine on macOS with Apple Silicon using Colima.
+> For the automated one-command setup on macOS and Ubuntu (with OpenZFS watchdog, `--from empty|pg_dump|dsn`, and zero Cloud account), see [docs/local-quickstart.md](local-quickstart.md).
+
+This guide explains how to run DBLab Engine manually on macOS with Apple Silicon using Colima.
 
 ## Prerequisites
 
