@@ -6,6 +6,7 @@ package pull
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,10 +15,19 @@ import (
 	"time"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
-const verificationTokenHeader = "Verification-Token"
+const (
+	verificationTokenHeader = "Verification-Token"
+	maxManifestBytes        = 4 << 20
+	maxErrorBodyBytes       = 16 * 1024
+)
+
+// ErrNonFastForward is returned when a pull would move a local branch head to a snapshot
+// whose remote history does not include the current local branch head without Force enabled.
+var ErrNonFastForward = errors.New("non-fast-forward branch update")
 
 // Syncer orchestrates HTTPS-streaming incremental ZFS pulls from a remote DBLab instance.
 type Syncer struct {
@@ -29,6 +39,7 @@ type Syncer struct {
 	HoldTTL          time.Duration
 	CreateBookmarks  bool
 	ForceReceive     bool
+	AllowLoopback    bool
 	ProgressInterval int64
 }
 
@@ -44,14 +55,15 @@ func NewSyncer(
 		StreamRunner:   streamRunner,
 		HTTPClient:     &http.Client{},
 		LocalEnv:       localEnv,
-		DefaultDataset: defaultDataset,
+		DefaultDataset: DefaultReceiveDataset(defaultDataset),
 		HoldTTL:        DefaultHoldTTL,
 	}
 }
 
-// Pull fetches the remote branch manifest, enforces compatibility checks, negotiates a GUID-based
-// incremental/resumable/full transfer plan, streams directly into `zfs receive -s`, re-applies
-// `dle:*` properties, and updates the local pull hold.
+// Pull fetches the remote branch manifest, enforces compatibility and fast-forward checks,
+// negotiates a GUID-based incremental/resumable/full transfer plan, streams directly into
+// `zfs receive -s -u -x ...`, applies sanitized `dle:*` properties, advances the branch pointer,
+// and rotates the local pull hold.
 func (s *Syncer) Pull(
 	ctx context.Context,
 	req models.PullRequest,
@@ -77,11 +89,14 @@ func (s *Syncer) Pull(
 
 	targetDataset := strings.TrimSpace(req.TargetDataset)
 	if targetDataset == "" {
-		targetDataset = s.DefaultDataset
+		targetDataset = DefaultReceiveDataset(s.DefaultDataset)
 	}
 
-	if !IsValidDatasetName(targetDataset) {
-		return nil, fmt.Errorf("invalid target dataset %q", targetDataset)
+	if !IsChildDatasetName(targetDataset) {
+		return nil, fmt.Errorf(
+			"invalid target dataset %q: must be a child dataset (e.g. <pool>/dataset_1), never a pool root",
+			targetDataset,
+		)
 	}
 
 	remote, err := s.Remotes.GetRemote(req.Remote)
@@ -89,7 +104,19 @@ func (s *Syncer) Pull(
 		return nil, err
 	}
 
+	if err := ValidateRemoteURL(remote.URL, s.allowLoopback()); err != nil {
+		return nil, err
+	}
+
 	token := ResolveToken(remote)
+
+	// Sweep expired pull holds/bookmarks best-effort before starting sync.
+	holdMgr := NewHoldManager(s.StreamRunner)
+	if !req.DryRun {
+		if _, cleanErr := holdMgr.CleanupExpired(ctx, targetDataset, s.HoldTTL, time.Time{}); cleanErr != nil {
+			log.Warn(fmt.Sprintf("pull hold cleanup warning for %s: %v", targetDataset, cleanErr))
+		}
+	}
 
 	manifest, err := s.fetchManifest(ctx, remote, token, req.Branch)
 	if err != nil {
@@ -108,6 +135,13 @@ func (s *Syncer) Pull(
 		return nil, err
 	}
 
+	branchHeads, err := ListLocalBranchHeads(ctx, s.StreamRunner, targetDataset)
+	if err != nil {
+		return nil, err
+	}
+
+	prevBranchHead, prevBranchProps := FindBranchHead(branchHeads, req.Branch)
+
 	resumeToken, err := GetReceiveResumeToken(ctx, s.StreamRunner, targetDataset)
 	if err != nil {
 		return nil, err
@@ -119,6 +153,21 @@ func (s *Syncer) Pull(
 			Remote:     remote.Name,
 			Branch:     req.Branch,
 			TargetGUID: manifest.GUID,
+			Plan:       &plan,
+			DurationMS: time.Since(startedAt).Milliseconds(),
+		}, err
+	}
+
+	plan.SkipIntermediaries = req.SkipIntermediaries
+	force := req.Force || s.ForceReceive
+
+	if err := checkFastForward(req.Branch, prevBranchHead, localSnaps, manifest, force); err != nil {
+		return &models.PullResult{
+			Remote:     remote.Name,
+			Branch:     req.Branch,
+			Mode:       plan.Mode,
+			BaseGUID:   plan.BaseGUID,
+			TargetGUID: plan.TargetGUID,
 			Plan:       &plan,
 			DurationMS: time.Since(startedAt).Milliseconds(),
 		}, err
@@ -149,10 +198,11 @@ func (s *Syncer) Pull(
 		}, nil
 	}
 
-	bytesTransferred, err := s.streamToLocalReceive(ctx, remote, token, effectiveEnv, plan, targetDataset, onProgress)
+	bytesTransferred, err := s.streamToLocalReceive(ctx, remote, token, effectiveEnv, plan, targetDataset, force, onProgress)
 	if err != nil {
 		// Inspect whether ZFS persisted a receive_resume_token for retry.
-		if nextToken, tokenErr := GetReceiveResumeToken(context.Background(), s.StreamRunner, targetDataset); tokenErr == nil && nextToken != "" {
+		nextToken, tokenErr := GetReceiveResumeToken(context.Background(), s.StreamRunner, targetDataset)
+		if tokenErr == nil && nextToken != "" {
 			return &models.PullResult{
 				Remote:           remote.Name,
 				Branch:           req.Branch,
@@ -174,21 +224,27 @@ func (s *Syncer) Pull(
 		return nil, err
 	}
 
-	sourceDataset, _, _ := strings.Cut(manifest.SnapshotName, "@")
-	props := RewritePoolReferences(manifest.DLEProperties, sourceDataset, targetDataset)
-	props = MergeBranchProperty(props, req.Branch)
-	if manifest.DataStateAt != "" && props[dataStateAtKey] == "" {
-		props[dataStateAtKey] = manifest.DataStateAt
-	}
+	// Only link dle:parent when the base snapshot is verified to exist locally; never copy foreign parent/child IDs.
+	prevLocalSnap := findLocalSnapshotByGUID(localSnaps, plan.BaseGUID)
+	props := SanitizeReceivedProperties(manifest.DLEProperties, req.Branch, prevLocalSnap, manifest.DataStateAt)
 
 	propsApplied, err := ApplyDLEProperties(ctx, s.StreamRunner, localSnapshot, props)
 	if err != nil {
 		return nil, fmt.Errorf("received snapshot %s but failed to apply dle properties: %w", localSnapshot, err)
 	}
 
+	if prevLocalSnap != "" && prevLocalSnap != localSnapshot {
+		if err := LinkLocalChild(ctx, s.StreamRunner, prevLocalSnap, localSnapshot); err != nil {
+			log.Warn(fmt.Sprintf("failed to link dle:child on %s: %v", prevLocalSnap, err))
+		}
+	}
+
+	// Advance branch pointer by removing req.Branch from the previous branch head snapshot.
+	if err := AdvanceBranchHead(ctx, s.StreamRunner, prevBranchHead, prevBranchProps, localSnapshot, req.Branch); err != nil {
+		return nil, fmt.Errorf("received snapshot %s but failed to advance branch head: %w", localSnapshot, err)
+	}
+
 	// Place a pull hold on the new snapshot and rotate off the prior local base snapshot.
-	prevLocalSnap := findLocalSnapshotByGUID(localSnaps, plan.BaseGUID)
-	holdMgr := NewHoldManager(s.StreamRunner)
 	holdTag, err := holdMgr.RotateHold(ctx, prevLocalSnap, localSnapshot, remote.Name, s.CreateBookmarks)
 	if err != nil {
 		return nil, fmt.Errorf("received snapshot %s but failed to update pull hold: %w", localSnapshot, err)
@@ -208,6 +264,14 @@ func (s *Syncer) Pull(
 		DurationMS:        time.Since(startedAt).Milliseconds(),
 		Plan:              &plan,
 	}, nil
+}
+
+func (s *Syncer) allowLoopback() bool {
+	if s.AllowLoopback {
+		return true
+	}
+
+	return s.Remotes != nil && s.Remotes.AllowLoopback
 }
 
 func (s *Syncer) httpClient() *http.Client {
@@ -239,15 +303,20 @@ func (s *Syncer) fetchManifest(
 	if err != nil {
 		return models.SnapshotManifest{}, fmt.Errorf("failed to fetch remote manifest from %s: %w", endpoint, err)
 	}
+
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes))
 	if err != nil {
 		return models.SnapshotManifest{}, fmt.Errorf("failed to read manifest response: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return models.SnapshotManifest{}, fmt.Errorf("remote manifest request failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return models.SnapshotManifest{}, fmt.Errorf(
+			"remote manifest request failed (%d): %s",
+			resp.StatusCode,
+			strings.TrimSpace(string(body)),
+		)
 	}
 
 	return UnmarshalManifest(body)
@@ -260,9 +329,10 @@ func (s *Syncer) streamToLocalReceive(
 	env LocalEnv,
 	plan models.PullPlan,
 	targetDataset string,
+	force bool,
 	onProgress runners.ProgressFunc,
 ) (int64, error) {
-	recvArgs, err := BuildReceiveArgs(targetDataset, s.ForceReceive)
+	recvArgs, err := BuildReceiveArgs(targetDataset, force)
 	if err != nil {
 		return 0, err
 	}
@@ -270,11 +340,17 @@ func (s *Syncer) streamToLocalReceive(
 	q := url.Values{}
 	q.Set("branch", plan.Branch)
 	q.Set("target_guid", plan.TargetGUID)
+
 	if plan.BaseGUID != "" {
 		q.Set("base_guid", plan.BaseGUID)
 	}
+
 	if plan.ResumeToken != "" {
 		q.Set("resume_token", plan.ResumeToken)
+	}
+
+	if plan.SkipIntermediaries {
+		q.Set("intermediaries", "false")
 	}
 
 	endpoint := fmt.Sprintf("%s/pull/stream?%s", strings.TrimRight(remote.URL, "/"), q.Encode())
@@ -294,10 +370,12 @@ func (s *Syncer) streamToLocalReceive(
 	if err != nil {
 		return 0, fmt.Errorf("failed to open remote ZFS stream: %w", err)
 	}
+
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+
 		return 0, fmt.Errorf("remote stream rejected (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 
@@ -316,6 +394,39 @@ func (s *Syncer) streamToLocalReceive(
 	}
 
 	return res.BytesIn, nil
+}
+
+func checkFastForward(
+	branch string,
+	prevBranchHead string,
+	localSnaps []LocalSnapshot,
+	manifest models.SnapshotManifest,
+	force bool,
+) error {
+	if prevBranchHead == "" || force {
+		return nil
+	}
+
+	localHeadGUID := findGUIDByLocalSnapshot(localSnaps, prevBranchHead)
+	if localHeadGUID == "" || localHeadGUID == manifest.GUID {
+		return nil
+	}
+
+	for _, entry := range manifest.AvailableSnapshots {
+		if entry.GUID == localHeadGUID {
+			return nil
+		}
+	}
+
+	return fmt.Errorf(
+		"%w: local branch %q head %s (guid %s) is not an ancestor of remote %s (guid %s); pass force=true to override",
+		ErrNonFastForward,
+		branch,
+		prevBranchHead,
+		localHeadGUID,
+		manifest.SnapshotName,
+		manifest.GUID,
+	)
 }
 
 func deriveLocalSnapshotName(targetDataset, remoteSnapshot string) (string, error) {
@@ -340,6 +451,20 @@ func findLocalSnapshotByGUID(snaps []LocalSnapshot, guid string) string {
 	for _, s := range snaps {
 		if s.GUID == guid {
 			return s.Name
+		}
+	}
+
+	return ""
+}
+
+func findGUIDByLocalSnapshot(snaps []LocalSnapshot, name string) string {
+	if name == "" {
+		return ""
+	}
+
+	for _, s := range snaps {
+		if s.Name == name {
+			return s.GUID
 		}
 	}
 

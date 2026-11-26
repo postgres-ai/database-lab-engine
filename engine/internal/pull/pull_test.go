@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -25,6 +26,8 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
+
+const testValidPolicySHA = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 type recordedCall struct {
 	name  string
@@ -83,20 +86,21 @@ func (f *fakeStreamRunner) record(name string, args []string, stdin []byte) {
 
 func baseCompatibleEnv() LocalEnv {
 	return LocalEnv{
-		Arch:             "arm64",
-		PGMajor:          18,
-		PGMinor:          1,
-		GlibcVersion:     "2.39",
-		CollationVersion: "2.39",
-		ZFSFeatures:      []string{"lz4_compress", "extensible_dataset", "large_blocks", "bookmarks"},
-		RequireMasked:    true,
+		Arch:                     "arm64",
+		PGMajor:                  18,
+		PGMinor:                  1,
+		GlibcVersion:             "2.39",
+		CollationVersion:         "2.39",
+		ZFSFeatures:              []string{"lz4_compress", "extensible_dataset", "large_blocks", "bookmarks"},
+		RequireMasked:            true,
+		AllowedMaskingPolicySHAs: []string{testValidPolicySHA},
 	}
 }
 
 func baseCompatibleManifest() models.SnapshotManifest {
 	return models.SnapshotManifest{
 		GUID:             "9002",
-		SnapshotName:     "cloud_pool@snap_20261126_02",
+		SnapshotName:     "cloud_pool/dataset_1@snap_20261126_02",
 		Branch:           "main",
 		DataStateAt:      "20261126020000",
 		Arch:             "aarch64",
@@ -105,18 +109,20 @@ func baseCompatibleManifest() models.SnapshotManifest {
 		GlibcVersion:     "2.39",
 		CollationVersion: "2.39",
 		ZFSFeatures:      []string{"feature@lz4_compress", "extensible_dataset"},
-		MaskingPolicySHA: "sha256:abc123def456",
+		MaskingPolicySHA: testValidPolicySHA,
 		MaskedOnly:       true,
 		HasBRTSubclones:  false,
 		DLEProperties: map[string]string{
-			"dle:branch":        "main",
-			"dle:parent":        "cloud_pool@snap_20261126_01",
-			"dle:message":       "bWFza2Vk",
-			"dblab:datastateat": "20261126020000",
+			"dle:branch":             "main",
+			"dle:parent":             "cloud_pool/dataset_1@foreign_snap_00",
+			"dle:child":              "cloud_pool/dataset_1@foreign_child_99",
+			"dle:message":            "bWFza2Vk",
+			"dle:masking_policy_sha": testValidPolicySHA,
+			"dblab:datastateat":      "20261126020000",
 		},
 		AvailableSnapshots: []models.SnapshotEntry{
-			{GUID: "9001", SnapshotName: "cloud_pool@snap_20261126_01", Creation: 1700000100},
-			{GUID: "9002", SnapshotName: "cloud_pool@snap_20261126_02", Creation: 1700000200},
+			{GUID: "9001", SnapshotName: "cloud_pool/dataset_1@snap_20261126_01", Creation: 1700000100},
+			{GUID: "9002", SnapshotName: "cloud_pool/dataset_1@snap_20261126_02", Creation: 1700000200},
 		},
 	}
 }
@@ -197,9 +203,33 @@ func TestCompat_AllChecks(t *testing.T) {
 		assert.Contains(t, CompatibilityError(report).Error(), "masking_policy_sha")
 	})
 
+	t.Run("masked snapshot rejected when local AllowedMaskingPolicySHAs is empty", func(t *testing.T) {
+		env := baseCompatibleEnv()
+		env.AllowedMaskingPolicySHAs = nil
+		report := CheckCompatibility(env, baseCompatibleManifest())
+		assert.False(t, report.Compatible)
+		assert.Contains(t, CompatibilityError(report).Error(), "no allowed masking_policy_sha configured")
+	})
+
+	t.Run("masked snapshot rejected when policy SHA format is invalid", func(t *testing.T) {
+		m := baseCompatibleManifest()
+		m.MaskingPolicySHA = "sha256:not-a-valid-64-hex-digest"
+		report := CheckCompatibility(baseCompatibleEnv(), m)
+		assert.False(t, report.Compatible)
+		assert.Contains(t, CompatibilityError(report).Error(), "not a valid sha256 digest")
+	})
+
+	t.Run("masked snapshot rejected when manifest SHA disagrees with dle:masking_policy_sha", func(t *testing.T) {
+		m := baseCompatibleManifest()
+		m.DLEProperties["dle:masking_policy_sha"] = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+		report := CheckCompatibility(baseCompatibleEnv(), m)
+		assert.False(t, report.Compatible)
+		assert.Contains(t, CompatibilityError(report).Error(), "does not match dle:masking_policy_sha")
+	})
+
 	t.Run("disallowed masking policy SHA refused", func(t *testing.T) {
 		env := baseCompatibleEnv()
-		env.AllowedMaskingPolicySHAs = []string{"sha256:expected"}
+		env.AllowedMaskingPolicySHAs = []string{"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 		report := CheckCompatibility(env, baseCompatibleManifest())
 		assert.False(t, report.Compatible)
 		assert.Contains(t, CompatibilityError(report).Error(), "masking_provenance")
@@ -225,42 +255,99 @@ func TestCompat_AllChecks(t *testing.T) {
 		assert.Equal(t, "2.39", parsed.GlibcVersion)
 		assert.Equal(t, "2.39", parsed.CollationVersion)
 		assert.True(t, parsed.RequireMasked)
+		assert.Equal(t, []string{testValidPolicySHA}, parsed.AllowedMaskingPolicySHAs)
 		assert.Equal(t, []string{"lz4_compress", "extensible_dataset", "large_blocks", "bookmarks"}, parsed.ZFSFeatures)
 	})
+}
+
+func TestResumeToken_EncodeDecodeAndBranchValidation(t *testing.T) {
+	tok, err := EncodeResumeToken(ResumeTokenInfo{
+		ToName:   "cloud_pool/dataset_1@snap_02",
+		ToGUID:   "9002",
+		FromGUID: "9001",
+	})
+	require.NoError(t, err)
+	assert.True(t, IsValidResumeToken(tok))
+
+	decoded, err := DecodeResumeToken(tok)
+	require.NoError(t, err)
+	assert.Equal(t, "cloud_pool/dataset_1@snap_02", decoded.ToName)
+	assert.Equal(t, "9002", decoded.ToGUID)
+	assert.Equal(t, "9001", decoded.FromGUID)
+
+	// Valid against authorized branch dataset.
+	_, err = ValidateResumeTokenForBranch(
+		tok,
+		"cloud_pool/dataset_1",
+		[]models.SnapshotEntry{{GUID: "9002", SnapshotName: "cloud_pool/dataset_1@snap_02"}},
+		"cloud_pool/dataset_1@snap_02",
+	)
+	require.NoError(t, err)
+
+	// Rejected when targeting another dataset (unauthorized cross-dataset exfiltration attempt).
+	_, err = ValidateResumeTokenForBranch(
+		tok,
+		"other_pool/dataset_1",
+		[]models.SnapshotEntry{{GUID: "9002", SnapshotName: "other_pool/dataset_1@snap_02"}},
+		"other_pool/dataset_1@snap_02",
+	)
+	require.ErrorIs(t, err, ErrResumeTokenUnauthorized)
+
+	// Rejected when snapshot is not in branch snapshots.
+	_, err = ValidateResumeTokenForBranch(
+		tok,
+		"cloud_pool/dataset_1",
+		[]models.SnapshotEntry{{GUID: "9001", SnapshotName: "cloud_pool/dataset_1@snap_01"}},
+		"cloud_pool/dataset_1@snap_01",
+	)
+	require.ErrorIs(t, err, ErrResumeTokenUnauthorized)
+
+	// Invalid formats rejected.
+	assert.False(t, IsValidResumeToken("not-a-valid-token"))
+	assert.False(t, IsValidResumeToken("1-abc-10-zz"))
+	assert.False(t, IsValidResumeToken("1-abc-10-789c6")) // odd hex length
+	assert.False(t, IsValidResumeToken("-flag-injection"))
+	_, err = DecodeResumeToken("1-deadbeef-10-deadbeef")
+	require.Error(t, err)
 }
 
 func TestNegotiate_GUIDAndResumeToken(t *testing.T) {
 	compat := CheckCompatibility(baseCompatibleEnv(), baseCompatibleManifest())
 	require.True(t, compat.Compatible)
 
-	t.Run("negotiates incremental send across different pool names by portable GUID", func(t *testing.T) {
+	t.Run("negotiates incremental send with -I by default and -i when SkipIntermediaries set", func(t *testing.T) {
 		localSnaps := []LocalSnapshot{
-			{GUID: "8999", Name: "laptop_pool@snap_00", Creation: 1700000000},
-			{GUID: "9001", Name: "laptop_pool@snap_01", Creation: 1700000100},
+			{GUID: "8999", Name: "laptop_pool/dataset_1@snap_00", Creation: 1700000000},
+			{GUID: "9001", Name: "laptop_pool/dataset_1@snap_01", Creation: 1700000100},
 		}
 
 		manifest := baseCompatibleManifest()
 		manifest.AvailableSnapshots = []models.SnapshotEntry{
-			{GUID: "8999", SnapshotName: "cloud_pool@snap_00", Creation: 1700000000},
-			{GUID: "9001", SnapshotName: "cloud_pool@snap_20261126_01", Creation: 1700000100},
-			{GUID: "9002", SnapshotName: "cloud_pool@snap_20261126_02", Creation: 1700000200},
+			{GUID: "8999", SnapshotName: "cloud_pool/dataset_1@snap_00", Creation: 1700000000},
+			{GUID: "9001", SnapshotName: "cloud_pool/dataset_1@snap_20261126_01", Creation: 1700000100},
+			{GUID: "9002", SnapshotName: "cloud_pool/dataset_1@snap_20261126_02", Creation: 1700000200},
 		}
 
 		plan, err := NegotiatePlan("cloud", localSnaps, "", manifest, compat)
 		require.NoError(t, err)
 		assert.Equal(t, models.PullModeIncremental, plan.Mode)
 		assert.Equal(t, "9001", plan.BaseGUID)
-		assert.Equal(t, "cloud_pool@snap_20261126_01", plan.BaseSnapshot)
+		assert.Equal(t, "cloud_pool/dataset_1@snap_20261126_01", plan.BaseSnapshot)
 		assert.Equal(t, "9002", plan.TargetGUID)
 
 		sendArgs, err := BuildSendArgs(plan)
 		require.NoError(t, err)
-		assert.Equal(t, []string{"send", "-c", "-i", "cloud_pool@snap_20261126_01", "cloud_pool@snap_20261126_02"}, sendArgs)
+		assert.Equal(t, []string{"send", "-c", "-I", "cloud_pool/dataset_1@snap_20261126_01", "cloud_pool/dataset_1@snap_20261126_02"}, sendArgs)
+
+		plan.SkipIntermediaries = true
+		sendArgsNoInterm, err := BuildSendArgs(plan)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"send", "-c", "-i", "cloud_pool/dataset_1@snap_20261126_01", "cloud_pool/dataset_1@snap_20261126_02"}, sendArgsNoInterm)
 	})
 
 	t.Run("negotiates full send when no common GUID exists", func(t *testing.T) {
 		localSnaps := []LocalSnapshot{
-			{GUID: "7777", Name: "laptop_pool@unrelated", Creation: 1600000000},
+			{GUID: "7777", Name: "laptop_pool/dataset_1@unrelated", Creation: 1600000000},
 		}
 
 		plan, err := NegotiatePlan("cloud", localSnaps, "", baseCompatibleManifest(), compat)
@@ -270,24 +357,29 @@ func TestNegotiate_GUIDAndResumeToken(t *testing.T) {
 
 		sendArgs, err := BuildSendArgs(plan)
 		require.NoError(t, err)
-		assert.Equal(t, []string{"send", "-c", "cloud_pool@snap_20261126_02"}, sendArgs)
+		assert.Equal(t, []string{"send", "-c", "cloud_pool/dataset_1@snap_20261126_02"}, sendArgs)
 	})
 
 	t.Run("negotiates noop when target GUID is already local", func(t *testing.T) {
 		localSnaps := []LocalSnapshot{
-			{GUID: "9002", Name: "laptop_pool@snap_20261126_02", Creation: 1700000200},
+			{GUID: "9002", Name: "laptop_pool/dataset_1@snap_20261126_02", Creation: 1700000200},
 		}
 
 		plan, err := NegotiatePlan("cloud", localSnaps, "", baseCompatibleManifest(), compat)
 		require.NoError(t, err)
 		assert.Equal(t, models.PullModeNoop, plan.Mode)
-		assert.Equal(t, "laptop_pool@snap_20261126_02", plan.BaseSnapshot)
+		assert.Equal(t, "laptop_pool/dataset_1@snap_20261126_02", plan.BaseSnapshot)
 	})
 
-	t.Run("prioritizes resumable receive token over incremental and full", func(t *testing.T) {
-		token := "1-c6454242b-130-789c636010600002"
+	t.Run("prioritizes resumable receive token and builds hardened child-dataset receive args", func(t *testing.T) {
+		token, err := EncodeResumeToken(ResumeTokenInfo{
+			ToName: "cloud_pool/dataset_1@snap_20261126_02",
+			ToGUID: "9002",
+		})
+		require.NoError(t, err)
+
 		localSnaps := []LocalSnapshot{
-			{GUID: "9001", Name: "laptop_pool@snap_01", Creation: 1700000100},
+			{GUID: "9001", Name: "laptop_pool/dataset_1@snap_01", Creation: 1700000100},
 		}
 
 		plan, err := NegotiatePlan("cloud", localSnaps, token, baseCompatibleManifest(), compat)
@@ -299,9 +391,26 @@ func TestNegotiate_GUIDAndResumeToken(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{"send", "-t", token}, sendArgs)
 
-		recvArgs, err := BuildReceiveArgs("laptop_pool", false)
+		// Bare pool root must be rejected.
+		_, err = BuildReceiveArgs("laptop_pool", false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "child dataset")
+
+		// DefaultReceiveDataset appends /dataset_1 to bare pool root, keeps child dataset unchanged.
+		assert.Equal(t, "laptop_pool/dataset_1", DefaultReceiveDataset("laptop_pool"))
+		assert.Equal(t, "laptop_pool/custom_ds", DefaultReceiveDataset("laptop_pool/custom_ds"))
+
+		// Receive args include -s, -u, and -x strips for untrusted ZFS properties.
+		recvArgs, err := BuildReceiveArgs("laptop_pool/dataset_1", false)
 		require.NoError(t, err)
-		assert.Equal(t, []string{"receive", "-s", "laptop_pool"}, recvArgs)
+		assert.Equal(t, "receive", recvArgs[0])
+		assert.Contains(t, recvArgs, "-s")
+		assert.Contains(t, recvArgs, "-u")
+		assert.Contains(t, recvArgs, "-x")
+		assert.Contains(t, recvArgs, "mountpoint")
+		assert.Contains(t, recvArgs, "setuid")
+		assert.Contains(t, recvArgs, "sharenfs")
+		assert.Equal(t, "laptop_pool/dataset_1", recvArgs[len(recvArgs)-1])
 	})
 
 	t.Run("blocks negotiation when compatibility report failed", func(t *testing.T) {
@@ -325,13 +434,13 @@ func TestHold_LifecycleAndTTLExpiry(t *testing.T) {
 		fake.record(name, args, nil)
 
 		if len(args) >= 4 && args[0] == "list" && args[4] == "snapshot" {
-			_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool@snap_old\t1700000100\n9002\tlocal_pool@snap_new\t1700000200\n")
+			_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool/dataset_1@snap_old\t1700000100\n9002\tlocal_pool/dataset_1@snap_new\t1700000200\n")
 			return &runners.StreamResult{}, nil
 		}
 
 		if len(args) >= 1 && args[0] == "holds" {
 			lines := fmt.Sprintf(
-				"local_pool@snap_old\tdle_pull_prod\t%d\nlocal_pool@snap_old\tuser_other_hold\t%d\nlocal_pool@snap_new\tdle_pull_prod\t%d\n",
+				"local_pool/dataset_1@snap_old\tdle_pull_prod\t%d\nlocal_pool/dataset_1@snap_old\tuser_other_hold\t%d\nlocal_pool/dataset_1@snap_new\tdle_pull_prod\t%d\n",
 				expiredTS, expiredTS, freshTS,
 			)
 			_, _ = io.WriteString(opts.Stdout, lines)
@@ -340,7 +449,7 @@ func TestHold_LifecycleAndTTLExpiry(t *testing.T) {
 
 		if len(args) >= 5 && args[0] == "list" && args[4] == "bookmark" {
 			lines := fmt.Sprintf(
-				"local_pool#dle_pull_prod_snap_old\t%d\t9001\nlocal_pool#dle_pull_prod_snap_new\t%d\t9002\nlocal_pool#other_bm\t%d\t9000\n",
+				"local_pool/dataset_1#dle_pull_prod_snap_old\t%d\t9001\nlocal_pool/dataset_1#dle_pull_prod_snap_new\t%d\t9002\nlocal_pool/dataset_1#other_bm\t%d\t9000\n",
 				expiredTS, freshTS, expiredTS,
 			)
 			_, _ = io.WriteString(opts.Stdout, lines)
@@ -352,31 +461,29 @@ func TestHold_LifecycleAndTTLExpiry(t *testing.T) {
 
 	mgr := NewHoldManager(fake)
 
-	tag, err := mgr.RotateHold(context.Background(), "local_pool@snap_old", "local_pool@snap_new", "prod", true)
+	tag, err := mgr.RotateHold(context.Background(), "local_pool/dataset_1@snap_old", "local_pool/dataset_1@snap_new", "prod", true)
 	require.NoError(t, err)
 	assert.Equal(t, "dle_pull_prod", tag)
 
-	// Verify acquire happened before release and bookmark was created.
 	require.GreaterOrEqual(t, len(fake.calls), 3)
-	assert.Equal(t, []string{"hold", "dle_pull_prod", "local_pool@snap_new"}, fake.calls[0].args)
-	assert.Equal(t, []string{"bookmark", "local_pool@snap_new", "local_pool#dle_pull_prod_snap_new"}, fake.calls[1].args)
-	assert.Equal(t, []string{"release", "dle_pull_prod", "local_pool@snap_old"}, fake.calls[2].args)
+	assert.Equal(t, []string{"hold", "dle_pull_prod", "local_pool/dataset_1@snap_new"}, fake.calls[0].args)
+	assert.Equal(t, []string{"bookmark", "local_pool/dataset_1@snap_new", "local_pool/dataset_1#dle_pull_prod_snap_new"}, fake.calls[1].args)
+	assert.Equal(t, []string{"release", "dle_pull_prod", "local_pool/dataset_1@snap_old"}, fake.calls[2].args)
 
 	fake.calls = nil
 
-	report, err := mgr.CleanupExpired(context.Background(), "local_pool", 7*24*time.Hour, now)
+	report, err := mgr.CleanupExpired(context.Background(), "local_pool/dataset_1", 7*24*time.Hour, now)
 	require.NoError(t, err)
 
-	// Only expired dle_pull_* holds and bookmarks should be cleaned up; fresh and non-pull entries stay untouched.
 	require.Len(t, report.ReleasedHolds, 1)
-	assert.Equal(t, "local_pool@snap_old", report.ReleasedHolds[0].Snapshot)
+	assert.Equal(t, "local_pool/dataset_1@snap_old", report.ReleasedHolds[0].Snapshot)
 	assert.Equal(t, "dle_pull_prod", report.ReleasedHolds[0].Tag)
 
 	require.Len(t, report.DestroyedBookmarks, 1)
-	assert.Equal(t, "local_pool#dle_pull_prod_snap_old", report.DestroyedBookmarks[0].Name)
+	assert.Equal(t, "local_pool/dataset_1#dle_pull_prod_snap_old", report.DestroyedBookmarks[0].Name)
 }
 
-func TestManifest_DLEPropertiesAndRepoRoundTrip(t *testing.T) {
+func TestManifest_DLEPropertiesSanitizeAndBranchAdvance(t *testing.T) {
 	fake := &fakeStreamRunner{}
 	fake.handler = func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 		fake.record(name, args, nil)
@@ -389,9 +496,11 @@ func TestManifest_DLEPropertiesAndRepoRoundTrip(t *testing.T) {
 		if len(args) >= 7 && args[0] == "get" && args[6] == "all" {
 			raw := strings.Join([]string{
 				"dle:branch\tmain",
-				"dle:parent\tcloud_pool@snap_01",
-				"dle:child\t-",
+				"dle:parent\tcloud_pool/dataset_1@snap_01",
+				"dle:child\tcloud_pool/dataset_1@snap_03",
 				"dle:message\taW5pdA==",
+				"dle:masking_policy_sha\t" + testValidPolicySHA,
+				"dle:masked_only\ttrue",
 				"dblab:datastateat\t20261126020000",
 				"compression\tlz4",
 			}, "\n")
@@ -403,10 +512,10 @@ func TestManifest_DLEPropertiesAndRepoRoundTrip(t *testing.T) {
 	}
 
 	repo := models.NewRepo()
-	repo.Branches["main"] = "cloud_pool@snap_02"
-	repo.Snapshots["cloud_pool@snap_02"] = models.SnapshotDetails{
-		ID:          "cloud_pool@snap_02",
-		Parent:      "cloud_pool@snap_01",
+	repo.Branches["main"] = "cloud_pool/dataset_1@snap_02"
+	repo.Snapshots["cloud_pool/dataset_1@snap_02"] = models.SnapshotDetails{
+		ID:          "cloud_pool/dataset_1@snap_02",
+		Parent:      "cloud_pool/dataset_1@snap_01",
 		Branch:      []string{"main"},
 		DataStateAt: "20261126020000",
 	}
@@ -414,20 +523,21 @@ func TestManifest_DLEPropertiesAndRepoRoundTrip(t *testing.T) {
 	manifest, err := BuildManifest(
 		context.Background(),
 		fake,
-		"cloud_pool@snap_02",
+		"cloud_pool/dataset_1@snap_02",
 		"main",
 		baseCompatibleEnv(),
-		true,
-		"sha256:abc123",
+		false, // picked up from dle:masked_only=true
+		"",    // picked up from dle:masking_policy_sha
 		false,
 		repo,
-		[]models.SnapshotEntry{{GUID: "9002", SnapshotName: "cloud_pool@snap_02", Creation: 1700000200}},
+		[]models.SnapshotEntry{{GUID: "9002", SnapshotName: "cloud_pool/dataset_1@snap_02", Creation: 1700000200}},
 	)
 	require.NoError(t, err)
 	assert.Equal(t, "9002", manifest.GUID)
 	assert.Equal(t, "20261126020000", manifest.DataStateAt)
+	assert.True(t, manifest.MaskedOnly)
+	assert.Equal(t, testValidPolicySHA, manifest.MaskingPolicySHA)
 	assert.NotContains(t, manifest.DLEProperties, "compression")
-	assert.NotContains(t, manifest.DLEProperties, "dle:child")
 
 	rawJSON, err := MarshalManifest(manifest)
 	require.NoError(t, err)
@@ -435,32 +545,126 @@ func TestManifest_DLEPropertiesAndRepoRoundTrip(t *testing.T) {
 	decoded, err := UnmarshalManifest(rawJSON)
 	require.NoError(t, err)
 	assert.Equal(t, manifest.GUID, decoded.GUID)
-	assert.Equal(t, manifest.DLEProperties, decoded.DLEProperties)
-	require.NotNil(t, decoded.RepoMetadata)
-	assert.Equal(t, "cloud_pool@snap_02", decoded.RepoMetadata.Branches["main"])
 
-	rewritten := RewritePoolReferences(decoded.DLEProperties, "cloud_pool", "local_pool")
-	assert.Equal(t, "local_pool@snap_01", rewritten["dle:parent"])
+	// SanitizeReceivedProperties must NEVER copy foreign dle:parent or dle:child!
+	sanitizedNoParent := SanitizeReceivedProperties(decoded.DLEProperties, "main", "", decoded.DataStateAt)
+	assert.NotContains(t, sanitizedNoParent, "dle:parent")
+	assert.NotContains(t, sanitizedNoParent, "dle:child")
+	assert.Equal(t, "main", sanitizedNoParent["dle:branch"])
+	assert.Equal(t, "aW5pdA==", sanitizedNoParent["dle:message"])
 
+	sanitizedWithLocalParent := SanitizeReceivedProperties(
+		decoded.DLEProperties,
+		"main",
+		"local_pool/dataset_1@snap_01",
+		decoded.DataStateAt,
+	)
+	assert.Equal(t, "local_pool/dataset_1@snap_01", sanitizedWithLocalParent["dle:parent"])
+	assert.NotContains(t, sanitizedWithLocalParent, "dle:child")
+
+	// RemoveBranchProperty clears single branch to "-" and preserves co-located branches.
+	assert.Equal(t, "-", RemoveBranchProperty("main", "main"))
+	assert.Equal(t, "feature", RemoveBranchProperty("main,feature", "main"))
+	assert.Equal(t, "a,c", RemoveBranchProperty("a,b,c", "b"))
+
+	// AdvanceBranchHead removes branch from old head.
 	fake.calls = nil
-	applied, err := ApplyDLEProperties(context.Background(), fake, "local_pool@snap_02", rewritten)
+	err = AdvanceBranchHead(
+		context.Background(),
+		fake,
+		"local_pool/dataset_1@snap_01",
+		"main,staging",
+		"local_pool/dataset_1@snap_02",
+		"main",
+	)
 	require.NoError(t, err)
-	assert.Equal(t, 4, applied)
-
-	// Sorted deterministic order of zfs set commands.
-	assert.Equal(t, []string{"set", "dblab:datastateat=20261126020000", "local_pool@snap_02"}, fake.calls[0].args)
-	assert.Equal(t, []string{"set", "dle:branch=main", "local_pool@snap_02"}, fake.calls[1].args)
-	assert.Equal(t, []string{"set", "dle:message=aW5pdA==", "local_pool@snap_02"}, fake.calls[2].args)
-	assert.Equal(t, []string{"set", "dle:parent=local_pool@snap_01", "local_pool@snap_02"}, fake.calls[3].args)
+	require.Len(t, fake.calls, 1)
+	assert.Equal(t, []string{"set", "dle:branch=staging", "local_pool/dataset_1@snap_01"}, fake.calls[0].args)
 
 	// Disallowed property key must be rejected.
-	_, err = ApplyDLEProperties(context.Background(), fake, "local_pool@snap_02", map[string]string{
+	_, err = ApplyDLEProperties(context.Background(), fake, "local_pool/dataset_1@snap_02", map[string]string{
 		"mountpoint": "/etc",
 	})
 	require.Error(t, err)
 }
 
-func TestRemoteStore_CRUDAndPersistence(t *testing.T) {
+func TestEnvProbes(t *testing.T) {
+	t.Run("DetectPGVersionFromDir reads PG_VERSION", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "PG_VERSION"), []byte("18\n"), 0o600))
+		maj, min := DetectPGVersionFromDir(dir)
+		assert.Equal(t, 18, maj)
+		assert.Equal(t, 0, min)
+
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "PG_VERSION"), []byte("9.6\n"), 0o600))
+		maj, min = DetectPGVersionFromDir(dir)
+		assert.Equal(t, 9, maj)
+		assert.Equal(t, 6, min)
+	})
+
+	t.Run("ParsePGAndGlibcFromImage extracts major, minor, glibc", func(t *testing.T) {
+		maj, min, glibc := ParsePGAndGlibcFromImage("postgresai/extended-postgres:18-0.8.0-glibc239")
+		assert.Equal(t, 18, maj)
+		assert.Equal(t, 0, min)
+		assert.Equal(t, "2.39", glibc)
+
+		maj, min, glibc = ParsePGAndGlibcFromImage("registry.internal:5000/postgres:17.2-glibc236")
+		assert.Equal(t, 17, maj)
+		assert.Equal(t, 2, min)
+		assert.Equal(t, "2.36", glibc)
+	})
+
+	t.Run("ParseZFSFeatures differentiates activeOnly vs enabled+active", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"size\t100G",
+			"feature@lz4_compress\tactive",
+			"feature@bookmarks\tenabled",
+			"feature@zstd_compress\tdisabled",
+		}, "\n")
+		assert.Equal(t, []string{"lz4_compress"}, ParseZFSFeatures(raw, true))
+		assert.Equal(t, []string{"bookmarks", "lz4_compress"}, ParseZFSFeatures(raw, false))
+	})
+
+	t.Run("ParseLddGlibcVersion parses Ubuntu/Debian ldd output", func(t *testing.T) {
+		assert.Equal(t, "2.39", ParseLddGlibcVersion("ldd (Ubuntu GLIBC 2.39-0ubuntu8.3) 2.39\nCopyright..."))
+		assert.Equal(t, "", ParseLddGlibcVersion(""))
+	})
+
+	t.Run("HasBRTCloneNames detects BRT subclone naming", func(t *testing.T) {
+		assert.False(t, HasBRTCloneNames("-"))
+		assert.False(t, HasBRTCloneNames("dblab_pool/dataset_1/branch/main/clone_01/r0"))
+		assert.True(t, HasBRTCloneNames("dblab_pool/dataset_1/brt_subclone_01"))
+		assert.True(t, HasBRTCloneNames("dblab_pool/dataset_1/clone_a,dblab_pool/dataset_1/pg18_brt_1"))
+	})
+
+	t.Run("DetectZFSFeatures and ApplyManifestHeaders", func(t *testing.T) {
+		fake := &fakeStreamRunner{
+			handler: func(_ context.Context, _ string, _ []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				_, _ = io.WriteString(opts.Stdout, "feature@lz4_compress\tactive\nfeature@bookmarks\tenabled\n")
+				return &runners.StreamResult{}, nil
+			},
+		}
+
+		active, err := DetectZFSFeatures(context.Background(), fake, "dblab_pool/dataset_1", true)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"lz4_compress"}, active)
+
+		supported, err := DetectZFSFeatures(context.Background(), fake, "dblab_pool/dataset_1", false)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"bookmarks", "lz4_compress"}, supported)
+
+		h := make(http.Header)
+		ApplyManifestHeaders(h, baseCompatibleManifest(), models.PullModeIncremental)
+		assert.Equal(t, "9002", h.Get(HeaderSnapshotGUID))
+		assert.Equal(t, "incremental", h.Get(HeaderPullMode))
+		assert.Equal(t, "18", h.Get(HeaderPGMajor))
+		assert.Equal(t, "1", h.Get(HeaderPGMinor))
+		assert.Equal(t, "true", h.Get(HeaderMaskedOnly))
+		assert.Equal(t, testValidPolicySHA, h.Get(HeaderMaskingPolicySHA))
+	})
+}
+
+func TestRemoteStore_CRUDAndSecurityGuards(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "remotes.json")
 	store := NewRemoteStore(path)
 
@@ -471,7 +675,7 @@ func TestRemoteStore_CRUDAndPersistence(t *testing.T) {
 	added, err := store.AddRemote(models.RemoteConfig{
 		Name:     "prod-cloud",
 		URL:      "https://dblab.example.com:2345/",
-		TokenEnv: "DBLAB_PROD_TOKEN",
+		TokenEnv: "DBLAB_REMOTE_PROD_TOKEN",
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "https://dblab.example.com:2345", added.URL)
@@ -484,10 +688,45 @@ func TestRemoteStore_CRUDAndPersistence(t *testing.T) {
 	})
 	require.ErrorIs(t, err, ErrRemoteExists)
 
-	// Invalid inputs rejected.
-	_, err = store.AddRemote(models.RemoteConfig{Name: "bad name", URL: "https://ok.example.com"})
+	// Arbitrary env vars MUST be rejected to prevent secret exfiltration.
+	for _, badEnv := range []string{"PGPASSWORD", "AWS_SECRET_ACCESS_KEY", "DBLAB_PROD_TOKEN", "dblab_remote_lower", "DBLAB_REMOTE_"} {
+		_, err = store.AddRemote(models.RemoteConfig{
+			Name:     "bad-env",
+			URL:      "https://ok.example.com",
+			TokenEnv: badEnv,
+		})
+		require.Error(t, err, "expected rejection for token_env=%s", badEnv)
+
+		// Defense-in-depth: ResolveToken must also refuse non-allowlisted names even if tampered on disk.
+		t.Setenv(badEnv, "super-secret")
+		assert.Equal(t, "", ResolveToken(models.RemoteConfig{TokenEnv: badEnv}))
+	}
+
+	// SSRF / metadata / loopback / userinfo URL guards.
+	for _, badURL := range []string{
+		"ftp://bad.example.com",
+		"http://169.254.169.254/latest/meta-data",
+		"http://metadata.google.internal/computeMetadata/v1/",
+		"http://127.0.0.1:2345",
+		"http://localhost:2345",
+		"http://[::1]:2345",
+		"http://0.0.0.0:2345",
+		"https://user:pass@dblab.example.com:2345",
+	} {
+		_, err = store.AddRemote(models.RemoteConfig{Name: "bad-url", URL: badURL})
+		require.Error(t, err, "expected rejection for url=%s", badURL)
+	}
+
+	// Even when AllowLoopback is enabled for tests, link-local metadata IP is STILL blocked.
+	testStore := NewRemoteStore(filepath.Join(t.TempDir(), "test-remotes.json"))
+	testStore.AllowLoopback = true
+	_, err = testStore.AddRemote(models.RemoteConfig{Name: "meta", URL: "http://169.254.169.254"})
 	require.Error(t, err)
-	_, err = store.AddRemote(models.RemoteConfig{Name: "ok", URL: "ftp://bad.example.com"})
+	_, err = testStore.AddRemote(models.RemoteConfig{Name: "local", URL: "http://127.0.0.1:2345"})
+	require.NoError(t, err)
+
+	// Invalid remote name rejected.
+	_, err = store.AddRemote(models.RemoteConfig{Name: "bad name", URL: "https://ok.example.com"})
 	require.Error(t, err)
 
 	// Reload from disk.
@@ -495,9 +734,9 @@ func TestRemoteStore_CRUDAndPersistence(t *testing.T) {
 	got, err := reloaded.GetRemote("prod-cloud")
 	require.NoError(t, err)
 	assert.Equal(t, added.URL, got.URL)
-	assert.Equal(t, "DBLAB_PROD_TOKEN", got.TokenEnv)
+	assert.Equal(t, "DBLAB_REMOTE_PROD_TOKEN", got.TokenEnv)
 
-	t.Setenv("DBLAB_PROD_TOKEN", "secret-token")
+	t.Setenv("DBLAB_REMOTE_PROD_TOKEN", "secret-token")
 	assert.Equal(t, "secret-token", ResolveToken(got))
 
 	require.NoError(t, reloaded.RemoveRemote("prod-cloud"))
@@ -505,7 +744,7 @@ func TestRemoteStore_CRUDAndPersistence(t *testing.T) {
 	require.ErrorIs(t, err, ErrRemoteNotFound)
 }
 
-func TestPull_EndToEndIncrementalAndResume(t *testing.T) {
+func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 	streamPayload := bytes.Repeat([]byte("ZFS-COMPRESSED-INCREMENTAL-STREAM-"), 512)
 	manifest := baseCompatibleManifest()
 
@@ -521,12 +760,12 @@ func TestPull_EndToEndIncrementalAndResume(t *testing.T) {
 		receivedToken = r.Header.Get("Verification-Token")
 		mu.Unlock()
 
-		switch {
-		case r.URL.Path == "/pull/manifest/main":
+		switch r.URL.Path {
+		case "/pull/manifest/main":
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(manifest)
 
-		case r.URL.Path == "/pull/stream":
+		case "/pull/stream":
 			mu.Lock()
 			streamQueries = append(streamQueries, r.URL.RawQuery)
 			streamHitCount++
@@ -541,15 +780,16 @@ func TestPull_EndToEndIncrementalAndResume(t *testing.T) {
 	defer remoteSrv.Close()
 
 	store := NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
-	t.Setenv("TEST_PULL_TOKEN", "tok-123")
+	store.AllowLoopback = true
+	t.Setenv("DBLAB_REMOTE_TEST_TOKEN", "tok-123")
 	_, err := store.AddRemote(models.RemoteConfig{
 		Name:     "cloud",
 		URL:      remoteSrv.URL,
-		TokenEnv: "TEST_PULL_TOKEN",
+		TokenEnv: "DBLAB_REMOTE_TEST_TOKEN",
 	})
 	require.NoError(t, err)
 
-	t.Run("incremental pull streams into zfs receive -s, reapplies dle props, and rotates holds", func(t *testing.T) {
+	t.Run("incremental pull targets child dataset, strips remote props, advances branch head, and never copies foreign parent/child", func(t *testing.T) {
 		var (
 			receivedBytes []byte
 			progressCalls int
@@ -560,11 +800,23 @@ func TestPull_EndToEndIncrementalAndResume(t *testing.T) {
 		fake.handler = func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 			if len(args) >= 5 && args[0] == "list" && args[4] == "snapshot" {
 				fake.record(name, args, nil)
-				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool@snap_20261126_01\t1700000100\n")
+				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool/dataset_1@snap_20261126_01\t1700000100\n")
+				return &runners.StreamResult{}, nil
+			}
+
+			if len(args) >= 7 && args[0] == "get" && args[6] == "dle:branch" {
+				fake.record(name, args, nil)
+				_, _ = io.WriteString(opts.Stdout, "local_pool/dataset_1@snap_20261126_01\tmain\n")
 				return &runners.StreamResult{}, nil
 			}
 
 			if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
+				fake.record(name, args, nil)
+				_, _ = io.WriteString(opts.Stdout, "-\n")
+				return &runners.StreamResult{}, nil
+			}
+
+			if len(args) >= 5 && args[0] == "get" && args[4] == "dle:child" {
 				fake.record(name, args, nil)
 				_, _ = io.WriteString(opts.Stdout, "-\n")
 				return &runners.StreamResult{}, nil
@@ -587,7 +839,10 @@ func TestPull_EndToEndIncrementalAndResume(t *testing.T) {
 			return &runners.StreamResult{}, nil
 		}
 
+		// Passing bare pool root "local_pool" to NewSyncer must auto-resolve to child dataset "local_pool/dataset_1".
 		syncer := NewSyncer(store, fake, baseCompatibleEnv(), "local_pool")
+		assert.Equal(t, "local_pool/dataset_1", syncer.DefaultDataset)
+
 		result, err := syncer.Pull(context.Background(), models.PullRequest{
 			Remote: "cloud",
 			Branch: "main",
@@ -600,13 +855,34 @@ func TestPull_EndToEndIncrementalAndResume(t *testing.T) {
 		assert.Equal(t, models.PullModeIncremental, result.Mode)
 		assert.Equal(t, "9001", result.BaseGUID)
 		assert.Equal(t, "9002", result.TargetGUID)
-		assert.Equal(t, "local_pool@snap_20261126_02", result.LocalSnapshot)
+		assert.Equal(t, "local_pool/dataset_1@snap_20261126_02", result.LocalSnapshot)
 		assert.Equal(t, int64(len(streamPayload)), result.BytesTransferred)
-		assert.Equal(t, 4, result.PropertiesApplied)
 		assert.Equal(t, "dle_pull_cloud", result.HoldTag)
 		assert.Equal(t, streamPayload, receivedBytes)
 		assert.GreaterOrEqual(t, progressCalls, 1)
 		assert.Equal(t, int64(len(streamPayload)), lastProgress)
+
+		// Verify zfs set calls:
+		// 1) local parent is verified local_pool/dataset_1@snap_20261126_01 (NOT foreign_snap_00!),
+		// 2) foreign dle:child was NOT copied,
+		// 3) previous branch head had dle:branch cleared to "-".
+		var sawClearedOldHead, sawLocalParent, sawForeignRef bool
+		for _, c := range fake.calls {
+			if len(c.args) == 3 && c.args[0] == "set" {
+				if c.args[1] == "dle:branch=-" && c.args[2] == "local_pool/dataset_1@snap_20261126_01" {
+					sawClearedOldHead = true
+				}
+				if c.args[1] == "dle:parent=local_pool/dataset_1@snap_20261126_01" && c.args[2] == "local_pool/dataset_1@snap_20261126_02" {
+					sawLocalParent = true
+				}
+				if strings.Contains(c.args[1], "foreign_") {
+					sawForeignRef = true
+				}
+			}
+		}
+		assert.True(t, sawClearedOldHead, "expected dle:branch=- on previous branch head")
+		assert.True(t, sawLocalParent, "expected verified local dle:parent on new snapshot")
+		assert.False(t, sawForeignRef, "must never copy foreign parent/child references")
 
 		mu.Lock()
 		assert.Equal(t, "tok-123", receivedToken)
@@ -616,16 +892,79 @@ func TestPull_EndToEndIncrementalAndResume(t *testing.T) {
 		mu.Unlock()
 	})
 
-	t.Run("resumes interrupted transfer via receive_resume_token", func(t *testing.T) {
-		resumeToken := "1-c6454242b-130-789c636010600002"
-		attempt := 0
-
+	t.Run("rejects non-fast-forward branch update unless Force is true", func(t *testing.T) {
 		fake := &fakeStreamRunner{}
 		fake.handler = func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 			fake.record(name, args, nil)
 
 			if len(args) >= 5 && args[0] == "list" && args[4] == "snapshot" {
-				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool@snap_20261126_01\t1700000100\n")
+				// Local branch head has GUID 8888 which is NOT in remote AvailableSnapshots (diverged!).
+				_, _ = io.WriteString(opts.Stdout, "8888\tlocal_pool/dataset_1@diverged_local\t1700000150\n")
+				return &runners.StreamResult{}, nil
+			}
+
+			if len(args) >= 7 && args[0] == "get" && args[6] == "dle:branch" {
+				_, _ = io.WriteString(opts.Stdout, "local_pool/dataset_1@diverged_local\tmain\n")
+				return &runners.StreamResult{}, nil
+			}
+
+			if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
+				_, _ = io.WriteString(opts.Stdout, "-\n")
+				return &runners.StreamResult{}, nil
+			}
+
+			if len(args) >= 1 && args[0] == "receive" {
+				data, err := io.ReadAll(opts.Stdin)
+				return &runners.StreamResult{BytesIn: int64(len(data))}, err
+			}
+
+			return &runners.StreamResult{}, nil
+		}
+
+		syncer := NewSyncer(store, fake, baseCompatibleEnv(), "local_pool/dataset_1")
+
+		// Without Force, non-fast-forward is rejected before streaming.
+		_, err := syncer.Pull(context.Background(), models.PullRequest{
+			Remote: "cloud",
+			Branch: "main",
+		}, nil)
+		require.ErrorIs(t, err, ErrNonFastForward)
+
+		// With Force=true, update succeeds and passes -F to zfs receive.
+		res, err := syncer.Pull(context.Background(), models.PullRequest{
+			Remote: "cloud",
+			Branch: "main",
+			Force:  true,
+		}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, models.PullModeFull, res.Mode)
+	})
+
+	t.Run("rejects bare pool root in PullRequest.TargetDataset", func(t *testing.T) {
+		syncer := NewSyncer(store, &fakeStreamRunner{}, baseCompatibleEnv(), "local_pool/dataset_1")
+		_, err := syncer.Pull(context.Background(), models.PullRequest{
+			Remote:        "cloud",
+			Branch:        "main",
+			TargetDataset: "local_pool",
+		}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "child dataset")
+	})
+
+	t.Run("resumes interrupted transfer via receive_resume_token", func(t *testing.T) {
+		resumeToken, err := EncodeResumeToken(ResumeTokenInfo{
+			ToName: "cloud_pool/dataset_1@snap_20261126_02",
+			ToGUID: "9002",
+		})
+		require.NoError(t, err)
+
+		attempt := 0
+		fake := &fakeStreamRunner{}
+		fake.handler = func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			fake.record(name, args, nil)
+
+			if len(args) >= 5 && args[0] == "list" && args[4] == "snapshot" {
+				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool/dataset_1@snap_20261126_01\t1700000100\n")
 				return &runners.StreamResult{}, nil
 			}
 
@@ -641,7 +980,6 @@ func TestPull_EndToEndIncrementalAndResume(t *testing.T) {
 			if len(args) >= 1 && args[0] == "receive" {
 				attempt++
 				if attempt == 1 {
-					// Simulate mid-stream interruption after reading part of the stream.
 					buf := make([]byte, 512)
 					n, _ := opts.Stdin.Read(buf)
 					return &runners.StreamResult{BytesIn: int64(n)}, errors.New("connection reset by peer")
@@ -657,7 +995,7 @@ func TestPull_EndToEndIncrementalAndResume(t *testing.T) {
 			return &runners.StreamResult{}, nil
 		}
 
-		syncer := NewSyncer(store, fake, baseCompatibleEnv(), "local_pool")
+		syncer := NewSyncer(store, fake, baseCompatibleEnv(), "local_pool/dataset_1")
 
 		// First attempt fails mid-stream and reports resumability.
 		partialRes, err := syncer.Pull(context.Background(), models.PullRequest{

@@ -17,12 +17,38 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
+const (
+	defaultReceiveChildDataset = "dataset_1"
+	minSnapshotFields          = 2
+	snapshotCreationFields     = 3
+	flagArgPairSize            = 2
+	baseReceiveArgCount        = 5
+)
+
+// untrustedReceiveProperties lists ZFS properties stripped with `-x` on `zfs receive`
+// so a remote stream can never override local mount, execution, device, or sharing settings.
+var untrustedReceiveProperties = []string{
+	"mountpoint",
+	"canmount",
+	"sharenfs",
+	"sharesmb",
+	"exec",
+	"setuid",
+	"devices",
+	"overlay",
+	"zoned",
+	"snapdir",
+	"aclmode",
+	"aclinherit",
+	"keylocation",
+	"encryption",
+}
+
 var (
 	datasetNameRegexp  = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.:/-]*$`)
 	snapshotNameRegexp = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.:/-]*@[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$`)
 	bookmarkNameRegexp = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.:/-]*#[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$`)
 	guidRegexp         = regexp.MustCompile(`^[0-9]+$`)
-	resumeTokenRegexp  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{7,}$`)
 	branchNameRegexp   = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_-]*$`)
 )
 
@@ -38,6 +64,39 @@ func IsValidDatasetName(name string) bool {
 	return datasetNameRegexp.MatchString(name) && !strings.Contains(name, "..")
 }
 
+// IsChildDatasetName reports whether name is a valid ZFS child dataset (contains '/' and is never a bare pool root).
+func IsChildDatasetName(name string) bool {
+	if !IsValidDatasetName(name) {
+		return false
+	}
+
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || strings.Contains(name, "//") {
+		return false
+	}
+
+	poolPart, childPart, ok := strings.Cut(name, "/")
+
+	return ok && poolPart != "" && childPart != ""
+}
+
+// DefaultReceiveDataset guarantees a child dataset target (<pool>/dataset_1) and never returns a bare pool root.
+func DefaultReceiveDataset(poolOrDataset string) string {
+	trimmed := strings.TrimSpace(poolOrDataset)
+	if trimmed == "" {
+		return ""
+	}
+
+	if IsChildDatasetName(trimmed) {
+		return trimmed
+	}
+
+	if IsValidDatasetName(trimmed) && !strings.Contains(trimmed, "/") {
+		return trimmed + "/" + defaultReceiveChildDataset
+	}
+
+	return trimmed
+}
+
 // IsValidSnapshotName reports whether name is a safe ZFS snapshot identifier (dataset@snap).
 func IsValidSnapshotName(name string) bool {
 	return snapshotNameRegexp.MatchString(name) && !strings.Contains(name, "..")
@@ -51,11 +110,6 @@ func IsValidBookmarkName(name string) bool {
 // IsValidGUID reports whether guid is a valid ZFS unsigned integer GUID.
 func IsValidGUID(guid string) bool {
 	return guidRegexp.MatchString(guid)
-}
-
-// IsValidResumeToken reports whether token is a safe ZFS receive_resume_token value.
-func IsValidResumeToken(token string) bool {
-	return resumeTokenRegexp.MatchString(token)
 }
 
 // IsValidBranchName reports whether name is a valid DBLab branch name.
@@ -94,18 +148,19 @@ func ParseLocalSnapshots(raw string) []LocalSnapshot {
 
 	for _, line := range lines {
 		fields := strings.Split(strings.TrimSpace(line), "\t")
-		if len(fields) < 2 {
+		if len(fields) < minSnapshotFields {
 			continue
 		}
 
 		guid := strings.TrimSpace(fields[0])
 		name := strings.TrimSpace(fields[1])
+
 		if !IsValidGUID(guid) || !IsValidSnapshotName(name) {
 			continue
 		}
 
 		var creation int64
-		if len(fields) >= 3 {
+		if len(fields) >= snapshotCreationFields {
 			creation, _ = strconv.ParseInt(strings.TrimSpace(fields[2]), 10, 64)
 		}
 
@@ -183,11 +238,13 @@ func NegotiatePlan(
 
 		plan.Mode = models.PullModeResume
 		plan.ResumeToken = resumeToken
+
 		return plan, nil
 	}
 
 	// Index local snapshots by portable ZFS GUID (pool-name independent).
 	localByGUID := make(map[string]LocalSnapshot, len(localSnaps))
+
 	for _, s := range localSnaps {
 		if IsValidGUID(s.GUID) {
 			localByGUID[s.GUID] = s
@@ -199,6 +256,7 @@ func NegotiatePlan(
 		plan.Mode = models.PullModeNoop
 		plan.BaseGUID = localMatch.GUID
 		plan.BaseSnapshot = localMatch.Name
+
 		return plan, nil
 	}
 
@@ -207,10 +265,12 @@ func NegotiatePlan(
 		plan.Mode = models.PullModeIncremental
 		plan.BaseGUID = base.GUID
 		plan.BaseSnapshot = base.SnapshotName
+
 		return plan, nil
 	}
 
 	plan.Mode = models.PullModeFull
+
 	return plan, nil
 }
 
@@ -220,6 +280,7 @@ func findLatestCommonBase(
 	targetGUID string,
 ) (models.SnapshotEntry, bool) {
 	candidates := make([]models.SnapshotEntry, 0, len(remoteAvailable))
+
 	for _, entry := range remoteAvailable {
 		if entry.GUID == "" || entry.GUID == targetGUID {
 			continue
@@ -247,6 +308,7 @@ func findLatestCommonBase(
 }
 
 // BuildSendArgs constructs the zfs send argument slice for the negotiated plan.
+// Incremental sends default to `-I` (including intermediary snapshots per #758) unless SkipIntermediaries is set.
 func BuildSendArgs(plan models.PullPlan) ([]string, error) {
 	switch plan.Mode {
 	case models.PullModeResume:
@@ -265,7 +327,12 @@ func BuildSendArgs(plan models.PullPlan) ([]string, error) {
 			return nil, fmt.Errorf("invalid target snapshot %q", plan.TargetSnapshot)
 		}
 
-		return []string{"send", "-c", "-i", plan.BaseSnapshot, plan.TargetSnapshot}, nil
+		flag := "-I"
+		if plan.SkipIntermediaries {
+			flag = "-i"
+		}
+
+		return []string{"send", "-c", flag, plan.BaseSnapshot, plan.TargetSnapshot}, nil
 
 	case models.PullModeFull:
 		if !IsValidSnapshotName(plan.TargetSnapshot) {
@@ -282,18 +349,30 @@ func BuildSendArgs(plan models.PullPlan) ([]string, error) {
 	}
 }
 
-// BuildReceiveArgs constructs the zfs receive argument slice with resumable receive (-s) enabled.
+// BuildReceiveArgs constructs the zfs receive argument slice targeting a child dataset,
+// enabling resumable receive (-s), preventing auto-mount (-u), and stripping untrusted remote
+// ZFS properties (-x) so only allowlisted dle:* properties are applied via the manifest.
 func BuildReceiveArgs(targetDataset string, force bool) ([]string, error) {
-	if !IsValidDatasetName(targetDataset) {
-		return nil, fmt.Errorf("invalid target dataset %q", targetDataset)
+	if !IsChildDatasetName(targetDataset) {
+		return nil, fmt.Errorf(
+			"invalid target dataset %q: must be a child dataset (e.g. <pool>/dataset_1), never a pool root",
+			targetDataset,
+		)
 	}
 
-	args := []string{"receive", "-s"}
+	args := make([]string, 0, len(untrustedReceiveProperties)*flagArgPairSize+baseReceiveArgCount)
+	args = append(args, "receive", "-s", "-u")
+
 	if force {
 		args = append(args, "-F")
 	}
 
+	for _, prop := range untrustedReceiveProperties {
+		args = append(args, "-x", prop)
+	}
+
 	args = append(args, targetDataset)
+
 	return args, nil
 }
 
@@ -304,6 +383,7 @@ func runZFSOutput(ctx context.Context, runner runners.StreamRunner, args ...stri
 	}
 
 	var stdout bytes.Buffer
+
 	_, err := runner.RunStream(ctx, "zfs", args, runners.StreamOptions{
 		Stdout: &stdout,
 	})

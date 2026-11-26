@@ -11,17 +11,27 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gorilla/mux"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/pull"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/util"
+)
+
+const (
+	remotesFileName                = "remotes.json"
+	defaultFallbackMetaDir         = "/var/lib/dblab/meta"
+	defaultPullHoldCleanupInterval = time.Hour
 )
 
 // PullManifestProvider resolves a branch name to its SnapshotManifest.
@@ -29,16 +39,21 @@ type PullManifestProvider func(ctx context.Context, branch string) (models.Snaps
 
 // PullService holds dependencies for the /pull/* HTTP endpoints.
 type PullService struct {
-	StreamRunner     runners.StreamRunner
-	Remotes          *pull.RemoteStore
-	Syncer           *pull.Syncer
-	LocalEnv         pull.LocalEnv
-	PoolName         string
-	RequireMasked    bool
-	MaskedOnly       bool
-	MaskingPolicySHA string
-	HasBRTSubclones  bool
-	ManifestProvider PullManifestProvider
+	StreamRunner             runners.StreamRunner
+	Remotes                  *pull.RemoteStore
+	Syncer                   *pull.Syncer
+	FSManager                pool.FSManager
+	LocalEnv                 pull.LocalEnv
+	PoolName                 string
+	DockerImage              string
+	RequireMasked            bool
+	MaskedOnly               bool
+	MaskingPolicySHA         string
+	AllowedMaskingPolicySHAs []string
+	HasBRTSubclones          bool
+	HoldTTL                  time.Duration
+	HoldCleanupInterval      time.Duration
+	ManifestProvider         PullManifestProvider
 }
 
 var (
@@ -64,6 +79,7 @@ func (s *Server) getPullService() *PullService {
 	pullServicesMu.RLock()
 	svc, ok := pullServices[s]
 	pullServicesMu.RUnlock()
+
 	if ok && svc != nil {
 		return svc
 	}
@@ -76,42 +92,173 @@ func (s *Server) getPullService() *PullService {
 	}
 
 	streamRunner := runners.NewLocalStreamRunner(false)
-	poolName := ""
-	remotesPath := filepath.Join(".", "remotes.json")
+
+	var (
+		poolName string
+		firstFSM pool.FSManager
+	)
+
 	if s.pm != nil {
 		if first := s.pm.First(); first != nil && first.Pool() != nil {
+			firstFSM = first
 			poolName = first.Pool().Name
-			if first.Pool().MountDir != "" {
-				remotesPath = filepath.Join(first.Pool().MountDir, "remotes.json")
-			}
 		}
 	}
 
-	remotes := pull.NewRemoteStore(remotesPath)
-	localEnv := pull.LocalEnv{
-		Arch: runtime.GOARCH,
-	}
+	defaultDataset := pull.DefaultReceiveDataset(poolName)
+	remotes := pull.NewRemoteStore(defaultPullRemotesPath())
+	localEnv := s.detectLocalEnv(context.Background(), streamRunner, firstFSM, poolName, "", false)
 
 	svc = &PullService{
-		StreamRunner: streamRunner,
-		Remotes:      remotes,
-		Syncer:       pull.NewSyncer(remotes, streamRunner, localEnv, poolName),
-		LocalEnv:     localEnv,
-		PoolName:     poolName,
+		StreamRunner:        streamRunner,
+		Remotes:             remotes,
+		Syncer:              pull.NewSyncer(remotes, streamRunner, localEnv, defaultDataset),
+		LocalEnv:            localEnv,
+		PoolName:            defaultDataset,
+		HoldTTL:             pull.DefaultHoldTTL,
+		HoldCleanupInterval: defaultPullHoldCleanupInterval,
 	}
 	pullServices[s] = svc
 
 	return svc
 }
 
-// registerPullRoutes registers all cloud-to-local incremental ZFS pull endpoints.
+func defaultPullRemotesPath() string {
+	if metaPath, err := util.GetMetaPath(remotesFileName); err == nil && metaPath != "" {
+		return metaPath
+	}
+
+	return filepath.Join(defaultFallbackMetaDir, remotesFileName)
+}
+
+func (s *Server) detectLocalEnv(
+	ctx context.Context,
+	runner runners.StreamRunner,
+	fsm pool.FSManager,
+	poolName string,
+	dockerImageOverride string,
+	activeOnlyFeatures bool,
+) pull.LocalEnv {
+	env := pull.LocalEnv{
+		Arch: runtime.GOARCH,
+	}
+
+	if fsm != nil && fsm.Pool() != nil && fsm.Pool().DataDir() != "" {
+		env.PGMajor, env.PGMinor = pull.DetectPGVersionFromDir(fsm.Pool().DataDir())
+	}
+
+	dockerImage := strings.TrimSpace(dockerImageOverride)
+	if dockerImage == "" && s.provisioner != nil {
+		dockerImage = s.provisioner.ContainerOptions().DockerImage
+	}
+
+	if dockerImage != "" {
+		imgMajor, imgMinor, imgGlibc := pull.ParsePGAndGlibcFromImage(dockerImage)
+		if env.PGMajor <= 0 && imgMajor > 0 {
+			env.PGMajor = imgMajor
+		}
+
+		if env.PGMinor <= 0 && imgMinor > 0 {
+			env.PGMinor = imgMinor
+		}
+
+		if env.GlibcVersion == "" && imgGlibc != "" {
+			env.GlibcVersion = imgGlibc
+		}
+	}
+
+	if env.GlibcVersion == "" {
+		env.GlibcVersion = pull.DetectGlibcVersion(ctx, runner)
+	}
+
+	if env.CollationVersion == "" {
+		env.CollationVersion = env.GlibcVersion
+	}
+
+	if poolName != "" {
+		if features, err := pull.DetectZFSFeatures(ctx, runner, poolName, activeOnlyFeatures); err == nil && len(features) > 0 {
+			env.ZFSFeatures = features
+		}
+	}
+
+	return env
+}
+
+// registerPullRoutes registers all cloud-to-local incremental ZFS pull endpoints
+// behind admin authentication (shared verification token only; personal tokens rejected).
 func (s *Server) registerPullRoutes(r *mux.Router, authMW *mw.Auth) {
-	r.HandleFunc("/pull/manifest/{branch}", authMW.Authorized(s.getPullManifest)).Methods(http.MethodGet)
-	r.HandleFunc("/pull/stream", authMW.Authorized(s.getPullStream)).Methods(http.MethodGet)
-	r.HandleFunc("/pull/remotes", authMW.Authorized(s.addPullRemote)).Methods(http.MethodPost)
-	r.HandleFunc("/pull/remotes", authMW.Authorized(s.listPullRemotes)).Methods(http.MethodGet)
-	r.HandleFunc("/pull/remotes/{name}", authMW.Authorized(s.deletePullRemote)).Methods(http.MethodDelete)
-	r.HandleFunc("/pull/sync", authMW.Authorized(s.syncPull)).Methods(http.MethodPost)
+	pullR := r.PathPrefix("/pull").Subrouter()
+	pullR.Use(authMW.AdminMW)
+	pullR.HandleFunc("/manifest/{branch}", s.getPullManifest).Methods(http.MethodGet)
+	pullR.HandleFunc("/stream", s.getPullStream).Methods(http.MethodGet)
+	pullR.HandleFunc("/remotes", s.addPullRemote).Methods(http.MethodPost)
+	pullR.HandleFunc("/remotes", s.listPullRemotes).Methods(http.MethodGet)
+	pullR.HandleFunc("/remotes/{name}", s.deletePullRemote).Methods(http.MethodDelete)
+	pullR.HandleFunc("/sync", s.syncPull).Methods(http.MethodPost)
+}
+
+// runPullHoldCleanup periodically sweeps expired dle_pull_* holds and bookmarks.
+func (s *Server) runPullHoldCleanup(ctx context.Context) {
+	interval := defaultPullHoldCleanupInterval
+
+	pullServicesMu.RLock()
+	if svc := pullServices[s]; svc != nil && svc.HoldCleanupInterval > 0 {
+		interval = svc.HoldCleanupInterval
+	}
+	pullServicesMu.RUnlock()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.cleanupExpiredPullHolds(ctx)
+		}
+	}
+}
+
+func (s *Server) cleanupExpiredPullHolds(ctx context.Context) {
+	pullServicesMu.RLock()
+	svc := pullServices[s]
+	pullServicesMu.RUnlock()
+
+	if svc == nil || svc.StreamRunner == nil {
+		return
+	}
+
+	dataset := svc.PoolName
+	if dataset == "" && svc.Syncer != nil {
+		dataset = svc.Syncer.DefaultDataset
+	}
+
+	if dataset == "" {
+		return
+	}
+
+	ttl := svc.HoldTTL
+	if ttl <= 0 {
+		ttl = pull.DefaultHoldTTL
+	}
+
+	holdMgr := pull.NewHoldManager(svc.StreamRunner)
+
+	report, err := holdMgr.CleanupExpired(ctx, dataset, ttl, time.Time{})
+	if err != nil {
+		log.Warn(fmt.Sprintf("pull hold cleanup failed for %s: %v", dataset, err))
+		return
+	}
+
+	if len(report.ReleasedHolds) > 0 || len(report.DestroyedBookmarks) > 0 {
+		log.Msg(fmt.Sprintf(
+			"pull hold cleanup on %s: released %d holds, destroyed %d bookmarks",
+			dataset,
+			len(report.ReleasedHolds),
+			len(report.DestroyedBookmarks),
+		))
+	}
 }
 
 func (s *Server) getPullManifest(w http.ResponseWriter, r *http.Request) {
@@ -122,6 +269,7 @@ func (s *Server) getPullManifest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	svc := s.getPullService()
+
 	manifest, err := s.resolvePullManifest(r.Context(), svc, branch)
 	if err != nil {
 		if errors.Is(err, errPullBranchNotFound) {
@@ -130,6 +278,7 @@ func (s *Server) getPullManifest(w http.ResponseWriter, r *http.Request) {
 		}
 
 		api.SendBadRequestError(w, r, err.Error())
+
 		return
 	}
 
@@ -150,13 +299,14 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 	targetGUID := strings.TrimSpace(q.Get("target_guid"))
 	baseGUID := strings.TrimSpace(q.Get("base_guid"))
 	resumeToken := strings.TrimSpace(q.Get("resume_token"))
+	intermediariesRaw := strings.TrimSpace(q.Get("intermediaries"))
 
-	if branch == "" && resumeToken == "" {
-		api.SendBadRequestError(w, r, "branch or resume_token query parameter is required")
+	if branch == "" {
+		api.SendBadRequestError(w, r, "branch query parameter is required")
 		return
 	}
 
-	if branch != "" && !pull.IsValidBranchName(branch) {
+	if !pull.IsValidBranchName(branch) {
 		api.SendBadRequestError(w, r, fmt.Sprintf("invalid branch name %q", branch))
 		return
 	}
@@ -176,6 +326,18 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	skipIntermediaries := false
+
+	if intermediariesRaw != "" {
+		includeIntermediaries, parseErr := strconv.ParseBool(intermediariesRaw)
+		if parseErr != nil {
+			api.SendBadRequestError(w, r, fmt.Sprintf("invalid intermediaries value %q", intermediariesRaw))
+			return
+		}
+
+		skipIntermediaries = !includeIntermediaries
+	}
+
 	clientEnv, err := pull.LocalEnvFromHeaders(r.Header)
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
@@ -185,99 +347,96 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 	// Enforce server-side masked-only policy even if the client omitted X-DLE-Require-Masked.
 	if svc.RequireMasked {
 		clientEnv.RequireMasked = true
+
+		if len(clientEnv.AllowedMaskingPolicySHAs) == 0 {
+			switch {
+			case len(svc.AllowedMaskingPolicySHAs) > 0:
+				clientEnv.AllowedMaskingPolicySHAs = svc.AllowedMaskingPolicySHAs
+			case len(svc.LocalEnv.AllowedMaskingPolicySHAs) > 0:
+				clientEnv.AllowedMaskingPolicySHAs = svc.LocalEnv.AllowedMaskingPolicySHAs
+			case svc.MaskingPolicySHA != "":
+				clientEnv.AllowedMaskingPolicySHAs = []string{svc.MaskingPolicySHA}
+			}
+		}
 	}
 
-	var (
-		manifest models.SnapshotManifest
-		plan     models.PullPlan
-	)
+	manifest, err := s.resolvePullManifest(r.Context(), svc, branch)
+	if err != nil {
+		if errors.Is(err, errPullBranchNotFound) {
+			api.SendNotFoundError(w, r)
+			return
+		}
 
-	if branch != "" {
-		manifest, err = s.resolvePullManifest(r.Context(), svc, branch)
-		if err != nil {
-			if errors.Is(err, errPullBranchNotFound) {
-				api.SendNotFoundError(w, r)
+		api.SendBadRequestError(w, r, err.Error())
+
+		return
+	}
+
+	// Enforce all B4 compatibility, masked-only, and BRT collapse checks before streaming.
+	compat := pull.CheckCompatibility(clientEnv, manifest)
+	if !compat.Compatible {
+		_ = api.WriteJSON(w, http.StatusConflict, compat)
+		return
+	}
+
+	targetSnap := manifest.SnapshotName
+	resolvedTargetGUID := manifest.GUID
+
+	if targetGUID != "" && targetGUID != manifest.GUID {
+		matched, ok := findSnapshotByGUID(manifest.AvailableSnapshots, targetGUID)
+		if !ok {
+			api.SendNotFoundError(w, r)
+			return
+		}
+
+		targetSnap = matched.SnapshotName
+		resolvedTargetGUID = matched.GUID
+	}
+
+	plan := models.PullPlan{
+		Branch:             branch,
+		TargetGUID:         resolvedTargetGUID,
+		TargetSnapshot:     targetSnap,
+		SkipIntermediaries: skipIntermediaries,
+		Compatibility:      compat,
+	}
+
+	switch {
+	case resumeToken != "":
+		branchDataset, _, _ := strings.Cut(manifest.SnapshotName, "@")
+
+		if _, err := pull.ValidateResumeTokenForBranch(
+			resumeToken,
+			branchDataset,
+			manifest.AvailableSnapshots,
+			manifest.SnapshotName,
+		); err != nil {
+			if errors.Is(err, pull.ErrResumeTokenUnauthorized) {
+				_ = api.WriteJSON(w, http.StatusForbidden, models.New(models.ErrCodeBadRequest, err.Error()))
 				return
 			}
 
 			api.SendBadRequestError(w, r, err.Error())
+
 			return
 		}
 
-		// Enforce all B4 compatibility, masked-only, and BRT collapse checks before streaming.
-		compat := pull.CheckCompatibility(clientEnv, manifest)
-		if !compat.Compatible {
-			_ = api.WriteJSON(w, http.StatusConflict, compat)
+		plan.Mode = models.PullModeResume
+		plan.ResumeToken = resumeToken
+
+	case baseGUID != "":
+		baseSnap, ok := findSnapshotByGUID(manifest.AvailableSnapshots, baseGUID)
+		if !ok {
+			api.SendBadRequestError(w, r, fmt.Sprintf("base_guid %q not found on server", baseGUID))
 			return
 		}
 
-		targetSnap := manifest.SnapshotName
-		resolvedTargetGUID := manifest.GUID
-		if targetGUID != "" && targetGUID != manifest.GUID {
-			matched, ok := findSnapshotByGUID(manifest.AvailableSnapshots, targetGUID)
-			if !ok {
-				api.SendNotFoundError(w, r)
-				return
-			}
+		plan.Mode = models.PullModeIncremental
+		plan.BaseGUID = baseSnap.GUID
+		plan.BaseSnapshot = baseSnap.SnapshotName
 
-			targetSnap = matched.SnapshotName
-			resolvedTargetGUID = matched.GUID
-		}
-
-		plan = models.PullPlan{
-			Branch:         branch,
-			TargetGUID:     resolvedTargetGUID,
-			TargetSnapshot: targetSnap,
-			Compatibility:  compat,
-		}
-
-		switch {
-		case resumeToken != "":
-			plan.Mode = models.PullModeResume
-			plan.ResumeToken = resumeToken
-		case baseGUID != "":
-			baseSnap, ok := findSnapshotByGUID(manifest.AvailableSnapshots, baseGUID)
-			if !ok {
-				api.SendBadRequestError(w, r, fmt.Sprintf("base_guid %q not found on server", baseGUID))
-				return
-			}
-
-			plan.Mode = models.PullModeIncremental
-			plan.BaseGUID = baseSnap.GUID
-			plan.BaseSnapshot = baseSnap.SnapshotName
-		default:
-			plan.Mode = models.PullModeFull
-		}
-	} else {
-		// Resume-only stream without branch lookup still enforces server masked-only & BRT policy.
-		if svc.RequireMasked && !svc.MaskedOnly {
-			_ = api.WriteJSON(w, http.StatusConflict, models.CompatibilityReport{
-				Compatible: false,
-				Issues: []models.CompatibilityIssue{{
-					Check:    "masking_provenance",
-					Severity: "error",
-					Message:  "unmasked stream rejected: masked-only policy is enabled",
-				}},
-			})
-			return
-		}
-
-		if svc.HasBRTSubclones {
-			_ = api.WriteJSON(w, http.StatusConflict, models.CompatibilityReport{
-				Compatible: false,
-				Issues: []models.CompatibilityIssue{{
-					Check:    "brt_subclones",
-					Severity: "error",
-					Message:  "uncollapsed PG18 BRT subclones must be collapsed before zfs send",
-				}},
-			})
-			return
-		}
-
-		plan = models.PullPlan{
-			Mode:        models.PullModeResume,
-			ResumeToken: resumeToken,
-		}
+	default:
+		plan.Mode = models.PullModeFull
 	}
 
 	sendArgs, err := pull.BuildSendArgs(plan)
@@ -305,6 +464,7 @@ func (s *Server) addPullRemote(w http.ResponseWriter, r *http.Request) {
 	}
 
 	svc := s.getPullService()
+
 	added, err := svc.Remotes.AddRemote(cfg)
 	if err != nil {
 		if errors.Is(err, pull.ErrRemoteExists) {
@@ -313,6 +473,7 @@ func (s *Server) addPullRemote(w http.ResponseWriter, r *http.Request) {
 		}
 
 		api.SendBadRequestError(w, r, err.Error())
+
 		return
 	}
 
@@ -323,6 +484,7 @@ func (s *Server) addPullRemote(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listPullRemotes(w http.ResponseWriter, r *http.Request) {
 	svc := s.getPullService()
+
 	remotes, err := svc.Remotes.ListRemotes()
 	if err != nil {
 		api.SendError(w, r, err)
@@ -345,6 +507,7 @@ func (s *Server) deletePullRemote(w http.ResponseWriter, r *http.Request) {
 		}
 
 		api.SendBadRequestError(w, r, err.Error())
+
 		return
 	}
 
@@ -375,12 +538,18 @@ func (s *Server) syncPull(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if errors.Is(err, pull.ErrNonFastForward) {
+			_ = api.WriteJSON(w, http.StatusConflict, models.New(models.ErrCodeBadRequest, err.Error()))
+			return
+		}
+
 		if result != nil && result.Plan != nil && !result.Plan.Compatibility.Compatible {
 			_ = api.WriteJSON(w, http.StatusConflict, result)
 			return
 		}
 
 		api.SendBadRequestError(w, r, err.Error())
+
 		return
 	}
 
@@ -391,6 +560,26 @@ func (s *Server) syncPull(w http.ResponseWriter, r *http.Request) {
 
 var errPullBranchNotFound = errors.New("branch not found")
 
+func (s *Server) resolveFSManagerForPull(svc *PullService, branch string) (pool.FSManager, error) {
+	if svc.FSManager != nil {
+		return svc.FSManager, nil
+	}
+
+	if s.pm == nil {
+		return nil, errors.New("no available pools")
+	}
+
+	if fsm, err := s.getFSManagerForBranch(branch); err == nil && fsm != nil {
+		return fsm, nil
+	}
+
+	if first := s.pm.First(); first != nil {
+		return first, nil
+	}
+
+	return nil, errors.New("no available pools")
+}
+
 func (s *Server) resolvePullManifest(
 	ctx context.Context,
 	svc *PullService,
@@ -400,11 +589,11 @@ func (s *Server) resolvePullManifest(
 		return svc.ManifestProvider(ctx, branch)
 	}
 
-	if s.pm == nil || s.pm.First() == nil {
-		return models.SnapshotManifest{}, errors.New("no available pools")
+	fsm, err := s.resolveFSManagerForPull(svc, branch)
+	if err != nil {
+		return models.SnapshotManifest{}, err
 	}
 
-	fsm := s.pm.First()
 	branches, err := fsm.ListBranches()
 	if err != nil {
 		return models.SnapshotManifest{}, fmt.Errorf("failed to list branches: %w", err)
@@ -431,6 +620,7 @@ func (s *Server) resolvePullManifest(
 	}
 
 	available := make([]models.SnapshotEntry, 0, len(localSnaps))
+
 	for _, sn := range localSnaps {
 		available = append(available, models.SnapshotEntry{
 			GUID:         sn.GUID,
@@ -439,18 +629,51 @@ func (s *Server) resolvePullManifest(
 		})
 	}
 
+	detected := s.detectLocalEnv(ctx, svc.StreamRunner, fsm, poolName, svc.DockerImage, true)
+	effectiveEnv := mergeLocalEnv(svc.LocalEnv, detected)
+
 	return pull.BuildManifest(
 		ctx,
 		svc.StreamRunner,
 		snapID,
 		branch,
-		svc.LocalEnv,
+		effectiveEnv,
 		svc.MaskedOnly,
 		svc.MaskingPolicySHA,
 		svc.HasBRTSubclones,
 		repo,
 		available,
 	)
+}
+
+func mergeLocalEnv(configured, detected pull.LocalEnv) pull.LocalEnv {
+	out := configured
+
+	if out.Arch == "" {
+		out.Arch = detected.Arch
+	}
+
+	if out.PGMajor <= 0 {
+		out.PGMajor = detected.PGMajor
+	}
+
+	if out.PGMinor <= 0 {
+		out.PGMinor = detected.PGMinor
+	}
+
+	if out.GlibcVersion == "" {
+		out.GlibcVersion = detected.GlibcVersion
+	}
+
+	if out.CollationVersion == "" {
+		out.CollationVersion = detected.CollationVersion
+	}
+
+	if len(out.ZFSFeatures) == 0 {
+		out.ZFSFeatures = detected.ZFSFeatures
+	}
+
+	return out
 }
 
 func findSnapshotByGUID(entries []models.SnapshotEntry, guid string) (models.SnapshotEntry, bool) {

@@ -20,6 +20,10 @@ const (
 
 	// DefaultHoldTTL is the default expiry window for pull holds and bookmarks.
 	DefaultHoldTTL = 7 * 24 * time.Hour
+
+	minHoldFields      = 3
+	minBookmarkFields  = 2
+	bookmarkGUIDFields = 3
 )
 
 // HoldInfo describes an active ZFS user hold on a snapshot.
@@ -214,6 +218,7 @@ func (h *HoldManager) ListHolds(ctx context.Context, dataset string) ([]HoldInfo
 	}
 
 	args := append([]string{"holds", "-H", "-p"}, snapshotNames(snaps)...)
+
 	out, err := runZFSOutput(ctx, h.runner, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list zfs holds for %s: %w", dataset, err)
@@ -234,7 +239,7 @@ func ParseHolds(raw string) []HoldInfo {
 
 	for _, line := range lines {
 		fields := strings.Split(strings.TrimSpace(line), "\t")
-		if len(fields) < 3 {
+		if len(fields) < minHoldFields {
 			continue
 		}
 
@@ -291,7 +296,7 @@ func ParseBookmarks(raw string) []BookmarkInfo {
 
 	for _, line := range lines {
 		fields := strings.Split(strings.TrimSpace(line), "\t")
-		if len(fields) < 2 {
+		if len(fields) < minBookmarkFields {
 			continue
 		}
 
@@ -311,7 +316,7 @@ func ParseBookmarks(raw string) []BookmarkInfo {
 		}
 
 		var guid string
-		if len(fields) >= 3 {
+		if len(fields) >= bookmarkGUIDFields {
 			guid = strings.TrimSpace(fields[2])
 		}
 
@@ -377,6 +382,7 @@ func (h *HoldManager) CleanupExpired(
 
 func snapshotNames(snaps []LocalSnapshot) []string {
 	names := make([]string, 0, len(snaps))
+
 	for _, s := range snaps {
 		names = append(names, s.Name)
 	}

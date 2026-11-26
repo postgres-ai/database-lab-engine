@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -20,6 +21,11 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
+const (
+	remotesDirMode  = 0o750
+	remotesFileMode = 0o600
+)
+
 var (
 	// ErrRemoteNotFound is returned when a remote name is not configured.
 	ErrRemoteNotFound = errors.New("remote not found")
@@ -27,12 +33,67 @@ var (
 	ErrRemoteExists = errors.New("remote already exists")
 
 	remoteNameRegexp = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
-	envVarRegexp     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	// Only DBLAB_REMOTE_* environment variables may be referenced as remote verification tokens
+	// to prevent exfiltrating arbitrary secrets such as PGPASSWORD or AWS_SECRET_ACCESS_KEY.
+	envVarRegexp = regexp.MustCompile(`^DBLAB_REMOTE_[A-Z0-9_]+$`)
 )
 
 // IsValidRemoteName reports whether name is a safe remote identifier.
 func IsValidRemoteName(name string) bool {
 	return remoteNameRegexp.MatchString(name)
+}
+
+// IsValidTokenEnv reports whether envName matches the strict DBLAB_REMOTE_* allowlist.
+func IsValidTokenEnv(envName string) bool {
+	return envVarRegexp.MatchString(envName)
+}
+
+// ValidateRemoteURL verifies that rawURL is a safe http/https remote endpoint, rejecting
+// userinfo, link-local/cloud metadata endpoints (e.g. 169.254.169.254), unspecified addresses,
+// and loopback addresses unless allowLoopback is explicitly enabled (tests only).
+func ValidateRemoteURL(rawURL string, allowLoopback bool) error {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return fmt.Errorf("invalid remote url %q: must be http or https with a host", rawURL)
+	}
+
+	if parsed.User != nil {
+		return fmt.Errorf("invalid remote url %q: embedded user credentials are not allowed", rawURL)
+	}
+
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if host == "" {
+		return fmt.Errorf("invalid remote url %q: empty host", rawURL)
+	}
+
+	// Always block cloud metadata hostnames.
+	if host == "metadata.google.internal" || host == "metadata.goog" || strings.HasSuffix(host, ".internal.metadata") {
+		return fmt.Errorf("invalid remote url %q: cloud metadata host is not allowed", rawURL)
+	}
+
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		if !allowLoopback {
+			return fmt.Errorf("invalid remote url %q: loopback host is not allowed", rawURL)
+		}
+
+		return nil
+	}
+
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return fmt.Errorf("invalid remote url %q: link-local / metadata IP is not allowed", rawURL)
+		}
+
+		if ip.IsUnspecified() {
+			return fmt.Errorf("invalid remote url %q: unspecified IP is not allowed", rawURL)
+		}
+
+		if ip.IsLoopback() && !allowLoopback {
+			return fmt.Errorf("invalid remote url %q: loopback IP is not allowed", rawURL)
+		}
+	}
+
+	return nil
 }
 
 type remotesFile struct {
@@ -41,9 +102,10 @@ type remotesFile struct {
 
 // RemoteStore persists configured DBLab pull remotes in a JSON file (remotes.json).
 type RemoteStore struct {
-	path string
-	mu   sync.RWMutex
-	now  func() time.Time
+	path          string
+	mu            sync.RWMutex
+	now           func() time.Time
+	AllowLoopback bool
 }
 
 // NewRemoteStore creates a RemoteStore backed by the JSON file at path.
@@ -56,7 +118,7 @@ func NewRemoteStore(path string) *RemoteStore {
 
 // AddRemote validates and stores a new remote configuration.
 func (s *RemoteStore) AddRemote(cfg models.RemoteConfig) (models.RemoteConfig, error) {
-	normalized, err := validateRemoteConfig(cfg)
+	normalized, err := validateRemoteConfig(cfg, s.AllowLoopback)
 	if err != nil {
 		return models.RemoteConfig{}, err
 	}
@@ -106,6 +168,7 @@ func (s *RemoteStore) RemoveRemote(name string) error {
 	}
 
 	idx := -1
+
 	for i, existing := range remotes {
 		if existing.Name == name {
 			idx = i
@@ -118,6 +181,7 @@ func (s *RemoteStore) RemoveRemote(name string) error {
 	}
 
 	remotes = append(remotes[:idx], remotes[idx+1:]...)
+
 	return s.saveLocked(remotes)
 }
 
@@ -133,6 +197,7 @@ func (s *RemoteStore) ListRemotes() ([]models.RemoteConfig, error) {
 
 	out := make([]models.RemoteConfig, len(remotes))
 	copy(out, remotes)
+
 	return out, nil
 }
 
@@ -159,16 +224,17 @@ func (s *RemoteStore) GetRemote(name string) (models.RemoteConfig, error) {
 	return models.RemoteConfig{}, fmt.Errorf("%w: %s", ErrRemoteNotFound, name)
 }
 
-// ResolveToken reads the verification token from the environment variable named by remote.TokenEnv.
+// ResolveToken reads the verification token from the environment variable named by remote.TokenEnv,
+// enforcing the DBLAB_REMOTE_* prefix allowlist as defense-in-depth.
 func ResolveToken(remote models.RemoteConfig) string {
-	if remote.TokenEnv == "" {
+	if remote.TokenEnv == "" || !IsValidTokenEnv(remote.TokenEnv) {
 		return ""
 	}
 
 	return os.Getenv(remote.TokenEnv)
 }
 
-func validateRemoteConfig(cfg models.RemoteConfig) (models.RemoteConfig, error) {
+func validateRemoteConfig(cfg models.RemoteConfig, allowLoopback bool) (models.RemoteConfig, error) {
 	cfg.Name = strings.TrimSpace(cfg.Name)
 	cfg.URL = strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
 	cfg.TokenEnv = strings.TrimSpace(cfg.TokenEnv)
@@ -177,13 +243,15 @@ func validateRemoteConfig(cfg models.RemoteConfig) (models.RemoteConfig, error) 
 		return models.RemoteConfig{}, fmt.Errorf("invalid remote name %q", cfg.Name)
 	}
 
-	parsed, err := url.Parse(cfg.URL)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return models.RemoteConfig{}, fmt.Errorf("invalid remote url %q: must be http or https with a host", cfg.URL)
+	if err := ValidateRemoteURL(cfg.URL, allowLoopback); err != nil {
+		return models.RemoteConfig{}, err
 	}
 
-	if cfg.TokenEnv != "" && !envVarRegexp.MatchString(cfg.TokenEnv) {
-		return models.RemoteConfig{}, fmt.Errorf("invalid token_env name %q", cfg.TokenEnv)
+	if cfg.TokenEnv != "" && !IsValidTokenEnv(cfg.TokenEnv) {
+		return models.RemoteConfig{}, fmt.Errorf(
+			"invalid token_env name %q: must match ^DBLAB_REMOTE_[A-Z0-9_]+$",
+			cfg.TokenEnv,
+		)
 	}
 
 	return cfg, nil
@@ -217,7 +285,7 @@ func (s *RemoteStore) loadLocked() ([]models.RemoteConfig, error) {
 
 func (s *RemoteStore) saveLocked(remotes []models.RemoteConfig) error {
 	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	if err := os.MkdirAll(dir, remotesDirMode); err != nil {
 		return fmt.Errorf("failed to create remotes directory %s: %w", dir, err)
 	}
 
@@ -233,13 +301,14 @@ func (s *RemoteStore) saveLocked(remotes []models.RemoteConfig) error {
 
 	tmpName := tmp.Name()
 	cleanup := true
+
 	defer func() {
 		if cleanup {
 			_ = os.Remove(tmpName)
 		}
 	}()
 
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := tmp.Chmod(remotesFileMode); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("failed to set permissions on temp remotes file: %w", err)
 	}
@@ -258,5 +327,6 @@ func (s *RemoteStore) saveLocked(remotes []models.RemoteConfig) error {
 	}
 
 	cleanup = false
+
 	return nil
 }
