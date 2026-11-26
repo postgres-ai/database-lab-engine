@@ -109,13 +109,9 @@ func TestV5API_ServesRootRoutesInEnvelope(t *testing.T) {
 func TestV5API_CapabilitiesCoverEveryRootRoute(t *testing.T) {
 	// routes that are not part of the v5 contract: the websocket log stream is served at the root
 	// path only, and the health check answers POST only for old monitoring setups.
-	// POST /pull/receive and POST /pull/push-plan are pending coordinator sync into
-	// v5/capabilities.go and openapi-v5.yaml.
 	outsideContract := map[string]bool{
-		"GET /instance/logs":   true,
-		"POST /healthz":        true,
-		"POST /pull/receive":   true,
-		"POST /pull/push-plan": true,
+		"GET /instance/logs": true,
+		"POST /healthz":      true,
 	}
 	templateVar := regexp.MustCompile(`\{[^}]+\}`)
 	server, router := newV5TestServer("secret")

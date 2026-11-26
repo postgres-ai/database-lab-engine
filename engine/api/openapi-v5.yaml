@@ -2138,6 +2138,50 @@ paths:
           $ref: '#/components/responses/PullSync'
         default:
           $ref: '#/components/responses/Error'
+  /pull/push-plan:
+    post:
+      operationId: planPushReceive
+      summary: Dry-run compatibility and governance check before pushing a ZFS snapshot stream
+      tags:
+      - pull
+      x-dblab-feature: pull
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PushPlanRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/PushReceive'
+        default:
+          $ref: '#/components/responses/Error'
+  /pull/receive:
+    post:
+      operationId: receivePushStream
+      summary: Receive a ZFS snapshot stream pushed from another engine (supports resumable receive and dry-run)
+      tags:
+      - pull
+      x-dblab-feature: pull
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PushPlanRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/PushReceive'
+        default:
+          $ref: '#/components/responses/Error'
   /clone/{id}/upgrade/skip-release:
     post:
       operationId: skipReleaseUpgradeClone
@@ -3341,6 +3385,22 @@ components:
               properties:
                 data:
                   $ref: '#/components/schemas/PullSyncResult'
+    PushReceive:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/PushReceiveResult'
     CloudPlanConfig:
       description: OK
       headers:
@@ -6045,6 +6105,23 @@ components:
           type: boolean
       additionalProperties: true
     PullSyncResult:
+      type: object
+      additionalProperties: true
+    PushPlanRequest:
+      type: object
+      description: Compatibility and governance dry-run plan before pushing a ZFS snapshot stream.
+      properties:
+        branch:
+          type: string
+        targetDataset:
+          type: string
+        force:
+          type: boolean
+        manifest:
+          type: object
+          additionalProperties: true
+      additionalProperties: true
+    PushReceiveResult:
       type: object
       additionalProperties: true
     CloudPlanConfigRequest:

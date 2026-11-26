@@ -4,7 +4,7 @@ DBLab gives a team fast, isolated, writable copies of a Postgres database that t
 
 Each term says where it lives in the code today. A term marked "new in DBLab 5" is part of the design and of the [v5 API contract](engine/api/openapi-v5.yaml), while its code lands on `v5/integration` feature by feature, so to see what a running engine really serves, ask it with `GET /api/v5/capabilities`.
 
-Architecture decisions that use this language: [ADR-0001](docs/adr/ADR-0001-v5-agent-first-architecture.md) (modules and seams) and [ADR-0002](docs/adr/ADR-0002-v5-security-and-isolation.md) (security).
+Architecture decisions that use this language: [ADR-0001](docs/adr/ADR-0001-v5-agent-first-architecture.md) (modules and seams), [ADR-0002](docs/adr/ADR-0002-v5-security-and-isolation.md) (security), [ADR-0003](docs/adr/ADR-0003-joe-consolidation-and-auth.md) (Joe consolidation and auth), and the [v5 specification](docs/v5-specification.md).
 
 ## Language
 
@@ -15,7 +15,7 @@ One running `dblab-server` process with its pools, clones and API. One engine se
 _Avoid_: instance (in prose), server, DLE. The API keeps `instance` in old route names such as `/instance/retrieval`.
 
 **Pool**
-A copy-on-write storage area that holds one full copy of the source data plus everything derived from it. The engine can have several pools, which lets it refresh one while another one serves clones. Code: `resources.Pool`, status `active`, `refreshing` or `empty`.
+A copy-on-write ZFS storage area that holds one full copy of the source data plus everything derived from it. DBLab 5 is ZFS-only (LVM thin cloning was removed). The engine can have several pools, which lets it refresh one while another one serves clones. Code: `resources.Pool`, status `active`, `refreshing` or `empty`.
 _Avoid_: dataset (a ZFS word for one node inside a pool), volume, disk.
 
 **Snapshot**
@@ -92,8 +92,8 @@ _Avoid_: compatibility, drift (drift is the absence of parity).
 Another engine that this engine pulls snapshots from, addressed by name, as in Git. Example: a Cloud engine is the remote `origin` of an engine on a laptop.
 _Avoid_: upstream, peer, origin (as a type).
 
-**Pull** (new in DBLab 5)
-Receive the snapshots of a branch from a remote, incrementally and resumably, over `zfs send` and `zfs receive`. There is no push, for the reasons given in [ADR-0002](docs/adr/ADR-0002-v5-security-and-isolation.md).
+**Pull & Push** (new in DBLab 5)
+Transfer branch snapshots incrementally and resumably between Cloud and local engines over `zfs send` and `zfs receive` (`POST /pull/sync`, `POST /pull/push-plan`, `POST /pull/receive`), enforcing compatibility and masking governance policy on both ends.
 _Avoid_: sync, replicate, fetch.
 
 ### Testing a change
