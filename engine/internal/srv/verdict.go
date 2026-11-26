@@ -1,0 +1,218 @@
+/*
+2026 © Postgres.ai
+*/
+
+package srv
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+
+	"github.com/gorilla/mux"
+	"github.com/pkg/errors"
+
+	"gitlab.com/postgres-ai/database-lab/v3/internal/observer"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi/types"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+)
+
+// Testable hooks for clone lookup, DB connection opening, and post-verification reset.
+var (
+	openVerdictDB = func(ctx context.Context, clone *models.Clone, socketDir string) (observer.MigrationDB, error) {
+		return observer.OpenPGXMigrationDB(ctx, clone, socketDir)
+	}
+
+	getVerdictClone = func(s *Server, cloneID string) (*models.Clone, string, error) {
+		if s.Cloning == nil {
+			return nil, "", errors.New("cloning service is not initialized")
+		}
+
+		clone, err := s.Cloning.GetClone(cloneID)
+		if err != nil {
+			return nil, "", err
+		}
+
+		cloneCopy := *clone
+
+		globalCfg := s.GlobalConfig()
+		if user := globalCfg.Database.User(); user != "" {
+			cloneCopy.DB.Username = user
+		}
+
+		socketDir := ""
+		if s.pm != nil {
+			if cloneCopy.Snapshot != nil && cloneCopy.Snapshot.Pool != "" {
+				if fsm, err := s.pm.GetFSManager(cloneCopy.Snapshot.Pool); err == nil && fsm != nil && fsm.Pool() != nil {
+					socketDir = fsm.Pool().SocketDir()
+				}
+			}
+
+			if socketDir == "" {
+				if first := s.pm.First(); first != nil && first.Pool() != nil {
+					socketDir = first.Pool().SocketDir()
+				}
+			}
+		}
+
+		return &cloneCopy, socketDir, nil
+	}
+
+	resetVerdictClone = func(s *Server, cloneID string) error {
+		if s.Cloning == nil {
+			return errors.New("cloning service is not initialized")
+		}
+
+		return s.Cloning.ResetClone(cloneID, types.ResetCloneRequest{})
+	}
+)
+
+func (s *Server) registerVerdictRoutes(r *mux.Router, authMW *mw.Auth) {
+	r.HandleFunc("/clone/{id}/verify-migration", authMW.Authorized(s.verifyMigration)).Methods(http.MethodPost)
+	r.HandleFunc("/verify-migration/analyze", authMW.Authorized(s.analyzeMigration)).Methods(http.MethodPost)
+}
+
+func (s *Server) analyzeMigration(w http.ResponseWriter, r *http.Request) {
+	if r.Body == http.NoBody {
+		api.SendBadRequestError(w, r, errEmptyRequestBody)
+		return
+	}
+
+	var req *models.VerifyMigrationRequest
+	if err := api.ReadJSON(r, &req); err != nil {
+		api.SendDecodeError(w, r, err)
+		return
+	}
+
+	if req == nil {
+		api.SendBadRequestError(w, r, errEmptyRequestBody)
+		return
+	}
+
+	verifier := observer.NewMigrationVerifier()
+	verdict := verifier.AnalyzeOnly(*req)
+
+	statusCode := http.StatusOK
+	if verdict.ExitCode == models.ExitCodeInvalidRequest {
+		statusCode = http.StatusBadRequest
+	}
+
+	if err := api.WriteJSON(w, statusCode, verdict); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+}
+
+func (s *Server) verifyMigration(w http.ResponseWriter, r *http.Request) {
+	cloneID := mux.Vars(r)["id"]
+	if cloneID == "" {
+		api.SendBadRequestError(w, r, "ID must not be empty")
+		return
+	}
+
+	if r.Body == http.NoBody {
+		api.SendBadRequestError(w, r, errEmptyRequestBody)
+		return
+	}
+
+	var req *models.VerifyMigrationRequest
+	if err := api.ReadJSON(r, &req); err != nil {
+		api.SendDecodeError(w, r, err)
+		return
+	}
+
+	if req == nil {
+		api.SendBadRequestError(w, r, errEmptyRequestBody)
+		return
+	}
+
+	// Validate request payload before touching the clone or opening DB connections.
+	if len(observer.ExtractStatements(*req)) == 0 {
+		verdict := observer.NewMigrationVerifier().AnalyzeOnly(*req)
+		if err := api.WriteJSON(w, http.StatusBadRequest, verdict); err != nil {
+			api.SendError(w, r, err)
+		}
+
+		return
+	}
+
+	if _, _, err := observer.ParsePGTimeout(req.EffectiveLockTimeout()); err != nil {
+		verdict := models.MigrationVerdict{
+			Verdict:            models.VerdictFail,
+			ExitCode:           models.ExitCodeInvalidRequest,
+			Succeeded:          false,
+			Locks:              []models.MigrationLock{},
+			Rewrites:           []models.TableRewrite{},
+			Hazards:            []models.MigrationHazard{},
+			InvalidConstraints: []models.InvalidConstraint{},
+			Summary:            fmt.Sprintf("Invalid lock_timeout: %s", err.Error()),
+		}
+		if writeErr := api.WriteJSON(w, http.StatusBadRequest, verdict); writeErr != nil {
+			api.SendError(w, r, writeErr)
+		}
+
+		return
+	}
+
+	if _, _, err := observer.ParsePGTimeout(req.EffectiveStatementTimeout()); err != nil {
+		verdict := models.MigrationVerdict{
+			Verdict:            models.VerdictFail,
+			ExitCode:           models.ExitCodeInvalidRequest,
+			Succeeded:          false,
+			Locks:              []models.MigrationLock{},
+			Rewrites:           []models.TableRewrite{},
+			Hazards:            []models.MigrationHazard{},
+			InvalidConstraints: []models.InvalidConstraint{},
+			Summary:            fmt.Sprintf("Invalid statement_timeout: %s", err.Error()),
+		}
+		if writeErr := api.WriteJSON(w, http.StatusBadRequest, verdict); writeErr != nil {
+			api.SendError(w, r, writeErr)
+		}
+
+		return
+	}
+
+	clone, socketDir, err := getVerdictClone(s, cloneID)
+	if err != nil {
+		api.SendNotFoundError(w, r)
+		return
+	}
+
+	if req.DBName != "" {
+		clone.DB.DBName = req.DBName
+	}
+
+	migDB, err := openVerdictDB(r.Context(), clone, socketDir)
+	if err != nil {
+		api.SendError(w, r, errors.Wrap(err, "cannot connect to clone database"))
+		return
+	}
+
+	verifier := observer.NewMigrationVerifier()
+	verdict := verifier.Verify(r.Context(), migDB, *req)
+
+	// Close database sessions before an optional clone reset.
+	if err := migDB.Close(context.Background()); err != nil {
+		log.Warn(fmt.Sprintf("failed to close migration verifier connections for clone %s: %v", cloneID, err))
+	}
+
+	if req.ResetAfter {
+		if err := resetVerdictClone(s, cloneID); err != nil {
+			log.Err(fmt.Sprintf("failed to reset clone %s after migration verification: %v", cloneID, err))
+			verdict.Hazards = append(verdict.Hazards, models.MigrationHazard{
+				Code:           "CLONE_RESET_FAILED",
+				Severity:       models.HazardSeverityWarning,
+				StatementIndex: -1,
+				Message:        fmt.Sprintf("Failed to reset clone after verification: %s", err.Error()),
+			})
+		}
+	}
+
+	if err := api.WriteJSON(w, http.StatusOK, verdict); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+}
