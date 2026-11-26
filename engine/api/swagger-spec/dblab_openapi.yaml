@@ -1854,6 +1854,114 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /clone/{id}/verify-migration:
+    post:
+      tags:
+      - Clones
+      summary: Execute and verify a database migration on a clone
+      description: "Executes migration SQL against the specified clone while sampling pg_locks and comparing
+        pre- and post-migration pg_class and pg_constraint snapshots. Returns a machine-readable MigrationVerdict
+        with CLI-compatible exit codes: 0 (pass or warn), 2 (invalid request), and 4 (policy failure,
+        lock threshold breach, SQL execution error, or post-migration check failure)."
+      operationId: verifyCloneMigration
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
+        description: Clone ID
+      requestBody:
+        description: Migration verification request
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyMigrationRequest'
+      responses:
+        200:
+          description: Migration verification completed (check verdict and exit_code for pass, warn, or fail)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MigrationVerdict'
+        400:
+          description: "Bad request: malformed JSON or invalid SQL/timeout (returns MigrationVerdict with exit_code 2 for validation errors)"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MigrationVerdict'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Clone not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        500:
+          description: Internal error or unable to connect to the clone database
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /verify-migration/analyze:
+    post:
+      tags:
+      - Observation
+      summary: Statically analyze migration SQL without executing against a database
+      description: "Runs offline static hazard analysis on migration SQL and returns a machine-readable
+        MigrationVerdict with exit_code 0 (pass or warn), 2 (invalid request), or 4 (policy failure)."
+      operationId: analyzeMigration
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      requestBody:
+        description: Migration analysis request
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyMigrationRequest'
+      responses:
+        200:
+          description: Static analysis completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MigrationVerdict'
+        400:
+          description: "Bad request: empty or invalid SQL (returns MigrationVerdict with exit_code 2)"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MigrationVerdict'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        500:
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /observation/start:
     post:
       tags:
@@ -2964,3 +3072,152 @@ components:
         priveleged_until:
           type: string
           format: date-time
+    VerifyMigrationRequest:
+      type: object
+      description: Request payload for executing or statically analyzing a database migration.
+      properties:
+        sql:
+          type: string
+          description: Raw SQL script (may contain multiple statements).
+        statements:
+          type: array
+          items:
+            type: string
+          description: Explicit list of SQL statements to execute in order.
+        db_name:
+          type: string
+          description: Optional target database name override on the clone.
+        lock_timeout:
+          type: string
+          default: 2s
+          description: Session lock_timeout applied to the migration connection.
+        statement_timeout:
+          type: string
+          default: 5m
+          description: Session statement_timeout applied to the migration connection.
+        max_access_exclusive_ms:
+          type: integer
+          format: int64
+          default: 500
+          description: Maximum allowed AccessExclusiveLock hold duration in milliseconds.
+        fail_on_rewrite:
+          type: boolean
+          default: true
+          description: Fail verdict when a table relfilenode rewrite is detected.
+        fail_on_data_loss:
+          type: boolean
+          default: true
+          description: Fail verdict on destructive data-loss statements (DROP TABLE, DROP COLUMN, TRUNCATE, narrowing ALTER TYPE).
+        fail_on_non_concurrent_index:
+          type: boolean
+          default: true
+          description: Fail verdict on CREATE [UNIQUE] INDEX without CONCURRENTLY on existing tables.
+        fail_on_invalid_constraint:
+          type: boolean
+          default: false
+          description: Fail verdict when new unvalidated constraints (convalidated = false) remain after execution.
+        reset_after:
+          type: boolean
+          default: false
+          description: Reset the clone back to its snapshot after verification finishes.
+    MigrationVerdict:
+      type: object
+      description: Machine-readable migration verification result.
+      properties:
+        verdict:
+          type: string
+          enum: [pass, warn, fail]
+        exit_code:
+          type: integer
+          enum: [0, 2, 4]
+          description: "0 = pass or warn; 2 = invalid request; 4 = policy failure, lock violation, SQL error, or post-check failure."
+        execution_time_ms:
+          type: integer
+          format: int64
+        succeeded:
+          type: boolean
+        error:
+          $ref: '#/components/schemas/MigrationError'
+        locks:
+          type: array
+          items:
+            $ref: '#/components/schemas/MigrationLock'
+        rewrites:
+          type: array
+          items:
+            $ref: '#/components/schemas/TableRewrite'
+        hazards:
+          type: array
+          items:
+            $ref: '#/components/schemas/MigrationHazard'
+        invalid_constraints:
+          type: array
+          items:
+            $ref: '#/components/schemas/InvalidConstraint'
+        summary:
+          type: string
+    MigrationError:
+      type: object
+      properties:
+        statement_index:
+          type: integer
+        sqlstate:
+          type: string
+        message:
+          type: string
+        detail:
+          type: string
+        hint:
+          type: string
+    MigrationLock:
+      type: object
+      properties:
+        relation:
+          type: string
+        lock_mode:
+          type: string
+        duration_ms:
+          type: integer
+          format: int64
+        max_duration_ms:
+          type: integer
+          format: int64
+    TableRewrite:
+      type: object
+      properties:
+        schema:
+          type: string
+        table:
+          type: string
+        old_relfilenode:
+          type: integer
+        new_relfilenode:
+          type: integer
+        size_bytes:
+          type: integer
+          format: int64
+    MigrationHazard:
+      type: object
+      properties:
+        code:
+          type: string
+        severity:
+          type: string
+          enum: [error, warning, info]
+        statement_index:
+          type: integer
+        message:
+          type: string
+        relation:
+          type: string
+        suggestion:
+          type: string
+    InvalidConstraint:
+      type: object
+      properties:
+        schema:
+          type: string
+        table:
+          type: string
+        constraint_name:
+          type: string

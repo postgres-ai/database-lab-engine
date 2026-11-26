@@ -20,7 +20,9 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
-// Testable hooks for clone lookup, DB connection opening, and post-verification reset.
+const noStatementIdx = -1
+
+// testable hooks for clone lookup, DB connection opening, and post-verification reset.
 var (
 	openVerdictDB = func(ctx context.Context, clone *models.Clone, socketDir string) (observer.MigrationDB, error) {
 		return observer.OpenPGXMigrationDB(ctx, clone, socketDir)
@@ -129,46 +131,9 @@ func (s *Server) verifyMigration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate request payload before touching the clone or opening DB connections.
-	if len(observer.ExtractStatements(*req)) == 0 {
-		verdict := observer.NewMigrationVerifier().AnalyzeOnly(*req)
-		if err := api.WriteJSON(w, http.StatusBadRequest, verdict); err != nil {
-			api.SendError(w, r, err)
-		}
-
-		return
-	}
-
-	if _, _, err := observer.ParsePGTimeout(req.EffectiveLockTimeout()); err != nil {
-		verdict := models.MigrationVerdict{
-			Verdict:            models.VerdictFail,
-			ExitCode:           models.ExitCodeInvalidRequest,
-			Succeeded:          false,
-			Locks:              []models.MigrationLock{},
-			Rewrites:           []models.TableRewrite{},
-			Hazards:            []models.MigrationHazard{},
-			InvalidConstraints: []models.InvalidConstraint{},
-			Summary:            fmt.Sprintf("Invalid lock_timeout: %s", err.Error()),
-		}
-		if writeErr := api.WriteJSON(w, http.StatusBadRequest, verdict); writeErr != nil {
-			api.SendError(w, r, writeErr)
-		}
-
-		return
-	}
-
-	if _, _, err := observer.ParsePGTimeout(req.EffectiveStatementTimeout()); err != nil {
-		verdict := models.MigrationVerdict{
-			Verdict:            models.VerdictFail,
-			ExitCode:           models.ExitCodeInvalidRequest,
-			Succeeded:          false,
-			Locks:              []models.MigrationLock{},
-			Rewrites:           []models.TableRewrite{},
-			Hazards:            []models.MigrationHazard{},
-			InvalidConstraints: []models.InvalidConstraint{},
-			Summary:            fmt.Sprintf("Invalid statement_timeout: %s", err.Error()),
-		}
-		if writeErr := api.WriteJSON(w, http.StatusBadRequest, verdict); writeErr != nil {
+	// validate request payload before touching the clone or opening DB connections.
+	if errVerdict, invalid := validateVerifyMigrationRequest(*req); invalid {
+		if writeErr := api.WriteJSON(w, http.StatusBadRequest, errVerdict); writeErr != nil {
 			api.SendError(w, r, writeErr)
 		}
 
@@ -194,7 +159,7 @@ func (s *Server) verifyMigration(w http.ResponseWriter, r *http.Request) {
 	verifier := observer.NewMigrationVerifier()
 	verdict := verifier.Verify(r.Context(), migDB, *req)
 
-	// Close database sessions before an optional clone reset.
+	// close database sessions before an optional clone reset.
 	if err := migDB.Close(context.Background()); err != nil {
 		log.Warn(fmt.Sprintf("failed to close migration verifier connections for clone %s: %v", cloneID, err))
 	}
@@ -202,17 +167,55 @@ func (s *Server) verifyMigration(w http.ResponseWriter, r *http.Request) {
 	if req.ResetAfter {
 		if err := resetVerdictClone(s, cloneID); err != nil {
 			log.Err(fmt.Sprintf("failed to reset clone %s after migration verification: %v", cloneID, err))
-			verdict.Hazards = append(verdict.Hazards, models.MigrationHazard{
-				Code:           "CLONE_RESET_FAILED",
-				Severity:       models.HazardSeverityWarning,
-				StatementIndex: -1,
-				Message:        fmt.Sprintf("Failed to reset clone after verification: %s", err.Error()),
-			})
+			recordCloneResetFailure(&verdict, err)
 		}
 	}
 
 	if err := api.WriteJSON(w, http.StatusOK, verdict); err != nil {
 		api.SendError(w, r, err)
 		return
+	}
+}
+
+func validateVerifyMigrationRequest(req models.VerifyMigrationRequest) (models.MigrationVerdict, bool) {
+	if len(observer.ExtractStatements(req)) == 0 {
+		return observer.NewMigrationVerifier().AnalyzeOnly(req), true
+	}
+
+	if _, _, err := observer.ParsePGTimeout(req.EffectiveLockTimeout()); err != nil {
+		return newInvalidVerdictResponse(fmt.Sprintf("Invalid lock_timeout: %s", err.Error())), true
+	}
+
+	if _, _, err := observer.ParsePGTimeout(req.EffectiveStatementTimeout()); err != nil {
+		return newInvalidVerdictResponse(fmt.Sprintf("Invalid statement_timeout: %s", err.Error())), true
+	}
+
+	return models.MigrationVerdict{}, false
+}
+
+func newInvalidVerdictResponse(summary string) models.MigrationVerdict {
+	return models.MigrationVerdict{
+		Verdict:            models.VerdictFail,
+		ExitCode:           models.ExitCodeInvalidRequest,
+		Succeeded:          false,
+		Locks:              []models.MigrationLock{},
+		Rewrites:           []models.TableRewrite{},
+		Hazards:            []models.MigrationHazard{},
+		InvalidConstraints: []models.InvalidConstraint{},
+		Summary:            summary,
+	}
+}
+
+func recordCloneResetFailure(verdict *models.MigrationVerdict, err error) {
+	verdict.Hazards = append(verdict.Hazards, models.MigrationHazard{
+		Code:           observer.HazardCloneResetFailed,
+		Severity:       models.HazardSeverityWarning,
+		StatementIndex: noStatementIdx,
+		Message:        fmt.Sprintf("Failed to reset clone after verification: %s", err.Error()),
+	})
+
+	if verdict.Verdict == models.VerdictPass {
+		verdict.Verdict = models.VerdictWarn
+		verdict.Summary = fmt.Sprintf("%s Clone reset failed: %s.", verdict.Summary, err.Error())
 	}
 }

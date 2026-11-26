@@ -70,6 +70,8 @@ func (s *stubMigrationDB) SetTimeout(_ context.Context, _, _ string) error { ret
 
 func (s *stubMigrationDB) ExecStatement(_ context.Context, _ string) error { return s.execErr }
 
+func (s *stubMigrationDB) Rollback(_ context.Context) (bool, error) { return false, nil }
+
 func (s *stubMigrationDB) Close(_ context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -97,7 +99,7 @@ func TestVerdictRoutes_AnalyzeEndpoint(t *testing.T) {
 		assert.Equal(t, http.StatusUnauthorized, rec.Code)
 	})
 
-	t.Run("safe migration returns 200 pass JSON contract", func(t *testing.T) {
+	t.Run("safe migration returns 200 pass JSON contract with exit_code 0", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/verify-migration/analyze",
 			strings.NewReader(`{"sql":"CREATE INDEX CONCURRENTLY idx_a ON users (id);"}`))
 		req.Header.Set(mw.VerificationTokenHeader, "secret-token")
@@ -120,6 +122,21 @@ func TestVerdictRoutes_AnalyzeEndpoint(t *testing.T) {
 		assert.Equal(t, models.ExitCodeOK, verdict.ExitCode)
 		assert.True(t, verdict.Succeeded)
 		assert.Empty(t, verdict.Hazards)
+	})
+
+	t.Run("warning hazard returns 200 warn with exit_code 0", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/verify-migration/analyze",
+			strings.NewReader(`{"sql":"LOCK TABLE orders IN ACCESS EXCLUSIVE MODE;"}`))
+		req.Header.Set(mw.VerificationTokenHeader, "secret-token")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var verdict models.MigrationVerdict
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &verdict))
+		assert.Equal(t, models.VerdictWarn, verdict.Verdict)
+		assert.Equal(t, models.ExitCodeOK, verdict.ExitCode)
 	})
 
 	t.Run("non-concurrent index returns 200 with fail verdict and exit_code 4", func(t *testing.T) {
@@ -154,13 +171,22 @@ func TestVerdictRoutes_AnalyzeEndpoint(t *testing.T) {
 		assert.Equal(t, models.ExitCodeInvalidRequest, verdict.ExitCode)
 	})
 
-	t.Run("null body returns 400", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/verify-migration/analyze", strings.NewReader("null"))
-		req.Header.Set(mw.VerificationTokenHeader, "secret-token")
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
-
-		assert.Equal(t, http.StatusBadRequest, rec.Code)
+	t.Run("empty body, null body, and malformed json return 400", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body *http.Request
+		}{
+			{name: "no body", body: httptest.NewRequest(http.MethodPost, "/verify-migration/analyze", http.NoBody)},
+			{name: "null body", body: httptest.NewRequest(http.MethodPost, "/verify-migration/analyze", strings.NewReader("null"))},
+			{name: "malformed json", body: httptest.NewRequest(http.MethodPost, "/verify-migration/analyze", strings.NewReader("{bad"))},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tc.body.Header.Set(mw.VerificationTokenHeader, "secret-token")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, tc.body)
+				assert.Equal(t, http.StatusBadRequest, rec.Code)
+			})
+		}
 	})
 }
 
@@ -174,10 +200,28 @@ func TestVerdictRoutes_CloneVerifyMigrationEndpoint(t *testing.T) {
 		resetVerdictClone = origReset
 	})
 
+	pl, err := platform.New(context.Background(), platform.Config{}, "instanceID")
+	require.NoError(t, err)
+
+	authServer := &Server{
+		Config:   &srvCfg.Config{VerificationToken: "secret-token"},
+		Platform: pl,
+	}
+	authRouter := authServer.newRouter()
+
 	s := &Server{Config: &srvCfg.Config{}}
 	router := s.newRouter()
 
-	t.Run("executes migration, detects rewrite, and returns full JSON contract", func(t *testing.T) {
+	t.Run("missing authorization token returns 401", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/clone/clone-1/verify-migration",
+			strings.NewReader(`{"sql":"SELECT 1;"}`))
+		rec := httptest.NewRecorder()
+		authRouter.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	})
+
+	t.Run("executes migration, detects rewrite, resets clone, and returns exit_code 4", func(t *testing.T) {
 		stubDB := &stubMigrationDB{
 			beforeRelations: []observer.RelationSnapshot{
 				{OID: 100, Schema: "public", Name: "payments", Relfilenode: 100, SizeBytes: 1024},
@@ -228,6 +272,78 @@ func TestVerdictRoutes_CloneVerifyMigrationEndpoint(t *testing.T) {
 		assert.Equal(t, int64(2048), verdict.Rewrites[0].SizeBytes)
 	})
 
+	t.Run("passing migration returns 200 with exit_code 0", func(t *testing.T) {
+		stubDB := &stubMigrationDB{}
+
+		getVerdictClone = func(_ *Server, cloneID string) (*models.Clone, string, error) {
+			return &models.Clone{ID: cloneID, DB: models.Database{Port: "6000", DBName: "app"}}, "", nil
+		}
+		openVerdictDB = func(_ context.Context, clone *models.Clone, _ string) (observer.MigrationDB, error) {
+			assert.Equal(t, "app", clone.DB.DBName)
+			return stubDB, nil
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/clone/clone-1/verify-migration",
+			strings.NewReader(`{"sql":"SELECT 1;"}`))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var verdict models.MigrationVerdict
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &verdict))
+		assert.Equal(t, models.VerdictPass, verdict.Verdict)
+		assert.Equal(t, models.ExitCodeOK, verdict.ExitCode)
+		assert.True(t, verdict.Succeeded)
+		assert.True(t, stubDB.closed)
+	})
+
+	t.Run("reset_after failure appends CLONE_RESET_FAILED hazard and bumps pass to warn", func(t *testing.T) {
+		stubDB := &stubMigrationDB{}
+
+		getVerdictClone = func(_ *Server, cloneID string) (*models.Clone, string, error) {
+			return &models.Clone{ID: cloneID, DB: models.Database{Port: "6000", DBName: "app"}}, "", nil
+		}
+		openVerdictDB = func(_ context.Context, _ *models.Clone, _ string) (observer.MigrationDB, error) {
+			return stubDB, nil
+		}
+		resetVerdictClone = func(_ *Server, _ string) error {
+			return errors.New("zfs rollback failed")
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/clone/clone-1/verify-migration",
+			strings.NewReader(`{"sql":"SELECT 1;","reset_after":true}`))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var verdict models.MigrationVerdict
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &verdict))
+		assert.Equal(t, models.VerdictWarn, verdict.Verdict)
+		assert.Equal(t, models.ExitCodeOK, verdict.ExitCode)
+		require.Len(t, verdict.Hazards, 1)
+		assert.Equal(t, observer.HazardCloneResetFailed, verdict.Hazards[0].Code)
+		assert.Equal(t, models.HazardSeverityWarning, verdict.Hazards[0].Severity)
+		assert.Contains(t, verdict.Summary, "zfs rollback failed")
+	})
+
+	t.Run("openVerdictDB failure returns 500", func(t *testing.T) {
+		getVerdictClone = func(_ *Server, cloneID string) (*models.Clone, string, error) {
+			return &models.Clone{ID: cloneID, DB: models.Database{Port: "6000"}}, "", nil
+		}
+		openVerdictDB = func(_ context.Context, _ *models.Clone, _ string) (observer.MigrationDB, error) {
+			return nil, errors.New("connection refused")
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/clone/clone-1/verify-migration",
+			strings.NewReader(`{"sql":"SELECT 1;"}`))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	})
+
 	t.Run("unknown clone returns 404", func(t *testing.T) {
 		getVerdictClone = func(_ *Server, _ string) (*models.Clone, string, error) {
 			return nil, "", errors.New("clone not found")
@@ -241,23 +357,68 @@ func TestVerdictRoutes_CloneVerifyMigrationEndpoint(t *testing.T) {
 		assert.Equal(t, http.StatusNotFound, rec.Code)
 	})
 
-	t.Run("invalid timeout returns 400 with exit_code 2 before clone lookup", func(t *testing.T) {
+	t.Run("invalid payloads return 400 before clone lookup", func(t *testing.T) {
 		lookupCalled := false
 		getVerdictClone = func(_ *Server, _ string) (*models.Clone, string, error) {
 			lookupCalled = true
 			return nil, "", errors.New("should not be called")
 		}
 
-		req := httptest.NewRequest(http.MethodPost, "/clone/clone-1/verify-migration",
-			strings.NewReader(`{"sql":"SELECT 1;","lock_timeout":"not-a-duration"}`))
+		cases := []struct {
+			name         string
+			body         string
+			noBody       bool
+			wantExitCode int
+		}{
+			{name: "empty body", noBody: true},
+			{name: "null body", body: "null"},
+			{name: "malformed json", body: "{not-json"},
+			{name: "empty sql", body: `{"sql":"   "}`, wantExitCode: models.ExitCodeInvalidRequest},
+			{name: "invalid lock_timeout", body: `{"sql":"SELECT 1;","lock_timeout":"bad"}`, wantExitCode: models.ExitCodeInvalidRequest},
+			{name: "invalid statement_timeout", body: `{"sql":"SELECT 1;","statement_timeout":"bad"}`, wantExitCode: models.ExitCodeInvalidRequest},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				lookupCalled = false
+
+				var req *http.Request
+				if tc.noBody {
+					req = httptest.NewRequest(http.MethodPost, "/clone/clone-1/verify-migration", http.NoBody)
+				} else {
+					req = httptest.NewRequest(http.MethodPost, "/clone/clone-1/verify-migration", strings.NewReader(tc.body))
+				}
+
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				assert.False(t, lookupCalled)
+
+				if tc.wantExitCode != 0 {
+					var verdict models.MigrationVerdict
+					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &verdict))
+					assert.Equal(t, tc.wantExitCode, verdict.ExitCode)
+				}
+			})
+		}
+	})
+
+	t.Run("empty clone ID returns 400", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/clone//verify-migration", strings.NewReader(`{"sql":"SELECT 1;"}`))
 		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
+		s.verifyMigration(rec, req)
 
-		require.Equal(t, http.StatusBadRequest, rec.Code)
-		assert.False(t, lookupCalled)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+	})
 
-		var verdict models.MigrationVerdict
-		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &verdict))
-		assert.Equal(t, models.ExitCodeInvalidRequest, verdict.ExitCode)
+	t.Run("default hooks reject nil cloning service", func(t *testing.T) {
+		_, _, err := origGet(&Server{}, "clone-1")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cloning service is not initialized")
+
+		err = origReset(&Server{}, "clone-1")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cloning service is not initialized")
 	})
 }
