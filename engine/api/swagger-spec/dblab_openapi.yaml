@@ -1854,6 +1854,65 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /diff:
+    post:
+      tags:
+      - Clones
+      summary: Compare the schema and data of two clones
+      description: "Compares the source clone (baseline) with the target clone (changed side).
+        The response lists structural differences (schemas, tables, columns, indexes, constraints,
+        row level security policies, views, functions, enums), idempotent migration SQL that turns
+        the source schema into the target schema, and optionally PostgREST breaking-change warnings
+        and per-table row and size deltas. Both clones must be in the OK state; they are read in
+        read-only transactions. System schemas are always excluded, and so are objects that belong
+        to extensions. Small tables (up to 10000 estimated rows, at most 100 per clone) are counted
+        exactly; larger ones use planner estimates."
+      operationId: diffClones
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      requestBody:
+        description: Diff request
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiffRequest'
+      responses:
+        200:
+          description: Successful operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiffResponse'
+        400:
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: A clone was not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        500:
+          description: A clone could not be inspected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /observation/start:
     post:
       tags:
@@ -2701,6 +2760,119 @@ components:
           type: array
           items:
             type: string
+    DiffRequest:
+      type: object
+      required:
+      - sourceCloneId
+      - targetCloneId
+      properties:
+        sourceCloneId:
+          type: string
+          description: Baseline clone
+        targetCloneId:
+          type: string
+          description: Changed clone
+        schemas:
+          type: array
+          description: "Schemas to compare; empty compares every non-system schema. When
+            includePostgREST is set, the exposed schemas are added."
+          items:
+            type: string
+        includeData:
+          type: boolean
+          description: Report per-table row and size deltas
+        includePostgREST:
+          type: boolean
+          description: Detect changes that break a PostgREST API
+        postgrestSchemas:
+          type: array
+          description: Schemas exposed by PostgREST; defaults to ["public"]
+          items:
+            type: string
+    DiffResponse:
+      type: object
+      properties:
+        sourceCloneId:
+          type: string
+        targetCloneId:
+          type: string
+        generatedAt:
+          type: string
+          format: date-time
+        hasSchemaChanges:
+          type: boolean
+        hasBreakingPostgREST:
+          type: boolean
+        schemaDiff:
+          type: object
+          description: "Differences grouped by object kind; every entry carries a change of
+            added, dropped or modified."
+          properties:
+            schemas:
+              type: array
+              items:
+                type: object
+            tables:
+              type: array
+              items:
+                type: object
+            views:
+              type: array
+              items:
+                type: object
+            functions:
+              type: array
+              items:
+                type: object
+            enums:
+              type: array
+              items:
+                type: object
+        migrationSQL:
+          type: string
+          description: "Idempotent migration from the source to the target schema; empty when the
+            schemas match. Destructive statements are preceded by a warning comment."
+        postgrestWarnings:
+          type: array
+          items:
+            type: object
+            properties:
+              severity:
+                type: string
+                enum: [breaking, warning]
+              code:
+                type: string
+              object:
+                type: string
+              message:
+                type: string
+        dataDeltas:
+          type: array
+          items:
+            type: object
+            properties:
+              schema:
+                type: string
+              table:
+                type: string
+              sourceRows:
+                type: integer
+              targetRows:
+                type: integer
+              rowDelta:
+                type: integer
+              sourceBytes:
+                type: integer
+              targetBytes:
+                type: integer
+              byteDelta:
+                type: integer
+              exact:
+                type: boolean
+        summary:
+          type: object
+          additionalProperties:
+            type: integer
     Error:
       type: object
       properties:
