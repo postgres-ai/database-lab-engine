@@ -413,6 +413,11 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.Cloning.HasUnsettledRewind(snapshotRequest.CloneID) {
+		api.SendBadRequestError(w, r, "clone is being rewound")
+		return
+	}
+
 	fsm, err := s.pm.GetFSManager(clone.Snapshot.Pool)
 
 	if err != nil {

@@ -99,6 +99,7 @@ func TestCheckpointRoutes(t *testing.T) {
 		{name: "create", method: http.MethodPost, target: "/clone/c1/checkpoint", body: `{"name":"cp1","message":"m","auto":true}`,
 			wantCode: http.StatusCreated, wantCall: "create:c1"},
 		{name: "list", method: http.MethodGet, target: "/clone/c1/checkpoints", wantCode: http.StatusOK, wantCall: "list:c1"},
+		{name: "list singular alias", method: http.MethodGet, target: "/clone/c1/checkpoint", wantCode: http.StatusOK, wantCall: "list:c1"},
 		{name: "rewind", method: http.MethodPost, target: "/clone/c1/checkpoint/cp1/rewind", wantCode: http.StatusOK, wantCall: "rewind:c1:cp1"},
 		{name: "delete", method: http.MethodDelete, target: "/clone/c1/checkpoint/cp1", wantCode: http.StatusNoContent, wantCall: "delete:c1:cp1"},
 	}
@@ -118,8 +119,18 @@ func TestCheckpointRoutesRequireAuth(t *testing.T) {
 	svc := &fakeCheckpointService{}
 	r := newCheckpointRouter(svc, false)
 
-	for _, target := range []string{"/clone/c1/checkpoint", "/clone/c1/checkpoint/cp1/rewind"} {
-		rec := serveCheckpoint(t, r, http.MethodPost, target, `{"name":"x"}`, false)
+	for _, req := range []struct {
+		method string
+		target string
+		body   string
+	}{
+		{method: http.MethodPost, target: "/clone/c1/checkpoint", body: `{"name":"x"}`},
+		{method: http.MethodGet, target: "/clone/c1/checkpoints"},
+		{method: http.MethodGet, target: "/clone/c1/checkpoint"},
+		{method: http.MethodPost, target: "/clone/c1/checkpoint/cp1/rewind"},
+		{method: http.MethodDelete, target: "/clone/c1/checkpoint/cp1"},
+	} {
+		rec := serveCheckpoint(t, r, req.method, req.target, req.body, false)
 		assert.Equal(t, http.StatusUnauthorized, rec.Code)
 	}
 
@@ -157,6 +168,7 @@ func TestCheckpointErrorCodes(t *testing.T) {
 		{name: "not found", err: fmt.Errorf("failed: %w", zfs.ErrCheckpointNotFound), wantCode: http.StatusNotFound},
 		{name: "clone not found", err: models.New(models.ErrCodeNotFound, "clone not found"), wantCode: http.StatusNotFound},
 		{name: "rewind blocked", err: zfs.ErrRewindBlocked, wantCode: http.StatusBadRequest},
+		{name: "rewind pg major mismatch", err: zfs.ErrRewindPGMajorMismatch, wantCode: http.StatusBadRequest},
 		{name: "internal", err: fmt.Errorf("zfs exploded"), wantCode: http.StatusInternalServerError},
 	}
 
@@ -212,6 +224,7 @@ func TestCheckpointRoutesRegisteredOnServer(t *testing.T) {
 	assert.ElementsMatch(t, []string{
 		"POST /clone/{id}/checkpoint",
 		"GET /clone/{id}/checkpoints",
+		"GET /clone/{id}/checkpoint",
 		"POST /clone/{id}/checkpoint/{name}/rewind",
 		"DELETE /clone/{id}/checkpoint/{name}",
 	}, paths)

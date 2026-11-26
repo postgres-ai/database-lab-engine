@@ -127,9 +127,10 @@ func (c *Base) Run(ctx context.Context) error {
 		return fmt.Errorf("failed to load stored sessions: %w", err)
 	}
 
-	// Must precede filterRunningClones: an interrupted upgrade has no container, and the filter
-	// drops container-less clones straight into dataset destruction.
+	// Must precede filterRunningClones: an interrupted upgrade or rewind has no container, and the
+	// filter drops container-less clones straight into dataset destruction.
 	c.RecoverInterruptedUpgrades()
+	c.RecoverInterruptedRewinds(ctx)
 
 	c.restartCloneContainers(ctx)
 
@@ -385,26 +386,52 @@ func (c *Base) DestroyClone(cloneID string) error {
 var errNoSession = errors.New("no clone session")
 
 func (c *Base) destroyPreChecks(cloneID string, w *CloneWrapper) error {
-	if w.Clone.IsProtected() && w.Clone.Status.Code != models.StatusFatal {
+	c.cloneMutex.RLock()
+	protected := w.Clone.IsProtected()
+	status := w.Clone.Status
+	c.cloneMutex.RUnlock()
+
+	if protected && status.Code != models.StatusFatal {
 		return models.New(models.ErrCodeBadRequest, "clone is protected")
 	}
 
 	// A destroy in the middle of pg_upgrade would pull the dataset out from under the running
 	// upgrade container.
-	if w.Clone.Status.Code == models.StatusUpgrading {
+	if status.Code == models.StatusUpgrading {
 		return models.New(models.ErrCodeBadRequest, "clone is being upgraded")
+	}
+
+	// A destroy in the middle of a rewind would race with zfs rollback and container restart.
+	if isRewindingStatus(status) {
+		return models.New(models.ErrCodeBadRequest, "clone is being rewound")
 	}
 
 	if c.hasDependentSnapshots(w) {
 		log.Warn("clone has dependent snapshots", cloneID)
 	}
 
-	if err := c.UpdateCloneStatus(cloneID, models.Status{
+	c.cloneMutex.Lock()
+	cur, ok := c.clones[cloneID]
+	if !ok {
+		c.cloneMutex.Unlock()
+		return errors.Errorf("clone %q not found", cloneID)
+	}
+
+	if cur.Clone.Status.Code == models.StatusUpgrading {
+		c.cloneMutex.Unlock()
+		return models.New(models.ErrCodeBadRequest, "clone is being upgraded")
+	}
+
+	if isRewindingStatus(cur.Clone.Status) {
+		c.cloneMutex.Unlock()
+		return models.New(models.ErrCodeBadRequest, "clone is being rewound")
+	}
+
+	cur.Clone.Status = models.Status{
 		Code:    models.StatusDeleting,
 		Message: models.CloneMessageDeleting,
-	}); err != nil {
-		return errors.Wrap(err, "failed to update clone status")
 	}
+	c.cloneMutex.Unlock()
 
 	if w.Session == nil {
 		c.deleteClone(cloneID)
@@ -462,6 +489,10 @@ func (c *Base) destroyClone(cloneID string, w *CloneWrapper) {
 
 	if err := c.provision.CleanupCloneDataset(w.Clone, w.Clone.Snapshot.Pool); err != nil {
 		log.Errf("failed to cleanup clone dataset: %v", err)
+	}
+
+	if err := c.checkpoints().ClearPendingRewind(w.Session, w.Clone); err != nil {
+		log.Dbg("could not clear pending rewind marker on clone destroy:", err)
 	}
 
 	c.SaveClonesState()
@@ -610,8 +641,16 @@ func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) 
 		return models.New(models.ErrCodeBadRequest, "clone is not started yet")
 	}
 
-	if w.Clone.Status.Code == models.StatusUpgrading {
+	c.cloneMutex.RLock()
+	status := w.Clone.Status
+	c.cloneMutex.RUnlock()
+
+	if status.Code == models.StatusUpgrading {
 		return models.New(models.ErrCodeBadRequest, "clone is being upgraded")
+	}
+
+	if isRewindingStatus(status) {
+		return models.New(models.ErrCodeBadRequest, "clone is being rewound")
 	}
 
 	var snapshotID string
@@ -630,12 +669,28 @@ func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) 
 		snapshotID = w.Clone.Snapshot.ID
 	}
 
-	if err := c.UpdateCloneStatus(cloneID, models.Status{
+	c.cloneMutex.Lock()
+	cur, ok := c.clones[cloneID]
+	if !ok {
+		c.cloneMutex.Unlock()
+		return errors.Errorf("clone %q not found", cloneID)
+	}
+
+	if cur.Clone.Status.Code == models.StatusUpgrading {
+		c.cloneMutex.Unlock()
+		return models.New(models.ErrCodeBadRequest, "clone is being upgraded")
+	}
+
+	if isRewindingStatus(cur.Clone.Status) {
+		c.cloneMutex.Unlock()
+		return models.New(models.ErrCodeBadRequest, "clone is being rewound")
+	}
+
+	cur.Clone.Status = models.Status{
 		Code:    models.StatusResetting,
 		Message: models.CloneMessageResetting,
-	}); err != nil {
-		return errors.Wrap(err, "failed to update clone status")
 	}
+	c.cloneMutex.Unlock()
 
 	if c.hasDependentSnapshots(w) {
 		log.Warn("clone has dependent snapshots", cloneID)
@@ -971,13 +1026,21 @@ func (c *Base) isIdleClone(wrapper *CloneWrapper) (bool, error) {
 	idleDuration := time.Duration(c.Config().MaxIdleMinutes) * time.Minute
 	minimumTime := currentTime.Add(-idleDuration)
 
-	if wrapper.Clone.IsProtected() || wrapper.Clone.Status.Code == models.StatusExporting ||
-		wrapper.Clone.Status.Code == models.StatusUpgrading || wrapper.TimeStartedAt.After(minimumTime) ||
+	c.cloneMutex.RLock()
+	protected := wrapper.Clone.IsProtected()
+	status := wrapper.Clone.Status
+	timeStartedAt := wrapper.TimeStartedAt
+	cloneCopy := *wrapper.Clone
+	session := wrapper.Session
+	c.cloneMutex.RUnlock()
+
+	if protected || status.Code == models.StatusExporting ||
+		status.Code == models.StatusUpgrading || isRewindingStatus(status) ||
+		c.hasPendingRewind(session, &cloneCopy) ||
+		timeStartedAt.After(minimumTime) ||
 		c.hasDependentSnapshots(wrapper) {
 		return false, nil
 	}
-
-	session := wrapper.Session
 
 	if session == nil {
 		if wrapper.Clone.Status.Code == models.StatusFatal {

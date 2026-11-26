@@ -13,6 +13,7 @@ type Checkpoint struct {
 	CreatedAt   *LocalTime `json:"createdAt"`
 	Message     string     `json:"message,omitempty"`
 	Auto        bool       `json:"auto"`
+	PGMajor     string     `json:"pgMajor,omitempty"`
 	DataStateAt *LocalTime `json:"dataStateAt,omitempty"`
 	DurationMs  int64      `json:"durationMs,omitempty"`
 }

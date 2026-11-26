@@ -122,8 +122,9 @@ func (c *Base) filterRunningClones(ctx context.Context) {
 		// Only the removal is skipped, never the clone-count bookkeeping below: the origin
 		// snapshot is what a reprovision falls back on, so it has to keep counting this clone.
 		pendingUpgrade := c.provision.HasPendingUpgrade(wrapper.Session, wrapper.Clone)
+		pendingRewind := c.hasPendingRewind(wrapper.Session, wrapper.Clone)
 
-		if !pendingUpgrade && !c.provision.IsCloneRunning(ctx, wrapper.Clone.ID) {
+		if !pendingUpgrade && !pendingRewind && !c.provision.IsCloneRunning(ctx, wrapper.Clone.ID) {
 			delete(c.clones, cloneID)
 		}
 

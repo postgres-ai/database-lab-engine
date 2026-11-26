@@ -1914,6 +1914,57 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+    get:
+      tags:
+      - Clones
+      summary: List checkpoints of a clone (alias)
+      description: Alias of GET /clone/{id}/checkpoints. Lists the checkpoints of the clone, oldest first.
+      operationId: listCheckpointsAlias
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
+        description: Clone ID
+      responses:
+        200:
+          description: Checkpoints of the clone
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Checkpoint'
+        400:
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        500:
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /clone/{id}/checkpoints:
     get:
       tags:
@@ -2947,6 +2998,8 @@ components:
           type: string
         auto:
           type: boolean
+        pgMajor:
+          type: string
         dataStateAt:
           type: string
           format: date-time

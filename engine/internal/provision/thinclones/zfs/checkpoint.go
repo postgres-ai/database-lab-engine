@@ -20,16 +20,17 @@ const (
 	// CheckpointPrefix prefixes the snapshot part of every checkpoint snapshot name.
 	CheckpointPrefix = "cp_"
 
-	checkpointProp     = "dle:checkpoint"
-	checkpointNameProp = "dle:checkpoint_name"
-	checkpointAutoProp = "dle:checkpoint_auto"
-	checkpointMsgProp  = "dle:checkpoint_msg"
-	checkpointTimeProp = "dle:created_at"
+	checkpointProp        = "dle:checkpoint"
+	checkpointNameProp    = "dle:checkpoint_name"
+	checkpointAutoProp    = "dle:checkpoint_auto"
+	checkpointMsgProp     = "dle:checkpoint_msg"
+	checkpointTimeProp    = "dle:created_at"
+	checkpointPGMajorProp = "dle:pg_major"
 
 	// maxCheckpointMessageLen keeps the encoded message well below the 8 KiB limit of a ZFS user property value.
 	maxCheckpointMessageLen = 1024
 
-	checkpointListColumns = 7
+	checkpointListColumns = 8
 )
 
 var (
@@ -40,6 +41,9 @@ var (
 	// checkpointDatasetRe accepts ZFS filesystem names without a snapshot part and without shell metacharacters.
 	checkpointDatasetRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$`)
 
+	// checkpointPGMajorRe accepts PostgreSQL major version strings (e.g. "16", "17", "9.6") without shell metacharacters.
+	checkpointPGMajorRe = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+
 	// ErrInvalidCheckpointName reports a checkpoint name outside the accepted pattern.
 	ErrInvalidCheckpointName = models.New(models.ErrCodeBadRequest,
 		"invalid checkpoint name: use 1-64 characters [a-zA-Z0-9._-], starting with a letter or a digit")
@@ -47,6 +51,10 @@ var (
 	// ErrInvalidCheckpointMessage reports a checkpoint message that is too long.
 	ErrInvalidCheckpointMessage = models.New(models.ErrCodeBadRequest,
 		fmt.Sprintf("checkpoint message must not exceed %d bytes", maxCheckpointMessageLen))
+
+	// ErrInvalidPGMajor reports a PostgreSQL major version string outside the accepted pattern.
+	ErrInvalidPGMajor = models.New(models.ErrCodeBadRequest,
+		"invalid PostgreSQL major version")
 
 	// ErrCheckpointNotFound reports a checkpoint that does not exist on the clone dataset.
 	ErrCheckpointNotFound = models.New(models.ErrCodeNotFound, "checkpoint not found")
@@ -57,6 +65,10 @@ var (
 	// ErrRewindBlocked reports a rewind that would destroy a snapshot that is not a checkpoint, such as a branch commit.
 	ErrRewindBlocked = models.New(models.ErrCodeBadRequest,
 		"cannot rewind: the clone has snapshots newer than the checkpoint that are not checkpoints (e.g. commits)")
+
+	// ErrRewindPGMajorMismatch reports a rewind whose checkpoint belongs to a different PostgreSQL major version.
+	ErrRewindPGMajorMismatch = models.New(models.ErrCodeBadRequest,
+		"cannot rewind across a PostgreSQL major version upgrade")
 )
 
 // CheckpointOptions describes a checkpoint to take.
@@ -64,6 +76,7 @@ type CheckpointOptions struct {
 	Name    string
 	Message string
 	Auto    bool
+	PGMajor string
 }
 
 // datasetSnapshot is one snapshot of a clone dataset, in creation order, with its checkpoint metadata.
@@ -100,6 +113,25 @@ func validateCheckpointTarget(cloneDataset, name string) error {
 	return ValidateCheckpointName(name)
 }
 
+// CheckRewindPGMajor refuses a rewind when the checkpoint was taken on a different PostgreSQL
+// major version than the clone is currently running. Empty values are tolerated so checkpoints
+// taken before dle:pg_major was recorded remain rewindable.
+func CheckRewindPGMajor(checkpointMajor, currentMajor string) error {
+	cpMajor := strings.TrimSpace(checkpointMajor)
+	curMajor := strings.TrimSpace(currentMajor)
+
+	if cpMajor == "" || curMajor == "" {
+		return nil
+	}
+
+	if cpMajor != curMajor {
+		return fmt.Errorf("%w: checkpoint was taken on PostgreSQL %s, clone is running PostgreSQL %s",
+			ErrRewindPGMajorMismatch, cpMajor, curMajor)
+	}
+
+	return nil
+}
+
 // CreateCheckpoint takes a crash-consistent snapshot of cloneDataset. PGDATA and pg_wal live on the same dataset,
 // so an atomic ZFS snapshot holds a state PostgreSQL recovers from like after a power loss. The snapshot and its
 // metadata are created by a single command, so a checkpoint never exists without its properties.
@@ -110,6 +142,11 @@ func (m *Manager) CreateCheckpoint(cloneDataset string, opts CheckpointOptions) 
 
 	if len(opts.Message) > maxCheckpointMessageLen {
 		return models.Checkpoint{}, ErrInvalidCheckpointMessage
+	}
+
+	opts.PGMajor = strings.TrimSpace(opts.PGMajor)
+	if opts.PGMajor != "" && !checkpointPGMajorRe.MatchString(opts.PGMajor) {
+		return models.Checkpoint{}, fmt.Errorf("%w: %q", ErrInvalidPGMajor, opts.PGMajor)
 	}
 
 	snapshots, err := m.listDatasetSnapshots(cloneDataset)
@@ -136,16 +173,23 @@ func (m *Manager) CreateCheckpoint(cloneDataset string, opts CheckpointOptions) 
 		CreatedAt:  models.NewLocalTime(createdAt),
 		Message:    opts.Message,
 		Auto:       opts.Auto,
+		PGMajor:    opts.PGMajor,
 	}, nil
 }
 
 func createCheckpointCommand(snapshotName string, opts CheckpointOptions, createdAt time.Time) string {
-	return fmt.Sprintf("zfs snapshot -o %s=true -o %s=%s -o %s=%t -o %s=%s -o %s=%s %s",
+	pgMajor := opts.PGMajor
+	if pgMajor == "" {
+		pgMajor = empty
+	}
+
+	return fmt.Sprintf("zfs snapshot -o %s=true -o %s=%s -o %s=%t -o %s=%s -o %s=%s -o %s=%s %s",
 		checkpointProp,
 		checkpointNameProp, opts.Name,
 		checkpointAutoProp, opts.Auto,
 		checkpointMsgProp, encodeCheckpointMessage(opts.Message),
 		checkpointTimeProp, createdAt.Format(time.RFC3339Nano),
+		checkpointPGMajorProp, pgMajor,
 		snapshotName)
 }
 
@@ -289,8 +333,8 @@ func findSnapshot(snapshots []datasetSnapshot, snapshotName string) int {
 // listDatasetSnapshots lists the direct snapshots of cloneDataset in creation order. createtxg orders snapshots
 // taken within the same second, which the creation property cannot.
 func (m *Manager) listDatasetSnapshots(cloneDataset string) ([]datasetSnapshot, error) {
-	cmd := fmt.Sprintf("zfs list -H -p -t snapshot -d 1 -s createtxg -o name,creation,%s,%s,%s,%s,%s %s",
-		checkpointProp, checkpointNameProp, checkpointAutoProp, checkpointMsgProp, checkpointTimeProp, cloneDataset)
+	cmd := fmt.Sprintf("zfs list -H -p -t snapshot -d 1 -s createtxg -o name,creation,%s,%s,%s,%s,%s,%s %s",
+		checkpointProp, checkpointNameProp, checkpointAutoProp, checkpointMsgProp, checkpointTimeProp, checkpointPGMajorProp, cloneDataset)
 
 	out, err := m.runner.Run(cmd, false)
 	if err != nil {
@@ -331,6 +375,11 @@ func checkpointFromFields(cloneDataset string, fields []string) models.Checkpoin
 		createdAt = parseUnixSeconds(fields[1])
 	}
 
+	pgMajor := fields[7]
+	if pgMajor == empty {
+		pgMajor = ""
+	}
+
 	return models.Checkpoint{
 		Name:       name,
 		SnapshotID: fields[0],
@@ -338,6 +387,7 @@ func checkpointFromFields(cloneDataset string, fields []string) models.Checkpoin
 		CreatedAt:  models.NewLocalTime(createdAt),
 		Message:    decodeCheckpointMessage(fields[5]),
 		Auto:       fields[4] == "true",
+		PGMajor:    pgMajor,
 	}
 }
 

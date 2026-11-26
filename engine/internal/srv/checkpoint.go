@@ -47,6 +47,7 @@ func (s *Server) isCloneObserved(cloneID string) bool {
 func (h checkpointHandlers) register(r *mux.Router, authMW *mw.Auth) {
 	r.HandleFunc("/clone/{id}/checkpoint", authMW.Authorized(h.create)).Methods(http.MethodPost)
 	r.HandleFunc("/clone/{id}/checkpoints", authMW.Authorized(h.list)).Methods(http.MethodGet)
+	r.HandleFunc("/clone/{id}/checkpoint", authMW.Authorized(h.list)).Methods(http.MethodGet)
 	r.HandleFunc("/clone/{id}/checkpoint/{name}/rewind", authMW.Authorized(h.rewind)).Methods(http.MethodPost)
 	r.HandleFunc("/clone/{id}/checkpoint/{name}", authMW.Authorized(h.delete)).Methods(http.MethodDelete)
 }

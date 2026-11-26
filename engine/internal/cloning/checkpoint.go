@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	cloneMessageRewinding     = "Clone is being rewound to a checkpoint."
-	cloneMessageRewindWarning = "Rewind to a checkpoint failed"
+	cloneMessageRewinding       = "Clone is being rewound to a checkpoint."
+	cloneMessageRewindWarning   = "Rewind to a checkpoint failed"
+	cloneMessageRewindRecovered = "Rewind was interrupted; the clone was restarted."
+	cloneMessageRewindUnsettled = "Rewind did not settle. The clone is not running; recovery will retry when the engine restarts."
 )
 
 // checkpointProvisioner is the part of the provisioner that checkpoints and rewinds need.
@@ -30,6 +32,10 @@ type checkpointProvisioner interface {
 	StopCloneForRewind(ctx context.Context, session *resources.Session, clone *models.Clone) error
 	RollbackCheckpoint(session *resources.Session, clone *models.Clone, name string) (models.Checkpoint, error)
 	StartCloneAfterRewind(session *resources.Session, clone *models.Clone) error
+	MarkPendingRewind(session *resources.Session, clone *models.Clone, checkpointName string) error
+	ClearPendingRewind(session *resources.Session, clone *models.Clone) error
+	HasPendingRewind(session *resources.Session, clone *models.Clone) bool
+	RecoverRewind(ctx context.Context, session *resources.Session, clone *models.Clone) error
 }
 
 // cloneSnapshot is a consistent copy of what a checkpoint operation reads from a clone wrapper.
@@ -44,6 +50,99 @@ func (c *Base) checkpoints() checkpointProvisioner {
 	}
 
 	return c.provision
+}
+
+func isRewindingStatus(status models.Status) bool {
+	return status.Code == models.StatusResetting && status.Message == cloneMessageRewinding
+}
+
+func (c *Base) hasPendingRewind(session *resources.Session, clone *models.Clone) bool {
+	if session == nil || clone == nil {
+		return false
+	}
+
+	if c.checkpointProv != nil {
+		return c.checkpointProv.HasPendingRewind(session, clone)
+	}
+
+	if c.provision == nil {
+		return false
+	}
+
+	return c.provision.HasPendingRewind(session, clone)
+}
+
+// HasUnsettledRewind reports whether a clone is currently rewinding or still carries a
+// pending-rewind marker on disk.
+func (c *Base) HasUnsettledRewind(cloneID string) bool {
+	c.cloneMutex.RLock()
+
+	w, ok := c.clones[cloneID]
+	if !ok || w.Clone == nil || w.Session == nil {
+		c.cloneMutex.RUnlock()
+
+		return false
+	}
+
+	rewinding := isRewindingStatus(w.Clone.Status)
+	clone, session := *w.Clone, *w.Session
+
+	c.cloneMutex.RUnlock()
+
+	if rewinding {
+		return true
+	}
+
+	return c.hasPendingRewind(&session, &clone)
+}
+
+// RecoverInterruptedRewinds brings back clones whose rewind was interrupted by an engine crash or
+// a failed restart. It must run before filterRunningClones, which otherwise drops container-less
+// clones from the registry and lets cleanupInvalidClones destroy their datasets.
+func (c *Base) RecoverInterruptedRewinds(ctx context.Context) {
+	prov := c.checkpoints()
+
+	for _, w := range c.clonesToRecoverRewind() {
+		log.Msg("Recovering a rewind interrupted by an engine restart, clone:", w.Clone.ID)
+
+		if err := prov.RecoverRewind(ctx, w.Session, w.Clone); err != nil {
+			log.Errf("failed to recover interrupted rewind of clone %s: %v", w.Clone.ID, err)
+			c.setCloneStatus(w.Clone.ID, models.Status{
+				Code:    models.StatusWarning,
+				Message: fmt.Sprintf("%s Cause: %v", cloneMessageRewindUnsettled, err),
+			})
+			c.SaveClonesState()
+
+			continue
+		}
+
+		c.setCloneStatus(w.Clone.ID, models.Status{
+			Code:    models.StatusWarning,
+			Message: cloneMessageRewindRecovered,
+		})
+		c.SaveClonesState()
+	}
+}
+
+// clonesToRecoverRewind lists started clones that were mid-rewind when the engine stopped or
+// still carry a pending-rewind marker on disk.
+func (c *Base) clonesToRecoverRewind() []*CloneWrapper {
+	c.cloneMutex.RLock()
+	defer c.cloneMutex.RUnlock()
+
+	recovering := make([]*CloneWrapper, 0)
+
+	for _, w := range c.clones {
+		if w.Clone == nil || w.Session == nil {
+			continue
+		}
+
+		if isRewindingStatus(w.Clone.Status) || c.hasPendingRewind(w.Session, w.Clone) {
+			recovering = append(recovering, w)
+		}
+	}
+
+	return recovering
 }
 
 // lockCheckpoints serializes checkpoint operations of one clone, so a checkpoint is never taken or destroyed while
@@ -189,8 +288,9 @@ func (c *Base) claimRewind(cloneID string) (cloneSnapshot, models.Status, error)
 // RewindCheckpoint rolls a clone back to a checkpoint. Postgres is stopped in fast mode, the clone dataset is
 // rolled back, and the container is started again on the same host, port and credentials, so the DSN that
 // clients hold keeps working. The checkpoint is verified before the clone goes down: a refused rewind leaves the
-// clone untouched. A failure after that leaves the clone in the WARNING status, never FATAL, because FATAL
-// clones lose their dataset on the next engine start and the dataset still holds the clone data.
+// clone untouched. Before stopping the container, a pending-rewind marker and the rewinding status are persisted
+// so an engine crash or failed restart recovers the clone instead of destroying its dataset. A failure after
+// that leaves the clone in the WARNING status, never FATAL.
 func (c *Base) RewindCheckpoint(ctx context.Context, cloneID, name string) (*models.CheckpointRewindResponse, error) {
 	if err := zfs.ValidateCheckpointName(name); err != nil {
 		return nil, err
@@ -215,13 +315,34 @@ func (c *Base) RewindCheckpoint(ctx context.Context, cloneID, name string) (*mod
 	started := time.Now()
 	prov := c.checkpoints()
 
-	if _, err := prov.CheckRewind(cs.session, &cs.clone, name); err != nil {
+	checkedCP, err := prov.CheckRewind(cs.session, &cs.clone, name)
+	if err != nil {
 		settled = true
 
 		c.setCloneStatus(cloneID, previous)
 
 		return nil, fmt.Errorf("failed to rewind clone: %w", err)
 	}
+
+	if err := zfs.CheckRewindPGMajor(checkedCP.PGMajor, cs.clone.DBVersion); err != nil {
+		settled = true
+
+		c.setCloneStatus(cloneID, previous)
+
+		return nil, fmt.Errorf("failed to rewind clone: %w", err)
+	}
+
+	if err := prov.MarkPendingRewind(cs.session, &cs.clone, name); err != nil {
+		settled = true
+
+		c.setCloneStatus(cloneID, previous)
+
+		return nil, fmt.Errorf("failed to persist rewind state: %w", err)
+	}
+
+	// Persisted immediately before stopping the container, matching UpgradeClone: from here on an
+	// engine restart must recognize the clone as mid-rewind and recover it instead of dropping it.
+	c.SaveClonesState()
 
 	cp, err := c.rewind(ctx, prov, cs, name)
 	settled = true
@@ -255,7 +376,8 @@ func (c *Base) RewindCheckpoint(ctx context.Context, cloneID, name string) (*mod
 }
 
 // rewind runs the stop, rollback and start sequence. When the rollback fails the clone is started again on the
-// data it had, so it stays reachable.
+// data it had, so it stays reachable. The pending-rewind marker is cleared only after the restarted container
+// is confirmed healthy; if stopping or starting fails, the marker stays on disk for startup recovery.
 func (c *Base) rewind(ctx context.Context, prov checkpointProvisioner, cs cloneSnapshot, name string) (models.Checkpoint, error) {
 	if err := prov.StopCloneForRewind(ctx, cs.session, &cs.clone); err != nil {
 		return models.Checkpoint{}, err
@@ -269,6 +391,10 @@ func (c *Base) rewind(ctx context.Context, prov checkpointProvisioner, cs cloneS
 		}
 
 		return models.Checkpoint{}, err
+	}
+
+	if err := prov.ClearPendingRewind(cs.session, &cs.clone); err != nil {
+		log.Errf("failed to clear pending rewind marker for clone %s: %v", cs.clone.ID, err)
 	}
 
 	if rollbackErr != nil {
