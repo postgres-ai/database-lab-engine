@@ -34,20 +34,23 @@ func TestBuildBootstrapPlanEmpty(t *testing.T) {
 	assert.Equal(t, "linux/arm64", plan.Images.DockerPlatform)
 	assert.Equal(t, "postgresai/extended-postgres:18", plan.Images.Database)
 	assert.True(t, plan.Config.EmbeddedUI.Enabled)
-	assert.True(t, plan.Config.EmbeddedJoe.Enabled)
 	assert.False(t, plan.Config.Platform.EnableTelemetry)
 	assert.Empty(t, plan.Config.Platform.OrgKey)
 	assert.Empty(t, plan.Config.Platform.AccessToken)
 	assert.Equal(t, uint(45), plan.Config.Cloning.MaxIdleMinutes)
 	assert.Equal(t, []string{"physicalSnapshot"}, plan.Config.Retrieval.Jobs)
+	assert.Equal(t, "dblab_pool/dataset_1@initial_data", plan.InitialSnapshot)
 	assert.Equal(t, [][]string{{"pg_isready", "-U", "postgres", "-d", "postgres"}}, plan.InitCommands)
+	assert.NotContains(t, string(plan.ConfigYAML), "embeddedJoe")
+	assert.NotContains(t, string(plan.ConfigYAML), "databaseContainer")
 
-	// verify generated YAML unmarshals cleanly into the real engine Config struct
+	// Verify generated YAML strictly unmarshals into the real engine Config struct with zero unknown keys.
 	var engineCfg config.Config
-	require.NoError(t, yamlv2.Unmarshal(plan.ConfigYAML, &engineCfg))
+	require.NoError(t, yamlv2.UnmarshalStrict(plan.ConfigYAML, &engineCfg))
 	assert.Equal(t, "local-test-token", engineCfg.Server.VerificationToken)
 	assert.Equal(t, uint(2345), engineCfg.Server.Port)
 	assert.Equal(t, "postgresai/extended-postgres:18", engineCfg.Provision.DockerImage)
+	assert.Equal(t, "512mb", engineCfg.Provision.ContainerConfig["shm-size"])
 	assert.True(t, engineCfg.EmbeddedUI.Enabled)
 	assert.Equal(t, uint(45), engineCfg.Cloning.MaxIdleMinutes)
 }
@@ -90,6 +93,7 @@ func TestBuildBootstrapPlanPGDump(t *testing.T) {
 			assert.Equal(t, tc.expectedFormat, plan.Source.DumpFormat)
 			assert.Equal(t, "linux/amd64", plan.Images.DockerPlatform)
 			assert.Equal(t, "postgresai/extended-postgres:19", plan.Images.Database)
+			assert.Equal(t, "dblab_pool/dataset_1@initial_data", plan.InitialSnapshot)
 			require.Len(t, plan.InitCommands, 1)
 			assert.Equal(t, tc.expectedBinary, plan.InitCommands[0][0])
 		})
@@ -109,7 +113,7 @@ func TestBuildBootstrapPlanPGDump(t *testing.T) {
 }
 
 func TestBuildBootstrapPlanDSN(t *testing.T) {
-	t.Run("uri dsn strips password from connectionString", func(t *testing.T) {
+	t.Run("uri dsn strips user:pass@ from connectionString and server.yml", func(t *testing.T) {
 		plan, err := BuildBootstrapPlan(BootstrapOptions{
 			Platform: PlatformUbuntu, Arch: ArchAMD64, PGVersion: 17,
 			From: "dsn:postgresql://readonly:s3cr3t@db.internal:5433/prod?sslmode=require",
@@ -121,7 +125,10 @@ func TestBuildBootstrapPlanDSN(t *testing.T) {
 		assert.Equal(t, "readonly", plan.Source.User)
 		assert.Equal(t, "prod", plan.Source.DBName)
 		assert.Equal(t, "s3cr3t", plan.Source.Password)
+		assert.Equal(t, "s3cr3t", plan.EnvVars["PGPASSWORD"])
+		assert.Empty(t, plan.InitialSnapshot)
 		assert.NotContains(t, plan.Source.DSN, "s3cr3t")
+		assert.NotContains(t, string(plan.ConfigYAML), "s3cr3t")
 		assert.Contains(t, plan.Source.DSN, "sslmode=require")
 		assert.Equal(t, []string{"logicalDump", "logicalRestore", "logicalSnapshot"}, plan.Config.Retrieval.Jobs)
 		assert.Equal(t, "data", plan.Config.PoolManager.DataSubDir)
@@ -131,18 +138,73 @@ func TestBuildBootstrapPlanDSN(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "remote", dumpSrc["type"])
 		assert.NotContains(t, dumpSrc["connectionString"], "s3cr3t")
+
+		connMap, ok := dumpSrc["connection"].(map[string]interface{})
+		require.True(t, ok)
+		_, hasPwd := connMap["password"]
+		assert.False(t, hasPwd, "server.yml connection block must never contain raw passwords")
+
+		var engineCfg config.Config
+		require.NoError(t, yamlv2.UnmarshalStrict(plan.ConfigYAML, &engineCfg))
 	})
 
-	t.Run("keyword dsn", func(t *testing.T) {
+	t.Run("uri dsn strips ?password= query param", func(t *testing.T) {
+		plan, err := BuildBootstrapPlan(BootstrapOptions{
+			Platform: PlatformUbuntu, Arch: ArchAMD64, PGVersion: 18,
+			From: "dsn:postgresql://readonly@db.internal:5432/prod?password=querySecret123",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "querySecret123", plan.Source.Password)
+		assert.Equal(t, "querySecret123", plan.EnvVars["PGPASSWORD"])
+		assert.Equal(t, "postgresql://readonly@db.internal:5432/prod", plan.Source.DSN)
+		assert.NotContains(t, plan.Source.DSN, "password")
+		assert.NotContains(t, plan.Source.DSN, "querySecret123")
+		assert.NotContains(t, string(plan.ConfigYAML), "querySecret123")
+	})
+
+	t.Run("uri dsn strips &password= while preserving other query params", func(t *testing.T) {
+		plan, err := BuildBootstrapPlan(BootstrapOptions{
+			Platform: PlatformUbuntu, Arch: ArchAMD64, PGVersion: 18,
+			From: "dsn:postgres://app@db.internal:5432/shop?sslmode=require&password=ampSecret456&connect_timeout=5",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "ampSecret456", plan.Source.Password)
+		assert.Equal(t, "ampSecret456", plan.EnvVars["PGPASSWORD"])
+		assert.NotContains(t, plan.Source.DSN, "password")
+		assert.NotContains(t, plan.Source.DSN, "ampSecret456")
+		assert.NotContains(t, string(plan.ConfigYAML), "ampSecret456")
+		assert.Contains(t, plan.Source.DSN, "sslmode=require")
+		assert.Contains(t, plan.Source.DSN, "connect_timeout=5")
+	})
+
+	t.Run("keyword dsn strips unquoted password= from connectionString and server.yml", func(t *testing.T) {
 		plan, err := BuildBootstrapPlan(BootstrapOptions{
 			Platform: PlatformMacOSColima, Arch: ArchARM64,
-			From: "dsn:host=10.0.0.5 port=5432 user=app dbname=orders password=pw sslmode=verify-full",
+			From: "dsn:host=10.0.0.5 port=5432 user=app dbname=orders password=kwSecret789 sslmode=verify-full",
 		})
 		require.NoError(t, err)
 		assert.Equal(t, "10.0.0.5", plan.Source.Host)
 		assert.Equal(t, "orders", plan.Source.DBName)
+		assert.Equal(t, "kwSecret789", plan.Source.Password)
+		assert.Equal(t, "kwSecret789", plan.EnvVars["PGPASSWORD"])
 		assert.NotContains(t, plan.Source.DSN, "password=")
+		assert.NotContains(t, plan.Source.DSN, "kwSecret789")
+		assert.NotContains(t, string(plan.ConfigYAML), "kwSecret789")
 		assert.Contains(t, plan.Source.DSN, "sslmode=verify-full")
+	})
+
+	t.Run("keyword dsn strips quoted password= containing spaces", func(t *testing.T) {
+		plan, err := BuildBootstrapPlan(BootstrapOptions{
+			Platform: PlatformMacOSColima, Arch: ArchARM64,
+			From: "dsn:host=10.0.0.5 dbname=orders user=app password='my spaced secret' sslmode=require",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "my spaced secret", plan.Source.Password)
+		assert.Equal(t, "my spaced secret", plan.EnvVars["PGPASSWORD"])
+		assert.NotContains(t, plan.Source.DSN, "password=")
+		assert.NotContains(t, plan.Source.DSN, "spaced")
+		assert.NotContains(t, string(plan.ConfigYAML), "spaced")
+		assert.Contains(t, plan.Source.DSN, "sslmode=require")
 	})
 
 	t.Run("invalid dsn fails", func(t *testing.T) {
@@ -162,6 +224,11 @@ func TestBuildBootstrapPlanSupabaseAndValidation(t *testing.T) {
 
 	cfgPath := filepath.Join(t.TempDir(), "server.yml")
 	require.NoError(t, WriteConfig(cfgPath, plan))
+
+	info, err := os.Stat(cfgPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+
 	written, err := os.ReadFile(cfgPath)
 	require.NoError(t, err)
 	assert.Equal(t, plan.ConfigYAML, written)
@@ -349,7 +416,7 @@ func TestAgentCloneManagerParallelIsolationAndConcurrencyGuard(t *testing.T) {
 	mgr := NewAgentCloneManager(AgentClonePolicy{
 		MaxParallelClones: 6,
 		DefaultIdleTTL:    15 * time.Minute,
-		DefaultSnapshotID: "dblab_pool/dataset_1@snap_shared",
+		DefaultSnapshotID: "dblab_pool/dataset_1@initial_data",
 	}, backend, func() time.Time { return nowVal })
 
 	const workers = 10
@@ -362,7 +429,7 @@ func TestAgentCloneManagerParallelIsolationAndConcurrencyGuard(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			clone, err := mgr.Acquire(context.Background(), AgentCloneRequest{
-				AgentID: fmt.Sprintf("Claude_Agent_%d", idx),
+				AgentID: fmt.Sprintf("Agent_%d", idx),
 				TaskID:  fmt.Sprintf("issue #%d", idx),
 				Labels:  map[string]string{"team": "backend"},
 			})
@@ -382,7 +449,7 @@ func TestAgentCloneManagerParallelIsolationAndConcurrencyGuard(t *testing.T) {
 	for clone := range results {
 		assert.False(t, seenIDs[clone.CloneID], "duplicate clone ID %s", clone.CloneID)
 		seenIDs[clone.CloneID] = true
-		assert.Equal(t, "dblab_pool/dataset_1@snap_shared", clone.SnapshotID)
+		assert.Equal(t, "dblab_pool/dataset_1@initial_data", clone.SnapshotID)
 		assert.Equal(t, "true", clone.Labels[LabelManaged])
 		assert.Equal(t, clone.AgentID, clone.Labels[LabelAgent])
 		assert.Equal(t, "backend", clone.Labels["team"])
@@ -433,15 +500,23 @@ func TestAgentCloneManagerIdleTTLSweeper(t *testing.T) {
 	touchedClone, err := mgr.Acquire(context.Background(), AgentCloneRequest{AgentID: "agent-touched", TaskID: "t4"})
 	require.NoError(t, err)
 
+	// Track a pre-existing clone discovered externally (e.g. from DBLab API).
+	mgr.Track(ManagedClone{
+		CloneID:        "agent-existing-1",
+		AgentID:        "existing",
+		CreatedAt:      nowVal.Add(-20 * time.Minute),
+		LastActivityAt: nowVal.Add(-20 * time.Minute),
+	})
+
 	// Advance 6 minutes and touch touchedClone so it stays fresh at +12m.
 	nowVal = nowVal.Add(6 * time.Minute)
 	require.NoError(t, mgr.Touch(touchedClone.CloneID))
 
-	// Advance to +12 minutes from start: idleClone, activeClone, protectedClone pass 10m TTL; touchedClone is at 6m.
+	// Advance to +12 minutes from start: idleClone, activeClone, protectedClone, and agent-existing-1 pass 10m TTL.
 	nowVal = nowVal.Add(6 * time.Minute)
 	report := mgr.SweepIdle(context.Background())
 
-	assert.Equal(t, []string{idleClone.CloneID}, report.Destroyed)
+	assert.Equal(t, []string{idleClone.CloneID, "agent-existing-1"}, report.Destroyed)
 	assert.Equal(t, []string{activeClone.CloneID}, report.ActiveSkipped)
 	assert.Equal(t, []string{protectedClone.CloneID}, report.ProtectedSkipped)
 	assert.Empty(t, report.Errors)

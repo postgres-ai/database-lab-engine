@@ -2,7 +2,7 @@
 # Standalone one-command local CLI for DBLab 5 (zero Cloud account required).
 # Supports macOS (Apple Silicon & Intel via Colima/Lima) and Ubuntu 22.04/24.04.
 #
-# Subcommands: up | down | status | reset | doctor
+# Subcommands: up | down | status | reset | doctor | ttl-sweep
 
 set -euo pipefail
 
@@ -23,26 +23,32 @@ DATASET_NAME="dataset_1"
 MOUNT_DIR="/var/lib/dblab"
 SERVER_PORT=2345
 UI_PORT=2346
-JOE_PORT=2400
 CONFIG_DIR="${HOME}/.dblab/local"
 VERIFICATION_TOKEN="${DBLAB_VERIFICATION_TOKEN:-}"
 COLIMA_PROFILE="${DBLAB_COLIMA_PROFILE:-dblab}"
 DBLAB_IMAGE="${DBLAB_SERVER_IMAGE:-postgresai/dblab-server:latest}"
 UI_IMAGE="${DBLAB_UI_IMAGE:-postgresai/ce-ui:latest}"
-JOE_IMAGE="${DBLAB_JOE_IMAGE:-postgresai/joe:latest}"
 DRY_RUN=false
 FORCE=false
+
+SANITIZED_DSN=""
+EXTRACTED_PGPASSWORD=""
+DSN_HOST=""
+DSN_PORT="5432"
+DSN_USER=""
+DSN_DBNAME="postgres"
 
 usage() {
   cat <<'EOF'
 Usage: dblab-local.sh <command> [options]
 
 Commands:
-  up       Bootstrap local ZFS, generate server.yml, initialize data, and start DBLab
-  down     Stop local DBLab containers
-  status   Show ZFS pool, mount propagation, containers, and access URLs
-  reset    Stop containers and remove local config/state (use --force to wipe pool)
-  doctor   Verify OS, arch, Docker/Colima, OpenZFS, rshared mount, and watchdog health
+  up         Bootstrap local ZFS, generate server.yml, initialize data, and start DBLab
+  down       Stop local DBLab containers
+  status     Show ZFS pool, mount propagation, containers, and access URLs
+  reset      Stop containers and remove local config/state (use --force to wipe pool)
+  doctor     Verify OS, arch, Docker/Colima, OpenZFS, rshared mount, and watchdog health
+  ttl-sweep  Sweep idle agent-managed clones via the local DBLab API (requires dblab-local binary)
 
 Options:
   --from <source>              Data source: empty | pg_dump:<path> | dsn:<connstr> (default: empty)
@@ -52,11 +58,10 @@ Options:
   --pool-size <size>           Sparse ZFS pool max size (default: 64G)
   --port <N>                   DBLab API port (default: 2345)
   --ui-port <N>                Embedded UI port (default: 2346)
-  --joe-port <N>               Embedded Joe port (default: 2400)
   --token <secret>             API verification token (auto-generated if omitted)
   --config-dir <dir>           Local config directory (default: ~/.dblab/local)
   --colima-profile <name>      Colima profile on macOS (default: dblab)
-  --dry-run                    Print generated config and commands without executing
+  --dry-run                    Print generated config without executing (never prints passwords)
   --force                      Skip confirmation prompts (used with reset)
   -h, --help                   Show this help
 EOF
@@ -71,7 +76,6 @@ while [[ $# -gt 0 ]]; do
     --pool-size) POOL_SIZE="$2"; shift 2 ;;
     --port) SERVER_PORT="$2"; shift 2 ;;
     --ui-port) UI_PORT="$2"; shift 2 ;;
-    --joe-port) JOE_PORT="$2"; shift 2 ;;
     --token) VERIFICATION_TOKEN="$2"; shift 2 ;;
     --config-dir) CONFIG_DIR="$2"; shift 2 ;;
     --colima-profile) COLIMA_PROFILE="$2"; shift 2 ;;
@@ -109,20 +113,51 @@ vm_exec() {
   if [[ "${IS_MACOS}" == "true" ]]; then
     colima ssh --profile "${COLIMA_PROFILE}" -- "$@"
   else
+    "$@"
+  fi
+}
+
+vm_sudo() {
+  if [[ "${IS_MACOS}" == "true" ]]; then
+    colima ssh --profile "${COLIMA_PROFILE}" -- sudo "$@"
+  elif [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    "$@"
+  else
     sudo "$@"
   fi
 }
 
+find_dblab_local_bin() {
+  if [[ -n "${DBLAB_LOCAL_BIN:-}" && -x "${DBLAB_LOCAL_BIN}" ]]; then
+    echo "${DBLAB_LOCAL_BIN}"
+    return 0
+  fi
+  if command -v dblab-local >/dev/null 2>&1; then
+    command -v dblab-local
+    return 0
+  fi
+  if [[ -x "${SCRIPT_DIR}/../../bin/dblab-local" ]]; then
+    echo "${SCRIPT_DIR}/../../bin/dblab-local"
+    return 0
+  fi
+  if [[ -x "${SCRIPT_DIR}/../../dblab-local" ]]; then
+    echo "${SCRIPT_DIR}/../../dblab-local"
+    return 0
+  fi
+  return 1
+}
+
 ensure_token() {
-  mkdir -p "${CONFIG_DIR}"
+  install -d -m 700 "${CONFIG_DIR}"
   local token_file="${CONFIG_DIR}/token"
   if [[ -n "${VERIFICATION_TOKEN}" ]]; then
+    install -m 600 /dev/null "${token_file}"
     printf '%s' "${VERIFICATION_TOKEN}" > "${token_file}"
-    chmod 600 "${token_file}"
     return
   fi
 
   if [[ -f "${token_file}" ]]; then
+    chmod 600 "${token_file}"
     VERIFICATION_TOKEN="$(cat "${token_file}")"
     return
   fi
@@ -132,8 +167,8 @@ ensure_token() {
   else
     VERIFICATION_TOKEN="dblab-local-$(date +%s)"
   fi
+  install -m 600 /dev/null "${token_file}"
   printf '%s' "${VERIFICATION_TOKEN}" > "${token_file}"
-  chmod 600 "${token_file}"
 }
 
 resolve_db_image() {
@@ -150,6 +185,212 @@ resolve_db_user() {
     return
   fi
   echo "postgres"
+}
+
+strip_uri_dsn() {
+  local raw="$1"
+  local proto="${raw%%://*}"
+  local rest="${raw#*://}"
+  local base="${rest}"
+  local query=""
+  if [[ "${rest}" == *"?"* ]]; then
+    base="${rest%%\?*}"
+    query="${rest#*\?}"
+  fi
+
+  local authority="${base}"
+  local path_part=""
+  if [[ "${base}" == *"/"* ]]; then
+    authority="${base%%/*}"
+    path_part="${base#*/}"
+  fi
+
+  local hostport="${authority}"
+  local clean_authority="${authority}"
+  if [[ "${authority}" == *"@"* ]]; then
+    local userinfo="${authority%@*}"
+    hostport="${authority##*@}"
+    if [[ "${userinfo}" == *":"* ]]; then
+      local u="${userinfo%%:*}"
+      local p="${userinfo#*:}"
+      EXTRACTED_PGPASSWORD="${p}"
+      if [[ -n "${u}" ]]; then
+        DSN_USER="${u}"
+        clean_authority="${u}@${hostport}"
+      else
+        clean_authority="${hostport}"
+      fi
+    else
+      DSN_USER="${userinfo}"
+    fi
+  fi
+
+  if [[ "${hostport}" == \[*\]* ]]; then
+    DSN_HOST="${hostport#\[}"
+    DSN_HOST="${DSN_HOST%%\]*}"
+    local after_bracket="${hostport#*\]}"
+    if [[ "${after_bracket}" == :* ]]; then
+      DSN_PORT="${after_bracket#:}"
+    fi
+  elif [[ "${hostport}" == *":"* ]]; then
+    DSN_HOST="${hostport%%:*}"
+    DSN_PORT="${hostport#*:}"
+  else
+    DSN_HOST="${hostport}"
+  fi
+
+  if [[ -n "${path_part}" ]]; then
+    DSN_DBNAME="${path_part}"
+  fi
+
+  local clean_query=""
+  if [[ -n "${query}" ]]; then
+    local IFS='&'
+    local param key key_lower val
+    for param in ${query}; do
+      if [[ "${param}" == *"="* ]]; then
+        key="${param%%=*}"
+        val="${param#*=}"
+      else
+        key="${param}"
+        val=""
+      fi
+      key_lower="$(printf '%s' "${key}" | tr '[:upper:]' '[:lower:]')"
+      if [[ "${key_lower}" == "password" ]]; then
+        if [[ -z "${EXTRACTED_PGPASSWORD}" ]]; then
+          EXTRACTED_PGPASSWORD="${val}"
+        fi
+        continue
+      fi
+      if [[ -n "${clean_query}" ]]; then
+        clean_query="${clean_query}&${param}"
+      else
+        clean_query="${param}"
+      fi
+    done
+  fi
+
+  SANITIZED_DSN="${proto}://${clean_authority}"
+  if [[ -n "${path_part}" ]]; then
+    SANITIZED_DSN="${SANITIZED_DSN}/${path_part}"
+  fi
+  if [[ -n "${clean_query}" ]]; then
+    SANITIZED_DSN="${SANITIZED_DSN}?${clean_query}"
+  fi
+}
+
+unquote_dsn_val() {
+  local v="$1"
+  if [[ "${#v}" -ge 2 ]]; then
+    local first="${v:0:1}"
+    local last="${v:${#v}-1:1}"
+    if [[ ( "${first}" == "'" && "${last}" == "'" ) || ( "${first}" == '"' && "${last}" == '"' ) ]]; then
+      v="${v:1:${#v}-2}"
+    fi
+  fi
+  printf '%s' "${v}"
+}
+
+strip_keyword_dsn() {
+  local raw="$1"
+  local i=0
+  local len="${#raw}"
+  local ch=""
+  local in_quote=""
+  local escaped=false
+  local tok=""
+  local tokens=()
+
+  while [[ "${i}" -lt "${len}" ]]; do
+    ch="${raw:${i}:1}"
+    i=$((i + 1))
+
+    if [[ "${escaped}" == "true" ]]; then
+      tok="${tok}${ch}"
+      escaped=false
+      continue
+    fi
+
+    if [[ -n "${in_quote}" ]]; then
+      tok="${tok}${ch}"
+      if [[ "${ch}" == "\\" ]]; then
+        escaped=true
+      elif [[ "${ch}" == "${in_quote}" ]]; then
+        in_quote=""
+      fi
+      continue
+    fi
+
+    if [[ "${ch}" == "'" || "${ch}" == '"' ]]; then
+      in_quote="${ch}"
+      tok="${tok}${ch}"
+      continue
+    fi
+
+    if [[ "${ch}" == " " || "${ch}" == $'\t' || "${ch}" == $'\n' || "${ch}" == $'\r' ]]; then
+      if [[ -n "${tok}" ]]; then
+        tokens+=("${tok}")
+        tok=""
+      fi
+      continue
+    fi
+
+    tok="${tok}${ch}"
+  done
+
+  if [[ -n "${tok}" ]]; then
+    tokens+=("${tok}")
+  fi
+
+  local clean_parts=()
+  local item key key_lower raw_val val
+  for item in "${tokens[@]}"; do
+    if [[ "${item}" != *"="* ]]; then
+      echo "Invalid keyword token '${item}' in DSN" >&2
+      exit 1
+    fi
+    key="${item%%=*}"
+    raw_val="${item#*=}"
+    key_lower="$(printf '%s' "${key}" | tr '[:upper:]' '[:lower:]')"
+    val="$(unquote_dsn_val "${raw_val}")"
+
+    case "${key_lower}" in
+      password)
+        EXTRACTED_PGPASSWORD="${val}"
+        continue
+        ;;
+      host) DSN_HOST="${val}" ;;
+      port) DSN_PORT="${val}" ;;
+      user) DSN_USER="${val}" ;;
+      dbname) DSN_DBNAME="${val}" ;;
+    esac
+    clean_parts+=("${key_lower}=${raw_val}")
+  done
+
+  if [[ -z "${DSN_HOST}" ]]; then
+    echo "Keyword DSN must include host=" >&2
+    exit 1
+  fi
+
+  SANITIZED_DSN="${clean_parts[*]}"
+}
+
+sanitize_dsn() {
+  local raw="$1"
+  SANITIZED_DSN=""
+  EXTRACTED_PGPASSWORD=""
+  DSN_HOST=""
+  DSN_PORT="5432"
+  DSN_USER="$(resolve_db_user)"
+  DSN_DBNAME="postgres"
+
+  local lower_prefix
+  lower_prefix="$(printf '%s' "${raw:0:13}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "${lower_prefix}" == postgres://* || "${lower_prefix}" == postgresql://* ]]; then
+    strip_uri_dsn "${raw}"
+  else
+    strip_keyword_dsn "${raw}"
+  fi
 }
 
 parse_from_spec() {
@@ -178,6 +419,7 @@ parse_from_spec() {
       echo "DSN cannot be empty in --from dsn:<connstr>" >&2
       exit 1
     fi
+    sanitize_dsn "${FROM_VALUE}"
     return
   fi
 
@@ -186,12 +428,57 @@ parse_from_spec() {
 }
 
 generate_config() {
+  install -d -m 700 "${CONFIG_DIR}"
+
+  local local_bin=""
+  if local_bin="$(find_dblab_local_bin)"; then
+    local gen_args=(
+      gen-config
+      --from "${FROM_SPEC}"
+      --pg-version "${PG_VERSION}"
+      --max-idle-minutes "${MAX_IDLE_MINUTES}"
+      --pool-size "${POOL_SIZE}"
+      --pool-name "${POOL_NAME}"
+      --dataset-name "${DATASET_NAME}"
+      --mount-dir "${MOUNT_DIR}"
+      --port "${SERVER_PORT}"
+      --ui-port "${UI_PORT}"
+      --token "${VERIFICATION_TOKEN}"
+      --ui-image "${UI_IMAGE}"
+      --output "${CONFIG_DIR}/server.yml"
+    )
+    if [[ "${SUPABASE}" == "true" ]]; then
+      gen_args+=(--supabase)
+    fi
+
+    local tmp_pwd=""
+    if [[ "${DRY_RUN}" != "true" && "${FROM_KIND}" == "dsn" ]]; then
+      tmp_pwd="$(mktemp "${CONFIG_DIR}/.pgpass.XXXXXX")"
+      chmod 600 "${tmp_pwd}"
+      gen_args+=(--pgpassword-file "${tmp_pwd}")
+    fi
+
+    "${local_bin}" "${gen_args[@]}"
+
+    if [[ -n "${tmp_pwd}" ]]; then
+      if [[ -s "${tmp_pwd}" ]]; then
+        EXTRACTED_PGPASSWORD="$(cat "${tmp_pwd}")"
+      fi
+      rm -f "${tmp_pwd}"
+    fi
+    chmod 600 "${CONFIG_DIR}/server.yml"
+    return
+  fi
+
   local db_image db_user data_subdir retrieval_block
   db_image="$(resolve_db_image)"
   db_user="$(resolve_db_user)"
   data_subdir=""
   if [[ "${FROM_KIND}" == "dsn" ]]; then
     data_subdir="data"
+    if [[ -n "${EXTRACTED_PGPASSWORD}" ]]; then
+      echo "warning: password was stripped from connectionString; passing via PGPASSWORD environment variable" >&2
+    fi
     retrieval_block="$(cat <<RET_EOF
 retrieval:
   refresh:
@@ -209,10 +496,12 @@ retrieval:
         parallelJobs: 2
         source:
           type: remote
-          connectionString: "${FROM_VALUE}"
+          connectionString: "${SANITIZED_DSN}"
           connection:
-            dbname: postgres
-            username: "${db_user}"
+            dbname: "${DSN_DBNAME}"
+            host: "${DSN_HOST}"
+            port: ${DSN_PORT}
+            username: "${DSN_USER}"
     logicalRestore:
       options:
         dockerImage: "${db_image}"
@@ -223,6 +512,8 @@ retrieval:
           - "--no-privileges"
           - "--no-owner"
           - "--exit-on-error"
+        configs:
+          shared_buffers: "256MB"
     logicalSnapshot:
       options:
         configs:
@@ -247,6 +538,7 @@ RET_EOF
 )"
   fi
 
+  install -m 600 /dev/null "${CONFIG_DIR}/server.yml"
   cat <<CFG_EOF > "${CONFIG_DIR}/server.yml"
 # Auto-generated by dblab-local.sh (zero Cloud account required).
 server:
@@ -265,12 +557,6 @@ embeddedUI:
   host: "127.0.0.1"
   port: ${UI_PORT}
 
-embeddedJoe:
-  enabled: true
-  dockerImage: "${JOE_IMAGE}"
-  host: "127.0.0.1"
-  port: ${JOE_PORT}
-
 global:
   engine: postgres
   debug: true
@@ -287,11 +573,6 @@ poolManager:
   preSnapshotSuffix: "_pre"
   selectedPool: "${DATASET_NAME}"
 
-databaseContainer:
-  dockerImage: "${db_image}"
-  containerConfig:
-    "shm-size": 512mb
-
 provision:
   dockerImage: "${db_image}"
   portPool:
@@ -300,6 +581,8 @@ provision:
   useSudo: false
   keepUserPasswords: true
   cloneAccessAddresses: "127.0.0.1"
+  containerConfig:
+    "shm-size": "512mb"
 
 ${retrieval_block}
 
@@ -347,18 +630,18 @@ ensure_vm_and_zfs() {
 }
 
 seed_initial_data() {
-  local db_image db_user pgdata_dir snap_name
+  local db_image db_user pgdata_dir snap_name ready
   db_image="$(resolve_db_image)"
   db_user="$(resolve_db_user)"
   pgdata_dir="${MOUNT_DIR}/${POOL_NAME}/${DATASET_NAME}"
-  snap_name="${POOL_NAME}/${DATASET_NAME}@initial_local"
+  snap_name="${POOL_NAME}/${DATASET_NAME}@initial_data"
 
   if [[ "${FROM_KIND}" == "dsn" ]]; then
     echo "==> DSN retrieval configured; DBLab engine will run logical sync on startup"
     return
   fi
 
-  if vm_exec zfs list -t snapshot -H "${snap_name}" >/dev/null 2>&1; then
+  if vm_sudo zfs list -t snapshot -H "${snap_name}" >/dev/null 2>&1; then
     echo "==> Initial snapshot ${snap_name} already exists; skipping seed"
     return
   fi
@@ -373,12 +656,21 @@ seed_initial_data() {
     "${db_image}" >/dev/null
 
   echo "==> Waiting for Postgres init container to become ready"
+  ready=false
   for _ in $(seq 1 45); do
     if docker exec dblab-local-init pg_isready -U "${db_user}" >/dev/null 2>&1; then
+      ready=true
       break
     fi
     sleep 1
   done
+
+  if [[ "${ready}" != "true" ]]; then
+    echo "Postgres init container failed to become ready within 45s" >&2
+    docker logs dblab-local-init >&2 || true
+    docker rm -f dblab-local-init >/dev/null 2>&1 || true
+    exit 1
+  fi
 
   if [[ "${FROM_KIND}" == "pg_dump" ]]; then
     echo "==> Restoring dump from ${FROM_VALUE}"
@@ -399,7 +691,9 @@ seed_initial_data() {
   docker rm dblab-local-init >/dev/null
 
   echo "==> Creating initial ZFS snapshot ${snap_name}"
-  vm_exec zfs snapshot "${snap_name}"
+  vm_sudo zfs snapshot "${snap_name}"
+  vm_sudo zfs set "dblab:datastateat=$(date -u +%Y%m%d%H%M%S)" "${snap_name}"
+  vm_sudo zfs set "dle:branch=main" "${snap_name}"
 }
 
 cmd_up() {
@@ -416,15 +710,17 @@ cmd_up() {
   ensure_vm_and_zfs
   seed_initial_data
 
-  echo "==> Syncing config to ${MOUNT_DIR}/configs/server.yml"
-  vm_exec mkdir -p "${MOUNT_DIR}/configs"
-  vm_exec tee "${MOUNT_DIR}/configs/server.yml" < "${CONFIG_DIR}/server.yml" >/dev/null
-
   echo "==> Starting dblab-server (${DOCKER_PLATFORM})"
   docker rm -f dblab-server >/dev/null 2>&1 || true
-  # Mount /var/lib/dblab with rshared and keep configs at /etc/dblab-configs (outside /var/lib/dblab inside container)
-  # to avoid nested bind mounts under a shared parent.
-  docker run -d --name dblab-server \
+
+  local pgpass_env=()
+  local runtime_pgpassword="${EXTRACTED_PGPASSWORD:-${PGPASSWORD:-}}"
+  if [[ -n "${runtime_pgpassword}" ]]; then
+    pgpass_env=(-e PGPASSWORD)
+  fi
+
+  # Mount /var/lib/dblab with rshared and bind ~/.dblab/local/server.yml (0600) read-only into the container.
+  PGPASSWORD="${runtime_pgpassword}" docker run -d --name dblab-server \
     --platform "${DOCKER_PLATFORM}" \
     --privileged \
     --restart unless-stopped \
@@ -433,15 +729,15 @@ cmd_up() {
     -v /var/lib/docker:/var/lib/docker \
     -v "${CONFIG_DIR}/server.yml:/home/dblab/configs/server.yml:ro" \
     -e HOSTNAME=dblab-server \
-    -p "127.0.0.1:${SERVER_PORT}:2345" \
+    "${pgpass_env[@]}" \
+    -p "127.0.0.1:${SERVER_PORT}:${SERVER_PORT}" \
     "${DBLAB_IMAGE}" >/dev/null
 
   echo ""
   echo "DBLab local is running (zero Cloud account required)."
-  echo "  API:   http://127.0.0.1:${SERVER_PORT}"
-  echo "  UI:    http://127.0.0.1:${UI_PORT}"
-  echo "  Joe:   http://127.0.0.1:${JOE_PORT}"
-  echo "  Token: ${VERIFICATION_TOKEN}"
+  echo "  API:    http://127.0.0.1:${SERVER_PORT}"
+  echo "  UI:     http://127.0.0.1:${UI_PORT}"
+  echo "  Token:  ${VERIFICATION_TOKEN}"
   echo "  Config: ${CONFIG_DIR}/server.yml"
 }
 
@@ -459,9 +755,9 @@ cmd_status() {
     docker ps -a --filter "name=dblab" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" || true
   fi
   echo "==> ZFS Pool:"
-  vm_exec zpool list "${POOL_NAME}" 2>/dev/null || echo "Pool ${POOL_NAME} not found"
+  vm_sudo zpool list "${POOL_NAME}" 2>/dev/null || echo "Pool ${POOL_NAME} not found"
   echo "==> Mount Propagation (${MOUNT_DIR}):"
-  vm_exec findmnt -no TARGET,PROPAGATION "${MOUNT_DIR}" 2>/dev/null || echo "Not mounted"
+  vm_sudo findmnt -no TARGET,PROPAGATION "${MOUNT_DIR}" 2>/dev/null || echo "Not mounted"
 }
 
 cmd_reset() {
@@ -472,8 +768,8 @@ cmd_reset() {
   fi
 
   echo "==> Destroying ZFS pool ${POOL_NAME} and removing ${CONFIG_DIR}"
-  vm_exec zpool destroy -f "${POOL_NAME}" 2>/dev/null || true
-  vm_exec rm -f "${MOUNT_DIR}/zfs-disk.img" 2>/dev/null || true
+  vm_sudo zpool destroy -f "${POOL_NAME}" 2>/dev/null || true
+  vm_sudo rm -f "${MOUNT_DIR}/zfs-disk.img" 2>/dev/null || true
   rm -rf "${CONFIG_DIR}"
   echo "Reset complete."
 }
@@ -497,7 +793,7 @@ cmd_doctor() {
     local expected="$1"
     shift
     local actual
-    actual="$(vm_exec "$@" 2>/dev/null || true)"
+    actual="$(vm_sudo "$@" 2>/dev/null || true)"
     [[ "${actual}" == "${expected}" ]]
   }
 
@@ -507,11 +803,26 @@ cmd_doctor() {
     check "Colima installed" command -v colima
     check "Colima profile '${COLIMA_PROFILE}' running" colima status --profile "${COLIMA_PROFILE}"
   fi
-  check "OpenZFS installed in host/VM" vm_exec command -v zpool
+  check "OpenZFS installed in host/VM" vm_sudo sh -c 'command -v zpool'
   check "ZFS pool '${POOL_NAME}' ONLINE" check_vm_eq "ONLINE" zpool list -H -o health "${POOL_NAME}"
   check "ZFS autoexpand=on" check_vm_eq "on" zpool get -H -o value autoexpand "${POOL_NAME}"
   check "Mount propagation rshared on ${MOUNT_DIR}" check_vm_eq "shared" findmnt -no PROPAGATION "${MOUNT_DIR}"
-  check "Watchdog service active" vm_exec systemctl is-active --quiet dblab-zfs-watchdog.service
+  check "Watchdog service active" vm_sudo systemctl is-active --quiet dblab-zfs-watchdog.service
+
+  local local_bin=""
+  if local_bin="$(find_dblab_local_bin)"; then
+    local wd_args=(
+      watchdog-check
+      --pool-name "${POOL_NAME}"
+      --mount-dir "${MOUNT_DIR}"
+      --datasets "${DATASET_NAME}"
+      --sudo
+    )
+    if [[ "${IS_MACOS}" == "true" ]]; then
+      wd_args+=(--colima --colima-profile "${COLIMA_PROFILE}")
+    fi
+    check "Go watchdog health check (dblab-local)" "${local_bin}" "${wd_args[@]}"
+  fi
 
   if [[ "${failures}" -gt 0 ]]; then
     echo "Doctor found ${failures} issue(s). Run 'dblab-local.sh up' to repair." >&2
@@ -520,12 +831,27 @@ cmd_doctor() {
   echo "All checks passed."
 }
 
+cmd_ttl_sweep() {
+  local local_bin=""
+  if ! local_bin="$(find_dblab_local_bin)"; then
+    echo "dblab-local binary not found. Build it with: (cd engine && go build -o bin/dblab-local ./cmd/dblab-local)" >&2
+    exit 1
+  fi
+
+  ensure_token
+  "${local_bin}" ttl-sweep \
+    --api-url "http://127.0.0.1:${SERVER_PORT}" \
+    --token "${VERIFICATION_TOKEN}" \
+    --idle-ttl "${MAX_IDLE_MINUTES}m"
+}
+
 case "${ACTION}" in
   up) cmd_up ;;
   down) cmd_down ;;
   status) cmd_status ;;
   reset) cmd_reset ;;
   doctor) cmd_doctor ;;
+  ttl-sweep) cmd_ttl_sweep ;;
   help|-h|--help) usage ;;
   *) echo "Unknown command: ${ACTION}" >&2; usage; exit 1 ;;
 esac

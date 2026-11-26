@@ -30,14 +30,27 @@ Start with Supabase Postgres (`supabase_admin` superuser):
 ./engine/scripts/local/dblab-local.sh up --supabase
 ```
 
-The command bootstraps OpenZFS, writes `~/.dblab/local/server.yml`, enables embedded UI and embedded Joe, disables Cloud telemetry, and starts `dblab-server`.
+The command bootstraps OpenZFS, writes `~/.dblab/local/server.yml` (mode `0600`), enables the embedded UI, disables Cloud telemetry, creates an initial `@initial_data` snapshot for `empty` and `pg_dump` modes, and starts `dblab-server`. For `--from dsn:...`, passwords embedded in `user:pass@`, `?password=...`/`&password=...`, or keyword `password=...` are stripped from `connectionString` and passed via the `PGPASSWORD` environment variable rather than written to `server.yml`.
 
 Default local endpoints:
 
 - API: `http://127.0.0.1:2345`
 - Embedded UI: `http://127.0.0.1:2346`
-- Embedded Joe: `http://127.0.0.1:2400`
 - Clone ports: `6000-6099`
+
+## Go helper CLI (`dblab-local`)
+
+Build the local helper binary to wire `engine/internal/local` into `dblab-local.sh` (which automatically invokes it when built):
+
+```bash
+cd engine && go build -o bin/dblab-local ./cmd/dblab-local
+```
+
+Supported subcommands:
+
+- `dblab-local gen-config`: generate schema-valid `server.yml` with DSN password stripping
+- `dblab-local watchdog-check`: check or recover ZFS pool, dataset mounts, and `rshared` propagation
+- `dblab-local ttl-sweep`: sweep idle agent-managed clones via the local DBLab API
 
 ## macOS (Apple Silicon and Intel)
 

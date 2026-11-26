@@ -27,6 +27,7 @@ const (
 	zfsMountedYes             = "yes"
 	mountPropagationShared    = "shared"
 	zfsListFieldCount         = 3
+	colimaSSHBaseArgs         = 5
 )
 
 // CommandRunner executes system or VM commands; mockable for unit tests.
@@ -379,7 +380,7 @@ func (w *Watchdog) repairRShared(ctx context.Context) error {
 
 func (w *Watchdog) execHostOrVM(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if w.cfg.UseColima {
-		cmdArgs := make([]string, 0, len(args)+5)
+		cmdArgs := make([]string, 0, len(args)+colimaSSHBaseArgs)
 		cmdArgs = append(cmdArgs, "ssh", "--profile", w.cfg.ColimaProfile, "--")
 
 		if w.cfg.UseSudo {

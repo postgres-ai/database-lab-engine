@@ -250,7 +250,5 @@ portForwards:
     hostPort: 2345
   - guestPort: 2346
     hostPort: 2346
-  - guestPort: 2400
-    hostPort: 2400
   - guestPortRange: [6000, 6099]
     hostPortRange: [6000, 6099]

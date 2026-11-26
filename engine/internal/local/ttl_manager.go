@@ -23,6 +23,7 @@ const (
 	defaultSweepInterval     = time.Minute
 	defaultClonePrefix       = "agent"
 	maxSanitizedSegmentLen   = 24
+	baseCloneLabelCount      = 4
 
 	// LabelManaged marks clones managed by the local multi-agent TTL manager.
 	LabelManaged = "dblab.local/managed"
@@ -220,6 +221,30 @@ func (m *AgentCloneManager) Acquire(ctx context.Context, req AgentCloneRequest) 
 	return cloneCopy(clone), nil
 }
 
+// Track registers an existing backend clone so SweepIdle can evaluate its idle TTL.
+func (m *AgentCloneManager) Track(clone ManagedClone) {
+	if clone.CloneID == "" {
+		return
+	}
+
+	now := m.now()
+
+	if clone.CreatedAt.IsZero() {
+		clone.CreatedAt = now
+	}
+
+	if clone.LastActivityAt.IsZero() {
+		clone.LastActivityAt = clone.CreatedAt
+	}
+
+	clone.IdleTTL = m.resolveIdleTTL(clone.IdleTTL)
+	stored := cloneCopy(clone)
+
+	m.mu.Lock()
+	m.clones[clone.CloneID] = &stored
+	m.mu.Unlock()
+}
+
 // Touch refreshes the last-activity timestamp of a tracked clone to extend its idle TTL.
 func (m *AgentCloneManager) Touch(cloneID string) error {
 	m.mu.Lock()
@@ -392,7 +417,7 @@ func buildCloneID(prefix, agentSlug, taskSlug string, seq uint64) string {
 }
 
 func buildCloneLabels(extra map[string]string, agentID, taskID, snapshotID string) map[string]string {
-	labels := make(map[string]string, len(extra)+4)
+	labels := make(map[string]string, len(extra)+baseCloneLabelCount)
 
 	maps.Copy(labels, extra)
 

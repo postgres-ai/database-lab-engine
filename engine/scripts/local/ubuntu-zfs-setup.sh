@@ -164,41 +164,74 @@ set -euo pipefail
 POOL_NAME="${DBLAB_POOL_NAME:-dblab_pool}"
 MOUNT_DIR="${DBLAB_MOUNT_DIR:-/var/lib/dblab}"
 DISK_FILE="${DBLAB_DISK_FILE:-/var/lib/dblab/zfs-disk.img}"
+INTERVAL="${DBLAB_WATCHDOG_INTERVAL:-15}"
+JUMP_THRESHOLD="${DBLAB_SLEEP_JUMP_SECONDS:-30}"
 
-mkdir -p "${MOUNT_DIR}"
-if [[ "$(findmnt -no PROPAGATION "${MOUNT_DIR}" 2>/dev/null || true)" != "shared" ]]; then
-  mount --bind "${MOUNT_DIR}" "${MOUNT_DIR}" 2>/dev/null || true
-  mount --make-rshared "${MOUNT_DIR}"
-fi
+ensure_mounts() {
+  mkdir -p "${MOUNT_DIR}"
 
-if [[ -n "${DISK_FILE}" && -f "${DISK_FILE}" ]]; then
-  LOOP_DEV="$(losetup -j "${DISK_FILE}" | cut -d: -f1 | head -n 1 || true)"
-  if [[ -z "${LOOP_DEV}" ]]; then
-    losetup -fP "${DISK_FILE}" || true
+  if [[ "$(findmnt -no PROPAGATION "${MOUNT_DIR}" 2>/dev/null || true)" != "shared" ]]; then
+    mount --bind "${MOUNT_DIR}" "${MOUNT_DIR}" 2>/dev/null || true
+    mount --make-rshared "${MOUNT_DIR}"
   fi
+
+  if [[ -n "${DISK_FILE}" && -f "${DISK_FILE}" ]]; then
+    LOOP_DEV="$(losetup -j "${DISK_FILE}" | cut -d: -f1 | head -n 1 || true)"
+    if [[ -z "${LOOP_DEV}" ]]; then
+      losetup -fP "${DISK_FILE}" || true
+    fi
+  fi
+
+  HEALTH="$(zpool list -H -o health "${POOL_NAME}" 2>/dev/null || echo 'MISSING')"
+  if [[ "${HEALTH}" != "ONLINE" ]]; then
+    echo "$(date -Iseconds) [dblab-zfs-watchdog] pool ${POOL_NAME} state=${HEALTH}; re-importing"
+    zpool import -f -N "${POOL_NAME}" 2>/dev/null || true
+  fi
+
+  UNMOUNTED="$(zfs list -H -o name,mounted -r "${POOL_NAME}" 2>/dev/null | awk '$2 != "yes" {print $1}' || true)"
+  if [[ -n "${UNMOUNTED}" ]]; then
+    echo "$(date -Iseconds) [dblab-zfs-watchdog] remounting datasets: ${UNMOUNTED}"
+    zfs mount -a || true
+  fi
+}
+
+if [[ "${1:-}" == "--once" ]]; then
+  ensure_mounts
+  exit 0
 fi
 
-if [[ "$(zpool list -H -o health "${POOL_NAME}" 2>/dev/null || echo 'MISSING')" != "ONLINE" ]]; then
-  zpool import -f -N "${POOL_NAME}" 2>/dev/null || true
-fi
+LAST_WALL="$(date +%s)"
+ensure_mounts
 
-zfs mount -a || true
+while true; do
+  sleep "${INTERVAL}"
+  NOW_WALL="$(date +%s)"
+  DELTA="$((NOW_WALL - LAST_WALL))"
+  LAST_WALL="${NOW_WALL}"
+
+  if [[ "${DELTA}" -gt "$((INTERVAL + JUMP_THRESHOLD))" ]]; then
+    echo "$(date -Iseconds) [dblab-zfs-watchdog] sleep/wake clock jump detected (${DELTA}s); verifying ZFS mounts"
+  fi
+  ensure_mounts
+done
 WATCHDOG_EOF
   ${SUDO} chmod +x /usr/local/bin/dblab-zfs-watchdog.sh
 
   ${SUDO} tee /etc/systemd/system/dblab-zfs-watchdog.service >/dev/null <<UNIT_EOF
 [Unit]
-Description=DBLab ZFS mount and propagation watchdog
+Description=DBLab ZFS sleep/wake mount watchdog
 After=local-fs.target zfs-import.target zfs-mount.service
 Before=docker.service
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
+Type=simple
 Environment=DBLAB_POOL_NAME=${POOL_NAME}
 Environment=DBLAB_MOUNT_DIR=${MOUNT_DIR}
 Environment=DBLAB_DISK_FILE=${DISK_FILE}
+ExecStartPre=/usr/local/bin/dblab-zfs-watchdog.sh --once
 ExecStart=/usr/local/bin/dblab-zfs-watchdog.sh
+Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target

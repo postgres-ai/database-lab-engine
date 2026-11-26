@@ -75,38 +75,40 @@ const (
 )
 
 const (
-	defaultPGVersion       = 18
-	minSupportedPGVersion  = 17
-	maxSupportedPGVersion  = 19
-	defaultServerPort      = 2345
-	defaultUIPort          = 2346
-	defaultJoePort         = 2400
-	defaultClonePortFrom   = 6000
-	defaultClonePortTo     = 6099
-	defaultMaxIdleMinutes  = 60
-	defaultLogsRetention   = 7
-	defaultRetentionCheck  = 5
-	defaultLogicalJobs     = 2
-	defaultPoolSize        = "64G"
-	defaultShmSize         = "512mb"
-	defaultSharedBuffers   = "256MB"
-	defaultTokenBytes      = 16
-	defaultLocalDBName     = "postgres"
-	defaultPostgresUser    = "postgres"
-	supabaseAdminUser      = "supabase_admin"
-	supabasePostgresImage  = "public.ecr.aws/supabase/postgres:17.6.1.064"
-	defaultExtendedPGPref  = "postgresai/extended-postgres"
-	defaultUIImage         = "postgresai/ce-ui:latest"
-	defaultJoeImage        = "postgresai/joe:latest"
-	defaultDBLabImage      = "postgresai/dblab-server:latest"
-	defaultLoopbackHost    = "127.0.0.1"
-	defaultListenAllHost   = "0.0.0.0"
-	defaultAccessHost      = "localhost"
-	pgDumpMagicHeader      = "PGDMP"
-	pgDumpHeaderReadLen    = 5
-	defaultConfigDirPerms  = 0o700
-	defaultConfigFilePerms = 0o600
-	defaultPGPort          = 5432
+	defaultPGVersion        = 18
+	minSupportedPGVersion   = 17
+	maxSupportedPGVersion   = 19
+	defaultServerPort       = 2345
+	defaultUIPort           = 2346
+	defaultClonePortFrom    = 6000
+	defaultClonePortTo      = 6099
+	defaultMaxIdleMinutes   = 60
+	defaultLogsRetention    = 7
+	defaultRetentionCheck   = 5
+	defaultLogicalJobs      = 2
+	defaultPoolSize         = "64G"
+	defaultShmSize          = "512mb"
+	defaultSharedBuffers    = "256MB"
+	defaultTokenBytes       = 16
+	defaultLocalDBName      = "postgres"
+	defaultPostgresUser     = "postgres"
+	supabaseAdminUser       = "supabase_admin"
+	supabasePostgresImage   = "public.ecr.aws/supabase/postgres:17.6.1.064"
+	defaultExtendedPGPref   = "postgresai/extended-postgres"
+	defaultUIImage          = "postgresai/ce-ui:latest"
+	defaultDBLabImage       = "postgresai/dblab-server:latest"
+	defaultLoopbackHost     = "127.0.0.1"
+	defaultListenAllHost    = "0.0.0.0"
+	defaultAccessHost       = "localhost"
+	defaultInitialSnapshot  = "initial_data"
+	pgDumpMagicHeader       = "PGDMP"
+	pgDumpHeaderReadLen     = 5
+	defaultConfigDirPerms   = 0o700
+	defaultConfigFilePerms  = 0o600
+	defaultPGPort           = 5432
+	dsnPasswordQueryKey     = "password"
+	pgPasswordEnvVar        = "PGPASSWORD"
+	keywordDSNExpectedParts = 2
 )
 
 // BootstrapOptions configures zero-YAML local server.yml generation.
@@ -124,14 +126,11 @@ type BootstrapOptions struct {
 	VerificationToken string
 	ServerPort        uint
 	UIPort            int
-	JoePort           int
 	ClonePortFrom     uint
 	ClonePortTo       uint
 	DisableUI         bool
-	DisableJoe        bool
 	DBImageOverride   string
 	UIImageOverride   string
-	JoeImageOverride  string
 }
 
 // SourceSpec holds the parsed --from onboarding source.
@@ -148,20 +147,11 @@ type SourceSpec struct {
 	Password   string
 }
 
-// EmbeddedJoeConfig describes the local embedded Joe service configuration.
-type EmbeddedJoeConfig struct {
-	Enabled     bool   `yaml:"enabled"`
-	DockerImage string `yaml:"dockerImage"`
-	Host        string `yaml:"host"`
-	Port        int    `yaml:"port"`
-}
-
 // LocalConfig matches the DBLab server.yml schema for zero-Cloud local setups.
 type LocalConfig struct {
 	Server      srvCfg.Config     `yaml:"server"`
 	Retention   srvCfg.Retention  `yaml:"retention"`
 	EmbeddedUI  embeddedui.Config `yaml:"embeddedUI"`
-	EmbeddedJoe EmbeddedJoeConfig `yaml:"embeddedJoe"`
 	Global      global.Config     `yaml:"global"`
 	PoolManager pool.Config       `yaml:"poolManager"`
 	Provision   provision.Config  `yaml:"provision"`
@@ -177,17 +167,18 @@ type ResolvedImages struct {
 	DBLabServer    string
 	Database       string
 	EmbeddedUI     string
-	EmbeddedJoe    string
 }
 
 // BootstrapPlan is the complete output of BuildBootstrapPlan.
 type BootstrapPlan struct {
-	Config       *LocalConfig
-	ConfigYAML   []byte
-	Source       SourceSpec
-	Images       ResolvedImages
-	InitCommands [][]string
-	Warnings     []string
+	Config          *LocalConfig
+	ConfigYAML      []byte
+	Source          SourceSpec
+	Images          ResolvedImages
+	InitialSnapshot string
+	EnvVars         map[string]string
+	InitCommands    [][]string
+	Warnings        []string
 }
 
 // BuildBootstrapPlan validates local onboarding options, builds a zero-Cloud server.yml,
@@ -213,9 +204,11 @@ func BuildBootstrapPlan(opts BootstrapOptions) (*BootstrapPlan, error) {
 	poolMountDir := filepath.ToSlash(filepath.Join(opts.MountDir, opts.PoolName))
 	dataSubDir := ""
 	retrievalCfg := buildPhysicalRetrievalConfig()
+	initialSnapshot := fmt.Sprintf("%s/%s@%s", opts.PoolName, opts.DatasetName, defaultInitialSnapshot)
 
 	if source.Kind == SourceDSN {
 		dataSubDir = "data"
+		initialSnapshot = ""
 		retrievalCfg = buildLogicalDSNRetrievalConfig(images.Database, poolMountDir, source, dbUser)
 	}
 
@@ -233,12 +226,6 @@ func BuildBootstrapPlan(opts BootstrapOptions) (*BootstrapPlan, error) {
 			DockerImage: images.EmbeddedUI,
 			Host:        defaultLoopbackHost,
 			Port:        opts.UIPort,
-		},
-		EmbeddedJoe: EmbeddedJoeConfig{
-			Enabled:     !opts.DisableJoe,
-			DockerImage: images.EmbeddedJoe,
-			Host:        defaultLoopbackHost,
-			Port:        opts.JoePort,
 		},
 		Global: global.Config{
 			Engine: "postgres",
@@ -289,23 +276,29 @@ func BuildBootstrapPlan(opts BootstrapOptions) (*BootstrapPlan, error) {
 	}
 
 	initCmds := buildInitCommands(source, dbUser, defaultLocalDBName)
+	envVars := make(map[string]string)
 
 	var warnings []string
+
 	if source.Kind == SourceDSN && source.Password != "" {
-		warnings = append(warnings, "password was separated from connectionString into logicalDump connection.password")
+		envVars[pgPasswordEnvVar] = source.Password
+		warnings = append(warnings,
+			"password was stripped from connectionString; pass it via the PGPASSWORD environment variable")
 	}
 
 	return &BootstrapPlan{
-		Config:       cfg,
-		ConfigYAML:   rawYAML,
-		Source:       source,
-		Images:       images,
-		InitCommands: initCmds,
-		Warnings:     warnings,
+		Config:          cfg,
+		ConfigYAML:      rawYAML,
+		Source:          source,
+		Images:          images,
+		InitialSnapshot: initialSnapshot,
+		EnvVars:         envVars,
+		InitCommands:    initCmds,
+		Warnings:        warnings,
 	}, nil
 }
 
-// WriteConfig writes the rendered server.yml to disk using restricted permissions.
+// WriteConfig writes the rendered server.yml to disk using restricted 0600 permissions.
 func WriteConfig(path string, plan *BootstrapPlan) error {
 	if plan == nil || len(plan.ConfigYAML) == 0 {
 		return errors.New("bootstrap plan has no config content")
@@ -317,6 +310,10 @@ func WriteConfig(path string, plan *BootstrapPlan) error {
 
 	if err := os.WriteFile(path, plan.ConfigYAML, defaultConfigFilePerms); err != nil {
 		return fmt.Errorf("failed to write config file %s: %w", path, err)
+	}
+
+	if err := os.Chmod(path, defaultConfigFilePerms); err != nil {
+		return fmt.Errorf("failed to set permissions on config file %s: %w", path, err)
 	}
 
 	return nil
@@ -350,17 +347,11 @@ func ResolveImages(opts BootstrapOptions) ResolvedImages {
 		uiImage = opts.UIImageOverride
 	}
 
-	joeImage := defaultJoeImage
-	if opts.JoeImageOverride != "" {
-		joeImage = opts.JoeImageOverride
-	}
-
 	return ResolvedImages{
 		DockerPlatform: dockerPlatform,
 		DBLabServer:    defaultDBLabImage,
 		Database:       dbImage,
 		EmbeddedUI:     uiImage,
-		EmbeddedJoe:    joeImage,
 	}
 }
 
@@ -454,7 +445,8 @@ func hasPGDumpMagic(path string) bool {
 }
 
 func parseDSNSource(raw string) (SourceSpec, error) {
-	if strings.HasPrefix(raw, "postgres://") || strings.HasPrefix(raw, "postgresql://") {
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
 		return parseURIDSN(raw)
 	}
 
@@ -472,6 +464,7 @@ func parseURIDSN(raw string) (SourceSpec, error) {
 	}
 
 	port := defaultPGPort
+
 	if portStr := parsed.Port(); portStr != "" {
 		parsedPort, convErr := strconv.Atoi(portStr)
 		if convErr != nil || parsedPort <= 0 {
@@ -485,15 +478,39 @@ func parseURIDSN(raw string) (SourceSpec, error) {
 	password := ""
 
 	if parsed.User != nil {
-		if u := parsed.User.Username(); u != "" {
-			user = u
+		rawUser := parsed.User.Username()
+		if rawUser != "" {
+			user = rawUser
 		}
 
 		if p, ok := parsed.User.Password(); ok {
 			password = p
+
 			// Strip embedded password so connectionString never carries secrets inline.
-			parsed.User = url.User(user)
+			if rawUser != "" {
+				parsed.User = url.User(rawUser)
+			} else {
+				parsed.User = nil
+			}
 		}
+	}
+
+	query := parsed.Query()
+	queryChanged := false
+
+	for key, vals := range query {
+		if strings.EqualFold(key, dsnPasswordQueryKey) {
+			if password == "" && len(vals) > 0 {
+				password = vals[0]
+			}
+
+			query.Del(key)
+			queryChanged = true
+		}
+	}
+
+	if queryChanged {
+		parsed.RawQuery = query.Encode()
 	}
 
 	dbname := strings.TrimPrefix(parsed.Path, "/")
@@ -513,21 +530,25 @@ func parseURIDSN(raw string) (SourceSpec, error) {
 }
 
 func parseKeywordDSN(raw string) (SourceSpec, error) {
-	fields := strings.Fields(raw)
-	kv := make(map[string]string, len(fields))
-	sanitizedParts := make([]string, 0, len(fields))
+	tokens, err := splitKeywordDSN(raw)
+	if err != nil {
+		return SourceSpec{}, err
+	}
 
-	for _, field := range fields {
-		parts := strings.SplitN(field, "=", 2)
-		if len(parts) != 2 || parts[0] == "" {
-			return SourceSpec{}, fmt.Errorf("invalid keyword token %q in dsn", field)
+	kv := make(map[string]string, len(tokens))
+	sanitizedParts := make([]string, 0, len(tokens))
+
+	for _, tok := range tokens {
+		parts := strings.SplitN(tok, "=", keywordDSNExpectedParts)
+		if len(parts) != keywordDSNExpectedParts || parts[0] == "" {
+			return SourceSpec{}, fmt.Errorf("invalid keyword token %q in dsn", tok)
 		}
 
 		key := strings.ToLower(parts[0])
-		val := strings.Trim(parts[1], `"'`)
+		val := unquoteDSNValue(parts[1])
 		kv[key] = val
 
-		if key != "password" {
+		if key != dsnPasswordQueryKey {
 			sanitizedParts = append(sanitizedParts, key+"="+parts[1])
 		}
 	}
@@ -537,9 +558,10 @@ func parseKeywordDSN(raw string) (SourceSpec, error) {
 	}
 
 	port := defaultPGPort
+
 	if kv["port"] != "" {
-		parsedPort, err := strconv.Atoi(kv["port"])
-		if err != nil || parsedPort <= 0 {
+		parsedPort, convErr := strconv.Atoi(kv["port"])
+		if convErr != nil || parsedPort <= 0 {
 			return SourceSpec{}, fmt.Errorf("invalid port %q in keyword dsn", kv["port"])
 		}
 
@@ -563,8 +585,98 @@ func parseKeywordDSN(raw string) (SourceSpec, error) {
 		Port:     port,
 		User:     user,
 		DBName:   dbname,
-		Password: kv["password"],
+		Password: kv[dsnPasswordQueryKey],
 	}, nil
+}
+
+func splitKeywordDSN(raw string) ([]string, error) {
+	var tokens []string
+
+	var current strings.Builder
+
+	inQuote := byte(0)
+	escaped := false
+
+	for i := range len(raw) {
+		ch := raw[i]
+
+		if escaped {
+			current.WriteByte(ch)
+			escaped = false
+
+			continue
+		}
+
+		if inQuote != 0 {
+			current.WriteByte(ch)
+
+			if ch == '\\' {
+				escaped = true
+			} else if ch == inQuote {
+				inQuote = 0
+			}
+
+			continue
+		}
+
+		if ch == '\'' || ch == '"' {
+			inQuote = ch
+			current.WriteByte(ch)
+
+			continue
+		}
+
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			if current.Len() > 0 {
+				tokens = append(tokens, current.String())
+				current.Reset()
+			}
+
+			continue
+		}
+
+		current.WriteByte(ch)
+	}
+
+	if inQuote != 0 {
+		return nil, errors.New("unterminated quoted value in keyword dsn")
+	}
+
+	if current.Len() > 0 {
+		tokens = append(tokens, current.String())
+	}
+
+	return tokens, nil
+}
+
+func unquoteDSNValue(raw string) string {
+	if len(raw) < keywordDSNExpectedParts {
+		return raw
+	}
+
+	quote := raw[0]
+	if (quote != '\'' && quote != '"') || raw[len(raw)-1] != quote {
+		return raw
+	}
+
+	inner := raw[1 : len(raw)-1]
+
+	var sb strings.Builder
+
+	sb.Grow(len(inner))
+
+	for i := 0; i < len(inner); i++ {
+		if inner[i] == '\\' && i+1 < len(inner) {
+			i++
+			sb.WriteByte(inner[i])
+
+			continue
+		}
+
+		sb.WriteByte(inner[i])
+	}
+
+	return sb.String()
 }
 
 func normalizeBootstrapOptions(opts BootstrapOptions) (BootstrapOptions, error) {
@@ -614,10 +726,6 @@ func normalizeBootstrapOptions(opts BootstrapOptions) (BootstrapOptions, error) 
 
 	if opts.UIPort == 0 {
 		opts.UIPort = defaultUIPort
-	}
-
-	if opts.JoePort == 0 {
-		opts.JoePort = defaultJoePort
 	}
 
 	if opts.ClonePortFrom == 0 {
@@ -676,15 +784,12 @@ func buildLogicalDSNRetrievalConfig(dbImage, poolMountDir string, src SourceSpec
 		connUser = fallbackUser
 	}
 
+	// Never write raw passwords into server.yml; passwords travel via PGPASSWORD env var.
 	connMap := map[string]interface{}{
 		"dbname":   src.DBName,
 		"host":     src.Host,
 		"port":     src.Port,
 		"username": connUser,
-	}
-
-	if src.Password != "" {
-		connMap["password"] = src.Password
 	}
 
 	return retConfig.Config{
