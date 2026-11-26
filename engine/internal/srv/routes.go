@@ -211,6 +211,7 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
 	// respond from the pool manager entry: the cloning cache skips empty pools, so a lookup there
 	// could report a failure for a snapshot that was just created.
 	latestSnapshot := models.NewSnapshot(snapshotList[0])
+	s.getGovernance().stampSnapshot(latestSnapshot)
 
 	s.webhookCh <- webhooks.BasicEvent{
 		EventType: webhooks.SnapshotCreateEvent,
@@ -355,6 +356,8 @@ func (s *Server) destroySnapshotByID(snapshotID string, force bool) error {
 		if err = s.Cloning.DestroyCloneSync(cloneID); err != nil {
 			return err
 		}
+
+		s.getGovernance().onCloneDestroyed(cloneID)
 	}
 
 	if !force {
@@ -617,6 +620,8 @@ func (s *Server) createSnapshotClone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.getGovernance().stampSnapshot(snapshot)
+
 	if err := api.WriteJSON(w, http.StatusOK, snapshot); err != nil {
 		api.SendError(w, r, err)
 		return
@@ -716,11 +721,23 @@ func (s *Server) createClone(w http.ResponseWriter, r *http.Request) {
 		cloneRequest.Revision = findMaxCloneRevision(fsm.Pool().CloneRevisionLocation(cloneRequest.Branch, cloneRequest.ID))
 	}
 
+	if decision := s.getGovernance().evaluateCloneCreate(
+		r, cloneRequest.Snapshot.ID, cloneRequest.DB.OwnerUser,
+	); !decision.Allowed {
+		if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
+			api.SendError(w, r, err)
+		}
+
+		return
+	}
+
 	newClone, err := s.Cloning.CreateClone(cloneRequest)
 	if err != nil {
 		api.SendError(w, r, errors.Wrap(err, "failed to create clone"))
 		return
 	}
+
+	s.getGovernance().recordCloneCreated(r, newClone)
 
 	if err := api.WriteJSON(w, http.StatusCreated, newClone); err != nil {
 		api.SendError(w, r, err)
@@ -847,6 +864,8 @@ func (s *Server) destroyClone(w http.ResponseWriter, r *http.Request) {
 		api.SendError(w, r, errors.Wrap(err, "failed to destroy clone"))
 		return
 	}
+
+	s.getGovernance().onCloneDestroyed(cloneID)
 
 	s.tm.SendEvent(context.Background(), telemetry.CloneDestroyedEvent, telemetry.CloneDestroyed{
 		ID: util.HashID(cloneID),
@@ -1051,6 +1070,8 @@ func (s *Server) resetClone(w http.ResponseWriter, r *http.Request) {
 		api.SendError(w, r, errors.Wrap(err, "failed to reset clone"))
 		return
 	}
+
+	s.getGovernance().subclones.DeleteClone(cloneID)
 
 	log.Dbg(fmt.Sprintf("Clone ID=%s is being reset", cloneID))
 }

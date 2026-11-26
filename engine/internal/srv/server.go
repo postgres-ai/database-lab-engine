@@ -80,6 +80,8 @@ type Server struct {
 	imageRegistry    *probe.Registry
 	syncMonitor      *physical.SyncLagMonitor
 	syncMonitorOnce  sync.Once
+	governanceOnce   sync.Once
+	governance       *governanceAPI
 }
 
 // WSService defines a service to manage web-sockets.
@@ -349,6 +351,7 @@ func (s *Server) newRouter() *mux.Router {
 	r.HandleFunc("/branch/snapshot/{id:.*}", authMW.Authorized(s.getCommit)).Methods(http.MethodGet)
 	r.HandleFunc("/branch/{branchName}", authMW.Authorized(s.deleteBranch)).Methods(http.MethodDelete)
 	r.HandleFunc("/branch/{branchName}", authMW.Authorized(s.patchBranch)).Methods(http.MethodPatch)
+	s.registerGovernanceRoutes(r, authMW)
 
 	s.registerParityRoutes(r, authMW)
 

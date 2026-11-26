@@ -53,16 +53,17 @@ type Config struct {
 
 // Base provides cloning service.
 type Base struct {
-	cfgMu       sync.RWMutex
-	config      Config
-	global      global.Config
-	cloneMutex  sync.RWMutex
-	clones      map[string]*CloneWrapper
-	snapshotBox SnapshotBox
-	provision   *provision.Provisioner
-	tm          *telemetry.Agent
-	observingCh chan string
-	webhookCh   chan webhooks.EventTyper
+	cfgMu            sync.RWMutex
+	config           Config
+	global           global.Config
+	cloneMutex       sync.RWMutex
+	clones           map[string]*CloneWrapper
+	onCloneDestroyed func(cloneID string)
+	snapshotBox      SnapshotBox
+	provision        *provision.Provisioner
+	tm               *telemetry.Agent
+	observingCh      chan string
+	webhookCh        chan webhooks.EventTyper
 
 	checkpointProv  checkpointProvisioner
 	checkpointLocks sync.Map
@@ -934,11 +935,23 @@ func (c *Base) setWrapper(id string, wrapper *CloneWrapper) {
 	c.cloneMutex.Unlock()
 }
 
+// SetOnCloneDestroyed registers a callback invoked whenever a clone is removed from the registry.
+func (c *Base) SetOnCloneDestroyed(fn func(cloneID string)) {
+	c.cloneMutex.Lock()
+	c.onCloneDestroyed = fn
+	c.cloneMutex.Unlock()
+}
+
 // deleteClone removes the clone by ID.
 func (c *Base) deleteClone(cloneID string) {
 	c.cloneMutex.Lock()
 	delete(c.clones, cloneID)
+	cb := c.onCloneDestroyed
 	c.cloneMutex.Unlock()
+
+	if cb != nil {
+		cb(cloneID)
+	}
 }
 
 func (c *Base) resetClones() {
