@@ -1,0 +1,384 @@
+/*
+2026 © Postgres.ai
+*/
+
+// Package logicalcdc implements continuous logical replication DDL capture (C1),
+// safe source impact and replication slot protection (C2), and the unified
+// production-boundary initial-copy + CDC masking pipeline.
+package logicalcdc
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+)
+
+// DDLMessagePrefix is the pg_logical_emit_message prefix used by the pure-SQL DDL event trigger.
+const DDLMessagePrefix = "dblab_ddl"
+
+// DDL capture modes reported in CDCStatus.
+const (
+	DDLCaptureModeEventTrigger = "event_trigger"
+	DDLCaptureModeCatalogDiff  = "catalog_diff"
+)
+
+// DDLClassification determines whether a DDL change can be applied inline or requires table resync.
+type DDLClassification string
+
+const (
+	DDLClassSafe     DDLClassification = "safe"
+	DDLClassBreaking DDLClassification = "breaking"
+	DDLClassIgnored  DDLClassification = "ignored"
+)
+
+// DDLEvent represents a decoded logical WAL DDL marker emitted by pg_logical_emit_message.
+type DDLEvent struct {
+	CommandTag     string            `json:"command_tag"`
+	ObjectType     string            `json:"object_type"`
+	SchemaName     string            `json:"schema_name"`
+	ObjectIdentity string            `json:"object_identity"`
+	InExtension    bool              `json:"in_extension"`
+	EmittedAt      string            `json:"emitted_at,omitempty"`
+	Classification DDLClassification `json:"classification"`
+	RequiresResync bool              `json:"requires_resync"`
+}
+
+// DDLChange describes a single schema delta detected by CatalogDiffFallback.
+type DDLChange struct {
+	Table          string            `json:"table"`
+	Column         string            `json:"column,omitempty"`
+	Kind           string            `json:"kind"`
+	Classification DDLClassification `json:"classification"`
+	RequiresResync bool              `json:"requires_resync"`
+	Detail         string            `json:"detail"`
+}
+
+// NewColumnChange identifies a newly added column detected via catalog diff so the pipeline
+// can enforce C6 new-column drift policy.
+type NewColumnChange struct {
+	Table  string              `json:"table"`
+	Column models.ColumnSchema `json:"column"`
+}
+
+// CatalogDiffResult summarizes schema differences found by CatalogDiffFallback.
+type CatalogDiffResult struct {
+	Changes      []DDLChange       `json:"changes,omitempty"`
+	ResyncTables []string          `json:"resync_tables,omitempty"`
+	NewColumns   []NewColumnChange `json:"new_columns,omitempty"`
+}
+
+// BuildDDLEventTriggerSQL returns a pure-SQL DDL capture installer requiring zero C extensions
+// and zero shared_preload_libraries changes (compatible with RDS, Aurora, Supabase, Cloud SQL,
+// and self-managed PostgreSQL).
+func BuildDDLEventTriggerSQL() string {
+	return strings.TrimSpace(`
+create schema if not exists _dblab_cdc;
+
+create or replace function _dblab_cdc.emit_ddl_message()
+returns event_trigger
+language plpgsql
+as $$
+declare
+    cmd record;
+begin
+    for cmd in
+        select
+            command_tag,
+            object_type,
+            schema_name,
+            object_identity,
+            in_extension
+        from pg_event_trigger_ddl_commands()
+    loop
+        perform pg_logical_emit_message(
+            true,
+            'dblab_ddl',
+            jsonb_build_object(
+                'command_tag', cmd.command_tag,
+                'object_type', cmd.object_type,
+                'schema_name', cmd.schema_name,
+                'object_identity', cmd.object_identity,
+                'in_extension', cmd.in_extension,
+                'emitted_at', clock_timestamp()
+            )::text
+        );
+    end loop;
+end;
+$$;
+
+drop event trigger if exists dblab_ddl_capture;
+
+create event trigger dblab_ddl_capture
+    on ddl_command_end
+    execute function _dblab_cdc.emit_ddl_message();
+`) + "\n"
+}
+
+// BuildDDLEventTriggerUninstallSQL removes the pure-SQL DDL event trigger cleanly.
+func BuildDDLEventTriggerUninstallSQL() string {
+	return strings.TrimSpace(`
+drop event trigger if exists dblab_ddl_capture;
+drop function if exists _dblab_cdc.emit_ddl_message();
+`) + "\n"
+}
+
+// ParseDDLMessage parses a logical replication message emitted by pg_logical_emit_message
+// and classifies whether it is safe or requires an automatic table resync.
+func ParseDDLMessage(prefix, content string) (*DDLEvent, error) {
+	if prefix != DDLMessagePrefix {
+		return nil, fmt.Errorf("unexpected logical message prefix %q (want %q)", prefix, DDLMessagePrefix)
+	}
+
+	if strings.TrimSpace(content) == "" {
+		return nil, fmt.Errorf("empty DDL logical message payload")
+	}
+
+	var ev DDLEvent
+	if err := json.Unmarshal([]byte(content), &ev); err != nil {
+		return nil, fmt.Errorf("decode DDL logical message JSON: %w", err)
+	}
+
+	if strings.TrimSpace(ev.CommandTag) == "" {
+		return nil, fmt.Errorf("DDL logical message missing command_tag")
+	}
+
+	ev.Classification, ev.RequiresResync = classifyDDLCommand(ev.CommandTag, ev.ObjectType, ev.InExtension)
+
+	return &ev, nil
+}
+
+func classifyDDLCommand(commandTag, objectType string, inExtension bool) (DDLClassification, bool) {
+	if inExtension {
+		return DDLClassIgnored, false
+	}
+
+	tag := strings.ToUpper(strings.TrimSpace(commandTag))
+	obj := strings.ToLower(strings.TrimSpace(objectType))
+
+	switch tag {
+	case "COMMENT", "CREATE INDEX", "DROP INDEX", "GRANT", "REVOKE", "CREATE SEQUENCE", "ALTER SEQUENCE":
+		return DDLClassSafe, false
+	case "CREATE TABLE":
+		return DDLClassSafe, false
+	case "ALTER TABLE":
+		// Without full statement text from ddl_command_end, ALTER TABLE on a replicated table
+		// must be verified via catalog diff or resynced if breaking; treat column/table alters
+		// conservatively as requiring catalog check / resync.
+		if obj == "table" || obj == "" {
+			return DDLClassBreaking, true
+		}
+		return DDLClassSafe, false
+	case "DROP TABLE", "TRUNCATE TABLE", "ALTER TYPE":
+		return DDLClassBreaking, true
+	default:
+		return DDLClassSafe, false
+	}
+}
+
+// CatalogDiffFallback compares prevSchema and currSchema when event triggers cannot be
+// installed on the source database. It classifies safe vs breaking DDL, schedules automatic
+// table resync for breaking DDL, and surfaces newly added columns for C6 drift handling.
+func CatalogDiffFallback(prevSchema, currSchema *models.DatabaseSchema) *CatalogDiffResult {
+	res := &CatalogDiffResult{}
+	resyncSet := make(map[string]bool)
+
+	prevTables := indexSchemaTables(prevSchema)
+	currTables := indexSchemaTables(currSchema)
+
+	allNames := make(map[string]bool, len(prevTables)+len(currTables))
+	for k := range prevTables {
+		allNames[k] = true
+	}
+	for k := range currTables {
+		allNames[k] = true
+	}
+
+	sortedNames := make([]string, 0, len(allNames))
+	for k := range allNames {
+		sortedNames = append(sortedNames, k)
+	}
+	sort.Strings(sortedNames)
+
+	for _, qn := range sortedNames {
+		prevTbl, hadPrev := prevTables[qn]
+		currTbl, hasCurr := currTables[qn]
+
+		if !hadPrev && hasCurr {
+			res.Changes = append(res.Changes, DDLChange{
+				Table:          qn,
+				Kind:           "add_table",
+				Classification: DDLClassSafe,
+				RequiresResync: false,
+				Detail:         fmt.Sprintf("new table %s added", qn),
+			})
+			for _, col := range currTbl.Columns {
+				res.NewColumns = append(res.NewColumns, NewColumnChange{Table: qn, Column: col})
+			}
+			continue
+		}
+
+		if hadPrev && !hasCurr {
+			res.Changes = append(res.Changes, DDLChange{
+				Table:          qn,
+				Kind:           "drop_table",
+				Classification: DDLClassBreaking,
+				RequiresResync: true,
+				Detail:         fmt.Sprintf("table %s dropped", qn),
+			})
+			resyncSet[qn] = true
+			continue
+		}
+
+		// Table exists in both snapshots: compare PK, replica identity, and columns.
+		if !sameStringSliceCI(prevTbl.PrimaryKey, currTbl.PrimaryKey) {
+			res.Changes = append(res.Changes, DDLChange{
+				Table:          qn,
+				Kind:           "alter_primary_key",
+				Classification: DDLClassBreaking,
+				RequiresResync: true,
+				Detail:         fmt.Sprintf("primary key changed from (%s) to (%s)", strings.Join(prevTbl.PrimaryKey, ","), strings.Join(currTbl.PrimaryKey, ",")),
+			})
+			resyncSet[qn] = true
+		}
+
+		prevRI := normalizeReplicaIdentity(prevTbl.ReplicaIdentity)
+		currRI := normalizeReplicaIdentity(currTbl.ReplicaIdentity)
+		if prevRI != currRI {
+			breaking := currRI == "nothing" || (prevRI == "full" && currRI == "default")
+			cls := DDLClassSafe
+			if breaking {
+				cls = DDLClassBreaking
+				resyncSet[qn] = true
+			}
+			res.Changes = append(res.Changes, DDLChange{
+				Table:          qn,
+				Kind:           "alter_replica_identity",
+				Classification: cls,
+				RequiresResync: breaking,
+				Detail:         fmt.Sprintf("replica identity changed from %s to %s", prevRI, currRI),
+			})
+		}
+
+		prevCols := indexColumns(prevTbl.Columns)
+		currCols := indexColumns(currTbl.Columns)
+
+		colNames := make(map[string]bool, len(prevCols)+len(currCols))
+		for c := range prevCols {
+			colNames[c] = true
+		}
+		for c := range currCols {
+			colNames[c] = true
+		}
+
+		sortedCols := make([]string, 0, len(colNames))
+		for c := range colNames {
+			sortedCols = append(sortedCols, c)
+		}
+		sort.Strings(sortedCols)
+
+		for _, colName := range sortedCols {
+			prevCol, hadCol := prevCols[colName]
+			currCol, hasCol := currCols[colName]
+
+			if !hadCol && hasCol {
+				res.NewColumns = append(res.NewColumns, NewColumnChange{Table: qn, Column: currCol})
+
+				if !currCol.Nullable && !currCol.HasDefault {
+					res.Changes = append(res.Changes, DDLChange{
+						Table:          qn,
+						Column:         colName,
+						Kind:           "add_column_not_null_no_default",
+						Classification: DDLClassBreaking,
+						RequiresResync: true,
+						Detail:         fmt.Sprintf("NOT NULL column %s.%s added without default; table resync required", qn, colName),
+					})
+					resyncSet[qn] = true
+				} else {
+					res.Changes = append(res.Changes, DDLChange{
+						Table:          qn,
+						Column:         colName,
+						Kind:           "add_column",
+						Classification: DDLClassSafe,
+						RequiresResync: false,
+						Detail:         fmt.Sprintf("column %s.%s (%s) added", qn, colName, currCol.DataType),
+					})
+				}
+				continue
+			}
+
+			if hadCol && !hasCol {
+				res.Changes = append(res.Changes, DDLChange{
+					Table:          qn,
+					Column:         colName,
+					Kind:           "drop_column",
+					Classification: DDLClassBreaking,
+					RequiresResync: true,
+					Detail:         fmt.Sprintf("column %s.%s dropped; table resync required", qn, colName),
+				})
+				resyncSet[qn] = true
+				continue
+			}
+
+			if !strings.EqualFold(strings.TrimSpace(prevCol.DataType), strings.TrimSpace(currCol.DataType)) {
+				res.Changes = append(res.Changes, DDLChange{
+					Table:          qn,
+					Column:         colName,
+					Kind:           "alter_column_type",
+					Classification: DDLClassBreaking,
+					RequiresResync: true,
+					Detail:         fmt.Sprintf("column %s.%s type changed from %s to %s; table resync required", qn, colName, prevCol.DataType, currCol.DataType),
+				})
+				resyncSet[qn] = true
+			}
+		}
+	}
+
+	for tbl := range resyncSet {
+		res.ResyncTables = append(res.ResyncTables, tbl)
+	}
+	sort.Strings(res.ResyncTables)
+
+	return res
+}
+
+func indexSchemaTables(schema *models.DatabaseSchema) map[string]models.TableSchema {
+	out := make(map[string]models.TableSchema)
+	if schema == nil {
+		return out
+	}
+	for _, t := range schema.Tables {
+		out[t.QualifiedName()] = t
+	}
+	return out
+}
+
+func indexColumns(cols []models.ColumnSchema) map[string]models.ColumnSchema {
+	out := make(map[string]models.ColumnSchema, len(cols))
+	for _, c := range cols {
+		out[strings.ToLower(strings.TrimSpace(c.Name))] = c
+	}
+	return out
+}
+
+func sameStringSliceCI(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !strings.EqualFold(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeReplicaIdentity(ri string) string {
+	s := strings.ToLower(strings.TrimSpace(ri))
+	if s == "" {
+		return "default"
+	}
+	return s
+}

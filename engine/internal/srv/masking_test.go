@@ -1,0 +1,197 @@
+/*
+2026 © Postgres.ai
+*/
+
+package srv
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"gitlab.com/postgres-ai/database-lab/v3/internal/logicalcdc"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/masking"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
+	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+)
+
+func newMaskingTestServer(t *testing.T) *Server {
+	t.Helper()
+
+	pl, err := platform.New(context.Background(), platform.Config{}, "test-instance")
+	require.NoError(t, err)
+
+	return &Server{
+		Config: &srvCfg.Config{
+			VerificationToken: "secret-token",
+		},
+		Platform: pl,
+	}
+}
+
+func testMaskingSchema() *models.DatabaseSchema {
+	return &models.DatabaseSchema{
+		Tables: []models.TableSchema{
+			{
+				Schema:     "public",
+				Name:       "users",
+				PrimaryKey: []string{"id"},
+				Columns: []models.ColumnSchema{
+					{Name: "id", DataType: "bigint", Nullable: false},
+					{Name: "email", DataType: "varchar(255)", Nullable: false, SampleValues: []string{"person@prod.example.com"}},
+					{Name: "created_at", DataType: "timestamptz", Nullable: false},
+				},
+			},
+			{
+				Schema:     "public",
+				Name:       "orders",
+				PrimaryKey: []string{"id"},
+				Columns: []models.ColumnSchema{
+					{Name: "id", DataType: "bigint", Nullable: false},
+					{Name: "user_id", DataType: "bigint", Nullable: false},
+					{Name: "created_at", DataType: "timestamptz", Nullable: false},
+				},
+				ForeignKeys: []models.ForeignKey{
+					{
+						Name:              "orders_user_id_fkey",
+						Columns:           []string{"user_id"},
+						ReferencedSchema:  "public",
+						ReferencedTable:   "users",
+						ReferencedColumns: []string{"id"},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestMaskingRoutes_ValidateDiscoverSubsetAndCDCStatus(t *testing.T) {
+	s := newMaskingTestServer(t)
+	router := s.newRouter()
+
+	// Auth check: missing token must return 401.
+	unauthReq := httptest.NewRequest(http.MethodGet, "/cdc/status", nil)
+	unauthRec := httptest.NewRecorder()
+	router.ServeHTTP(unauthRec, unauthReq)
+	assert.Equal(t, http.StatusUnauthorized, unauthRec.Code)
+
+	t.Run("POST /masking/validate returns synthetic dry-run report and provenance", func(t *testing.T) {
+		body, err := json.Marshal(maskingValidateRequest{
+			ConfigYAML: `
+version: "1"
+salt_env: DBLAB_MASKING_SALT
+git_sha: "abc123"
+rules:
+  - table: public.users
+    column: id
+    transform: deterministic_fk_hash
+    fk_group: uid
+  - table: public.orders
+    column: user_id
+    transform: deterministic_fk_hash
+    fk_group: uid
+  - table: public.users
+    column: email
+    transform: format_preserving_email
+`,
+			Schema: testMaskingSchema(),
+		})
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodPost, "/masking/validate", bytes.NewReader(body))
+		req.Header.Set(mw.VerificationTokenHeader, "secret-token")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		var report masking.DryRunReport
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &report))
+		assert.True(t, report.Valid)
+		assert.Len(t, report.Provenance.MaskingPolicySHA, 64)
+		assert.NotContains(t, rec.Body.String(), "person@prod.example.com")
+	})
+
+	t.Run("POST /masking/discover drafts GitOps YAML", func(t *testing.T) {
+		body, err := json.Marshal(maskingDiscoverRequest{
+			Schema: testMaskingSchema(),
+		})
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodPost, "/masking/discover", bytes.NewReader(body))
+		req.Header.Set(mw.VerificationTokenHeader, "secret-token")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		var res masking.DiscoveryResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+		require.NotEmpty(t, res.Findings)
+		assert.Contains(t, res.DraftYAML, "format_preserving_email")
+		assert.NotContains(t, res.DraftYAML, "person@prod.example.com")
+	})
+
+	t.Run("POST /masking/subset-plan returns FK-closed plan", func(t *testing.T) {
+		body, err := json.Marshal(maskingSubsetPlanRequest{
+			Subsetting: &models.SubsettingConfig{
+				Mode:       models.SubsettingModeTimeWindow,
+				Days:       14,
+				RootTables: []string{"orders"},
+				FKClosure:  true,
+			},
+			Schema: testMaskingSchema(),
+		})
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodPost, "/masking/subset-plan", bytes.NewReader(body))
+		req.Header.Set(mw.VerificationTokenHeader, "secret-token")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		var plan masking.SubsetPlan
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &plan))
+		assert.ElementsMatch(t, []string{"public.users", "public.orders"}, plan.IncludedTables)
+		assert.Equal(t, []string{"public.users", "public.orders"}, plan.LoadOrder)
+	})
+
+	t.Run("GET /cdc/status exposes slot lag and DDL capture state", func(t *testing.T) {
+		guard := logicalcdc.NewSlotGuard(logicalcdc.SlotGuardConfig{SlotName: "dblab_v5_slot", WarnPct: 60, PausePct: 80})
+		guard.Evaluate(logicalcdc.SlotLagSnapshot{
+			SlotName:            "dblab_v5_slot",
+			Active:              true,
+			LagBytes:            850,
+			MaxSlotWALKeepBytes: 1000,
+		})
+
+		SetCDCStatusProvider(s, func() models.CDCStatus {
+			st := guard.Status()
+			st.DDLCaptureMode = logicalcdc.DDLCaptureModeEventTrigger
+			return st
+		})
+		defer SetCDCStatusProvider(s, nil)
+
+		req := httptest.NewRequest(http.MethodGet, "/cdc/status", nil)
+		req.Header.Set(mw.VerificationTokenHeader, "secret-token")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		var st models.CDCStatus
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &st))
+		assert.Equal(t, "dblab_v5_slot", st.SlotName)
+		assert.True(t, st.Paused)
+		assert.Equal(t, logicalcdc.DDLCaptureModeEventTrigger, st.DDLCaptureMode)
+	})
+}
