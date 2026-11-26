@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"syscall"
 
-	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/lvm"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/zfs"
 )
 
@@ -27,13 +26,7 @@ func getFSInfo(path string) (string, error) {
 		return "", err
 	}
 
-	fsType := detectFSType(fs.Type)
-	if fsType == ext4 {
-		// cannot detect LVM checking the blockDeviceTypes map.
-		return lvm.PoolMode, nil
-	}
-
-	return fsType, nil
+	return detectFSType(fs.Type), nil
 }
 
 // detectFSType detects the filesystem type of the underlying mounted filesystem.

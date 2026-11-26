@@ -20,7 +20,6 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
-	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/lvm"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/zfs"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
@@ -228,7 +227,7 @@ func TestCheckpointProvisionerOperations(t *testing.T) {
 	})
 
 	t.Run("rejects non-ZFS pool", func(t *testing.T) {
-		p, _ := newCheckpointTestProvisioner(t, lvm.PoolMode, &stubRunner{}, nil)
+		p, _ := newCheckpointTestProvisioner(t, "ext4", &stubRunner{}, nil)
 
 		_, err := p.CreateCheckpoint(session, clone, models.CheckpointCreateRequest{Name: "cp1"})
 		assert.ErrorIs(t, err, errCheckpointsUnsupported)

@@ -56,7 +56,7 @@ dblab GET /capabilities | jq '.data.features[] | {id, status, reason, unmet}'
 - `partial`: look at `endpoints[].available` and call only those.
 - `unavailable`: do not call it. Use the fallback given in each section below.
 
-`data.runtime` holds the facts behind the statuses: the PostgreSQL major of the clones, the majors the engine supports, and the mode of each pool (`zfs` or `lvm`).
+`data.runtime` holds the facts behind the statuses: the PostgreSQL major of the clones, the majors the engine supports, and the mode of each pool (`zfs`; LVM thin cloning was removed in DBLab 5, so pools must use ZFS).
 
 ## 2. The change loop: checkpoint, migrate, verify, diff, rewind
 
