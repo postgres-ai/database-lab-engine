@@ -2,7 +2,12 @@ export type Checkpoint = { id: string; cloneId: string; label: string; createdAt
 
 export type RewindResult = { checkpointId: string; dsn: string; durationMs: number }
 
-export type CloneEndpoint = { id: string; branch?: string; status: { code: string; message?: string }; db: { username: string; host: string; port: string } }
+export type CloneEndpoint = {
+  id: string
+  branch?: string
+  status: { code: string; message?: string }
+  db: { username: string; host: string; port: string; dbName?: string }
+}
 
 export const SUB_SECOND_MS = 1000
 
@@ -10,10 +15,11 @@ export const DEFAULT_DATABASE = 'postgres'
 
 // stableDsn is what agents keep in their config: rewinding a clone swaps its data underneath
 // but host, port and user never change. the password is never embedded.
-export const stableDsn = (clone: CloneEndpoint, database = DEFAULT_DATABASE) => {
+export const stableDsn = (clone: CloneEndpoint, database?: string) => {
   const host = clone.db.host || 'localhost'
   const user = encodeURIComponent(clone.db.username || 'postgres')
-  return `postgresql://${user}@${host}:${clone.db.port}/${database}`
+  const dbName = encodeURIComponent(database?.trim() || clone.db.dbName?.trim() || DEFAULT_DATABASE)
+  return `postgresql://${user}@${host}:${clone.db.port}/${dbName}`
 }
 
 export const sortTimeline = (checkpoints: Checkpoint[]) =>

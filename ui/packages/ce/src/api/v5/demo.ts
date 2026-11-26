@@ -3,28 +3,30 @@
 import { RawExplain, RawPlanNode } from 'App/Studio/lib/plan'
 import { Checkpoint, CloneEndpoint, RewindResult, stableDsn } from 'App/Studio/lib/checkpoints'
 import { staticVerify, VerifyResult } from 'App/Studio/lib/verdict'
-import { buildClaims, ImpersonationRequest, MailMessage, unsignedJwt } from 'App/Studio/lib/supabase'
+import { buildClaims, ImpersonationRequest, MailMessage, ProfileId, unsignedJwt } from 'App/Studio/lib/supabase'
 
-import type { ExplainResponse, PassMode, StudioStatus, SupabaseState } from './client'
+import type { Capability, DiffResponse, ExplainResponse, PassMode, StudioStatus, SupabaseState } from './client'
 
 const MINUTE_MS = 60_000
 
 const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE_MS).toISOString()
 
 export const DEMO_CLONES: CloneEndpoint[] = [
-  { id: 'agent-claude-7f3a', branch: 'main', status: { code: 'OK' }, db: { username: 'agent', host: 'localhost', port: '6000' } },
-  { id: 'agent-cursor-91bc', branch: 'feature/rls', status: { code: 'OK' }, db: { username: 'agent', host: 'localhost', port: '6001' } },
+  { id: 'agent-claude-7f3a', branch: 'main', status: { code: 'OK' }, db: { username: 'agent', host: 'localhost', port: '6000', dbName: 'app' } },
+  { id: 'agent-cursor-91bc', branch: 'feature/rls', status: { code: 'OK' }, db: { username: 'agent', host: 'localhost', port: '6001', dbName: 'postgres' } },
+]
+
+export const capabilities = (): Capability[] => [
+  { key: 'pg19', label: 'PG19', enabled: true, detail: 'Postgres 19 clones and upgrades' },
+  { key: 'zfs', label: 'ZFS', enabled: true, detail: 'Copy-on-write snapshots and rewind' },
+  { key: 'joe', label: 'Embedded Joe', enabled: true, detail: 'EXPLAIN with buffers on clones' },
+  { key: 'supabase', label: 'Supabase', enabled: false, detail: 'Real-data Supabase branches' },
 ]
 
 export const status = (): StudioStatus => ({
   version: 'v5.0.0-demo',
   clones: DEMO_CLONES,
-  capabilities: [
-    { key: 'pg19', label: 'PG19', enabled: true, detail: 'Postgres 19 clones and upgrades' },
-    { key: 'zfs', label: 'ZFS', enabled: true, detail: 'Copy-on-write snapshots and rewind' },
-    { key: 'joe', label: 'Embedded Joe', enabled: true, detail: 'EXPLAIN with buffers on clones' },
-    { key: 'supabase', label: 'Supabase', enabled: false, detail: 'Real-data Supabase branches' },
-  ],
+  capabilities: capabilities(),
 })
 
 const store = new Map<string, Checkpoint[]>()
@@ -145,9 +147,16 @@ export const explain = (passes: PassMode): ExplainResponse => {
 
 export const verify = (sql: string): VerifyResult => staticVerify(sql)
 
-export const supabaseState = (): SupabaseState => ({
-  budgetMb: 1024,
-  profile: 'api',
+export const diff = (): DiffResponse => ({
+  changes: [
+    { kind: 'added', object: 'orders.note', detail: 'new nullable text column', breaking: false },
+    { kind: 'removed', object: 'users.legacy_flags', detail: 'column removed from schema', breaking: true },
+  ],
+})
+
+export const supabaseState = (profile: ProfileId = 'api'): SupabaseState => ({
+  budgetMiB: 1024,
+  profile,
   sinks: [
     { name: 'pg_net', blocked: true, captured: 14, lastTarget: 'https://hooks.slack.com/services/…' },
     { name: 'database webhooks', blocked: true, captured: 3, lastTarget: 'https://api.stripe.com/v1/…' },

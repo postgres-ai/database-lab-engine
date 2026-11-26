@@ -5,7 +5,7 @@ import { Link, NavLink, Redirect, Route, Switch, useHistory } from 'react-router
 import { ROUTES } from 'config/routes'
 
 import { StudioProvider, useStudio } from './context'
-import { btn, Card, Pill, SourceBadge } from './components'
+import { btn, Card, ErrorNotice, Pill, SourceBadge } from './components'
 import { AgentConnect } from './panels/AgentConnect'
 import { Checkpoints } from './panels/Checkpoints'
 import { PlanVisualizer } from './panels/Plan'
@@ -78,7 +78,7 @@ const useShortcuts = (toggleTheme: () => void) => {
 }
 
 const CommandCenter = () => {
-  const { status, clones } = useStudio()
+  const { status, clones, demoMode, setDemoMode } = useStudio()
   return (
     <>
       <Card
@@ -87,6 +87,7 @@ const CommandCenter = () => {
         description="Everything an agent needs on one engine: thin clones, checkpoints, plans and verdicts."
         actions={status && <SourceBadge source={status.source} />}
       >
+        <ErrorNotice error={status?.error ?? null} onTryDemo={!demoMode ? () => setDemoMode(true) : undefined} />
         <div className={styles.row}>
           <Pill tone="neutral" plain>
             engine <span className={styles.num}>{status?.data?.version ?? '—'}</span>
@@ -121,6 +122,7 @@ const CommandCenter = () => {
 }
 
 const StudioShell = () => {
+  const { demoMode, setDemoMode } = useStudio()
   const [theme, setTheme] = useState<Theme>(initialTheme)
   const toggleTheme = () =>
     setTheme((t) => {
@@ -138,6 +140,14 @@ const StudioShell = () => {
           <span>DBLab 5 · agent-first workbench</span>
         </div>
         <span className={styles.spacer} />
+        {demoMode && <Pill tone="warn">demo mode</Pill>}
+        <button
+          type="button"
+          className={btn(undefined, 'small')}
+          onClick={() => setDemoMode(!demoMode)}
+        >
+          {demoMode ? 'Exit Demo Mode' : 'Try Demo Mode'}
+        </button>
         <button type="button" className={btn(undefined, 'small')} onClick={toggleTheme} aria-label="Toggle theme">
           {theme === 'dark' ? 'Light' : 'Dark'} <span className={styles.kbd}>T</span>
         </button>

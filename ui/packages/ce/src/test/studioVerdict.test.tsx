@@ -1,12 +1,25 @@
-import { describe, it, expect } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+
+const { request } = vi.hoisted(() => ({ request: vi.fn() }))
+
+vi.mock('helpers/request', () => ({ request }))
 
 import { deriveVerdict, lockMeter, resolveVerdict, staticVerify, VerifyResult } from 'App/Studio/lib/verdict'
 import { Findings, LockMeterRow, VerdictBanner } from 'App/Studio/panels/Verdicts'
+import { Studio } from 'App/Studio'
+
+const json = (status: number, body: unknown, statusText = '') => new Response(JSON.stringify(body), { status, statusText })
+const networkErr = () => new Response(null, { status: 500, statusText: 'Unknown error' })
 
 const base: VerifyResult = { durationMs: 120, lockBudgetMs: 1000, locks: [], rewrites: [], hazards: [], indexWarnings: [], postgrestDiff: [] }
 
 const lock = (durationMs: number, mode = 'AccessExclusiveLock') => ({ relation: 'orders', mode, durationMs })
+
+beforeEach(() => {
+  request.mockReset()
+})
 
 describe('deriveVerdict', () => {
   it.each([
@@ -101,5 +114,37 @@ describe('verdict rendering', () => {
     expect(screen.getByTestId('index-warning')).toHaveTextContent('orders_status_idx')
     expect(screen.getByText('drop_column')).toBeInTheDocument()
     expect(screen.getByText('breaking')).toBeInTheDocument()
+  })
+})
+
+describe('Verdicts panel error handling', () => {
+  const clone = { id: 'c1', status: { code: 'OK' }, db: { username: 'u', host: 'h', port: '6000', dbName: 'app' } }
+
+  it.each([
+    ['404', () => Promise.resolve(json(404, {})), '404'],
+    ['500', () => Promise.resolve(json(500, { message: 'verifier crashed' })), 'verifier crashed'],
+    ['504', () => Promise.resolve(new Response(null, { status: 504, statusText: 'Gateway Timeout' })), '504'],
+    ['network failure', () => Promise.resolve(networkErr()), 'Network error'],
+  ])('never fabricates a PASS verdict on %s', async (_, verifyReply, expectedText) => {
+    request.mockImplementation(async (path: string) => {
+      if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, cloning: { clones: [clone] } })
+      if (path === '/api/v5/capabilities') return json(200, { zfs: true })
+      if (path === '/clone/c1/verify-migration') return verifyReply()
+      return json(404, {})
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/studio/verdicts']}>
+        <Studio />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Run verify' })).toBeEnabled())
+    // Safe SQL that staticVerify would turn into a fake PASS if demo fallback were wrongly triggered.
+    fireEvent.change(screen.getByLabelText('Migration SQL'), { target: { value: 'select 1;' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Run verify' }))
+
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(expectedText))
+    expect(screen.queryByTestId('verdict-banner')).toBeNull()
   })
 })

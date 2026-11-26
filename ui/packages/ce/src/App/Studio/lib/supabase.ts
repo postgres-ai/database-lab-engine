@@ -1,20 +1,20 @@
 export type ProfileId = 'db' | 'api' | 'full'
 
-export type SupabaseProfile = { id: ProfileId; title: string; ramMb: number; services: string[]; note: string }
+export type SupabaseProfile = { id: ProfileId; title: string; ramMiB: number; services: string[]; note: string }
 
 export const PROFILES: SupabaseProfile[] = [
-  { id: 'db', title: 'db', ramMb: 150, services: ['postgres'], note: 'Real data, schema and RLS only' },
+  { id: 'db', title: 'db', ramMiB: 150, services: ['postgres'], note: 'Real data, schema and RLS only' },
   {
     id: 'api',
     title: 'api',
-    ramMb: 250,
+    ramMiB: 250,
     services: ['postgres', 'postgrest', 'gotrue'],
     note: 'Adds PostgREST and Auth for app-level tests',
   },
   {
     id: 'full',
     title: 'full',
-    ramMb: 1200,
+    ramMiB: 1200,
     services: ['postgres', 'postgrest', 'gotrue', 'realtime', 'storage', 'kong', 'mailpit'],
     note: 'Full stack with captured email',
   },
@@ -24,12 +24,12 @@ export type BudgetFit = 'fits' | 'tight' | 'over'
 
 const TIGHT_SHARE = 0.8
 
-export const budgetFit = (profile: SupabaseProfile, budgetMb: number): BudgetFit => {
-  if (profile.ramMb > budgetMb) return 'over'
-  return profile.ramMb > budgetMb * TIGHT_SHARE ? 'tight' : 'fits'
+export const budgetFit = (profile: SupabaseProfile, budgetMiB: number): BudgetFit => {
+  if (profile.ramMiB > budgetMiB) return 'over'
+  return profile.ramMiB > budgetMiB * TIGHT_SHARE ? 'tight' : 'fits'
 }
 
-export const clonesWithinBudget = (profile: SupabaseProfile, budgetMb: number) => Math.floor(budgetMb / profile.ramMb)
+export const clonesWithinBudget = (profile: SupabaseProfile, budgetMiB: number) => Math.floor(budgetMiB / profile.ramMiB)
 
 export type AuthRole = 'anon' | 'authenticated' | 'service_role'
 
