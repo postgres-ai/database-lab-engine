@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -42,19 +43,27 @@ type subcloneConn interface {
 }
 
 type governanceAPI struct {
-	clones    func() governanceClones
-	connect   func(ctx context.Context, cloneID, dbName string) (subcloneConn, error)
-	probe     func(pool string) (version, state string, err error)
-	policy    *governance.PolicyStore
-	stamper   *governance.Stamper
-	subclones *cloning.SubcloneRegistry
-	now       func() time.Time
+	clones      func() governanceClones
+	connect     func(ctx context.Context, cloneID, dbName string) (subcloneConn, error)
+	probe       func(pool string) (cloning.BlockCloningProbe, error)
+	policy      *governance.PolicyStore
+	stamper     *governance.Stamper
+	subclones   *cloning.SubcloneRegistry
+	agentMu     sync.RWMutex
+	cloneAgents map[string]string
+	now         func() time.Time
 }
 
 func (s *Server) newGovernanceAPI() *governanceAPI {
-	runner := runners.NewLocalRunner(s.provisioner != nil && s.provisioner.Config().UseSudo)
+	useSudo := s.provisioner != nil && s.provisioner.Config().UseSudo
+	runner := runners.NewLocalRunner(useSudo)
 
-	return &governanceAPI{
+	var propStore governance.PropertyStore
+	if s.provisioner != nil {
+		propStore = governance.NewZFSProperties(useSudo)
+	}
+
+	g := &governanceAPI{
 		clones: func() governanceClones {
 			if s.Cloning == nil {
 				return nil
@@ -65,16 +74,35 @@ func (s *Server) newGovernanceAPI() *governanceAPI {
 		connect: func(ctx context.Context, cloneID, dbName string) (subcloneConn, error) {
 			return s.Cloning.ConnectToCloneDB(ctx, cloneID, dbName)
 		},
-		probe:     func(pool string) (string, string, error) { return cloning.ProbeBlockCloning(runner, pool) },
-		policy:    governance.NewPolicyStore(models.QuotaPolicy{}),
-		stamper:   governance.NewStamper(governance.NewZFSProperties(runner)),
-		subclones: cloning.NewSubcloneRegistry(),
-		now:       time.Now,
+		probe: func(pool string) (cloning.BlockCloningProbe, error) {
+			return cloning.ProbeBlockCloning(runner, pool)
+		},
+		policy:      governance.NewPolicyStore(models.QuotaPolicy{}),
+		stamper:     governance.NewStamper(propStore),
+		subclones:   cloning.NewSubcloneRegistry(),
+		cloneAgents: make(map[string]string),
+		now:         time.Now,
 	}
+
+	if s.Cloning != nil {
+		s.Cloning.SetOnCloneDestroyed(g.onCloneDestroyed)
+	}
+
+	return g
+}
+
+func (s *Server) getGovernance() *governanceAPI {
+	s.governanceOnce.Do(func() {
+		if s.governance == nil {
+			s.governance = s.newGovernanceAPI()
+		}
+	})
+
+	return s.governance
 }
 
 func (s *Server) registerGovernanceRoutes(r *mux.Router, authMW *mw.Auth) {
-	s.newGovernanceAPI().register(r, authMW)
+	s.getGovernance().register(r, authMW)
 }
 
 func (g *governanceAPI) register(r *mux.Router, authMW *mw.Auth) {
@@ -86,6 +114,104 @@ func (g *governanceAPI) register(r *mux.Router, authMW *mw.Auth) {
 	r.Handle("/governance/policy", authMW.AdminMW(http.HandlerFunc(g.setPolicy))).Methods(http.MethodPut)
 	r.HandleFunc("/governance/provenance/{id:.*}", authMW.Authorized(g.getProvenance)).Methods(http.MethodGet)
 	r.HandleFunc("/governance/evaluate", authMW.Authorized(g.evaluate)).Methods(http.MethodPost)
+}
+
+func (g *governanceAPI) onCloneDestroyed(cloneID string) {
+	g.subclones.DeleteClone(cloneID)
+
+	g.agentMu.Lock()
+	delete(g.cloneAgents, cloneID)
+	g.agentMu.Unlock()
+}
+
+func (g *governanceAPI) cloneAgent(cloneID string) string {
+	g.agentMu.RLock()
+	defer g.agentMu.RUnlock()
+
+	return g.cloneAgents[cloneID]
+}
+
+func (g *governanceAPI) setCloneAgent(cloneID, agent string) {
+	if agent == "" {
+		return
+	}
+
+	g.agentMu.Lock()
+	if g.cloneAgents == nil {
+		g.cloneAgents = make(map[string]string)
+	}
+
+	g.cloneAgents[cloneID] = agent
+	g.agentMu.Unlock()
+}
+
+func (g *governanceAPI) evaluateCloneCreate(
+	r *http.Request, snapshotID, ownerUser string,
+) governance.Decision {
+	actor := governance.Actor{
+		User:  firstNonEmpty(ownerFromContext(r.Context()), ownerUser),
+		Agent: r.Header.Get(AgentHeader),
+	}
+
+	policyReq := governance.Request{Actor: actor, Action: governance.ActionClone}
+
+	if snapshotID != "" {
+		if resp, ok := g.resolveProvenance(snapshotID); ok {
+			policyReq.Provenance = &resp.Provenance
+		}
+	}
+
+	return governance.Evaluate(g.policy.Get(), policyReq, g.usage())
+}
+
+func (g *governanceAPI) recordCloneCreated(r *http.Request, clone *models.Clone) {
+	if clone == nil {
+		return
+	}
+
+	g.setCloneAgent(clone.ID, r.Header.Get(AgentHeader))
+	g.stampClone(clone)
+}
+
+func (g *governanceAPI) stampClone(clone *models.Clone) {
+	if clone == nil || clone.ID == "" {
+		return
+	}
+
+	var parent models.Provenance
+
+	if clone.Snapshot != nil {
+		if resp, ok := g.resolveProvenance(clone.Snapshot.ID); ok {
+			parent = resp.Provenance
+		}
+
+		parent.SnapshotID = firstNonEmpty(parent.SnapshotID, clone.Snapshot.ID)
+	}
+
+	parent.PGVersion = firstNonEmpty(clone.DBVersion, parent.PGVersion)
+
+	if _, err := g.stamper.Inherit(governance.KindClone, clone.ID, "", parent, clone.Branch); err != nil &&
+		!errors.Is(err, governance.ErrAlreadyStamped) {
+		log.Warn(fmt.Sprintf("failed to stamp clone provenance for %s: %v", clone.ID, err))
+	}
+}
+
+func (g *governanceAPI) stampSnapshot(snapshot *models.Snapshot) {
+	if snapshot == nil || snapshot.ID == "" {
+		return
+	}
+
+	p := models.Provenance{
+		SnapshotID:        snapshot.ID,
+		SourceDataStateAt: snapshot.DataStateAt,
+		ParentBranch:      snapshot.Branch,
+		CreatedAt:         snapshot.CreatedAt,
+	}
+
+	if _, err := g.stamper.Stamp(governance.KindSnapshot, snapshot.ID, snapshot.ID, p); err != nil &&
+		!errors.Is(err, governance.ErrAlreadyStamped) {
+		log.Warn(fmt.Sprintf("failed to stamp snapshot provenance for %s: %v", snapshot.ID, err))
+	}
 }
 
 // subcloneRequest mints one named subclone when Name is set, otherwise pre-creates db_1..db_Count.
@@ -115,6 +241,47 @@ func (g *governanceAPI) cloneOrNotFound(w http.ResponseWriter, r *http.Request) 
 	return clone, true
 }
 
+// resolveTemplateTarget picks the immutable template database for a subclone request.
+// It never defaults to locking clone.DB.DBName: when no explicit template is specified, it derives
+// a dedicated template database (<dbname>_template) cloned from clone.DB.DBName.
+func resolveTemplateTarget(clone *models.Clone, req subcloneRequest) (templateDB, sourceDB string, err error) {
+	explicit := strings.TrimSpace(req.TemplateDB)
+	target := strings.TrimSpace(req.TargetDB)
+
+	if explicit != "" && target != "" && explicit != target {
+		return "", "", models.New(
+			models.ErrCodeBadRequest,
+			"templateDb and targetDb must match when both are specified",
+		)
+	}
+
+	if explicit == "" {
+		explicit = target
+	}
+
+	if explicit != "" {
+		if err := cloning.ValidateTemplateDB(explicit); err != nil {
+			return "", "", models.New(models.ErrCodeBadRequest, err.Error())
+		}
+
+		return explicit, "", nil
+	}
+
+	if clone.DB.DBName == "" {
+		return "", "", models.New(
+			models.ErrCodeBadRequest,
+			"templateDb is required when clone has no default database",
+		)
+	}
+
+	dedicated, err := cloning.DedicatedTemplateDBName(clone.DB.DBName)
+	if err != nil {
+		return "", "", models.New(models.ErrCodeBadRequest, err.Error())
+	}
+
+	return dedicated, clone.DB.DBName, nil
+}
+
 func (g *governanceAPI) createSubclones(w http.ResponseWriter, r *http.Request) {
 	clone, ok := g.cloneOrNotFound(w, r)
 	if !ok {
@@ -127,8 +294,10 @@ func (g *governanceAPI) createSubclones(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if req.TargetDB == "" {
-		req.TargetDB = clone.DB.DBName
+	templateDB, sourceDB, err := resolveTemplateTarget(clone, req)
+	if err != nil {
+		api.SendError(w, r, err)
+		return
 	}
 
 	if req.Name != "" {
@@ -138,7 +307,9 @@ func (g *governanceAPI) createSubclones(w http.ResponseWriter, r *http.Request) 
 	ctx, cancel := context.WithTimeout(r.Context(), subcloneOpTimeout)
 	defer cancel()
 
-	conn, err := g.connect(ctx, clone.ID, cloning.MaintenanceDB(req.TargetDB))
+	maintDB := cloning.MaintenanceDB(firstNonEmpty(sourceDB, templateDB))
+
+	conn, err := g.connect(ctx, clone.ID, maintDB)
 	if err != nil {
 		api.SendError(w, r, fmt.Errorf("failed to connect to clone %s: %w", clone.ID, err))
 		return
@@ -146,41 +317,70 @@ func (g *governanceAPI) createSubclones(w http.ResponseWriter, r *http.Request) 
 
 	defer func() { _ = conn.Close(context.Background()) }()
 
-	warnings, err := g.preflight(ctx, conn, clone, req)
-	if err != nil {
-		api.SendBadRequestError(w, r, err.Error())
-		return
-	}
-
-	names, err := mintRequested(ctx, conn, req)
+	warnings, err := g.preflight(ctx, conn, clone, templateDB, sourceDB, req)
 	if err != nil {
 		api.SendError(w, r, err)
 		return
 	}
 
-	infos := make([]models.SubcloneInfo, 0, len(names))
-
-	for _, name := range names {
-		info := models.SubcloneInfo{Name: name, CloneID: clone.ID, TemplateDB: req.TargetDB, CreatedAt: g.now().UTC(),
-			DSN: cloning.SubcloneDSN(clone, name), Status: cloning.SubcloneStatusReady}
+	infos := make([]models.SubcloneInfo, 0, req.Count)
+	register := func(name string) {
+		info := models.SubcloneInfo{
+			Name:       name,
+			CloneID:    clone.ID,
+			TemplateDB: templateDB,
+			CreatedAt:  g.now().UTC(),
+			DSN:        cloning.SubcloneDSN(clone, name),
+			Status:     cloning.SubcloneStatusReady,
+		}
 		g.subclones.Put(info)
 		infos = append(infos, info)
 	}
 
-	resp := subcloneResponse{Subclones: infos, Warnings: append(warnings, cloning.JoeBenchmarkWarning())}
+	if err := mintRequested(ctx, conn, templateDB, sourceDB, req, register); err != nil {
+		if len(infos) > 0 {
+			createdNames := make([]string, 0, len(infos))
+			for _, info := range infos {
+				createdNames = append(createdNames, info.Name)
+			}
+
+			err = fmt.Errorf(
+				"partially created and registered %d subclone(s) [%s] before error: %w",
+				len(infos), strings.Join(createdNames, ", "), err,
+			)
+		}
+
+		api.SendError(w, r, err)
+		return
+	}
+
+	resp := subcloneResponse{
+		Subclones: infos,
+		Warnings:  append(warnings, cloning.JoeBenchmarkWarning()),
+	}
 	if err := api.WriteJSON(w, http.StatusCreated, resp); err != nil {
 		log.Err("failed to write subclones response:", err)
 	}
 }
 
-func (g *governanceAPI) preflight(ctx context.Context, conn subcloneConn, clone *models.Clone, req subcloneRequest) ([]string, error) {
-	if err := cloning.ValidateSubcloneName(req.TargetDB); err != nil {
-		return nil, fmt.Errorf("template: %w", err)
+func (g *governanceAPI) preflight(
+	ctx context.Context, conn subcloneConn, clone *models.Clone,
+	templateDB, sourceDB string, req subcloneRequest,
+) ([]string, error) {
+	if err := cloning.ValidateTemplateDB(templateDB); err != nil {
+		return nil, models.New(models.ErrCodeBadRequest, err.Error())
 	}
 
 	if req.Name != "" {
 		if err := cloning.ValidateSubcloneName(req.Name); err != nil {
-			return nil, err
+			return nil, models.New(models.ErrCodeBadRequest, err.Error())
+		}
+
+		if req.Name == templateDB {
+			return nil, models.New(
+				models.ErrCodeBadRequest,
+				fmt.Sprintf("subclone %q must differ from its template", req.Name),
+			)
 		}
 	}
 
@@ -189,39 +389,83 @@ func (g *governanceAPI) preflight(ctx context.Context, conn subcloneConn, clone 
 		return nil, err
 	}
 
-	files, err := cloning.CountRelationFiles(ctx, conn, req.TargetDB)
+	countDB := templateDB
+	if sourceDB != "" {
+		exists, err := cloning.DatabaseExists(ctx, conn, templateDB)
+		if err != nil {
+			return nil, err
+		}
+
+		if !exists {
+			countDB = sourceDB
+		}
+	}
+
+	files, err := cloning.CountRelationFiles(ctx, conn, countDB)
 	if err != nil {
 		return nil, err
 	}
 
 	pool := ""
 	if clone.Snapshot != nil {
-		pool = clone.Snapshot.Pool
+		pool = cloning.RootPoolName(clone.Snapshot.Pool)
 	}
 
-	version, state, err := g.probe(pool)
+	probed, err := g.probe(pool)
 	if err != nil {
 		return nil, err
 	}
 
-	return cloning.SubclonePreflight(cloning.SubclonePreflightInput{PGMajor: major, ZFSVersion: version, BlockCloning: state,
-		RelationFiles: files, Count: req.Count, MaxRelationFiles: req.MaxRelationFiles, RecordSize: req.RecordSize})
+	warnings, err := cloning.SubclonePreflight(cloning.SubclonePreflightInput{
+		PGMajor:          major,
+		ZFSVersion:       probed.ZFSVersion,
+		BlockCloning:     probed.BlockCloning,
+		BcloneEnabled:    probed.BcloneEnabled,
+		RelationFiles:    files,
+		Count:            req.Count,
+		MaxRelationFiles: req.MaxRelationFiles,
+		RecordSize:       req.RecordSize,
+	})
+	if err != nil {
+		return nil, models.New(models.ErrCodeBadRequest, err.Error())
+	}
+
+	return warnings, nil
 }
 
-func mintRequested(ctx context.Context, conn subcloneConn, req subcloneRequest) ([]string, error) {
+func mintRequested(
+	ctx context.Context, conn subcloneConn, templateDB, sourceDB string,
+	req subcloneRequest, onCreated func(name string),
+) error {
+	if sourceDB != "" {
+		if err := cloning.EnsureTemplateDB(ctx, conn, sourceDB, templateDB); err != nil {
+			return err
+		}
+	}
+
 	if req.Name == "" {
-		return cloning.PreCreateSubclones(ctx, conn, req.TargetDB, req.Count, req.MaxRelationFiles)
+		_, err := cloning.PreCreateSubclonesWithHook(
+			ctx, conn, templateDB, req.Count, req.MaxRelationFiles, onCreated,
+		)
+
+		return err
 	}
 
-	if err := cloning.LockTemplateDB(ctx, conn, req.TargetDB); err != nil {
-		return nil, err
+	if sourceDB == "" {
+		if err := cloning.LockTemplateDB(ctx, conn, templateDB); err != nil {
+			return err
+		}
 	}
 
-	if err := cloning.MintSubclone(ctx, conn, req.TargetDB, req.Name); err != nil {
-		return nil, err
+	if err := cloning.MintSubclone(ctx, conn, templateDB, req.Name); err != nil {
+		return err
 	}
 
-	return []string{req.Name}, nil
+	if onCreated != nil {
+		onCreated(req.Name)
+	}
+
+	return nil
 }
 
 func (g *governanceAPI) listSubclones(w http.ResponseWriter, r *http.Request) {
@@ -235,14 +479,22 @@ func (g *governanceAPI) listSubclones(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (g *governanceAPI) subcloneOp(w http.ResponseWriter, r *http.Request,
-	op func(ctx context.Context, conn subcloneConn, info models.SubcloneInfo) error) (models.SubcloneInfo, bool) {
+func (g *governanceAPI) subcloneOp(
+	w http.ResponseWriter, r *http.Request,
+	op func(ctx context.Context, conn subcloneConn, info models.SubcloneInfo) error,
+	after func(info models.SubcloneInfo) models.SubcloneInfo,
+) (models.SubcloneInfo, bool) {
 	clone, ok := g.cloneOrNotFound(w, r)
 	if !ok {
 		return models.SubcloneInfo{}, false
 	}
 
-	info, err := g.subclones.Get(clone.ID, mux.Vars(r)["db"])
+	dbName := mux.Vars(r)["db"]
+
+	unlock := g.subclones.LockSubclone(clone.ID, dbName)
+	defer unlock()
+
+	info, err := g.subclones.Get(clone.ID, dbName)
 	if err != nil {
 		api.SendNotFoundError(w, r)
 		return models.SubcloneInfo{}, false
@@ -264,34 +516,48 @@ func (g *governanceAPI) subcloneOp(w http.ResponseWriter, r *http.Request,
 		return models.SubcloneInfo{}, false
 	}
 
+	if after != nil {
+		info = after(info)
+	}
+
 	return info, true
 }
 
 func (g *governanceAPI) resetSubclone(w http.ResponseWriter, r *http.Request) {
-	info, ok := g.subcloneOp(w, r, func(ctx context.Context, conn subcloneConn, info models.SubcloneInfo) error {
-		return cloning.ResetSubclone(ctx, conn, info.TemplateDB, info.Name)
-	})
+	info, ok := g.subcloneOp(w, r,
+		func(ctx context.Context, conn subcloneConn, info models.SubcloneInfo) error {
+			return cloning.ResetSubclone(ctx, conn, info.TemplateDB, info.Name)
+		},
+		func(info models.SubcloneInfo) models.SubcloneInfo {
+			g.subclones.Touch(info.CloneID, info.Name, g.now().UTC())
+			updated, _ := g.subclones.Get(info.CloneID, info.Name)
+
+			return updated
+		},
+	)
 	if !ok {
 		return
 	}
 
-	g.subclones.Touch(info.CloneID, info.Name, g.now().UTC())
-
-	info, _ = g.subclones.Get(info.CloneID, info.Name)
 	if err := api.WriteJSON(w, http.StatusOK, info); err != nil {
 		log.Err("failed to write subclone response:", err)
 	}
 }
 
 func (g *governanceAPI) deleteSubclone(w http.ResponseWriter, r *http.Request) {
-	info, ok := g.subcloneOp(w, r, func(ctx context.Context, conn subcloneConn, info models.SubcloneInfo) error {
-		return cloning.DropSubclone(ctx, conn, info.TemplateDB, info.Name)
-	})
+	_, ok := g.subcloneOp(w, r,
+		func(ctx context.Context, conn subcloneConn, info models.SubcloneInfo) error {
+			return cloning.DropSubclone(ctx, conn, info.TemplateDB, info.Name)
+		},
+		func(info models.SubcloneInfo) models.SubcloneInfo {
+			g.subclones.Delete(info.CloneID, info.Name)
+			return info
+		},
+	)
 	if !ok {
 		return
 	}
 
-	g.subclones.Delete(info.CloneID, info.Name)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -343,7 +609,11 @@ func (g *governanceAPI) resolveProvenance(id string) (provenanceResponse, bool) 
 	}
 
 	if clone, err := clones.GetClone(id); err == nil {
-		p := models.Provenance{ParentBranch: clone.Branch, PGVersion: clone.DBVersion, CreatedAt: clone.CreatedAt}
+		p := models.Provenance{
+			ParentBranch: clone.Branch,
+			PGVersion:    clone.DBVersion,
+			CreatedAt:    clone.CreatedAt,
+		}
 
 		if clone.Snapshot != nil {
 			parent, _ := g.resolveProvenance(clone.Snapshot.ID)
@@ -360,8 +630,12 @@ func (g *governanceAPI) resolveProvenance(id string) (provenanceResponse, bool) 
 		return provenanceResponse{}, false
 	}
 
-	p := models.Provenance{SnapshotID: snapshot.ID, SourceDataStateAt: snapshot.DataStateAt, ParentBranch: snapshot.Branch,
-		CreatedAt: snapshot.CreatedAt}
+	p := models.Provenance{
+		SnapshotID:        snapshot.ID,
+		SourceDataStateAt: snapshot.DataStateAt,
+		ParentBranch:      snapshot.Branch,
+		CreatedAt:         snapshot.CreatedAt,
+	}
 	if snapshot.DataStateAt != nil {
 		p.LagSeconds = governance.LagSeconds(snapshot.DataStateAt.Time, g.now())
 	}
@@ -392,7 +666,10 @@ type evaluateRequest struct {
 // actorFor trusts the authenticated identity over the body; the body user is honored only for
 // callers on the shared verification token, which carry no identity.
 func actorFor(r *http.Request, req evaluateRequest) governance.Actor {
-	actor := governance.Actor{User: req.User, Agent: firstNonEmpty(r.Header.Get(AgentHeader), req.Agent)}
+	actor := governance.Actor{
+		User:  req.User,
+		Agent: firstNonEmpty(r.Header.Get(AgentHeader), req.Agent),
+	}
 
 	if owner := ownerFromContext(r.Context()); owner != "" {
 		actor.User = owner
@@ -411,8 +688,14 @@ func (g *governanceAPI) usage() []governance.CloneUsage {
 	usage := make([]governance.CloneUsage, 0, len(list))
 
 	for _, c := range list {
-		usage = append(usage, governance.CloneUsage{CloneID: c.ID, Owner: c.DB.OwnerUser, StorageBytes: c.Metadata.CloneDiffSize,
-			MaxIdleMinutes: c.Metadata.MaxIdleMinutes, Protected: c.IsProtected()})
+		usage = append(usage, governance.CloneUsage{
+			CloneID:        c.ID,
+			Owner:          c.DB.OwnerUser,
+			Agent:          g.cloneAgent(c.ID),
+			StorageBytes:   c.Metadata.CloneDiffSize,
+			MaxIdleMinutes: c.Metadata.MaxIdleMinutes,
+			Protected:      c.IsProtected(),
+		})
 	}
 
 	return usage
@@ -427,11 +710,17 @@ func (g *governanceAPI) evaluate(w http.ResponseWriter, r *http.Request) {
 
 	req.Action = governance.Action(strings.ToLower(string(req.Action)))
 	if req.Action != governance.ActionClone && req.Action != governance.ActionPull {
-		api.SendBadRequestError(w, r, fmt.Sprintf("action must be %q or %q", governance.ActionClone, governance.ActionPull))
+		msg := fmt.Sprintf("action must be %q or %q", governance.ActionClone, governance.ActionPull)
+		api.SendBadRequestError(w, r, msg)
+
 		return
 	}
 
-	policyReq := governance.Request{Actor: actorFor(r, req), Action: req.Action, RequestedStorageBytes: req.RequestedStorageBytes}
+	policyReq := governance.Request{
+		Actor:                 actorFor(r, req),
+		Action:                req.Action,
+		RequestedStorageBytes: req.RequestedStorageBytes,
+	}
 
 	if req.SnapshotID != "" {
 		if resp, ok := g.resolveProvenance(req.SnapshotID); ok {

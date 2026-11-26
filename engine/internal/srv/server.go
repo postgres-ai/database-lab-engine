@@ -77,6 +77,8 @@ type Server struct {
 	metricsCollector *metrics.Collector
 	metricsCancel    context.CancelFunc
 	imageRegistry    *probe.Registry
+	governanceOnce   sync.Once
+	governance       *governanceAPI
 }
 
 // WSService defines a service to manage web-sockets.

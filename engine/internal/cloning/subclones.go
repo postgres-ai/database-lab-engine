@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -34,6 +35,8 @@ const (
 
 	maintenanceDBName    = "postgres"
 	altMaintenanceDBName = "template1"
+	templateDBSuffix     = "_template"
+	maxPGIdentLen        = 63
 	blockCloningEnabled  = "enabled"
 	blockCloningActive   = "active"
 	minRecordSize        = 512
@@ -48,7 +51,15 @@ var (
 	minZFSVersion         = ZFSVersion{Major: 2, Minor: 2, Patch: 4} //nolint:mnd
 	recommendedZFSVersion = ZFSVersion{Major: 2, Minor: 3}           //nolint:mnd
 	subcloneNameRe        = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+	zfsKmodVersionRe      = regexp.MustCompile(`zfs-kmod-(\d+)\.(\d+)(?:\.(\d+))?`)
 	zfsVersionRe          = regexp.MustCompile(`(\d+)\.(\d+)(?:\.(\d+))?`)
+	validPoolNameRe       = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.:-]*$`)
+	bcloneParamPath       = "/sys/module/zfs/parameters/zfs_bclone_enabled"
+	protectedTemplateDBs  = map[string]bool{
+		"postgres":  true,
+		"template0": true,
+		"template1": true,
+	}
 )
 
 // SubcloneDB is the PostgreSQL connection subclone operations run on. It must be connected to a
@@ -56,6 +67,13 @@ var (
 type SubcloneDB interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// BlockCloningProbe holds host OpenZFS block-cloning readiness facts.
+type BlockCloningProbe struct {
+	ZFSVersion    string
+	BlockCloning  string
+	BcloneEnabled string
 }
 
 // JoeBenchmarkWarning explains why buffer-pool benchmarks must not run on sibling subclones.
@@ -77,6 +95,53 @@ func ValidateSubcloneName(name string) error {
 	}
 
 	return nil
+}
+
+// ValidateTemplateDB checks that name is a valid database identifier and not a protected system
+// database (postgres, template0, template1) that must never be locked with allow_connections=false.
+func ValidateTemplateDB(name string) error {
+	if err := ValidateSubcloneName(name); err != nil {
+		return fmt.Errorf("template: %w", err)
+	}
+
+	if protectedTemplateDBs[name] {
+		return fmt.Errorf("refusing to lock system database %q as a subclone template", name)
+	}
+
+	return nil
+}
+
+// DedicatedTemplateDBName derives a dedicated immutable template database name (e.g. "app_template")
+// from sourceDB so the clone's main working database stays unlocked and accepts connections.
+func DedicatedTemplateDBName(sourceDB string) (string, error) {
+	if err := ValidateSubcloneName(sourceDB); err != nil {
+		return "", fmt.Errorf("source database: %w", err)
+	}
+
+	maxBase := maxPGIdentLen - len(templateDBSuffix)
+	base := sourceDB
+
+	if len(base) > maxBase {
+		base = base[:maxBase]
+	}
+
+	name := base + templateDBSuffix
+	if err := ValidateTemplateDB(name); err != nil {
+		return "", err
+	}
+
+	return name, nil
+}
+
+// RootPoolName extracts the root ZFS pool name from a pool or dataset path
+// (for example, "dblab_pool/dataset_1" becomes "dblab_pool").
+func RootPoolName(pool string) string {
+	pool = strings.TrimSpace(pool)
+	if pool == "" {
+		return ""
+	}
+
+	return strings.SplitN(pool, "/", 2)[0]
 }
 
 // MaintenanceDB returns the database to connect to while operating on targetDB.
@@ -109,7 +174,8 @@ func validatePair(targetDB, dbName string) error {
 }
 
 func terminateConnections(ctx context.Context, db SubcloneDB, dbName string) error {
-	const query = "select pg_terminate_backend(pid) from pg_stat_activity where datname = $1 and pid <> pg_backend_pid()"
+	const query = "select pg_terminate_backend(pid) from pg_stat_activity " +
+		"where datname = $1 and pid <> pg_backend_pid()"
 
 	if _, err := db.Exec(ctx, query, dbName); err != nil {
 		return fmt.Errorf("failed to terminate connections to %s: %w", dbName, err)
@@ -119,17 +185,47 @@ func terminateConnections(ctx context.Context, db SubcloneDB, dbName string) err
 }
 
 // LockTemplateDB disallows new connections to targetDB and terminates the existing ones, so it
-// stays an immutable template inside the clone.
+// stays an immutable template inside the clone. System databases are refused.
 func LockTemplateDB(ctx context.Context, db SubcloneDB, targetDB string) error {
-	if err := ValidateSubcloneName(targetDB); err != nil {
+	if err := ValidateTemplateDB(targetDB); err != nil {
 		return err
 	}
 
-	if _, err := db.Exec(ctx, fmt.Sprintf("alter database %s with allow_connections = false", quoteIdent(targetDB))); err != nil {
+	stmt := fmt.Sprintf("alter database %s with allow_connections = false", quoteIdent(targetDB))
+	if _, err := db.Exec(ctx, stmt); err != nil {
 		return fmt.Errorf("failed to lock template %s: %w", targetDB, err)
 	}
 
 	return terminateConnections(ctx, db, targetDB)
+}
+
+// EnsureTemplateDB ensures dedicated templateDB exists (cloning it from sourceDB without locking
+// sourceDB) and locks templateDB as an immutable template.
+func EnsureTemplateDB(ctx context.Context, db SubcloneDB, sourceDB, templateDB string) error {
+	if err := ValidateTemplateDB(templateDB); err != nil {
+		return err
+	}
+
+	if err := validatePair(sourceDB, templateDB); err != nil {
+		return err
+	}
+
+	exists, err := DatabaseExists(ctx, db, templateDB)
+	if err != nil {
+		return err
+	}
+
+	if !exists {
+		if err := terminateConnections(ctx, db, sourceDB); err != nil {
+			return err
+		}
+
+		if err := MintSubclone(ctx, db, sourceDB, templateDB); err != nil {
+			return err
+		}
+	}
+
+	return LockTemplateDB(ctx, db, templateDB)
 }
 
 // MintSubclone creates dbName as a block-cloned copy of targetDB. The two statements run separately
@@ -140,10 +236,16 @@ func MintSubclone(ctx context.Context, db SubcloneDB, targetDB, dbName string) e
 	}
 
 	if _, err := db.Exec(ctx, "set file_copy_method = clone"); err != nil {
-		return fmt.Errorf("failed to enable file_copy_method = clone (postgres %d+ required): %w", MinSubclonePGMajor, err)
+		return fmt.Errorf(
+			"failed to enable file_copy_method = clone (postgres %d+ required): %w",
+			MinSubclonePGMajor, err,
+		)
 	}
 
-	create := fmt.Sprintf("create database %s template %s strategy = file_copy", quoteIdent(dbName), quoteIdent(targetDB))
+	create := fmt.Sprintf(
+		"create database %s template %s strategy = file_copy",
+		quoteIdent(dbName), quoteIdent(targetDB),
+	)
 
 	if _, err := db.Exec(ctx, create); err != nil {
 		return fmt.Errorf("failed to create subclone %s from %s: %w", dbName, targetDB, err)
@@ -162,7 +264,8 @@ func DropSubclone(ctx context.Context, db SubcloneDB, targetDB, dbName string) e
 		return err
 	}
 
-	if _, err := db.Exec(ctx, fmt.Sprintf("drop database if exists %s with (force)", quoteIdent(dbName))); err != nil {
+	stmt := fmt.Sprintf("drop database if exists %s with (force)", quoteIdent(dbName))
+	if _, err := db.Exec(ctx, stmt); err != nil {
 		return fmt.Errorf("failed to drop subclone %s: %w", dbName, err)
 	}
 
@@ -181,7 +284,8 @@ func ResetSubclone(ctx context.Context, db SubcloneDB, targetDB, dbName string) 
 // CountRelationFiles returns the number of files in the data directory of targetDB. Reading the
 // directory needs superuser or pg_read_server_files, which the clone session user has.
 func CountRelationFiles(ctx context.Context, db SubcloneDB, targetDB string) (int, error) {
-	const query = "select count(*) from pg_ls_dir('base/' || (select oid from pg_database where datname = $1))"
+	const query = "select count(*) from pg_ls_dir('base/' || " +
+		"(select oid from pg_database where datname = $1))"
 
 	var files int
 
@@ -196,7 +300,8 @@ func CountRelationFiles(ctx context.Context, db SubcloneDB, targetDB string) (in
 func ServerMajor(ctx context.Context, db SubcloneDB) (int, error) {
 	var versionNum int
 
-	if err := db.QueryRow(ctx, "select current_setting('server_version_num')::int").Scan(&versionNum); err != nil {
+	const query = "select current_setting('server_version_num')::int"
+	if err := db.QueryRow(ctx, query).Scan(&versionNum); err != nil {
 		return 0, fmt.Errorf("failed to read server version: %w", err)
 	}
 
@@ -213,17 +318,22 @@ func checkRelationBudget(relationFiles, count, maxRelationFiles int) error {
 	}
 
 	if total := relationFiles * count; total > maxRelationFiles {
-		return fmt.Errorf("%d subclones of a template with %d relation files add %d files, over the budget of %d; "+
-			"lower the count or raise maxRelationFiles", count, relationFiles, total, maxRelationFiles)
+		return fmt.Errorf(
+			"%d subclones of a template with %d relation files add %d files, over the budget of %d; "+
+				"lower the count or raise maxRelationFiles",
+			count, relationFiles, total, maxRelationFiles,
+		)
 	}
 
 	return nil
 }
 
-func databaseExists(ctx context.Context, db SubcloneDB, dbName string) (bool, error) {
+// DatabaseExists reports whether a database named dbName exists in pg_database.
+func DatabaseExists(ctx context.Context, db SubcloneDB, dbName string) (bool, error) {
 	var exists bool
 
-	if err := db.QueryRow(ctx, "select exists (select 1 from pg_database where datname = $1)", dbName).Scan(&exists); err != nil {
+	const query = "select exists (select 1 from pg_database where datname = $1)"
+	if err := db.QueryRow(ctx, query, dbName).Scan(&exists); err != nil {
 		return false, fmt.Errorf("failed to check database %s: %w", dbName, err)
 	}
 
@@ -231,8 +341,20 @@ func databaseExists(ctx context.Context, db SubcloneDB, dbName string) (bool, er
 }
 
 // PreCreateSubclones locks targetDB and mints db_1..db_count, keeping the ones that already exist.
-func PreCreateSubclones(ctx context.Context, db SubcloneDB, targetDB string, count, maxRelFiles int) ([]string, error) {
-	if err := ValidateSubcloneName(targetDB); err != nil {
+func PreCreateSubclones(
+	ctx context.Context, db SubcloneDB, targetDB string, count, maxRelFiles int,
+) ([]string, error) {
+	return PreCreateSubclonesWithHook(ctx, db, targetDB, count, maxRelFiles, nil)
+}
+
+// PreCreateSubclonesWithHook locks targetDB and mints db_1..db_count, invoking onCreated
+// immediately after each subclone is ready so callers can register it without leaving orphans on
+// partial failure.
+func PreCreateSubclonesWithHook(
+	ctx context.Context, db SubcloneDB, targetDB string, count, maxRelFiles int,
+	onCreated func(name string),
+) ([]string, error) {
+	if err := ValidateTemplateDB(targetDB); err != nil {
 		return nil, err
 	}
 
@@ -258,7 +380,7 @@ func PreCreateSubclones(ctx context.Context, db SubcloneDB, targetDB string, cou
 	for k := 1; k <= count; k++ {
 		name := SubcloneName(k)
 
-		exists, err := databaseExists(ctx, db, name)
+		exists, err := DatabaseExists(ctx, db, name)
 		if err != nil {
 			return names, err
 		}
@@ -270,6 +392,10 @@ func PreCreateSubclones(ctx context.Context, db SubcloneDB, targetDB string, cou
 		}
 
 		names = append(names, name)
+
+		if onCreated != nil {
+			onCreated(name)
+		}
 	}
 
 	return names, nil
@@ -280,9 +406,14 @@ type ZFSVersion struct {
 	Major, Minor, Patch int
 }
 
-// ParseZFSVersion extracts the userland version from `zfs version` output such as "zfs-2.2.4-1".
+// ParseZFSVersion extracts the host kernel module version (zfs-kmod-<ver>) from `zfs version`
+// output, falling back to userland version only when zfs-kmod- is absent.
 func ParseZFSVersion(out string) (ZFSVersion, error) {
-	m := zfsVersionRe.FindStringSubmatch(out)
+	m := zfsKmodVersionRe.FindStringSubmatch(out)
+	if m == nil {
+		m = zfsVersionRe.FindStringSubmatch(out)
+	}
+
 	if m == nil {
 		return ZFSVersion{}, fmt.Errorf("cannot parse zfs version from %q", strings.TrimSpace(out))
 	}
@@ -307,6 +438,7 @@ func (v ZFSVersion) Less(o ZFSVersion) bool {
 	return v.Patch < o.Patch
 }
 
+// String formats the OpenZFS version as "major.minor.patch".
 func (v ZFSVersion) String() string {
 	return fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch)
 }
@@ -316,6 +448,7 @@ type SubclonePreflightInput struct {
 	PGMajor          int
 	ZFSVersion       string
 	BlockCloning     string
+	BcloneEnabled    string
 	RelationFiles    int
 	Count            int
 	MaxRelationFiles int
@@ -328,7 +461,10 @@ func SubclonePreflight(in SubclonePreflightInput) ([]string, error) {
 	warnings := make([]string, 0)
 
 	if in.PGMajor < MinSubclonePGMajor {
-		return nil, fmt.Errorf("subclones need postgres %d+ for file_copy_method = clone, the clone runs %d", MinSubclonePGMajor, in.PGMajor)
+		return nil, fmt.Errorf(
+			"subclones need postgres %d+ for file_copy_method = clone, the clone runs %d",
+			MinSubclonePGMajor, in.PGMajor,
+		)
 	}
 
 	zfsVersion, err := ParseZFSVersion(in.ZFSVersion)
@@ -337,24 +473,44 @@ func SubclonePreflight(in SubclonePreflightInput) ([]string, error) {
 	}
 
 	if zfsVersion.Less(minZFSVersion) {
-		return nil, fmt.Errorf("subclones need openzfs %s+ for safe block cloning, found %s", minZFSVersion, zfsVersion)
+		return nil, fmt.Errorf(
+			"subclones need openzfs %s+ for safe block cloning, found %s",
+			minZFSVersion, zfsVersion,
+		)
 	}
 
 	if zfsVersion.Less(recommendedZFSVersion) {
-		warnings = append(warnings, fmt.Sprintf("openzfs %s works, 2.3+ is recommended for block cloning", zfsVersion))
+		warnings = append(warnings,
+			fmt.Sprintf("openzfs %s works, 2.3+ is recommended for block cloning", zfsVersion))
 	}
 
 	state := strings.TrimSpace(in.BlockCloning)
 	if state != blockCloningEnabled && state != blockCloningActive {
-		return nil, fmt.Errorf("pool feature@block_cloning is %q; run `zpool upgrade` or set feature@block_cloning=enabled", state)
+		return nil, fmt.Errorf(
+			"pool feature@block_cloning is %q; run `zpool upgrade` or set feature@block_cloning=enabled",
+			state,
+		)
 	}
 
-	if in.RecordSize != 0 && (in.RecordSize < minRecordSize || in.RecordSize > maxRecordSize || in.RecordSize&(in.RecordSize-1) != 0) {
-		return nil, fmt.Errorf("recordsize %d must be a power of two between %d and %d", in.RecordSize, minRecordSize, maxRecordSize)
+	if isBcloneDisabled(in.BcloneEnabled) {
+		warnings = append(warnings,
+			"zfs kernel parameter zfs_bclone_enabled is disabled: "+
+				"block cloning is off in the kernel module and file_copy will fall back to full copies")
+	}
+
+	if in.RecordSize != 0 &&
+		(in.RecordSize < minRecordSize || in.RecordSize > maxRecordSize || in.RecordSize&(in.RecordSize-1) != 0) {
+		return nil, fmt.Errorf(
+			"recordsize %d must be a power of two between %d and %d",
+			in.RecordSize, minRecordSize, maxRecordSize,
+		)
 	}
 
 	if in.RecordSize > largeRecordSize {
-		warnings = append(warnings, fmt.Sprintf("recordsize %d is over 128k: each write to a cloned block copies a whole record", in.RecordSize))
+		warnings = append(warnings, fmt.Sprintf(
+			"recordsize %d is over 128k: each write to a cloned block copies a whole record",
+			in.RecordSize,
+		))
 	}
 
 	if err := checkRelationBudget(in.RelationFiles, in.Count, in.MaxRelationFiles); err != nil {
@@ -364,19 +520,49 @@ func SubclonePreflight(in SubclonePreflightInput) ([]string, error) {
 	return warnings, nil
 }
 
-// ProbeBlockCloning reads the OpenZFS version and the block_cloning feature state of pool.
-func ProbeBlockCloning(runner runners.Runner, pool string) (version, state string, err error) {
-	version, err = runner.Run("zfs version")
+func isBcloneDisabled(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "0", "false", "off":
+		return true
+	default:
+		return false
+	}
+}
+
+func readBcloneEnabled(path string) string {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to read zfs version: %w", err)
+		return ""
 	}
 
-	state, err = runner.Run("zpool get -H -o value feature@block_cloning " + strconv.Quote(pool))
-	if err != nil {
-		return "", "", fmt.Errorf("failed to read feature@block_cloning of %s: %w", pool, err)
+	return strings.TrimSpace(string(data))
+}
+
+// ProbeBlockCloning reads the OpenZFS version, pool feature@block_cloning state (using the root
+// pool name extracted from pool), and the kernel zfs_bclone_enabled parameter when available.
+func ProbeBlockCloning(runner runners.Runner, pool string) (BlockCloningProbe, error) {
+	rootPool := RootPoolName(pool)
+	if !validPoolNameRe.MatchString(rootPool) {
+		return BlockCloningProbe{}, fmt.Errorf("invalid zfs pool name %q", pool)
 	}
 
-	return version, strings.TrimSpace(state), nil
+	version, err := runner.Run("zfs version")
+	if err != nil {
+		return BlockCloningProbe{}, fmt.Errorf("failed to read zfs version: %w", err)
+	}
+
+	cmd := "zpool get -H -o value feature@block_cloning " + runners.Quote(rootPool)
+
+	state, err := runner.Run(cmd)
+	if err != nil {
+		return BlockCloningProbe{}, fmt.Errorf("failed to read feature@block_cloning of %s: %w", rootPool, err)
+	}
+
+	return BlockCloningProbe{
+		ZFSVersion:    version,
+		BlockCloning:  strings.TrimSpace(state),
+		BcloneEnabled: readBcloneEnabled(bcloneParamPath),
+	}, nil
 }
 
 // ConnectToCloneDB returns a new connection to dbName inside the clone identified by cloneID.
@@ -386,7 +572,8 @@ func (c *Base) ConnectToCloneDB(ctx context.Context, cloneID, dbName string) (*p
 		return nil, models.New(models.ErrCodeNotFound, "clone not found")
 	}
 
-	connStr := connectionString(w.Session.SocketHost, strconv.FormatUint(uint64(w.Session.Port), 10), w.Session.User, dbName)
+	port := strconv.FormatUint(uint64(w.Session.Port), 10)
+	connStr := connectionString(w.Session.SocketHost, port, w.Session.User, dbName)
 
 	return pgx.Connect(ctx, connStr)
 }
@@ -402,15 +589,60 @@ func SubcloneDSN(clone *models.Clone, dbName string) string {
 // ErrSubcloneNotFound is returned for a subclone the registry does not know.
 var ErrSubcloneNotFound = errors.New("subclone not found")
 
-// SubcloneRegistry tracks subclones per clone.
+type subcloneLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// SubcloneRegistry tracks subclones per clone and serializes per-subclone mutations.
 type SubcloneRegistry struct {
 	mu        sync.RWMutex
 	subclones map[string]map[string]models.SubcloneInfo
+	locksMu   sync.Mutex
+	locks     map[string]*subcloneLockEntry
 }
 
 // NewSubcloneRegistry creates an empty registry.
 func NewSubcloneRegistry() *SubcloneRegistry {
-	return &SubcloneRegistry{subclones: make(map[string]map[string]models.SubcloneInfo)}
+	return &SubcloneRegistry{
+		subclones: make(map[string]map[string]models.SubcloneInfo),
+		locks:     make(map[string]*subcloneLockEntry),
+	}
+}
+
+// LockSubclone acquires a per-(cloneID, name) mutex to serialize concurrent operations
+// (such as reset and delete) on the same subclone. Callers must call the returned unlock func.
+func (r *SubcloneRegistry) LockSubclone(cloneID, name string) func() {
+	key := cloneID + "/" + name
+
+	r.locksMu.Lock()
+	if r.locks == nil {
+		r.locks = make(map[string]*subcloneLockEntry)
+	}
+
+	entry, ok := r.locks[key]
+	if !ok {
+		entry = &subcloneLockEntry{}
+		r.locks[key] = entry
+	}
+
+	entry.refs++
+	r.locksMu.Unlock()
+
+	entry.mu.Lock()
+
+	return func() {
+		entry.mu.Unlock()
+
+		r.locksMu.Lock()
+		entry.refs--
+
+		if entry.refs == 0 {
+			delete(r.locks, key)
+		}
+
+		r.locksMu.Unlock()
+	}
 }
 
 // Put records a subclone, replacing an existing record with the same name.
@@ -465,6 +697,14 @@ func (r *SubcloneRegistry) Delete(cloneID, name string) {
 	defer r.mu.Unlock()
 
 	delete(r.subclones[cloneID], name)
+}
+
+// DeleteClone forgets all subclones belonging to cloneID.
+func (r *SubcloneRegistry) DeleteClone(cloneID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	delete(r.subclones, cloneID)
 }
 
 // Touch updates the creation time of a subclone after a reset.

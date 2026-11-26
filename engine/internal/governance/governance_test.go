@@ -36,11 +36,9 @@ func (f *fakeProps) SetProperty(property, value, target string) error {
 	return nil
 }
 
-type fakeRunner struct{ cmds []string }
-
-func (r *fakeRunner) Run(cmd string, _ ...bool) (string, error) {
-	r.cmds = append(r.cmds, cmd)
-	return "", nil
+type recordedCall struct {
+	name string
+	args []string
 }
 
 func fixedNow() time.Time { return time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC) }
@@ -58,7 +56,12 @@ func TestProvenance_StampWritesZFSProperties(t *testing.T) {
 	dsa := models.NewLocalTime(fixedNow().Add(-90 * time.Second))
 
 	p, err := s.Stamp(KindSnapshot, "pool@snap1", "pool@snap1", models.Provenance{
-		SourceDataStateAt: dsa, Masked: true, MaskingPolicySHA: shaA, PGVersion: "18", GlibcVersion: "2.36", SnapshotID: "pool@snap1",
+		SourceDataStateAt: dsa,
+		Masked:            true,
+		MaskingPolicySHA:  shaA,
+		PGVersion:         "18",
+		GlibcVersion:      "2.36",
+		SnapshotID:        "pool@snap1",
 	})
 	require.NoError(t, err)
 
@@ -119,7 +122,10 @@ func TestProvenance_InheritKeepsOriginAndSetsParentBranch(t *testing.T) {
 	props := &fakeProps{set: map[string]string{}}
 	s := newTestStamper(props)
 
-	parent, err := s.Stamp(KindSnapshot, "snap1", "", models.Provenance{Masked: true, MaskingPolicySHA: shaA, SnapshotID: "snap1"})
+	parent, err := s.Stamp(
+		KindSnapshot, "snap1", "",
+		models.Provenance{Masked: true, MaskingPolicySHA: shaA, SnapshotID: "snap1"},
+	)
 	require.NoError(t, err)
 
 	child, err := s.Inherit(KindBranch, "dev", "pool/branch/dev", parent, "main")
@@ -140,12 +146,65 @@ func TestProvenance_LagSeconds(t *testing.T) {
 	assert.Equal(t, int64(3600), LagSeconds(now.Add(-time.Hour), now))
 }
 
-func TestProvenance_ZFSPropertiesCommand(t *testing.T) {
-	runner := &fakeRunner{}
+func TestProvenance_ZFSPropertiesDirectArgv(t *testing.T) {
+	var calls []recordedCall
 
-	require.NoError(t, NewZFSProperties(runner).SetProperty(PropPGVersion, "18", "pool@snap1"))
-	require.Len(t, runner.cmds, 1)
-	assert.Equal(t, `zfs set dle:pg_version="18" "pool@snap1"`, runner.cmds[0])
+	execFn := func(name string, args ...string) ([]byte, error) {
+		calls = append(calls, recordedCall{name: name, args: args})
+		return nil, nil
+	}
+
+	z := NewZFSPropertiesWithExec(false, execFn)
+	require.NoError(t, z.SetProperty(PropPGVersion, "18", "pool@snap1"))
+	require.Len(t, calls, 1)
+	assert.Equal(t, "zfs", calls[0].name)
+	assert.Equal(t, []string{"set", "dle:pg_version=18", "pool@snap1"}, calls[0].args)
+
+	zSudo := NewZFSPropertiesWithExec(true, execFn)
+	require.NoError(t, zSudo.SetProperty(PropDataStateAt, "2026-11-25T11:58:30Z", "dblab_pool/dataset_1@snap1"))
+	require.Len(t, calls, 2)
+	assert.Equal(t, "sudo", calls[1].name)
+	assert.Equal(t, []string{
+		"--non-interactive", "zfs", "set",
+		"dle:provenance_data_state_at=2026-11-25T11:58:30Z",
+		"dblab_pool/dataset_1@snap1",
+	}, calls[1].args)
+}
+
+func TestProvenance_ZFSPropertiesRejectsInjection(t *testing.T) {
+	var calls int
+
+	z := NewZFSPropertiesWithExec(false, func(string, ...string) ([]byte, error) {
+		calls++
+		return nil, nil
+	})
+
+	badValues := []string{
+		"$(id)",
+		"`id`",
+		`18"; rm -rf /`,
+		"18;id",
+		"18|cat /etc/passwd",
+		"18&id",
+		"18\nrm -rf /",
+		"18'quote",
+		"",
+	}
+	for _, v := range badValues {
+		require.Error(t, z.SetProperty(PropPGVersion, v, "pool@snap1"), "value %q", v)
+	}
+
+	badProps := []string{"no_colon", "dle:pg;id", "dle:pg$(id)", ""}
+	for _, p := range badProps {
+		require.Error(t, z.SetProperty(p, "18", "pool@snap1"), "property %q", p)
+	}
+
+	badTargets := []string{"pool@snap;id", "$(whoami)", "-o", "pool@snap\nfoo", "pool name", ""}
+	for _, tgt := range badTargets {
+		require.Error(t, z.SetProperty(PropPGVersion, "18", tgt), "target %q", tgt)
+	}
+
+	assert.Zero(t, calls, "command executor must never be invoked for rejected inputs")
 }
 
 func TestQuota_Evaluate(t *testing.T) {
@@ -166,38 +225,92 @@ func TestQuota_Evaluate(t *testing.T) {
 		req    Request
 		rule   string
 	}{
-		{name: "empty policy allows", req: Request{Actor: annAgent, Action: ActionClone, Provenance: unmasked}},
-		{name: "agent on unmasked snapshot is denied", policy: models.QuotaPolicy{RequireMaskedForAgents: true},
-			req: Request{Actor: annAgent, Action: ActionClone, Provenance: unmasked}, rule: RuleMaskedForAgents},
-		{name: "agent with unknown provenance is denied", policy: models.QuotaPolicy{RequireMaskedForAgents: true},
-			req: Request{Actor: annAgent, Action: ActionClone}, rule: RuleMaskedForAgents},
-		{name: "agent on masked snapshot is allowed", policy: models.QuotaPolicy{RequireMaskedForAgents: true},
-			req: Request{Actor: annAgent, Action: ActionClone, Provenance: masked}},
-		{name: "human on unmasked snapshot is allowed", policy: models.QuotaPolicy{RequireMaskedForAgents: true},
-			req: Request{Actor: ann, Action: ActionClone, Provenance: unmasked}},
-		{name: "pull of unmasked snapshot is denied", policy: models.QuotaPolicy{RequireMaskedForPull: true},
-			req: Request{Actor: ann, Action: ActionPull, Provenance: unmasked}, rule: RuleMaskedForPull},
-		{name: "pull ignores clone quotas", policy: models.QuotaPolicy{MaxClonesPerUser: 1},
-			req: Request{Actor: ann, Action: ActionPull}},
-		{name: "masking sha outside the allow list is denied",
+		{
+			name: "empty policy allows",
+			req:  Request{Actor: annAgent, Action: ActionClone, Provenance: unmasked},
+		},
+		{
+			name:   "agent on unmasked snapshot is denied",
+			policy: models.QuotaPolicy{RequireMaskedForAgents: true},
+			req:    Request{Actor: annAgent, Action: ActionClone, Provenance: unmasked},
+			rule:   RuleMaskedForAgents,
+		},
+		{
+			name:   "agent with unknown provenance is denied",
+			policy: models.QuotaPolicy{RequireMaskedForAgents: true},
+			req:    Request{Actor: annAgent, Action: ActionClone},
+			rule:   RuleMaskedForAgents,
+		},
+		{
+			name:   "agent on masked snapshot is allowed",
+			policy: models.QuotaPolicy{RequireMaskedForAgents: true},
+			req:    Request{Actor: annAgent, Action: ActionClone, Provenance: masked},
+		},
+		{
+			name:   "human on unmasked snapshot is allowed",
+			policy: models.QuotaPolicy{RequireMaskedForAgents: true},
+			req:    Request{Actor: ann, Action: ActionClone, Provenance: unmasked},
+		},
+		{
+			name:   "pull of unmasked snapshot is denied",
+			policy: models.QuotaPolicy{RequireMaskedForPull: true},
+			req:    Request{Actor: ann, Action: ActionPull, Provenance: unmasked},
+			rule:   RuleMaskedForPull,
+		},
+		{
+			name:   "pull ignores clone quotas",
+			policy: models.QuotaPolicy{MaxClonesPerUser: 1},
+			req:    Request{Actor: ann, Action: ActionPull},
+		},
+		{
+			name:   "masking sha outside the allow list is denied",
 			policy: models.QuotaPolicy{RequireMaskedForAgents: true, AllowedMaskingSHAs: []string{shaA}},
-			req:    Request{Actor: annAgent, Action: ActionClone, Provenance: otherSHA}, rule: RuleMaskedForAgents},
-		{name: "masking sha in the allow list is allowed",
+			req:    Request{Actor: annAgent, Action: ActionClone, Provenance: otherSHA},
+			rule:   RuleMaskedForAgents,
+		},
+		{
+			name:   "masking sha in the allow list is allowed",
 			policy: models.QuotaPolicy{RequireMaskedForAgents: true, AllowedMaskingSHAs: []string{strings.ToUpper(shaA)}},
-			req:    Request{Actor: annAgent, Action: ActionClone, Provenance: masked}},
-		{name: "user clone quota reached", policy: models.QuotaPolicy{MaxClonesPerUser: 2},
-			req: Request{Actor: ann, Action: ActionClone}, rule: RuleClonesPerUser},
-		{name: "user clone quota not reached", policy: models.QuotaPolicy{MaxClonesPerUser: 3}, req: Request{Actor: ann, Action: ActionClone}},
-		{name: "agent clone quota reached", policy: models.QuotaPolicy{MaxClonesPerAgent: 1},
-			req: Request{Actor: annAgent, Action: ActionClone}, rule: RuleClonesPerAgent},
-		{name: "other agent is not counted", policy: models.QuotaPolicy{MaxClonesPerAgent: 1},
-			req: Request{Actor: Actor{User: "bob@acme.io", Agent: "codex"}, Action: ActionClone}},
-		{name: "storage quota exceeded", policy: models.QuotaPolicy{MaxStorageBytesPerUser: 350},
-			req: Request{Actor: ann, Action: ActionClone, RequestedStorageBytes: 51}, rule: RuleStoragePerUser},
-		{name: "storage quota exactly met", policy: models.QuotaPolicy{MaxStorageBytesPerUser: 350},
-			req: Request{Actor: ann, Action: ActionClone, RequestedStorageBytes: 50}},
-		{name: "anonymous actor skips user quotas", policy: models.QuotaPolicy{MaxClonesPerUser: 1, MaxStorageBytesPerUser: 1},
-			req: Request{Action: ActionClone}},
+			req:    Request{Actor: annAgent, Action: ActionClone, Provenance: masked},
+		},
+		{
+			name:   "user clone quota reached",
+			policy: models.QuotaPolicy{MaxClonesPerUser: 2},
+			req:    Request{Actor: ann, Action: ActionClone},
+			rule:   RuleClonesPerUser,
+		},
+		{
+			name:   "user clone quota not reached",
+			policy: models.QuotaPolicy{MaxClonesPerUser: 3},
+			req:    Request{Actor: ann, Action: ActionClone},
+		},
+		{
+			name:   "agent clone quota reached",
+			policy: models.QuotaPolicy{MaxClonesPerAgent: 1},
+			req:    Request{Actor: annAgent, Action: ActionClone},
+			rule:   RuleClonesPerAgent,
+		},
+		{
+			name:   "other agent is not counted",
+			policy: models.QuotaPolicy{MaxClonesPerAgent: 1},
+			req:    Request{Actor: Actor{User: "bob@acme.io", Agent: "codex"}, Action: ActionClone},
+		},
+		{
+			name:   "storage quota exceeded",
+			policy: models.QuotaPolicy{MaxStorageBytesPerUser: 350},
+			req:    Request{Actor: ann, Action: ActionClone, RequestedStorageBytes: 51},
+			rule:   RuleStoragePerUser,
+		},
+		{
+			name:   "storage quota exactly met",
+			policy: models.QuotaPolicy{MaxStorageBytesPerUser: 350},
+			req:    Request{Actor: ann, Action: ActionClone, RequestedStorageBytes: 50},
+		},
+		{
+			name:   "anonymous actor skips user quotas",
+			policy: models.QuotaPolicy{MaxClonesPerUser: 1, MaxStorageBytesPerUser: 1},
+			req:    Request{Action: ActionClone},
+		},
 	}
 
 	for _, tc := range tests {
@@ -240,14 +353,18 @@ func TestQuota_SelectExpired(t *testing.T) {
 		{CloneID: "also-old", LastActivity: now.Add(-3 * time.Hour)},
 	}
 
-	assert.Equal(t, []string{"also-old", "exact", "old"}, SelectExpired(models.QuotaPolicy{DefaultIdleTTLMinutes: 60}, usage, now))
+	got := SelectExpired(models.QuotaPolicy{DefaultIdleTTLMinutes: 60}, usage, now)
+	assert.Equal(t, []string{"also-old", "exact", "old"}, got)
 	assert.Empty(t, SelectExpired(models.QuotaPolicy{}, usage, now))
 }
 
 func TestQuota_PolicyStore(t *testing.T) {
 	store := NewPolicyStore(models.QuotaPolicy{})
 
-	got, err := store.Set(models.QuotaPolicy{MaxClonesPerUser: 3, AllowedMaskingSHAs: []string{" " + strings.ToUpper(shaA) + " "}})
+	got, err := store.Set(models.QuotaPolicy{
+		MaxClonesPerUser:   3,
+		AllowedMaskingSHAs: []string{" " + strings.ToUpper(shaA) + " "},
+	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{shaA}, got.AllowedMaskingSHAs)
 

@@ -36,7 +36,9 @@ type QuotaPolicy struct {
 // SubcloneConfig describes a request to mint logical database subclones inside a clone.
 type SubcloneConfig struct {
 	// TargetDB is the database inside the clone used as the immutable template.
-	TargetDB string `json:"targetDb"`
+	TargetDB string `json:"targetDb,omitempty"`
+	// TemplateDB is an alias for TargetDB naming the explicit immutable template database.
+	TemplateDB string `json:"templateDb,omitempty"`
 	// Count is how many subclones db_1..db_N to pre-create.
 	Count int `json:"count"`
 	// MaxRelationFiles bounds the total number of relation files all subclones may add.

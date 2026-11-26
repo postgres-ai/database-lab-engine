@@ -146,7 +146,10 @@ func maskedSnapshot(policy models.QuotaPolicy, p *models.Provenance) (bool, stri
 		}
 	}
 
-	return false, fmt.Sprintf("snapshot %s is masked by policy %q, which is not in allowedMaskingShas", p.SnapshotID, p.MaskingPolicySHA)
+	return false, fmt.Sprintf(
+		"snapshot %s is masked by policy %q, which is not in allowedMaskingShas",
+		p.SnapshotID, p.MaskingPolicySHA,
+	)
 }
 
 func checkCounts(policy models.QuotaPolicy, actor Actor, usage []CloneUsage) Decision {
@@ -163,13 +166,17 @@ func checkCounts(policy models.QuotaPolicy, actor Actor, usage []CloneUsage) Dec
 	}
 
 	if actor.IsAgent() && policy.MaxClonesPerAgent > 0 && agentClones >= policy.MaxClonesPerAgent {
-		return deny(RuleClonesPerAgent,
-			fmt.Sprintf("agent %q already has %d of %d allowed clones; destroy one first", actor.Agent, agentClones, policy.MaxClonesPerAgent))
+		return deny(RuleClonesPerAgent, fmt.Sprintf(
+			"agent %q already has %d of %d allowed clones; destroy one first",
+			actor.Agent, agentClones, policy.MaxClonesPerAgent,
+		))
 	}
 
 	if actor.User != "" && policy.MaxClonesPerUser > 0 && userClones >= policy.MaxClonesPerUser {
-		return deny(RuleClonesPerUser,
-			fmt.Sprintf("user %q already has %d of %d allowed clones; destroy one first", actor.User, userClones, policy.MaxClonesPerUser))
+		return deny(RuleClonesPerUser, fmt.Sprintf(
+			"user %q already has %d of %d allowed clones; destroy one first",
+			actor.User, userClones, policy.MaxClonesPerUser,
+		))
 	}
 
 	return allow()
@@ -189,8 +196,10 @@ func checkStorage(policy models.QuotaPolicy, req Request, usage []CloneUsage) De
 	}
 
 	if used+req.RequestedStorageBytes > policy.MaxStorageBytesPerUser {
-		return deny(RuleStoragePerUser, fmt.Sprintf("user %q would use %d bytes, over the %d byte quota; destroy clones to free space",
-			req.Actor.User, used+req.RequestedStorageBytes, policy.MaxStorageBytesPerUser))
+		return deny(RuleStoragePerUser, fmt.Sprintf(
+			"user %q would use %d bytes, over the %d byte quota; destroy clones to free space",
+			req.Actor.User, used+req.RequestedStorageBytes, policy.MaxStorageBytesPerUser,
+		))
 	}
 
 	return allow()

@@ -8,13 +8,14 @@ package governance
 import (
 	"errors"
 	"fmt"
+	"os/exec"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -50,22 +51,85 @@ type PropertyStore interface {
 	SetProperty(property, value, target string) error
 }
 
-// ZFSProperties writes user properties with the zfs CLI.
+// CommandExec invokes an external binary directly with argv (without a shell) and returns combined output.
+type CommandExec func(name string, args ...string) ([]byte, error)
+
+var (
+	validPropertyNameRe  = regexp.MustCompile(`^[a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+$`)
+	validPropertyValueRe = regexp.MustCompile(`^[a-zA-Z0-9_.:/@+ -]+$`)
+	validZFSTargetRe     = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.:/-]*(?:@[a-zA-Z0-9_][a-zA-Z0-9_.:-]*)?$`)
+)
+
+// ValidatePropertyName checks that property is a valid ZFS user property name without shell metacharacters.
+func ValidatePropertyName(property string) error {
+	if !validPropertyNameRe.MatchString(property) {
+		return fmt.Errorf("invalid zfs property name %q", property)
+	}
+
+	return nil
+}
+
+// ValidatePropertyValue checks that value contains only safe provenance characters and no shell metacharacters.
+func ValidatePropertyValue(value string) error {
+	if !validPropertyValueRe.MatchString(value) {
+		return fmt.Errorf("invalid zfs property value %q: contains disallowed characters", value)
+	}
+
+	return nil
+}
+
+// ValidateZFSTarget checks that target is a legal ZFS dataset or snapshot name.
+func ValidateZFSTarget(target string) error {
+	if !validZFSTargetRe.MatchString(target) {
+		return fmt.Errorf("invalid zfs target %q", target)
+	}
+
+	return nil
+}
+
+// ZFSProperties writes user properties by executing the zfs binary directly without a shell.
 type ZFSProperties struct {
-	runner runners.Runner
+	useSudo bool
+	execFn  CommandExec
 }
 
-// NewZFSProperties creates a ZFS property store running commands through runner.
-func NewZFSProperties(runner runners.Runner) *ZFSProperties {
-	return &ZFSProperties{runner: runner}
+// NewZFSProperties creates a ZFS property store executing the zfs binary directly.
+func NewZFSProperties(useSudo bool) *ZFSProperties {
+	return NewZFSPropertiesWithExec(useSudo, func(name string, args ...string) ([]byte, error) {
+		return exec.Command(name, args...).CombinedOutput()
+	})
 }
 
-// SetProperty sets a ZFS user property on target.
+// NewZFSPropertiesWithExec creates a ZFS property store using the given direct command executor.
+func NewZFSPropertiesWithExec(useSudo bool, execFn CommandExec) *ZFSProperties {
+	return &ZFSProperties{useSudo: useSudo, execFn: execFn}
+}
+
+// SetProperty validates inputs and sets a ZFS user property on target directly via argv.
 func (z *ZFSProperties) SetProperty(property, value, target string) error {
-	cmd := fmt.Sprintf("zfs set %s=%q %s", property, value, strconv.Quote(target))
+	if err := ValidatePropertyName(property); err != nil {
+		return err
+	}
 
-	if out, err := z.runner.Run(cmd); err != nil {
-		return fmt.Errorf("failed to set zfs property %s on %s: %w (output: %s)", property, target, err, out)
+	if err := ValidatePropertyValue(value); err != nil {
+		return err
+	}
+
+	if err := ValidateZFSTarget(target); err != nil {
+		return err
+	}
+
+	name := "zfs"
+	args := []string{"set", property + "=" + value, target}
+
+	if z.useSudo {
+		name = "sudo"
+		args = []string{"--non-interactive", "zfs", "set", property + "=" + value, target}
+	}
+
+	if out, err := z.execFn(name, args...); err != nil {
+		return fmt.Errorf("failed to set zfs property %s on %s: %w (output: %s)",
+			property, target, err, strings.TrimSpace(string(out)))
 	}
 
 	return nil
@@ -138,7 +202,9 @@ func (s *Stamper) Stamp(kind Kind, id, dataset string, p models.Provenance) (mod
 
 // Inherit stamps a child entity (a branch or clone) with the provenance of its parent snapshot.
 // The child keeps the parent origin and only records the branch it was derived from.
-func (s *Stamper) Inherit(kind Kind, id, dataset string, parent models.Provenance, parentBranch string) (models.Provenance, error) {
+func (s *Stamper) Inherit(
+	kind Kind, id, dataset string, parent models.Provenance, parentBranch string,
+) (models.Provenance, error) {
 	child := parent
 	child.CreatedAt = nil
 
