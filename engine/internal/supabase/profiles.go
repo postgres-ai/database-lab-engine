@@ -91,6 +91,10 @@ const (
 	SharedKongContainerName   = "dblab-sb-shared-kong"
 	SharedStudioContainerName = "dblab-sb-shared-studio"
 
+	// Container labels recording the effective network and PII-isolation state for drift detection.
+	LabelContainerNetwork     = "dblab.supabase.network"
+	LabelContainerPIIIsolated = "dblab.supabase.pii_isolated"
+
 	bytesPerMiB                int64 = 1024 * 1024
 	maxBranchSlugLen                 = 40
 	slugHashLen                      = 8
@@ -487,9 +491,11 @@ func BuildStackSpecWithOptions(
 
 	baseLabels := func(service string, shared bool) map[string]string {
 		labels := map[string]string{
-			"dblab.supabase.managed": strTrue,
-			"dblab.supabase.service": service,
-			"dblab.supabase.profile": string(profile),
+			"dblab.supabase.managed":  strTrue,
+			"dblab.supabase.service":  service,
+			"dblab.supabase.profile":  string(profile),
+			LabelContainerNetwork:     network,
+			LabelContainerPIIIsolated: strconv.FormatBool(piiIsolated),
 		}
 		if shared {
 			labels["dblab.supabase.shared"] = strTrue

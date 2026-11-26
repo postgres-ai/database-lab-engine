@@ -133,6 +133,7 @@ type PushPlanRequest struct {
 	HasBRTSubclones  bool              `json:"has_brt_subclones,omitempty"`
 	DataStateAt      string            `json:"data_state_at,omitempty"`
 	DLEProperties    map[string]string `json:"dle_properties,omitempty"`
+	Manifest         *SnapshotManifest `json:"manifest,omitempty"`
 }
 
 // PushReceiveResult summarizes the outcome of a ZFS push receive or dry-run push plan.
@@ -147,4 +148,48 @@ type PushReceiveResult struct {
 	Compatible        bool                `json:"compatible"`
 	PropertiesApplied int                 `json:"properties_applied,omitempty"`
 	Compatibility     CompatibilityReport `json:"compatibility"`
+}
+
+// PushReceiveError is the structured error returned when a streaming ZFS receive fails partially
+// after persisting a receive_resume_token, enabling callers to resume with `zfs send -t <token>`.
+type PushReceiveError struct {
+	Code          string `json:"code"`
+	Message       string `json:"message"`
+	Branch        string `json:"branch,omitempty"`
+	Dataset       string `json:"dataset,omitempty"`
+	BytesReceived int64  `json:"bytes_received"`
+	ResumeToken   string `json:"resume_token"`
+}
+
+// PushRequest requests pushing a local branch snapshot to a configured remote over ZFS send/receive.
+type PushRequest struct {
+	Remote             string `json:"remote"`
+	Branch             string `json:"branch"`
+	DryRun             bool   `json:"dry_run,omitempty"`
+	TargetDataset      string `json:"target_dataset,omitempty"`
+	Snapshot           string `json:"snapshot,omitempty"`
+	BaseGUID           string `json:"base_guid,omitempty"`
+	ResumeToken        string `json:"resume_token,omitempty"`
+	RequireMasked      bool   `json:"require_masked,omitempty"`
+	Force              bool   `json:"force,omitempty"`
+	SkipIntermediaries bool   `json:"skip_intermediaries,omitempty"`
+}
+
+// PushResult summarizes the outcome of a local-to-remote push operation (or dry-run push plan).
+type PushResult struct {
+	Remote           string               `json:"remote"`
+	Branch           string               `json:"branch"`
+	Mode             PullMode             `json:"mode"`
+	BaseGUID         string               `json:"base_guid,omitempty"`
+	TargetGUID       string               `json:"target_guid,omitempty"`
+	LocalSnapshot    string               `json:"local_snapshot,omitempty"`
+	RemoteSnapshot   string               `json:"remote_snapshot,omitempty"`
+	Dataset          string               `json:"dataset,omitempty"`
+	BytesTransferred int64                `json:"bytes_transferred"`
+	DurationMS       int64                `json:"duration_ms"`
+	DryRun           bool                 `json:"dry_run,omitempty"`
+	Compatible       bool                 `json:"compatible"`
+	Compatibility    *CompatibilityReport `json:"compatibility,omitempty"`
+	ResumeToken      string               `json:"resume_token,omitempty"`
+	Plan             *PushReceiveResult   `json:"plan,omitempty"`
 }

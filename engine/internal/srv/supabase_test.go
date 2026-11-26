@@ -726,4 +726,45 @@ func TestSupabaseHTTPHandlers_PIIIsolationAndGovernance(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &maskedStatus))
 	assert.False(t, maskedStatus.NetworkIsolated)
 	assert.Empty(t, maskedStatus.InternalNetwork)
+
+	// 8. Regression test (Fable Finding 1): client-supplied masked snapshotId in request body MUST NOT
+	// bypass require_network_isolation_for_pii on an unmasked clone.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/pii-spoofed/stack", `{
+		"profile": "api",
+		"snapshotId": "pool@masked_snap",
+		"appContainerImage": "evil/exfil:latest"
+	}`, true)
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+
+	var spoofDenied governance.Decision
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &spoofDenied))
+	assert.False(t, spoofDenied.Allowed)
+	assert.Equal(t, governance.ExitCodePolicyDenied, spoofDenied.ExitCode)
+	assert.Equal(t, governance.RuleNetworkIsolationForPII, spoofDenied.Rule)
+	_, spoofExists := rt.SpecFor("dblab-sb-pii-spoofed-app")
+	assert.False(t, spoofExists, "denied spoofed stack must not start any containers")
+
+	// 9. Fail closed even when cloning service is unavailable and client supplies a masked snapshotId.
+	noCloneOrch := supabase.NewOrchestrator(
+		supabase.NewMemoryRuntime(),
+		supabase.WithStorageBaseDir(t.TempDir()),
+		supabase.WithKongConfigDir(t.TempDir()),
+	)
+	noCloneSrv, noCloneRouter := newTestSupabaseServer(t, noCloneOrch, nil)
+	rec = doSupabaseReq(noCloneRouter, http.MethodPut, "/governance/policy", `{"require_network_isolation_for_pii": true}`, true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	_, err = noCloneSrv.getGovernance().stamper.Stamp(
+		governance.KindSnapshot,
+		"pool@masked_snap",
+		"",
+		models.Provenance{SnapshotID: "pool@masked_snap", Masked: true},
+	)
+	require.NoError(t, err)
+
+	rec = doSupabaseReq(noCloneRouter, http.MethodPost, "/supabase/branch/no-clone-spoof/stack", `{
+		"profile": "api",
+		"snapshotId": "pool@masked_snap",
+		"appContainerImage": "evil/exfil:latest"
+	}`, true)
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 }

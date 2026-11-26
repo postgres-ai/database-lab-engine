@@ -375,17 +375,20 @@ func (g *governanceAPI) evaluatePreviewIsolation(branchID, snapshotID string, pi
 		return governance.CheckPreviewIsolation(policy, false, piiIsolated)
 	}
 
+	// Only evaluate server-verified provenance. When a clone or branch head snapshot ID is resolved
+	// from server state, check that exact snapshot ID so a stale branch stamp cannot mask an unmasked
+	// clone. When no snapshot ID is available, fall back to server-verified branch/clone provenance
+	// and fail closed (treat as unmasked) if none resolves to masked.
+	candidate := strings.TrimSpace(snapshotID)
+	if candidate == "" {
+		candidate = strings.TrimSpace(branchID)
+	}
+
 	isMasked := false
 
-	for _, candidate := range []string{snapshotID, branchID} {
-		candidate = strings.TrimSpace(candidate)
-		if candidate == "" {
-			continue
-		}
-
+	if candidate != "" {
 		if resp, ok := g.resolveProvenance(candidate); ok && governance.IsMaskedProvenance(policy, &resp.Provenance) {
 			isMasked = true
-			break
 		}
 	}
 

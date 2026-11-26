@@ -159,6 +159,7 @@ func TestPullRoutes_AdminAuthEnforcedOnAllEndpoints(t *testing.T) {
 		{http.MethodPost, "/pull/remotes", `{"name":"c","url":"https://cloud.example.com"}`},
 		{http.MethodDelete, "/pull/remotes/c", ""},
 		{http.MethodPost, "/pull/sync", `{"remote":"c","branch":"main"}`},
+		{http.MethodPost, "/pull/push", `{"remote":"c","branch":"main","dry_run":true}`},
 		{http.MethodPost, "/pull/push-plan", `{"branch":"main","arch":"arm64","pg_major":18}`},
 		{http.MethodPost, "/pull/receive?branch=main&dry_run=true", ""},
 	}
@@ -1045,5 +1046,376 @@ func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &decision))
 		assert.False(t, decision.Allowed)
 		assert.Equal(t, governance.RuleMaskedForPull, decision.Rule)
+	})
+
+	t.Run("partial receive failure preserves resume_token, bytes_received, dataset, and message in JSON response", func(t *testing.T) {
+		resumableTok, err := pull.EncodeResumeToken(pull.ResumeTokenInfo{
+			ToName: "cloud_pool/dataset_1@snap_partial",
+			ToGUID: "9099",
+		})
+		require.NoError(t, err)
+
+		stub := &stubStreamRunner{
+			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if len(args) >= 1 && args[0] == "receive" {
+					return &runners.StreamResult{BytesIn: 4096}, io.ErrUnexpectedEOF
+				}
+				if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
+					_, _ = io.WriteString(opts.Stdout, resumableTok+"\n")
+					return &runners.StreamResult{}, nil
+				}
+				return &runners.StreamResult{}, nil
+			},
+		}
+
+		_, router := newPushServer(t, stub)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/pull/receive?branch=agent-feature", strings.NewReader("partial-zfs-bytes"))
+		req.Header.Set("Verification-Token", "admin-secret")
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set(pull.HeaderArch, "arm64")
+		req.Header.Set(pull.HeaderPGMajor, "18")
+		req.Header.Set(pull.HeaderGlibcVersion, "2.39")
+		req.Header.Set(pull.HeaderCollationVersion, "2.39")
+		req.Header.Set(pull.HeaderMaskedOnly, "true")
+		req.Header.Set(pull.HeaderMaskingPolicySHA, testPullPolicySHA)
+		req.Header.Set(pull.HeaderSnapshotName, "local_pool/dataset_1@snap_partial")
+
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+
+		var errResp models.PushReceiveError
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &errResp))
+		assert.Equal(t, resumableTok, errResp.ResumeToken)
+		assert.Equal(t, int64(4096), errResp.BytesReceived)
+		assert.Equal(t, "cloud_pool/dataset_1", errResp.Dataset)
+		assert.Equal(t, "agent-feature", errResp.Branch)
+		assert.Contains(t, errResp.Message, "receive_resume_token")
+	})
+
+	t.Run("POST /api/v5/pull/receive accepts application/octet-stream without 415", func(t *testing.T) {
+		var receivedPayload string
+		stub := &stubStreamRunner{
+			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if len(args) >= 1 && args[0] == "receive" {
+					data, err := io.ReadAll(opts.Stdin)
+					receivedPayload = string(data)
+					return &runners.StreamResult{BytesIn: int64(len(data))}, err
+				}
+				return &runners.StreamResult{}, nil
+			},
+		}
+
+		_, router := newPushServer(t, stub)
+
+		payload := "V5-BRIDGED-BINARY-ZFS-STREAM"
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(
+			http.MethodPost,
+			"/api/v5/pull/receive?branch=agent-feature&target_dataset=cloud_pool/dataset_1",
+			strings.NewReader(payload),
+		)
+		req.Header.Set("Verification-Token", "admin-secret")
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set(pull.HeaderArch, "arm64")
+		req.Header.Set(pull.HeaderPGMajor, "18")
+		req.Header.Set(pull.HeaderGlibcVersion, "2.39")
+		req.Header.Set(pull.HeaderCollationVersion, "2.39")
+		req.Header.Set(pull.HeaderMaskedOnly, "true")
+		req.Header.Set(pull.HeaderMaskingPolicySHA, testPullPolicySHA)
+		req.Header.Set(pull.HeaderSnapshotName, "local_pool/dataset_1@snap_v5")
+
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Equal(t, payload, receivedPayload)
+	})
+}
+
+func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
+	remoteEnv := pull.LocalEnv{
+		Arch:                     "arm64",
+		PGMajor:                  18,
+		PGMinor:                  1,
+		GlibcVersion:             "2.39",
+		CollationVersion:         "2.39",
+		ZFSFeatures:              []string{"lz4_compress", "bookmarks"},
+		RequireMasked:            true,
+		AllowedMaskingPolicySHAs: []string{testPullPolicySHA},
+	}
+
+	// Build a real remote engine exposing POST /pull/push-plan + POST /pull/receive.
+	var remoteReceived string
+	var remoteAppliedSets []string
+	remoteStub := &stubStreamRunner{
+		handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			if len(args) >= 1 && args[0] == "receive" {
+				data, err := io.ReadAll(opts.Stdin)
+				remoteReceived = string(data)
+				return &runners.StreamResult{BytesIn: int64(len(data))}, err
+			}
+			if len(args) >= 7 && args[0] == "get" && args[6] == "dle:branch" {
+				_, _ = io.WriteString(opts.Stdout, "cloud_pool/dataset_1@snap_01\tagent-work\n")
+				return &runners.StreamResult{}, nil
+			}
+			if len(args) >= 3 && args[0] == "set" {
+				remoteAppliedSets = append(remoteAppliedSets, args[1]+" "+args[2])
+			}
+			return &runners.StreamResult{}, nil
+		},
+	}
+
+	remoteSrv := newTestPullServer(t, "cloud-secret")
+	remoteSrv.governancePolicyPath = filepath.Join(t.TempDir(), "remote_gov.json")
+	remoteSrv.SetPullService(&PullService{
+		StreamRunner:             remoteStub,
+		PoolName:                 "cloud_pool/dataset_1",
+		LocalEnv:                 remoteEnv,
+		RequireMasked:            true,
+		AllowedMaskingPolicySHAs: []string{testPullPolicySHA},
+	})
+	remoteTS := httptest.NewServer(remoteSrv.newRouter())
+	defer remoteTS.Close()
+
+	// Build local engine configured with remote pointing to remoteTS.
+	localManifest := models.SnapshotManifest{
+		GUID:             "9002",
+		SnapshotName:     "local_pool/dataset_1@snap_02",
+		Branch:           "agent-work",
+		DataStateAt:      "20261126160000",
+		Arch:             "arm64",
+		PGMajor:          18,
+		PGMinor:          1,
+		GlibcVersion:     "2.39",
+		CollationVersion: "2.39",
+		ZFSFeatures:      []string{"lz4_compress"},
+		MaskingPolicySHA: testPullPolicySHA,
+		MaskedOnly:       true,
+		DLEProperties: map[string]string{
+			"dle:message":            "pushed-by-local-engine",
+			"dle:masking_policy_sha": testPullPolicySHA,
+		},
+		AvailableSnapshots: []models.SnapshotEntry{
+			{GUID: "9001", SnapshotName: "local_pool/dataset_1@snap_01", Creation: 1700000100},
+			{GUID: "9002", SnapshotName: "local_pool/dataset_1@snap_02", Creation: 1700000200},
+		},
+	}
+
+	streamBytes := "LOCAL-TO-CLOUD-INCREMENTAL-ZFS-STREAM-DATA"
+	localStub := &stubStreamRunner{
+		handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			if len(args) >= 1 && args[0] == "send" {
+				n, err := io.WriteString(opts.Stdout, streamBytes)
+				return &runners.StreamResult{BytesOut: int64(n)}, err
+			}
+			return &runners.StreamResult{}, nil
+		},
+	}
+
+	remotes := pull.NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
+	remotes.AllowLoopback = true
+	t.Setenv("DBLAB_REMOTE_CLOUD_PUSH_TOKEN", "cloud-secret")
+	_, err := remotes.AddRemote(models.RemoteConfig{
+		Name:     "cloud",
+		URL:      remoteTS.URL,
+		TokenEnv: "DBLAB_REMOTE_CLOUD_PUSH_TOKEN",
+	})
+	require.NoError(t, err)
+
+	localSrv := newTestPullServer(t, "local-secret")
+	localSrv.governancePolicyPath = filepath.Join(t.TempDir(), "local_gov.json")
+	localEnv := remoteEnv
+	localEnv.RequireMasked = false
+	localSyncer := pull.NewSyncer(remotes, localStub, localEnv, "local_pool/dataset_1")
+	localSyncer.AllowLoopback = true
+
+	activeManifest := localManifest
+	localSrv.SetPullService(&PullService{
+		StreamRunner: localStub,
+		Remotes:      remotes,
+		Syncer:       localSyncer,
+		LocalEnv:     localEnv,
+		PoolName:     "local_pool/dataset_1",
+		ManifestProvider: func(_ context.Context, branch string) (models.SnapshotManifest, error) {
+			if branch != "agent-work" {
+				return models.SnapshotManifest{}, errPullBranchNotFound
+			}
+			return activeManifest, nil
+		},
+	})
+	localRouter := localSrv.newRouter()
+
+	t.Run("dry_run=true negotiates plan against remote push-plan without streaming", func(t *testing.T) {
+		localStub.calls = nil
+		remoteStub.calls = nil
+
+		body, marshalErr := json.Marshal(models.PushRequest{
+			Remote:        "cloud",
+			Branch:        "agent-work",
+			DryRun:        true,
+			TargetDataset: "cloud_pool/dataset_1",
+			BaseGUID:      "9001",
+		})
+		require.NoError(t, marshalErr)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/pull/push", bytes.NewReader(body))
+		req.Header.Set("Verification-Token", "local-secret")
+		localRouter.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var res models.PushResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+		assert.Equal(t, "cloud", res.Remote)
+		assert.Equal(t, "agent-work", res.Branch)
+		assert.Equal(t, models.PullModeIncremental, res.Mode)
+		assert.Equal(t, "9001", res.BaseGUID)
+		assert.Equal(t, "9002", res.TargetGUID)
+		assert.True(t, res.DryRun)
+		assert.True(t, res.Compatible)
+		assert.Equal(t, int64(0), res.BytesTransferred)
+		assert.Empty(t, localStub.calls, "dry_run must not invoke zfs send")
+		assert.Empty(t, remoteStub.calls, "dry_run must not invoke zfs receive")
+	})
+
+	t.Run("dry_run=false streams zfs send directly into remote POST /pull/receive", func(t *testing.T) {
+		localStub.calls = nil
+		remoteStub.calls = nil
+		remoteReceived = ""
+		remoteAppliedSets = nil
+
+		body, marshalErr := json.Marshal(models.PushRequest{
+			Remote:        "cloud",
+			Branch:        "agent-work",
+			DryRun:        false,
+			TargetDataset: "cloud_pool/dataset_1",
+			BaseGUID:      "9001",
+		})
+		require.NoError(t, marshalErr)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/pull/push", bytes.NewReader(body))
+		req.Header.Set("Verification-Token", "local-secret")
+		localRouter.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var res models.PushResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+		assert.Equal(t, "cloud", res.Remote)
+		assert.Equal(t, "agent-work", res.Branch)
+		assert.Equal(t, models.PullModeIncremental, res.Mode)
+		assert.Equal(t, "9001", res.BaseGUID)
+		assert.Equal(t, "9002", res.TargetGUID)
+		assert.Equal(t, "cloud_pool/dataset_1@snap_02", res.RemoteSnapshot)
+		assert.Equal(t, int64(len(streamBytes)), res.BytesTransferred)
+		assert.True(t, res.Compatible)
+		assert.False(t, res.DryRun)
+
+		assert.Equal(t, streamBytes, remoteReceived)
+		require.Len(t, localStub.calls, 1)
+		assert.Equal(t,
+			[]string{"zfs", "send", "-c", "-I", "local_pool/dataset_1@snap_01", "local_pool/dataset_1@snap_02"},
+			localStub.calls[0],
+		)
+
+		joinedSets := strings.Join(remoteAppliedSets, "\n")
+		assert.Contains(t, joinedSets, "dle:branch=agent-work cloud_pool/dataset_1@snap_02")
+		assert.Contains(t, joinedSets, "dle:message=pushed-by-local-engine cloud_pool/dataset_1@snap_02")
+	})
+
+	t.Run("incompatible local manifest returns 409 Conflict without streaming", func(t *testing.T) {
+		localStub.calls = nil
+		activeManifest = localManifest
+		activeManifest.Arch = "amd64"
+		defer func() { activeManifest = localManifest }()
+
+		body, marshalErr := json.Marshal(models.PushRequest{
+			Remote: "cloud",
+			Branch: "agent-work",
+		})
+		require.NoError(t, marshalErr)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/pull/push", bytes.NewReader(body))
+		req.Header.Set("Verification-Token", "local-secret")
+		localRouter.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		assert.Empty(t, localStub.calls)
+
+		var res models.PushResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+		assert.False(t, res.Compatible)
+		require.NotNil(t, res.Compatibility)
+		assert.False(t, res.Compatibility.Compatible)
+	})
+
+	t.Run("remote governance policy denial returns 403 Forbidden without streaming", func(t *testing.T) {
+		localStub.calls = nil
+		_, govErr := remoteSrv.getGovernance().policy.Set(models.QuotaPolicy{RequireMaskedForPull: true})
+		require.NoError(t, govErr)
+		defer func() { _, _ = remoteSrv.getGovernance().policy.Set(models.QuotaPolicy{}) }()
+
+		activeManifest = localManifest
+		activeManifest.MaskedOnly = false
+		defer func() { activeManifest = localManifest }()
+
+		body, marshalErr := json.Marshal(models.PushRequest{
+			Remote: "cloud",
+			Branch: "agent-work",
+		})
+		require.NoError(t, marshalErr)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/pull/push", bytes.NewReader(body))
+		req.Header.Set("Verification-Token", "local-secret")
+		localRouter.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Empty(t, localStub.calls)
+
+		var decision governance.Decision
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &decision))
+		assert.False(t, decision.Allowed)
+		assert.Equal(t, governance.RuleMaskedForPull, decision.Rule)
+	})
+
+	t.Run("redirects are disabled on push so Verification-Token never leaks", func(t *testing.T) {
+		var leakedToken string
+		attackerTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			leakedToken = r.Header.Get("Verification-Token")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer attackerTS.Close()
+
+		redirectTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, attackerTS.URL+"/steal", http.StatusTemporaryRedirect)
+		}))
+		defer redirectTS.Close()
+
+		_, addErr := remotes.AddRemote(models.RemoteConfig{
+			Name:     "redir",
+			URL:      redirectTS.URL,
+			TokenEnv: "DBLAB_REMOTE_CLOUD_PUSH_TOKEN",
+		})
+		require.NoError(t, addErr)
+
+		body, marshalErr := json.Marshal(models.PushRequest{
+			Remote: "redir",
+			Branch: "agent-work",
+			DryRun: true,
+		})
+		require.NoError(t, marshalErr)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/pull/push", bytes.NewReader(body))
+		req.Header.Set("Verification-Token", "local-secret")
+		localRouter.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "redirects are disabled")
+		assert.Empty(t, leakedToken, "Verification-Token must NEVER be sent to redirect target")
 	})
 }

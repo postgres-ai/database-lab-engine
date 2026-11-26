@@ -115,6 +115,8 @@ func ReceiveStream(
 			return result, fmt.Errorf("stream interrupted (resumable with receive_resume_token): %w", err)
 		}
 
+		result.ResumeToken = ""
+
 		return result, fmt.Errorf("zfs receive failed: %w", err)
 	}
 
