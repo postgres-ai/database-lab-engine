@@ -29,6 +29,7 @@ join pg_class t on t.oid = i.indrelid
 join pg_namespace n on n.oid = c.relnamespace
 join pg_am am on am.oid = c.relam
 where am.amname = 'btree'
+  and c.relkind = 'i'
   and c.relpersistence <> 't'
   and i.indisvalid
   and i.indisready
@@ -522,9 +523,17 @@ func sortedKeys(m map[string]PlanNode) []string {
 var readStatementPrefixes = []string{"select", "with", "values", "table"}
 
 // ValidateQuery accepts a single read statement. Statement separators inside literals,
-// quoted identifiers and comments are ignored; a trailing one is allowed.
+// quoted identifiers and comments are ignored; at most one trailing semicolon is allowed.
+// Unterminated literals or comments are rejected.
 func ValidateQuery(query string) error {
-	body := strings.TrimRight(strings.TrimSpace(stripLiterals(query)), "; \t\n")
+	stripped, err := stripLiterals(query)
+	if err != nil {
+		return err
+	}
+
+	body := strings.TrimSpace(stripped)
+	body = strings.TrimSuffix(body, ";")
+	body = strings.TrimSpace(body)
 	if body == "" {
 		return errors.New("query is empty")
 	}
@@ -533,9 +542,9 @@ func ValidateQuery(query string) error {
 		return errors.New("query must be a single statement")
 	}
 
-	lower := strings.ToLower(strings.TrimLeft(body, "( \t\n"))
+	lower := strings.ToLower(strings.TrimLeft(body, "( \t\n\r\f"))
 	for _, prefix := range readStatementPrefixes {
-		if strings.HasPrefix(lower, prefix) {
+		if strings.HasPrefix(lower, prefix) && (len(lower) == len(prefix) || !isSQLIdentCont(lower[len(prefix)])) {
 			return nil
 		}
 	}
@@ -543,60 +552,117 @@ func ValidateQuery(query string) error {
 	return errors.New("query must be a select, with, values or table statement")
 }
 
-// stripLiterals blanks out string literals, quoted identifiers, dollar-quoted bodies and comments.
-func stripLiterals(q string) string {
+// stripLiterals blanks out string literals (including PostgreSQL E'...' escape strings),
+// quoted identifiers, dollar-quoted bodies and comments. It returns an error if any literal
+// or block comment is unterminated.
+func stripLiterals(q string) (string, error) {
 	var b strings.Builder
 
 	for i := 0; i < len(q); i++ {
-		end := literalEnd(q, i)
-		if end < 0 {
-			b.WriteByte(q[i])
-			continue
+		c := q[i]
+
+		switch {
+		case strings.HasPrefix(q[i:], "--"):
+			b.WriteByte(' ')
+			i = indexToNewline(q, i)
+		case strings.HasPrefix(q[i:], "/*"):
+			end, ok := blockCommentEnd(q, i)
+			if !ok {
+				return "", errors.New("query has an unterminated block comment")
+			}
+
+			b.WriteByte(' ')
+			i = end
+		case (c == 'e' || c == 'E') && i+1 < len(q) && q[i+1] == '\'':
+			end, ok := quotedEnd(q, i+1, '\'', true)
+			if !ok {
+				return "", errors.New("query has an unterminated escape string literal")
+			}
+
+			b.WriteByte(' ')
+			i = end
+		case c == '\'' || c == '"':
+			end, ok := quotedEnd(q, i, c, false)
+			if !ok {
+				return "", errors.New("query has an unterminated quoted literal")
+			}
+
+			b.WriteByte(' ')
+			i = end
+		case c == '$':
+			tag := dollarTag(q[i:])
+			if tag == "" {
+				b.WriteByte(c)
+				continue
+			}
+
+			idx := strings.Index(q[i+len(tag):], tag)
+			if idx < 0 {
+				return "", errors.New("query has an unterminated dollar-quoted string")
+			}
+
+			b.WriteByte(' ')
+			i = i + len(tag) + idx + len(tag) - 1
+		case isSQLIdentStart(c):
+			j := i + 1
+			for j < len(q) && isSQLIdentCont(q[j]) {
+				j++
+			}
+
+			b.WriteString(q[i:j])
+			i = j - 1
+		default:
+			b.WriteByte(c)
 		}
-
-		b.WriteByte(' ')
-
-		i = end
 	}
 
-	return b.String()
+	return b.String(), nil
 }
 
-// literalEnd returns the index of the last byte of the literal or comment starting at i, or -1.
-// An unterminated one runs to the end of the string.
-func literalEnd(q string, i int) int {
-	rest := q[i:]
-
-	switch {
-	case strings.HasPrefix(rest, "--"):
-		return indexFrom(q, i, "\n", 0)
-	case strings.HasPrefix(rest, "/*"):
-		return indexFrom(q, i+len("/*"), "*/", len("*/")-1)
-	case rest[0] == '\'' || rest[0] == '"':
-		return quotedEnd(q, i, rest[0])
-	case rest[0] == '$':
-		tag := dollarTag(rest)
-		if tag == "" {
-			return -1
-		}
-
-		return indexFrom(q, i+len(tag), tag, len(tag)-1)
-	}
-
-	return -1
-}
-
-func indexFrom(q string, from int, sep string, tail int) int {
-	idx := strings.Index(q[from:], sep)
+func indexToNewline(q string, from int) int {
+	idx := strings.IndexByte(q[from:], '\n')
 	if idx < 0 {
 		return len(q) - 1
 	}
 
-	return from + idx + tail
+	return from + idx
 }
 
-func quotedEnd(q string, i int, quote byte) int {
+// blockCommentEnd finds the closing */ for a PostgreSQL (potentially nested) block comment.
+func blockCommentEnd(q string, i int) (int, bool) {
+	depth := 0
+
+	for j := i; j+1 < len(q); j++ {
+		if q[j] == '/' && q[j+1] == '*' {
+			depth++
+			j++
+
+			continue
+		}
+
+		if q[j] == '*' && q[j+1] == '/' {
+			depth--
+			j++
+
+			if depth == 0 {
+				return j, true
+			}
+		}
+	}
+
+	return 0, false
+}
+
+// quotedEnd returns the index of the closing quote for a literal or quoted identifier starting at i.
+// When backslash is true (PostgreSQL E'...' strings), \' and \\ are handled as escape sequences
+// alongside doubled quotes (”).
+func quotedEnd(q string, i int, quote byte, backslash bool) (int, bool) {
 	for j := i + 1; j < len(q); j++ {
+		if backslash && q[j] == '\\' {
+			j++
+			continue
+		}
+
 		if q[j] != quote {
 			continue
 		}
@@ -606,10 +672,10 @@ func quotedEnd(q string, i int, quote byte) int {
 			continue
 		}
 
-		return j
+		return j, true
 	}
 
-	return len(q) - 1
+	return 0, false
 }
 
 // dollarTag returns the opening $tag$ of a dollar-quoted string, or "" for a $1 parameter.
@@ -621,10 +687,26 @@ func dollarTag(s string) string {
 			return s[:j+1]
 		}
 
-		if !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || j > 1 && c >= '0' && c <= '9') {
+		if j == 1 {
+			if !isSQLIdentStart(c) {
+				return ""
+			}
+
+			continue
+		}
+
+		if !(isSQLIdentStart(c) || c >= '0' && c <= '9') {
 			return ""
 		}
 	}
 
 	return ""
+}
+
+func isSQLIdentStart(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
+}
+
+func isSQLIdentCont(c byte) bool {
+	return isSQLIdentStart(c) || c >= '0' && c <= '9' || c == '$'
 }

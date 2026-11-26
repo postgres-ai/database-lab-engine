@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -23,8 +24,10 @@ const (
 	DefaultHistoryPerFingerprint = 50
 	// DefaultHistoryFingerprints bounds how many distinct queries the store keeps.
 	DefaultHistoryFingerprints = 1000
-	placeholder                = "?"
-	listPlaceholder            = "(...)"
+	// DefaultHistoryMaxBytes bounds the total payload bytes kept in memory (16 MiB).
+	DefaultHistoryMaxBytes = 16 << 20
+	placeholder            = "?"
+	listPlaceholder        = "(...)"
 )
 
 // NormalizeSQL rewrites a query to a canonical form: comments dropped, literals and parameters
@@ -266,18 +269,52 @@ func MacroMetricsFromPGSS(prev, curr PGSSSnapshot) (map[string]models.Monitoring
 	out := make(map[string]models.MonitoringMacroMetrics, len(after))
 
 	for fp, a := range after {
+		statsReset := false
 		b := before[fp]
 		if a.calls < b.calls {
 			b = pgssTotals{}
+			statsReset = true
 		}
 
 		d := pgssTotals{calls: a.calls - b.calls, totalTime: a.totalTime - b.totalTime, hit: a.hit - b.hit, read: a.read - b.read}
-		if d.calls == 0 {
+		if d.calls < 0 {
+			d.calls = 0
+			statsReset = true
+		}
+
+		if d.totalTime < 0 {
+			d.totalTime = 0
+			statsReset = true
+		}
+
+		if d.hit < 0 {
+			d.hit = 0
+			statsReset = true
+		}
+
+		if d.read < 0 {
+			d.read = 0
+			statsReset = true
+		}
+
+		if d.calls == 0 && !statsReset {
 			continue
 		}
 
-		out[fp] = models.MonitoringMacroMetrics{CallsPerSec: float64(d.calls) / interval, TotalTimeMs: d.totalTime,
-			MeanTimeMs: d.totalTime / float64(d.calls), SharedBlksHit: d.hit, SharedBlksRead: d.read, TopWaitEvent: curr.WaitEvents[fp]}
+		var meanTimeMs float64
+		if d.calls > 0 {
+			meanTimeMs = d.totalTime / float64(d.calls)
+		}
+
+		out[fp] = models.MonitoringMacroMetrics{
+			CallsPerSec:        float64(d.calls) / interval,
+			TotalTimeMs:        d.totalTime,
+			MeanTimeMs:         meanTimeMs,
+			SharedBlksHit:      d.hit,
+			SharedBlksRead:     d.read,
+			TopWaitEvent:       curr.WaitEvents[fp],
+			StatsResetDetected: statsReset,
+		}
 	}
 
 	keys := make([]string, 0, len(out))
@@ -312,7 +349,8 @@ type RecordInput struct {
 }
 
 // PlanHistoryStore keeps plan pairs per fingerprint in memory, enriched with the latest known
-// monitoring metrics.
+// monitoring metrics. Retention is bounded by entries per fingerprint, distinct fingerprints,
+// and total payload byte size.
 type PlanHistoryStore struct {
 	mu              sync.RWMutex
 	entries         map[string][]models.LinkedPlanEntry
@@ -320,6 +358,8 @@ type PlanHistoryStore struct {
 	metrics         map[string]models.MonitoringMacroMetrics
 	perFingerprint  int
 	maxFingerprints int
+	maxBytes        int
+	totalBytes      int
 	now             func() time.Time
 }
 
@@ -337,8 +377,47 @@ func NewPlanHistoryStore(perFingerprint, maxFingerprints int, now func() time.Ti
 		now = time.Now
 	}
 
-	return &PlanHistoryStore{entries: map[string][]models.LinkedPlanEntry{}, metrics: map[string]models.MonitoringMacroMetrics{},
-		perFingerprint: perFingerprint, maxFingerprints: maxFingerprints, now: now}
+	return &PlanHistoryStore{
+		entries:         map[string][]models.LinkedPlanEntry{},
+		metrics:         map[string]models.MonitoringMacroMetrics{},
+		perFingerprint:  perFingerprint,
+		maxFingerprints: maxFingerprints,
+		maxBytes:        DefaultHistoryMaxBytes,
+		now:             now,
+	}
+}
+
+// WithMaxBytes overrides the total payload byte cap and evicts existing entries if needed.
+// Non-positive values keep the current limit.
+func (s *PlanHistoryStore) WithMaxBytes(maxBytes int) *PlanHistoryStore {
+	if maxBytes <= 0 {
+		return s
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.maxBytes = maxBytes
+	s.evictLocked()
+
+	return s
+}
+
+// TotalBytes returns the approximate payload bytes currently retained in memory.
+func (s *PlanHistoryStore) TotalBytes() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return s.totalBytes
+}
+
+func entrySizeBytes(e models.LinkedPlanEntry) int {
+	n := len(e.Fingerprint) + len(e.NormalizedSQL) + len(e.BeforePlan) + len(e.AfterPlan) + len(e.Label)
+	if e.Metrics != nil {
+		n += len(e.Metrics.TopWaitEvent)
+	}
+
+	return n
 }
 
 // UpdateMetrics replaces the monitoring metrics later records are linked to.
@@ -369,6 +448,15 @@ func (s *PlanHistoryStore) Record(in RecordInput) (models.LinkedPlanEntry, error
 		}
 	}
 
+	s.mu.RLock()
+	maxBytes := s.maxBytes
+	s.mu.RUnlock()
+
+	rawSize := len(in.Query) + len(in.BeforePlan) + len(in.AfterPlan) + len(in.Label)
+	if rawSize > maxBytes {
+		return models.LinkedPlanEntry{}, fmt.Errorf("plan entry exceeds maximum store size of %d bytes", maxBytes)
+	}
+
 	normalized := NormalizeSQL(in.Query)
 	sum := sha256.Sum256([]byte(normalized))
 	fp := hex.EncodeToString(sum[:fingerprintBytes])
@@ -385,25 +473,64 @@ func (s *PlanHistoryStore) Record(in RecordInput) (models.LinkedPlanEntry, error
 		}
 	}
 
+	sz := entrySizeBytes(entry)
+	if sz > s.maxBytes {
+		return models.LinkedPlanEntry{}, fmt.Errorf("plan entry exceeds maximum store size of %d bytes", s.maxBytes)
+	}
+
 	if _, ok := s.entries[fp]; !ok {
 		s.order = append(s.order, fp)
-		s.evictLocked()
 	}
 
 	list := append(s.entries[fp], entry)
+	s.totalBytes += sz
+
 	if len(list) > s.perFingerprint {
-		list = list[len(list)-s.perFingerprint:]
+		drop := len(list) - s.perFingerprint
+		for _, dropped := range list[:drop] {
+			s.totalBytes -= entrySizeBytes(dropped)
+		}
+
+		list = list[drop:]
 	}
 
 	s.entries[fp] = list
+	s.evictLocked()
 
 	return entry, nil
 }
 
 func (s *PlanHistoryStore) evictLocked() {
 	for len(s.order) > s.maxFingerprints {
-		delete(s.entries, s.order[0])
+		oldest := s.order[0]
+		for _, e := range s.entries[oldest] {
+			s.totalBytes -= entrySizeBytes(e)
+		}
+
+		delete(s.entries, oldest)
 		s.order = s.order[1:]
+	}
+
+	for s.totalBytes > s.maxBytes && len(s.order) > 0 {
+		oldest := s.order[0]
+		list := s.entries[oldest]
+
+		if len(list) == 0 {
+			delete(s.entries, oldest)
+			s.order = s.order[1:]
+
+			continue
+		}
+
+		s.totalBytes -= entrySizeBytes(list[0])
+		list = list[1:]
+
+		if len(list) == 0 {
+			delete(s.entries, oldest)
+			s.order = s.order[1:]
+		} else {
+			s.entries[oldest] = list
+		}
 	}
 }
 

@@ -33,6 +33,15 @@ const (
 	assumedRestoreMiBps = 500
 	mibPerTiB           = 1024 * 1024
 	secondsPerMinute    = 60
+
+	// MaxTargetTiB bounds multi-disk pool capacity so a request cannot force huge vdev allocations.
+	MaxTargetTiB float64 = 10000
+	// MinDiskSizeTiB bounds individual volume size so a request cannot allocate millions of tiny disks.
+	MinDiskSizeTiB float64 = 0.1
+	// MaxVdevWidth bounds disks per vdev in a generated pool plan.
+	MaxVdevWidth = 32
+	// MaxPoolDisks bounds the total number of disks in a single generated pool plan.
+	MaxPoolDisks = 4096
 )
 
 // zfsCreateOptions are the dataset defaults DBLab recommends for PostgreSQL pools.
@@ -110,6 +119,10 @@ func GenerateReseedPlan(p models.CloudProfileConfig, nvmeDevices []string) (Rese
 	plan.Steps = append(plan.Steps,
 		PlanStep{Name: "restart dblab engine", Command: "docker", Args: []string{"restart", "dblab_server"}})
 
+	if math.IsNaN(p.DataSizeTiB) || math.IsInf(p.DataSizeTiB, 0) || p.DataSizeTiB < 0 || p.DataSizeTiB > MaxTargetTiB {
+		return ReseedPlan{}, fmt.Errorf("dataSizeTiB must be between 0 and %.0f TiB", MaxTargetTiB)
+	}
+
 	if p.DataSizeTiB > 0 {
 		seconds := p.DataSizeTiB * mibPerTiB / assumedRestoreMiBps
 		plan.EstimatedMinutes = int(math.Ceil(seconds / secondsPerMinute))
@@ -163,15 +176,30 @@ var defaultRaidzWidth = map[models.VdevLayout]int{models.VdevRAIDZ1: 5, models.V
 // several vdevs.
 func GenerateMultiDiskPlan(p models.CloudProfileConfig, devicePrefix string) (PoolPlan, error) {
 	v := p.MultiDiskVdevs
-	if v.TargetTiB <= 0 {
+	if math.IsNaN(v.TargetTiB) || math.IsInf(v.TargetTiB, 0) || v.TargetTiB <= 0 {
 		return PoolPlan{}, errors.New("multiDiskVdevs.targetTiB must be positive")
 	}
 
-	maxDisk := MaxDiskTiB(p.Provider)
-	diskSize := v.DiskSizeTiB
+	if v.TargetTiB > MaxTargetTiB {
+		return PoolPlan{}, fmt.Errorf("multiDiskVdevs.targetTiB %.2f exceeds maximum %.0f TiB", v.TargetTiB, MaxTargetTiB)
+	}
 
-	if diskSize <= 0 {
+	maxDisk := MaxDiskTiB(p.Provider)
+	if maxDisk <= 0 {
+		return PoolPlan{}, fmt.Errorf("unknown provider %q", p.Provider)
+	}
+
+	diskSize := v.DiskSizeTiB
+	if math.IsNaN(diskSize) || math.IsInf(diskSize, 0) || diskSize < 0 {
+		return PoolPlan{}, errors.New("multiDiskVdevs.diskSizeTiB must be non-negative")
+	}
+
+	if diskSize == 0 {
 		diskSize = maxDisk
+	}
+
+	if diskSize < MinDiskSizeTiB {
+		return PoolPlan{}, fmt.Errorf("multiDiskVdevs.diskSizeTiB %.4f must be at least %.1f TiB", diskSize, MinDiskSizeTiB)
 	}
 
 	if diskSize > maxDisk {
@@ -190,6 +218,10 @@ func GenerateMultiDiskPlan(p models.CloudProfileConfig, devicePrefix string) (Po
 
 	vdevs := int(math.Ceil(v.TargetTiB / (diskSize * float64(dataPerVdev))))
 	disks := vdevs * width
+	if disks > MaxPoolDisks {
+		return PoolPlan{}, fmt.Errorf("pool plan requires %d disks, which exceeds maximum %d", disks, MaxPoolDisks)
+	}
+
 	devices := make([]string, disks)
 
 	for i := range devices {
@@ -235,6 +267,10 @@ func vdevGeometry(layout models.VdevLayout, width int) (int, int, error) {
 
 		if width <= parity+1 {
 			return 0, 0, fmt.Errorf("%s needs more than %d disks per vdev", layout, parity+1)
+		}
+
+		if width > MaxVdevWidth {
+			return 0, 0, fmt.Errorf("%s width %d exceeds maximum %d disks per vdev", layout, width, MaxVdevWidth)
 		}
 
 		return width, width - parity, nil

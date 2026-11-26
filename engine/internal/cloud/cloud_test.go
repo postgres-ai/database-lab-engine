@@ -6,6 +6,7 @@ package cloud
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -54,6 +55,11 @@ func TestNVMe_ReseedPlan(t *testing.T) {
 
 	_, err := GenerateReseedPlan(profile(models.CloudAWS, models.ArchAMD64, models.NVMeReseed, models.PrivateLink), nil)
 	require.ErrorContains(t, err, "at least one local NVMe device")
+
+	huge := profile(models.CloudAWS, models.ArchAMD64, models.NVMeReseed, models.PrivateLink)
+	huge.DataSizeTiB = MaxTargetTiB + 1
+	_, err = GenerateReseedPlan(huge, []string{"/dev/nvme1n1"})
+	require.ErrorContains(t, err, "dataSizeTiB")
 }
 
 func stepsText(steps []PlanStep) string {
@@ -113,6 +119,15 @@ func TestNVMe_MultiDiskOver64TiB(t *testing.T) {
 		{name: "raidz2 too narrow", provider: models.CloudAWS, vdevs: models.MultiDiskVdevs{Layout: models.VdevRAIDZ2, TargetTiB: 65, VdevWidth: 3},
 			wantErr: "needs more than 3 disks"},
 		{name: "no target", provider: models.CloudAWS, vdevs: models.MultiDiskVdevs{}, wantErr: "must be positive"},
+		{name: "target exceeds max", provider: models.CloudAWS, vdevs: models.MultiDiskVdevs{TargetTiB: MaxTargetTiB + 1}, wantErr: "exceeds maximum"},
+		{name: "target is NaN", provider: models.CloudAWS, vdevs: models.MultiDiskVdevs{TargetTiB: math.NaN()}, wantErr: "must be positive"},
+		{name: "disk too small", provider: models.CloudAWS, vdevs: models.MultiDiskVdevs{TargetTiB: 10, DiskSizeTiB: 0.01}, wantErr: "must be at least"},
+		{name: "disk negative", provider: models.CloudAWS, vdevs: models.MultiDiskVdevs{TargetTiB: 10, DiskSizeTiB: -1}, wantErr: "must be non-negative"},
+		{name: "vdev width exceeds max", provider: models.CloudAWS, vdevs: models.MultiDiskVdevs{Layout: models.VdevRAIDZ1, TargetTiB: 100, VdevWidth: MaxVdevWidth + 1},
+			wantErr: "exceeds maximum"},
+		{name: "too many total disks", provider: models.CloudAWS, vdevs: models.MultiDiskVdevs{TargetTiB: MaxTargetTiB, DiskSizeTiB: MinDiskSizeTiB},
+			wantErr: "exceeds maximum"},
+		{name: "unknown provider", provider: "unknown", vdevs: models.MultiDiskVdevs{TargetTiB: 10}, wantErr: "unknown provider"},
 		{name: "unknown layout", provider: models.CloudAWS, vdevs: models.MultiDiskVdevs{Layout: "raidz9", TargetTiB: 1}, wantErr: "unknown vdev layout"},
 	}
 
@@ -309,12 +324,45 @@ func TestPlanHistory_MacroMetricsFromPGSS(t *testing.T) {
 	assert.Equal(t, int64(60), h.SharedBlksRead)
 	assert.Equal(t, "IO:DataFileRead", h.TopWaitEvent)
 	assert.Equal(t, 1, h.PGSSRank)
+	assert.False(t, h.StatsResetDetected)
 	assert.Equal(t, 2, m[Fingerprint(cold)].PGSSRank)
 
 	reset := PGSSSnapshot{CapturedAt: t0.Add(2 * time.Minute), Rows: []PGSSRow{{Query: hot, Calls: 60, TotalExecTime: 30}}}
 	m, err = MacroMetricsFromPGSS(curr, reset)
 	require.NoError(t, err)
 	assert.InDelta(t, 1, m[Fingerprint(hot)].CallsPerSec, 1e-9)
+	assert.True(t, m[Fingerprint(hot)].StatsResetDetected)
+
+	// After pg_stat_statements_reset(), a busy query can exceed its prior call count while
+	// cumulative time or buffer counters remain lower; negative deltas must clamp to 0.
+	partialResetPrev := PGSSSnapshot{CapturedAt: t0, Rows: []PGSSRow{
+		{Query: hot, Calls: 100, TotalExecTime: 5000, SharedBlksHit: 10000, SharedBlksRead: 500},
+		{Query: cold, Calls: 50, TotalExecTime: 200},
+	}}
+	partialResetCurr := PGSSSnapshot{CapturedAt: t0.Add(time.Minute), Rows: []PGSSRow{
+		{Query: hot, Calls: 160, TotalExecTime: 50, SharedBlksHit: 300, SharedBlksRead: 0},
+		{Query: cold, Calls: 0, TotalExecTime: 0},
+	}}
+
+	m, err = MacroMetricsFromPGSS(partialResetPrev, partialResetCurr)
+	require.NoError(t, err)
+
+	hotReset := m[Fingerprint(hot)]
+	assert.True(t, hotReset.StatsResetDetected)
+	assert.InDelta(t, 1, hotReset.CallsPerSec, 1e-9)
+	assert.Equal(t, float64(0), hotReset.TotalTimeMs)
+	assert.Equal(t, float64(0), hotReset.MeanTimeMs)
+	assert.Equal(t, int64(0), hotReset.SharedBlksHit)
+	assert.Equal(t, int64(0), hotReset.SharedBlksRead)
+
+	encoded, err := json.Marshal(hotReset)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"stats_reset_detected":true`)
+
+	coldReset := m[Fingerprint(cold)]
+	assert.True(t, coldReset.StatsResetDetected)
+	assert.Equal(t, float64(0), coldReset.CallsPerSec)
+	assert.Equal(t, float64(0), coldReset.MeanTimeMs)
 
 	_, err = MacroMetricsFromPGSS(curr, prev)
 	require.ErrorContains(t, err, "ordered in time")
@@ -362,6 +410,33 @@ func TestPlanHistory_StoreLinksMonitoringMetrics(t *testing.T) {
 	require.ErrorContains(t, err, "query is required")
 	_, err = store.Record(RecordInput{Query: "select 1", AfterPlan: json.RawMessage(`{`)})
 	require.ErrorContains(t, err, "valid json")
+}
+
+func TestPlanHistory_StoreCapsTotalBytes(t *testing.T) {
+	clock := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+	store := NewPlanHistoryStore(10, 100, func() time.Time {
+		clock = clock.Add(time.Second)
+		return clock
+	}).WithMaxBytes(300)
+
+	bigPlan := json.RawMessage(`{"plan":"` + strings.Repeat("x", 100) + `"}`)
+
+	for i := 0; i < 6; i++ {
+		_, err := store.Record(RecordInput{
+			Query:     "select * from t_" + string(rune('a'+i)) + " where id = 1",
+			AfterPlan: bigPlan,
+		})
+		require.NoError(t, err)
+		assert.LessOrEqual(t, store.TotalBytes(), 300)
+	}
+
+	assert.NotEmpty(t, store.List(HistoryFilter{}))
+	assert.Less(t, len(store.List(HistoryFilter{})), 6)
+
+	tooBig := json.RawMessage(`{"plan":"` + strings.Repeat("y", 400) + `"}`)
+	_, err := store.Record(RecordInput{Query: "select 1", AfterPlan: tooBig})
+	require.ErrorContains(t, err, "exceeds maximum store size")
+	assert.LessOrEqual(t, store.TotalBytes(), 300)
 }
 
 func TestPlanHistory_StoreIsConcurrencySafe(t *testing.T) {

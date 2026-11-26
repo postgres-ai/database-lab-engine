@@ -1854,6 +1854,290 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /clone/{id}/upgrade/preflight:
+    post:
+      tags:
+      - Clones
+      summary: Run skip-release upgrade preflight checks
+      description: Validate multi-major PostgreSQL upgrade readiness, extension compatibility, glibc changes, strategy selection, and clone dataset isolation.
+      operationId: upgradeClonePreflight
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
+        description: Clone ID
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SkipReleaseUpgradeRequest'
+      responses:
+        200:
+          description: Preflight evaluation result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradePreflightResult'
+        400:
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Clone not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /clone/{id}/upgrade/skip-release:
+    post:
+      tags:
+      - Clones
+      summary: Plan or start a skip-release PostgreSQL upgrade
+      description: Generate a multi-major upgrade plan (dryRun) or start an in-place pg_upgrade through the engine.
+      operationId: upgradeCloneSkipRelease
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
+        description: Clone ID
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SkipReleaseUpgradeRequest'
+      responses:
+        200:
+          description: Dry-run upgrade plan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SkipReleaseUpgradeResponse'
+        202:
+          description: Upgrade accepted and started in the background
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SkipReleaseUpgradeResponse'
+        400:
+          description: Bad request or preflight blocked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Clone not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /clone/{id}/upgrade/verify:
+    post:
+      tags:
+      - Clones
+      summary: Verify an upgraded clone with amcheck and query plan comparison
+      description: Run optional glibc reindex, amcheck B-tree index verification (leaf indexes only), and read-only side-by-side EXPLAIN plan regression checks against a baseline clone.
+      operationId: verifyCloneUpgrade
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
+        description: Upgraded clone ID
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpgradeVerifyRequest'
+      responses:
+        200:
+          description: Structured upgrade verification report
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeVerificationReport'
+        400:
+          description: Bad request or clone not running
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Clone not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /cloud/plan-config:
+    post:
+      tags:
+      - DBLab
+      summary: Plan a Cloud DBLab deployment configuration
+      description: Validate a Cloud DBLab profile and generate instance selection, ZFS/NVMe storage layout, private connectivity templates, and zero-customer-SSH access policy.
+      operationId: planCloudConfig
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CloudProfileConfig'
+      responses:
+        200:
+          description: Generated cloud deployment plan
+          content:
+            application/json:
+              schema:
+                type: object
+        400:
+          description: Invalid profile or bounds exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /plans/history:
+    get:
+      tags:
+      - DBLab
+      summary: List recorded query plan history entries
+      operationId: listPlanHistory
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: query
+        name: fingerprint
+        schema:
+          type: string
+        description: Normalized query fingerprint
+      - in: query
+        name: query
+        schema:
+          type: string
+        description: Raw SQL query to fingerprint and filter by
+      - in: query
+        name: limit
+        schema:
+          type: integer
+          minimum: 0
+        description: Maximum number of entries to return
+      responses:
+        200:
+          description: Matching plan history entries, newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LinkedPlanEntry'
+        400:
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      tags:
+      - DBLab
+      summary: Record a before/after query plan entry
+      operationId: recordPlanHistory
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlanHistoryRecordInput'
+      responses:
+        201:
+          description: Recorded plan history entry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkedPlanEntry'
+        400:
+          description: Invalid payload or size cap exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /observation/start:
     post:
       tags:
@@ -2964,3 +3248,215 @@ components:
         priveleged_until:
           type: string
           format: date-time
+    SkipReleaseUpgradeRequest:
+      type: object
+      properties:
+        cloneId:
+          type: string
+        sourcePgMajor:
+          type: integer
+        targetPgMajor:
+          type: integer
+        sourceGlibc:
+          type: string
+        targetGlibc:
+          type: string
+        strategy:
+          type: string
+          enum: [pg_upgrade, logical, auto]
+        transferMode:
+          type: string
+          enum: [link, clone]
+        extensions:
+          type: array
+          items:
+            type: string
+        runVerification:
+          type: boolean
+        dryRun:
+          type: boolean
+    UpgradePreflightResult:
+      type: object
+      properties:
+        ready:
+          type: boolean
+        strategy:
+          type: string
+        extensionChecks:
+          type: array
+          items:
+            type: object
+        warnings:
+          type: array
+          items:
+            type: string
+        blockers:
+          type: array
+          items:
+            type: string
+        glibcChanged:
+          type: boolean
+    SkipReleaseUpgradeResponse:
+      type: object
+      properties:
+        plan:
+          type: object
+        started:
+          type: boolean
+        upgrade:
+          $ref: '#/components/schemas/CloneUpgradePlan'
+        notes:
+          type: array
+          items:
+            type: string
+    UpgradeVerifyRequest:
+      type: object
+      properties:
+        baselineCloneId:
+          type: string
+        sourceVersion:
+          type: integer
+        targetVersion:
+          type: integer
+        sourceGlibc:
+          type: string
+        targetGlibc:
+          type: string
+        glibcChanged:
+          type: boolean
+        parentCheck:
+          type: boolean
+        skipAmcheck:
+          type: boolean
+        queries:
+          type: array
+          items:
+            type: object
+            properties:
+              queryId:
+                type: string
+              query:
+                type: string
+              params:
+                type: array
+                items:
+                  type: string
+    UpgradeVerificationReport:
+      type: object
+      properties:
+        cloneId:
+          type: string
+        baselineCloneId:
+          type: string
+        sourceVersion:
+          type: integer
+        targetVersion:
+          type: integer
+        glibcChanged:
+          type: boolean
+        amcheck:
+          type: object
+        planRegressions:
+          type: array
+          items:
+            type: object
+        hasRegressions:
+          type: boolean
+        exitCode:
+          type: integer
+    CloudProfileConfig:
+      type: object
+      properties:
+        provider:
+          type: string
+          enum: [aws, gcp, hetzner]
+        region:
+          type: string
+        arch:
+          type: string
+          enum: [amd64, arm64]
+        minVcpu:
+          type: integer
+        minMemoryGib:
+          type: integer
+        nvmeMode:
+          type: string
+          enum: [reseed, l2arc_slog, none]
+        backupTool:
+          type: string
+          enum: [walg, pgbackrest]
+        dataSizeTiB:
+          type: number
+          minimum: 0
+          maximum: 10000
+        multiDiskVdevs:
+          type: object
+          properties:
+            layout:
+              type: string
+              enum: [stripe, mirror, raidz1, raidz2]
+            targetTiB:
+              type: number
+              maximum: 10000
+            diskSizeTiB:
+              type: number
+              minimum: 0.1
+            vdevWidth:
+              type: integer
+              maximum: 32
+        privateNetwork:
+          type: string
+          enum: [privatelink, psc, tunnel]
+        noCustomerSsh:
+          type: boolean
+    MonitoringMacroMetrics:
+      type: object
+      properties:
+        callsPerSec:
+          type: number
+        totalTimeMs:
+          type: number
+        meanTimeMs:
+          type: number
+        sharedBlksHit:
+          type: integer
+        sharedBlksRead:
+          type: integer
+        topWaitEvent:
+          type: string
+        pgssRank:
+          type: integer
+        stats_reset_detected:
+          type: boolean
+    PlanHistoryRecordInput:
+      type: object
+      required: [query]
+      properties:
+        query:
+          type: string
+        beforePlan:
+          type: object
+        afterPlan:
+          type: object
+        label:
+          type: string
+        metrics:
+          $ref: '#/components/schemas/MonitoringMacroMetrics'
+    LinkedPlanEntry:
+      type: object
+      properties:
+        fingerprint:
+          type: string
+        normalizedSql:
+          type: string
+        beforePlan:
+          type: object
+        afterPlan:
+          type: object
+        label:
+          type: string
+        capturedAt:
+          type: string
+          format: date-time
+        metrics:
+          $ref: '#/components/schemas/MonitoringMacroMetrics'
