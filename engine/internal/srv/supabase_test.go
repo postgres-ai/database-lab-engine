@@ -7,19 +7,25 @@ package srv
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/cloning"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
 	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/supabase"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/config/global"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -33,6 +39,38 @@ func (m *mockSupabaseSQLExecutor) ExecSQL(_ context.Context, connStr, sql string
 	m.lastConn = connStr
 	m.lastSQL = sql
 	return m.err
+}
+
+func newTestSupabaseServer(
+	t *testing.T,
+	orch *supabase.Orchestrator,
+	mailpit *supabase.MailpitClient,
+) (*Server, http.Handler) {
+	t.Helper()
+
+	pl, err := platform.New(context.Background(), platform.Config{}, "instanceID")
+	require.NoError(t, err)
+
+	s := &Server{
+		Config:   &srvCfg.Config{VerificationToken: "secret-token", Port: 2345},
+		Platform: pl,
+	}
+	if orch != nil {
+		s.setSupabaseController(orch, mailpit)
+	}
+	t.Cleanup(s.clearSupabaseController)
+
+	return s, s.newRouter()
+}
+
+func doSupabaseReq(router http.Handler, method, target, body string, withAuth bool) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	if withAuth {
+		req.Header.Set(mw.VerificationTokenHeader, "secret-token")
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
 }
 
 func TestSupabaseHTTPHandlers_EndToEnd(t *testing.T) {
@@ -72,42 +110,37 @@ func TestSupabaseHTTPHandlers_EndToEnd(t *testing.T) {
 		supabase.WithDefaultKongURL(mailpitSrv.URL),
 		supabase.WithSQLExecutor(sqlExec),
 		supabase.WithStorageBaseDir(t.TempDir()),
+		supabase.WithKongConfigDir(t.TempDir()),
 	)
 
-	pl, err := platform.New(context.Background(), platform.Config{}, "instanceID")
-	require.NoError(t, err)
-
-	s := &Server{
-		Config:   &srvCfg.Config{VerificationToken: "secret-token"},
-		Platform: pl,
-	}
-	s.setSupabaseController(orch, supabase.NewMailpitClient(mailpitSrv.Client()))
-	t.Cleanup(s.clearSupabaseController)
-
-	router := s.newRouter()
-
-	doReq := func(method, target, body string, withAuth bool) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, target, strings.NewReader(body))
-		if withAuth {
-			req.Header.Set(mw.VerificationTokenHeader, "secret-token")
+	s, router := newTestSupabaseServer(t, orch, supabase.NewMailpitClient(mailpitSrv.Client()))
+	s.setSupabaseCloneGetter(func(id string) (*models.Clone, error) {
+		if id != "bug-101" {
+			return nil, errors.New("clone not found")
 		}
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
-		return rec
-	}
+		return &models.Clone{
+			ID: id,
+			DB: models.Database{
+				Host:     "127.0.0.1",
+				Port:     "6010",
+				Username: "postgres",
+				Password: "pw",
+				DBName:   "postgres",
+			},
+		}, nil
+	})
 
 	// 1. Auth middleware enforces verification token.
-	rec := doReq(http.MethodGet, "/supabase/branch/bug-101/stack", "", false)
+	rec := doSupabaseReq(router, http.MethodGet, "/supabase/branch/bug-101/stack", "", false)
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
 
 	// 2. GET before creation returns 404.
-	rec = doReq(http.MethodGet, "/supabase/branch/bug-101/stack", "", true)
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/bug-101/stack", "", true)
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 
-	// 3. POST creates tiered api stack.
-	rec = doReq(http.MethodPost, "/supabase/branch/bug-101/stack", `{
+	// 3. POST creates tiered api stack (DSN resolved from server clone, never request body).
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/bug-101/stack", `{
 		"profile": "api",
-		"dbConnStr": "postgres://postgres:postgres@127.0.0.1:6010/postgres",
 		"jwtSecret": "branch-101-super-secret-jwt-key-32bytes",
 		"issueRef": "LINEAR-825"
 	}`, true)
@@ -122,9 +155,10 @@ func TestSupabaseHTTPHandlers_EndToEnd(t *testing.T) {
 	assert.Equal(t, "LINEAR-825", status.IssueRef)
 	assert.True(t, status.SafeSinksEnabled)
 	assert.Equal(t, mailpitSrv.URL+"/b/bug-101/rest/v1", status.URLs.REST)
+	assert.Equal(t, "postgres://postgres:pw@127.0.0.1:6010/postgres?sslmode=disable", status.URLs.Postgres)
 
 	// 4. GET returns stack status and URLs.
-	rec = doReq(http.MethodGet, "/supabase/branch/bug-101/stack", "", true)
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/bug-101/stack", "", true)
 	require.Equal(t, http.StatusOK, rec.Code)
 	var fetched models.SupabaseStackStatus
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &fetched))
@@ -132,7 +166,7 @@ func TestSupabaseHTTPHandlers_EndToEnd(t *testing.T) {
 	assert.Len(t, fetched.Services, 4)
 
 	// 5. POST auth-as mints HS256 JWT signed with the branch secret and returns RLS set local SQL.
-	rec = doReq(http.MethodPost, "/supabase/branch/bug-101/auth-as", `{
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/bug-101/auth-as", `{
 		"userId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
 		"email": "alice@example.com",
 		"role": "authenticated",
@@ -153,7 +187,7 @@ func TestSupabaseHTTPHandlers_EndToEnd(t *testing.T) {
 	assert.Equal(t, "alice@example.com", verifiedClaims["email"])
 
 	// 6. GET inbox fetches Mailpit messages with extracted OTP & magic links.
-	rec = doReq(http.MethodGet, "/supabase/branch/bug-101/inbox?latest=true", "", true)
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/bug-101/inbox?latest=true&limit=5", "", true)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 	var inbox []models.MailpitMessage
@@ -162,20 +196,366 @@ func TestSupabaseHTTPHandlers_EndToEnd(t *testing.T) {
 	assert.Equal(t, []string{"739104"}, inbox[0].OTPCodes)
 	assert.Equal(t, []string{"https://local.test/auth/v1/verify?token=tok_xyz&type=magiclink"}, inbox[0].MagicLinks)
 
-	// 7. POST sinks/apply installs pg_net/webhook safe sink guard against branch DB.
-	rec = doReq(http.MethodPost, "/supabase/branch/bug-101/sinks/apply", `{}`, true)
+	// 7. POST sinks/apply installs pg_net/webhook safe sink guard against server-resolved clone DSN.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/bug-101/sinks/apply", `{}`, true)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 	var sinkResp models.SinkApplyResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &sinkResp))
 	assert.True(t, sinkResp.Applied)
-	assert.Equal(t, "postgres://postgres:postgres@127.0.0.1:6010/postgres", sqlExec.lastConn)
+	assert.Equal(t, "postgres://postgres:pw@127.0.0.1:6010/postgres?sslmode=disable", sqlExec.lastConn)
 	assert.Contains(t, sqlExec.lastSQL, "dblab_sinks.captured_http_requests")
+	assert.Contains(t, sqlExec.lastSQL, "net.http_delete(")
+	assert.Contains(t, sqlExec.lastSQL, "set search_path = pg_catalog, dblab_sinks")
 
 	// 8. DELETE stops stack and subsequent GET returns 404.
-	rec = doReq(http.MethodDelete, "/supabase/branch/bug-101/stack", "", true)
+	rec = doSupabaseReq(router, http.MethodDelete, "/supabase/branch/bug-101/stack", "", true)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
-	rec = doReq(http.MethodGet, "/supabase/branch/bug-101/stack", "", true)
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/bug-101/stack", "", true)
 	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+func TestSupabaseHTTPHandlers_CoWStorageProxyRoute(t *testing.T) {
+	var upstreamHits, upstreamWrites, upstreamDeletes atomic.Int32
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			upstreamHits.Add(1)
+			if r.URL.Path == "/public-assets/logo.png" {
+				w.Header().Set("Content-Type", "image/png")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("UPSTREAM-S3-DATA"))
+				return
+			}
+			http.NotFound(w, r)
+		case http.MethodPut, http.MethodPost:
+			upstreamWrites.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodDelete:
+			upstreamDeletes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer upstream.Close()
+
+	orch := supabase.NewOrchestrator(
+		supabase.NewMemoryRuntime(),
+		supabase.WithStorageBaseDir(t.TempDir()),
+		supabase.WithKongConfigDir(t.TempDir()),
+	)
+	s, router := newTestSupabaseServer(t, orch, nil)
+
+	// Missing stack -> 404.
+	rec := doSupabaseReq(router, http.MethodGet, "/supabase/branch/stor-1/storage/public-assets/logo.png", "", true)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	// Missing auth -> 401.
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/stor-1/storage/public-assets/logo.png", "", false)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+	// Start full profile stack with read-through upstream S3.
+	body := `{"profile":"full","storageProxy":{"upstreamUrl":"` + upstream.URL + `","readThroughEnabled":true}}`
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/stor-1/stack", body, true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// 1. GET falls back to upstream.
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/stor-1/storage/public-assets/logo.png", "", true)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "UPSTREAM-S3-DATA", rec.Body.String())
+	assert.Equal(t, "upstream", rec.Header().Get("X-DBLab-Storage-Source"))
+	assert.Equal(t, int32(1), upstreamHits.Load())
+
+	// 2. PUT writes to branch-local CoW overlay without touching upstream.
+	rec = doSupabaseReq(router, http.MethodPut, "/supabase/branch/stor-1/storage/public-assets/logo.png", "OVERLAY-DATA", true)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "overlay", rec.Header().Get("X-DBLab-Storage-Source"))
+	assert.Equal(t, int32(0), upstreamWrites.Load())
+
+	// Subsequent GET serves overlay without hitting upstream again.
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/stor-1/storage/public-assets/logo.png", "", true)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "OVERLAY-DATA", rec.Body.String())
+	assert.Equal(t, "overlay", rec.Header().Get("X-DBLab-Storage-Source"))
+	assert.Equal(t, int32(1), upstreamHits.Load())
+
+	// 3. DELETE creates a tombstone masking upstream without deleting upstream.
+	rec = doSupabaseReq(router, http.MethodDelete, "/supabase/branch/stor-1/storage/public-assets/logo.png", "", true)
+	require.Equal(t, http.StatusNoContent, rec.Code)
+	assert.Equal(t, int32(0), upstreamDeletes.Load())
+
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/stor-1/storage/public-assets/logo.png", "", true)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+	assert.Equal(t, "tombstone", rec.Header().Get("X-DBLab-Storage-Source"))
+	assert.Equal(t, int32(1), upstreamHits.Load())
+
+	// 4. Path traversal attempts are rejected with 400 Bad Request.
+	for _, target := range []string{
+		"/supabase/branch/stor-1/storage/public-assets/..secret.txt",
+		"/supabase/branch/stor-1/storage/public-assets/a%5cb",
+		"/supabase/branch/stor-1/storage/..bad/file.txt",
+		"/supabase/branch/-invalid/storage/public-assets/logo.png",
+	} {
+		rec = doSupabaseReq(router, http.MethodGet, target, "", true)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, target)
+	}
+
+	// Direct handler invocation with encoded/raw dot-dot segments also returns 400.
+	for _, tc := range []struct {
+		bucket  string
+		key     string
+		rawPath string
+	}{
+		{bucket: "public-assets", key: "../../etc/passwd"},
+		{bucket: "public-assets", key: "sub/../secret.txt", rawPath: "/supabase/branch/stor-1/storage/public-assets/%2e%2e/secret.txt"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/supabase/branch/stor-1/storage/"+tc.bucket+"/file", nil)
+		req.URL.RawPath = tc.rawPath
+		req = mux.SetURLVars(req, map[string]string{
+			"id":     "stor-1",
+			"bucket": tc.bucket,
+			"key":    tc.key,
+		})
+		rec = httptest.NewRecorder()
+		s.proxySupabaseStorage(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, tc.key)
+	}
+}
+
+func TestSupabaseHTTPHandlers_SSRFAndArbitraryDBRejection(t *testing.T) {
+	// Upstream Mailpit that returns 500 with a sensitive body that must never leak to clients.
+	errMailpitSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("SECRET-INTERNAL-TOKEN-DO-NOT-ECHO"))
+	}))
+	defer errMailpitSrv.Close()
+
+	sqlExec := &mockSupabaseSQLExecutor{}
+	orch := supabase.NewOrchestrator(
+		supabase.NewMemoryRuntime(),
+		supabase.WithDefaultKongURL(errMailpitSrv.URL),
+		supabase.WithSQLExecutor(sqlExec),
+		supabase.WithStorageBaseDir(t.TempDir()),
+		supabase.WithKongConfigDir(t.TempDir()),
+	)
+	_, router := newTestSupabaseServer(t, orch, supabase.NewMailpitClient(errMailpitSrv.Client()))
+
+	// Reject client-supplied kongBaseUrl on stack creation.
+	rec := doSupabaseReq(router, http.MethodPost, "/supabase/branch/sec-1/stack", `{
+		"profile": "api",
+		"kongBaseUrl": "http://169.254.169.254"
+	}`, true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "kongBaseUrl")
+
+	// Reject client-supplied dbConnStr on stack creation.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/sec-1/stack", `{
+		"profile": "api",
+		"dbConnStr": "postgres://attacker:pw@evil.host:5432/postgres"
+	}`, true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "dbConnStr")
+
+	// Reject client-supplied storageProxy.overlayDir on stack creation.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/sec-1/stack", `{
+		"profile": "full",
+		"storageProxy": {"overlayDir": "/etc"}
+	}`, true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "overlayDir")
+
+	// Reject client-supplied dbConnStr on sinks/apply.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/sec-1/sinks/apply", `{
+		"dbConnStr": "postgres://attacker:pw@evil.host:5432/postgres"
+	}`, true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Empty(t, sqlExec.lastConn, "must never execute SQL against client-supplied DSN")
+
+	// Reject client-supplied mailpitUrl / mailpit_url query params on inbox.
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/sec-1/inbox?mailpitUrl=http://169.254.169.254", "", true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/sec-1/inbox?mailpit_url=http://169.254.169.254", "", true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Start stack and verify upstream Mailpit error body is NEVER echoed to HTTP client.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/sec-1/stack", `{"profile":"api"}`, true)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/sec-1/inbox", "", true)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "SECRET-INTERNAL-TOKEN-DO-NOT-ECHO")
+}
+
+func TestSupabaseHTTPHandlers_AllErrorPathsAndHelpers(t *testing.T) {
+	rt := supabase.NewMemoryRuntime()
+	sqlExec := &mockSupabaseSQLExecutor{}
+	orch := supabase.NewOrchestrator(
+		rt,
+		supabase.WithSQLExecutor(sqlExec),
+		supabase.WithStorageBaseDir(t.TempDir()),
+		supabase.WithKongConfigDir(t.TempDir()),
+	)
+
+	s, router := newTestSupabaseServer(t, orch, nil)
+
+	// 1. 401 Unauthorized on every Supabase endpoint without verification token.
+	unauthCases := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/supabase/branch/b1/stack"},
+		{http.MethodGet, "/supabase/branch/b1/stack"},
+		{http.MethodDelete, "/supabase/branch/b1/stack"},
+		{http.MethodPost, "/supabase/branch/b1/auth-as"},
+		{http.MethodGet, "/supabase/branch/b1/inbox"},
+		{http.MethodPost, "/supabase/branch/b1/sinks/apply"},
+		{http.MethodGet, "/supabase/branch/b1/storage/bucket/key"},
+	}
+	for _, tc := range unauthCases {
+		rec := doSupabaseReq(router, tc.method, tc.path, "", false)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, tc.method+" "+tc.path)
+	}
+
+	// 2. 400 Bad Request for invalid branch IDs across every endpoint.
+	invalidIDCases := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/supabase/branch/-bad/stack"},
+		{http.MethodGet, "/supabase/branch/-bad/stack"},
+		{http.MethodDelete, "/supabase/branch/-bad/stack"},
+		{http.MethodPost, "/supabase/branch/-bad/auth-as"},
+		{http.MethodGet, "/supabase/branch/-bad/inbox"},
+		{http.MethodPost, "/supabase/branch/-bad/sinks/apply"},
+	}
+	for _, tc := range invalidIDCases {
+		rec := doSupabaseReq(router, tc.method, tc.path, "", true)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, tc.method+" "+tc.path)
+	}
+
+	// 3. Invalid JSON, null body, oversized body, and invalid profile.
+	rec := doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/stack", "{bad-json", true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/stack", "null", true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	oversized := strings.Repeat("a", int(api.MaxRequestBodyBytes)+16)
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/stack", oversized, true)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/stack", `{"profile":"invalid"}`, true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Empty body defaults to api profile and succeeds.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/stack", "", true)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// 4. DELETE 404 (not found) and 500 (runtime removal failure).
+	rec = doSupabaseReq(router, http.MethodDelete, "/supabase/branch/nonexistent/stack", "", true)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	rt.FailOnRemove["dblab-sb-b1-postgrest"] = errors.New("docker rm failed")
+	rec = doSupabaseReq(router, http.MethodDelete, "/supabase/branch/b1/stack", "", true)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	delete(rt.FailOnRemove, "dblab-sb-b1-postgrest")
+
+	// 5. auth-as error paths: invalid JSON and invalid role / negative TTL.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/auth-as", "{bad", true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/auth-as", `{"role":"bad;role"}`, true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/auth-as", `{"ttlSeconds":-10}`, true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// 6. inbox error paths: missing stack -> 404, invalid limit -> 400.
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/missing/inbox", "", true)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/b1/inbox?limit=abc", "", true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/b1/inbox?limit=0", "", true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// 7. sinks/apply error paths:
+	// - Invalid JSON -> 400
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/sinks/apply", "{bad", true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// - Dry run succeeds even when cloning is nil.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/sinks/apply", `{"dryRun":true}`, true)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// - Non-dryRun with nil s.Cloning -> 500.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/sinks/apply", `{}`, true)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+
+	// - Non-dryRun with real empty cloning.Base -> 404 (clone not found).
+	s.Cloning = cloning.NewBase(&cloning.Config{}, &global.Config{}, nil, nil, nil, nil)
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/sinks/apply", `{}`, true)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	// - Non-dryRun when SQL execution fails -> 500.
+	s.setSupabaseCloneGetter(func(id string) (*models.Clone, error) {
+		return &models.Clone{
+			ID: id,
+			DB: models.Database{Host: "127.0.0.1", Port: "6001", Username: "postgres", DBName: "postgres"},
+		}, nil
+	})
+	sqlExec.err = errors.New("permission denied")
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/sinks/apply", `{}`, true)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+
+	// 8. Lazy supabaseCtrl() initialization path (when controller not pre-populated).
+	lazySrv, _ := newTestSupabaseServer(t, nil, nil)
+	ctrl1 := lazySrv.supabaseCtrl()
+	ctrl2 := lazySrv.supabaseCtrl()
+	assert.NotNil(t, ctrl1)
+	assert.Same(t, ctrl1, ctrl2)
+}
+
+func TestBuildCloneDSN(t *testing.T) {
+	dsn, err := buildCloneDSN(&models.Clone{
+		ID: "c1",
+		DB: models.Database{
+			Host:     "127.0.0.1",
+			Port:     "6001",
+			Username: "alice",
+			Password: "secret",
+			DBName:   "appdb",
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "postgres://alice:secret@127.0.0.1:6001/appdb?sslmode=disable", dsn)
+
+	dsnNoPass, err := buildCloneDSN(&models.Clone{
+		ID: "c2",
+		DB: models.Database{
+			Host:     "127.0.0.1",
+			Port:     "6002",
+			Username: "postgres",
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "postgres://postgres@127.0.0.1:6002/postgres?sslmode=disable", dsnNoPass)
+
+	dsnFallback, err := buildCloneDSN(&models.Clone{
+		ID: "c3",
+		DB: models.Database{
+			ConnStr: "host=127.0.0.1 port=6003 user=postgres dbname=test",
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "host=127.0.0.1 port=6003 user=postgres dbname=test", dsnFallback)
+
+	_, err = buildCloneDSN(nil)
+	require.Error(t, err)
+
+	_, err = buildCloneDSN(&models.Clone{ID: "empty"})
+	require.Error(t, err)
 }

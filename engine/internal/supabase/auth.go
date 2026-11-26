@@ -20,8 +20,14 @@ const (
 	// DefaultJWTSecret is the local development HS256 signing secret used when none is configured.
 	DefaultJWTSecret = "super-secret-jwt-token-with-at-least-32-characters-long"
 
-	// DefaultTokenTTL is the default lifetime for minted Supabase JWTs.
+	// DefaultTokenTTL is the default lifetime for short-lived impersonated user JWTs.
 	DefaultTokenTTL = time.Hour
+
+	daysPerYear = 365
+	hoursPerDay = 24
+
+	// DefaultAPIKeyTTL is the default lifetime (1 year) for minted anon and service_role keys.
+	DefaultAPIKeyTTL = daysPerYear * hoursPerDay * time.Hour
 
 	// Standard Supabase PostgreSQL roles.
 	RoleAnon          = "anon"
@@ -60,6 +66,7 @@ func MintJWT(secret string, claims SupabaseClaims) (string, jwt.MapClaims, error
 	if role == "" {
 		role = RoleAuthenticated
 	}
+
 	if !pgSafeRoleRegexp.MatchString(role) {
 		return "", nil, fmt.Errorf("invalid postgres role %q", role)
 	}
@@ -73,6 +80,7 @@ func MintJWT(secret string, claims SupabaseClaims) (string, jwt.MapClaims, error
 	if exp.IsZero() {
 		exp = now.Add(DefaultTokenTTL)
 	}
+
 	if !exp.After(now) {
 		return "", nil, fmt.Errorf("token expiration must be after issued-at time")
 	}
@@ -97,15 +105,19 @@ func MintJWT(secret string, claims SupabaseClaims) (string, jwt.MapClaims, error
 	if aud != "" {
 		mapClaims["aud"] = aud
 	}
+
 	if claims.Subject != "" {
 		mapClaims["sub"] = claims.Subject
 	}
+
 	if claims.Email != "" {
 		mapClaims["email"] = claims.Email
 	}
+
 	if claims.Phone != "" {
 		mapClaims["phone"] = claims.Phone
 	}
+
 	if claims.SessionID != "" {
 		mapClaims["session_id"] = claims.SessionID
 	}
@@ -126,6 +138,7 @@ func MintJWT(secret string, claims SupabaseClaims) (string, jwt.MapClaims, error
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, mapClaims)
+
 	signed, err := token.SignedString([]byte(secret))
 	if err != nil {
 		return "", nil, fmt.Errorf("sign hs256 jwt: %w", err)
@@ -144,6 +157,7 @@ func VerifyJWT(secret, tokenString string) (jwt.MapClaims, error) {
 		if token.Method == nil || token.Method.Alg() != jwt.SigningMethodHS256.Alg() {
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 		}
+
 		return []byte(secret), nil
 	})
 	if err != nil {
@@ -166,11 +180,13 @@ func BuildRLSSessionSQL(claims map[string]any) (string, error) {
 	}
 
 	role := RoleAuthenticated
+
 	if rawRole, ok := claims["role"]; ok {
 		roleStr, ok := rawRole.(string)
 		if !ok || strings.TrimSpace(roleStr) == "" {
 			return "", fmt.Errorf("claims.role must be a non-empty string")
 		}
+
 		role = strings.TrimSpace(roleStr)
 	}
 
@@ -189,6 +205,7 @@ func BuildRLSSessionSQL(claims map[string]any) (string, error) {
 	}
 
 	var b strings.Builder
+
 	fmt.Fprintf(&b, "set local role %s;\n", role)
 	fmt.Fprintf(&b, "set local request.jwt.claims = '%s';", escapedJSON)
 
@@ -197,6 +214,7 @@ func BuildRLSSessionSQL(claims map[string]any) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("escape sub claim: %w", err)
 		}
+
 		fmt.Fprintf(&b, "\nset local request.jwt.claim.sub = '%s';", escapedSub)
 	}
 
@@ -204,6 +222,7 @@ func BuildRLSSessionSQL(claims map[string]any) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("escape role claim: %w", err)
 	}
+
 	fmt.Fprintf(&b, "\nset local request.jwt.claim.role = '%s';", escapedRole)
 
 	if email, ok := claims["email"].(string); ok && email != "" {
@@ -211,6 +230,7 @@ func BuildRLSSessionSQL(claims map[string]any) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("escape email claim: %w", err)
 		}
+
 		fmt.Fprintf(&b, "\nset local request.jwt.claim.email = '%s';", escapedEmail)
 	}
 
@@ -218,19 +238,25 @@ func BuildRLSSessionSQL(claims map[string]any) (string, error) {
 }
 
 // Impersonate mints a Supabase JWT and generates its matching RLS set local SQL for a branch.
-func Impersonate(branchID, defaultSecret string, req models.AuthImpersonateRequest) (*models.AuthImpersonateResponse, error) {
+func Impersonate(
+	branchID, defaultSecret string,
+	req models.AuthImpersonateRequest,
+) (*models.AuthImpersonateResponse, error) {
 	secret := strings.TrimSpace(req.JWTSecret)
 	if secret == "" {
 		secret = strings.TrimSpace(defaultSecret)
 	}
+
 	if secret == "" {
 		secret = DefaultJWTSecret
 	}
 
 	ttl := DefaultTokenTTL
-	if req.TTLSeconds > 0 {
+
+	switch {
+	case req.TTLSeconds > 0:
 		ttl = time.Duration(req.TTLSeconds) * time.Second
-	} else if req.TTLSeconds < 0 {
+	case req.TTLSeconds < 0:
 		return nil, fmt.Errorf("ttlSeconds must be non-negative")
 	}
 
@@ -279,7 +305,8 @@ func Impersonate(branchID, defaultSecret string, req models.AuthImpersonateReque
 	}, nil
 }
 
-// escapeSQLStringLiteral escapes single quotes for PostgreSQL standard string literals and rejects NUL bytes.
+// escapeSQLStringLiteral escapes single quotes for PostgreSQL standard string literals
+// and rejects NUL bytes.
 func escapeSQLStringLiteral(s string) (string, error) {
 	if strings.ContainsRune(s, '\x00') {
 		return "", fmt.Errorf("string literal contains NUL byte")
