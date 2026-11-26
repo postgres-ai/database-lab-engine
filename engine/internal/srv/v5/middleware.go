@@ -164,7 +164,7 @@ func withBodyGuard(maxBytes int64, next http.Handler) http.Handler {
 			return
 		}
 
-		if r.Body != nil {
+		if r.Body != nil && r.Body != http.NoBody {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 		}
 

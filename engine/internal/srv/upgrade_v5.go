@@ -103,8 +103,8 @@ func (a *upgradeV5API) register(r *mux.Router, authMW *mw.Auth) {
 	r.HandleFunc("/plans/history", authMW.Authorized(a.recordPlanHistory)).Methods(http.MethodPost)
 }
 
-// readOptionalJSON decodes the body when there is one; an absent body leaves v untouched.
-func readOptionalJSON(r *http.Request, v any) error {
+// readOptionalUpgradeJSON decodes the body when there is one; an absent body leaves v untouched.
+func readOptionalUpgradeJSON(r *http.Request, v any) error {
 	if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
 		return nil
 	}
@@ -128,7 +128,7 @@ func (a *upgradeV5API) resolve(w http.ResponseWriter, r *http.Request) (upgradeC
 		return uc, false
 	}
 
-	if err := readOptionalJSON(r, &uc.req); err != nil {
+	if err := readOptionalUpgradeJSON(r, &uc.req); err != nil {
 		api.SendDecodeError(w, r, err)
 		return uc, false
 	}
@@ -328,7 +328,7 @@ func (a *upgradeV5API) verify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req verifyRequest
-	if err := readOptionalJSON(r, &req); err != nil {
+	if err := readOptionalUpgradeJSON(r, &req); err != nil {
 		api.SendDecodeError(w, r, err)
 		return
 	}
