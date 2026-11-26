@@ -7,7 +7,6 @@ package srv
 import (
 	"net/http"
 	"strings"
-	"sync"
 
 	"github.com/gorilla/mux"
 
@@ -18,23 +17,31 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
-var (
-	cdcStatusProvidersMu sync.RWMutex
-	cdcStatusProviders   = map[*Server]func() models.CDCStatus{}
-)
+// CDCTracker returns the persistent server-owned CDC status and slot-guard tracker,
+// initializing it lazily if the Server was constructed without NewServer.
+func (s *Server) CDCTracker() *logicalcdc.StatusTracker {
+	s.cdcTrackerMu.Lock()
+	defer s.cdcTrackerMu.Unlock()
 
-// SetCDCStatusProvider attaches a live CDC status callback for the given Server instance
-// without requiring structural changes to Server.
-func SetCDCStatusProvider(s *Server, fn func() models.CDCStatus) {
-	cdcStatusProvidersMu.Lock()
-	defer cdcStatusProvidersMu.Unlock()
-
-	if fn == nil {
-		delete(cdcStatusProviders, s)
-		return
+	if s.cdcTracker == nil {
+		s.cdcTracker = logicalcdc.NewStatusTracker(
+			logicalcdc.SlotGuardConfig{},
+			logicalcdc.DDLCaptureModeEventTrigger,
+		)
 	}
 
-	cdcStatusProviders[s] = fn
+	return s.cdcTracker
+}
+
+// RecordCDCSlotSample records a replication slot lag snapshot into the server-owned
+// CDC status tracker and returns the resulting guard decision.
+func (s *Server) RecordCDCSlotSample(snap logicalcdc.SlotLagSnapshot) logicalcdc.SlotGuardDecision {
+	return s.CDCTracker().RecordSample(snap)
+}
+
+// AttachCDCPipeline binds a live masking/CDC pipeline to the server-owned CDC status tracker.
+func (s *Server) AttachCDCPipeline(pipe *logicalcdc.Pipeline) {
+	s.CDCTracker().AttachPipeline(pipe)
 }
 
 func (s *Server) registerMaskingRoutes(r *mux.Router, authMW *mw.Auth) {
@@ -67,18 +74,21 @@ func (s *Server) validateMasking(w http.ResponseWriter, r *http.Request) {
 	var req maskingValidateRequest
 	if err := api.ReadJSON(r, &req); err != nil {
 		api.SendDecodeError(w, r, err)
+
 		return
 	}
 
 	cfg, err := resolveMaskingConfig(req.ConfigYAML, req.Config)
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
+
 		return
 	}
 
 	report, err := masking.ValidateAndDryRun(cfg, req.Schema, "")
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
+
 		return
 	}
 
@@ -91,15 +101,19 @@ func (s *Server) discoverMaskingPII(w http.ResponseWriter, r *http.Request) {
 	var req maskingDiscoverRequest
 	if err := api.ReadJSON(r, &req); err != nil {
 		api.SendDecodeError(w, r, err)
+
 		return
 	}
 
 	var baseCfg *models.MaskingConfig
+
 	if strings.TrimSpace(req.BaseConfigYAML) != "" || req.BaseConfig != nil {
 		var err error
+
 		baseCfg, err = resolveMaskingConfig(req.BaseConfigYAML, req.BaseConfig)
 		if err != nil {
 			api.SendBadRequestError(w, r, err.Error())
+
 			return
 		}
 	}
@@ -107,6 +121,7 @@ func (s *Server) discoverMaskingPII(w http.ResponseWriter, r *http.Request) {
 	result, err := masking.DiscoverPII(req.Schema, baseCfg)
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
+
 		return
 	}
 
@@ -119,6 +134,7 @@ func (s *Server) planMaskingSubset(w http.ResponseWriter, r *http.Request) {
 	var req maskingSubsetPlanRequest
 	if err := api.ReadJSON(r, &req); err != nil {
 		api.SendDecodeError(w, r, err)
+
 		return
 	}
 
@@ -129,11 +145,14 @@ func (s *Server) planMaskingSubset(w http.ResponseWriter, r *http.Request) {
 		cfg, err := resolveMaskingConfig(req.ConfigYAML, req.Config)
 		if err != nil {
 			api.SendBadRequestError(w, r, err.Error())
+
 			return
 		}
+
 		if subCfg == nil {
 			subCfg = cfg.Subsetting
 		}
+
 		for _, rule := range cfg.Rules {
 			if rule.Transform == models.TransformExcludeTable {
 				excluded[models.NormalizeTableName("", rule.Table)] = true
@@ -144,6 +163,7 @@ func (s *Server) planMaskingSubset(w http.ResponseWriter, r *http.Request) {
 	plan, err := masking.BuildSubsetPlan(subCfg, req.Schema, excluded)
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
+
 		return
 	}
 
@@ -153,19 +173,7 @@ func (s *Server) planMaskingSubset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getCDCStatus(w http.ResponseWriter, r *http.Request) {
-	cdcStatusProvidersMu.RLock()
-	provider := cdcStatusProviders[s]
-	cdcStatusProvidersMu.RUnlock()
-
-	var status models.CDCStatus
-	if provider != nil {
-		status = provider()
-	} else {
-		status = models.CDCStatus{
-			State:          "idle",
-			DDLCaptureMode: logicalcdc.DDLCaptureModeEventTrigger,
-		}
-	}
+	status := s.CDCTracker().Status()
 
 	if err := api.WriteJSON(w, http.StatusOK, status); err != nil {
 		api.SendError(w, r, err)
@@ -179,6 +187,7 @@ func resolveMaskingConfig(configYAML string, cfg *models.MaskingConfig) (*models
 
 	if cfg != nil {
 		masking.ApplyConfigDefaults(cfg)
+
 		return cfg, nil
 	}
 

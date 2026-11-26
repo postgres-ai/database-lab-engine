@@ -7,6 +7,7 @@ package logicalcdc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -22,14 +23,25 @@ import (
 func TestDDL_EventTriggerSQLAndParser(t *testing.T) {
 	sql := BuildDDLEventTriggerSQL()
 
-	// Must be pure-SQL with zero C extensions and zero shared_preload_libraries requirements.
+	// Must install BOTH ddl_command_end AND sql_drop pure-SQL triggers with zero C extensions.
 	assert.Contains(t, sql, "create event trigger dblab_ddl_capture")
 	assert.Contains(t, sql, "on ddl_command_end")
+	assert.Contains(t, sql, "pg_event_trigger_ddl_commands()")
+	assert.Contains(t, sql, "create event trigger dblab_ddl_drop_capture")
+	assert.Contains(t, sql, "on sql_drop")
+	assert.Contains(t, sql, "pg_event_trigger_dropped_objects()")
 	assert.Contains(t, sql, "pg_logical_emit_message")
 	assert.Contains(t, sql, "'dblab_ddl'")
 	assert.Contains(t, sql, "jsonb_build_object")
+	assert.Contains(t, strings.ToLower(sql), "truncate")
 	assert.NotContains(t, strings.ToLower(sql), "shared_preload_libraries")
 	assert.NotContains(t, strings.ToLower(sql), "create extension")
+
+	uninstallSQL := BuildDDLEventTriggerUninstallSQL()
+	assert.Contains(t, uninstallSQL, "drop event trigger if exists dblab_ddl_capture;")
+	assert.Contains(t, uninstallSQL, "drop event trigger if exists dblab_ddl_drop_capture;")
+	assert.Contains(t, uninstallSQL, "drop function if exists _dblab_cdc.emit_ddl_message();")
+	assert.Contains(t, uninstallSQL, "drop function if exists _dblab_cdc.emit_sql_drop_message();")
 
 	// Parse valid DDL WAL marker.
 	payload := `{"command_tag":"ALTER TABLE","object_type":"table","schema_name":"public","object_identity":"public.users","in_extension":false}`
@@ -39,6 +51,20 @@ func TestDDL_EventTriggerSQLAndParser(t *testing.T) {
 	assert.Equal(t, "public.users", ev.ObjectIdentity)
 	assert.Equal(t, DDLClassBreaking, ev.Classification)
 	assert.True(t, ev.RequiresResync)
+
+	// Parse sql_drop DROP TABLE marker.
+	dropTblPayload := `{"command_tag":"DROP TABLE","object_type":"table","schema_name":"public","object_identity":"public.legacy_users","in_extension":false}`
+	dropTblEv, err := ParseDDLMessage(DDLMessagePrefix, dropTblPayload)
+	require.NoError(t, err)
+	assert.Equal(t, DDLClassBreaking, dropTblEv.Classification)
+	assert.True(t, dropTblEv.RequiresResync)
+
+	// Parse sql_drop DROP COLUMN marker (tg_tag = ALTER TABLE, object_type = table column).
+	dropColPayload := `{"command_tag":"ALTER TABLE","object_type":"table column","schema_name":"public","object_identity":"public.users","in_extension":false}`
+	dropColEv, err := ParseDDLMessage(DDLMessagePrefix, dropColPayload)
+	require.NoError(t, err)
+	assert.Equal(t, DDLClassBreaking, dropColEv.Classification)
+	assert.True(t, dropColEv.RequiresResync)
 
 	// Safe DDL marker (CREATE INDEX).
 	idxPayload := `{"command_tag":"CREATE INDEX","object_type":"index","schema_name":"public","object_identity":"public.users_email_idx","in_extension":false}`
@@ -89,8 +115,6 @@ func TestDDL_CatalogDiffFallbackAndResyncClassification(t *testing.T) {
 				Columns: []models.ColumnSchema{
 					{Name: "id", DataType: "bigint", Nullable: false},
 					{Name: "email", DataType: "varchar(255)", Nullable: false},
-					// legacy_code dropped -> breaking!
-					// phone added nullable -> safe, surfaced in NewColumns for C6!
 					{Name: "phone", DataType: "text", Nullable: true},
 				},
 			},
@@ -101,7 +125,6 @@ func TestDDL_CatalogDiffFallbackAndResyncClassification(t *testing.T) {
 				ReplicaIdentity: "default",
 				Columns: []models.ColumnSchema{
 					{Name: "id", DataType: "bigint", Nullable: false},
-					// amount type changed integer -> numeric -> breaking!
 					{Name: "amount", DataType: "numeric(12,2)", Nullable: false},
 				},
 			},
@@ -223,35 +246,90 @@ func TestSlotGuard_LockTimeoutRetryAndReplicaIdentity(t *testing.T) {
 		const limit = int64(10 * 1024 * 1024 * 1024) // 10 GiB
 
 		// 30% -> OK
-		d1 := guard.Evaluate(SlotLagSnapshot{SlotName: "dblab_v5_slot", Active: true, LagBytes: 3 * limit / 10, MaxSlotWALKeepBytes: limit})
+		d1 := guard.Evaluate(SlotLagSnapshot{
+			SlotName:            "dblab_v5_slot",
+			Active:              true,
+			RestartLSN:          "0/16B3748",
+			LagBytes:            3 * limit / 10,
+			MaxSlotWALKeepBytes: limit,
+		})
 		assert.Equal(t, SlotActionOK, d1.Action)
 		assert.False(t, d1.Paused)
+		assert.False(t, d1.SlotLost)
 
 		// 65% -> Warn
-		d2 := guard.Evaluate(SlotLagSnapshot{SlotName: "dblab_v5_slot", Active: true, LagBytes: 65 * limit / 100, MaxSlotWALKeepBytes: limit})
+		d2 := guard.Evaluate(SlotLagSnapshot{
+			SlotName:            "dblab_v5_slot",
+			Active:              true,
+			RestartLSN:          "0/16B3800",
+			LagBytes:            65 * limit / 100,
+			MaxSlotWALKeepBytes: limit,
+		})
 		assert.Equal(t, SlotActionWarn, d2.Action)
 		assert.False(t, d2.Paused)
 		assert.NotEmpty(t, d2.Alert)
 
 		// 85% -> Auto-Pause!
-		d3 := guard.Evaluate(SlotLagSnapshot{SlotName: "dblab_v5_slot", Active: true, LagBytes: 85 * limit / 100, MaxSlotWALKeepBytes: limit})
+		d3 := guard.Evaluate(SlotLagSnapshot{
+			SlotName:            "dblab_v5_slot",
+			Active:              true,
+			RestartLSN:          "0/16B3900",
+			LagBytes:            85 * limit / 100,
+			MaxSlotWALKeepBytes: limit,
+		})
 		assert.Equal(t, SlotActionPause, d3.Action)
 		assert.True(t, d3.Paused)
 		assert.Contains(t, d3.Alert, "paused to protect source disk")
 
 		// Hysteresis: dropping to 70% stays paused until below 60%.
-		d4 := guard.Evaluate(SlotLagSnapshot{SlotName: "dblab_v5_slot", Active: true, LagBytes: 70 * limit / 100, MaxSlotWALKeepBytes: limit})
+		d4 := guard.Evaluate(SlotLagSnapshot{
+			SlotName:            "dblab_v5_slot",
+			Active:              true,
+			RestartLSN:          "0/16B3A00",
+			LagBytes:            70 * limit / 100,
+			MaxSlotWALKeepBytes: limit,
+		})
 		assert.True(t, d4.Paused)
 
 		// Dropping to 40% clears pause.
-		d5 := guard.Evaluate(SlotLagSnapshot{SlotName: "dblab_v5_slot", Active: true, LagBytes: 40 * limit / 100, MaxSlotWALKeepBytes: limit})
+		d5 := guard.Evaluate(SlotLagSnapshot{
+			SlotName:            "dblab_v5_slot",
+			Active:              true,
+			RestartLSN:          "0/16B3B00",
+			LagBytes:            40 * limit / 100,
+			MaxSlotWALKeepBytes: limit,
+		})
 		assert.False(t, d5.Paused)
 		assert.Equal(t, SlotActionOK, d5.Action)
 
-		// Verify slot lag SQL query uses lowercase SQL.
+		// Verify slot lag SQL query detects NULL restart_lsn as slot_lost without coalescing lag to 0.
 		q := BuildSlotLagQuery("dblab_v5_slot")
 		assert.Contains(t, q, "pg_replication_slots")
 		assert.Contains(t, q, "max_slot_wal_keep_size")
+		assert.Contains(t, q, "(restart_lsn is null) as slot_lost")
+		assert.NotContains(t, q, "coalesce(pg_wal_lsn_diff")
+	})
+
+	t.Run("NULL or empty restart_lsn is treated as CRITICAL lost slot, NEVER 0 lag healthy", func(t *testing.T) {
+		guard := NewSlotGuard(SlotGuardConfig{SlotName: "dblab_lost_slot", WarnPct: 60, PausePct: 80})
+
+		for _, snap := range []SlotLagSnapshot{
+			{SlotName: "dblab_lost_slot", Active: false, RestartLSN: "", LagBytes: 0, MaxSlotWALKeepBytes: 1000},
+			{SlotName: "dblab_lost_slot", Active: false, RestartLSN: "NULL", LagBytes: 0, MaxSlotWALKeepBytes: 1000},
+			{SlotName: "dblab_lost_slot", Active: false, RestartLSN: "0/16B3748", SlotLost: true, LagBytes: 0, MaxSlotWALKeepBytes: 1000},
+		} {
+			d := guard.Evaluate(snap)
+			assert.Equal(t, SlotActionPause, d.Action)
+			assert.True(t, d.Paused)
+			assert.True(t, d.SlotLost)
+			assert.Contains(t, d.Alert, "CRITICAL")
+
+			st := guard.Status()
+			assert.Equal(t, "critical", st.State)
+			assert.True(t, st.SlotLost)
+			assert.True(t, st.Paused)
+			assert.Contains(t, st.PauseReason, "CRITICAL")
+		}
 	})
 }
 
@@ -300,7 +378,7 @@ func TestPipeline_InitialAndCDCMaskingConsistencyAndDrift(t *testing.T) {
 		pipe, err := NewPipeline(cfg, eng, schema, guard, DDLCaptureModeEventTrigger)
 		require.NoError(t, err)
 
-		// 1. Initial copy of parent user row.
+		// 1. Initial copy of parent user row (typed int64).
 		initUser, err := pipe.ProcessInitialRow("public.users", map[string]any{
 			"id":    int64(777),
 			"email": "ceo@prod.example.com",
@@ -308,11 +386,11 @@ func TestPipeline_InitialAndCDCMaskingConsistencyAndDrift(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, initUser.MaskedNewRow["email"].(string), "@example.invalid")
 
-		// 2. CDC INSERT of child order referencing same user_id -> FK hash must match initial copy!
+		// 2. CDC INSERT of child order with string "777" -> FK hash MUST match int64(777) from initial copy!
 		cdcOrder, err := pipe.ProcessCDCEvent(CDCEvent{
 			Operation: OpInsert,
 			Table:     "public.orders",
-			NewRow:    map[string]any{"id": int64(500), "user_id": int64(777)},
+			NewRow:    map[string]any{"id": int64(500), "user_id": "777"},
 		})
 		require.NoError(t, err)
 		assert.Equal(t, initUser.MaskedNewRow["id"], cdcOrder.MaskedNewRow["user_id"])
@@ -337,7 +415,12 @@ func TestPipeline_InitialAndCDCMaskingConsistencyAndDrift(t *testing.T) {
 		assert.Equal(t, masking.DriftActionAutoObfuscated, cdcUpdate.DriftResults[0].Action)
 
 		// 4. SlotGuard pause blocks further CDC events!
-		guard.Evaluate(SlotLagSnapshot{SlotName: "dblab_slot", LagBytes: 900, MaxSlotWALKeepBytes: 1000})
+		guard.Evaluate(SlotLagSnapshot{
+			SlotName:            "dblab_slot",
+			RestartLSN:          "0/16B3748",
+			LagBytes:            900,
+			MaxSlotWALKeepBytes: 1000,
+		})
 		_, err = pipe.ProcessCDCEvent(CDCEvent{
 			Operation: OpDelete,
 			Table:     "public.orders",
@@ -352,7 +435,37 @@ func TestPipeline_InitialAndCDCMaskingConsistencyAndDrift(t *testing.T) {
 		assert.Len(t, st.Provenance.MaskingPolicySHA, 64)
 	})
 
-	t.Run("fail_closed policy holds snapshot promotion on unmapped new column", func(t *testing.T) {
+	t.Run("HandleDDLMessage does not double-qualify resync key (public.public.users)", func(t *testing.T) {
+		cfg := &models.MaskingConfig{
+			Version: "1",
+			SaltEnv: "DBLAB_SALT",
+			Rules:   baseRules,
+		}
+		eng, err := masking.NewEngine(cfg, "shared-prod-boundary-salt")
+		require.NoError(t, err)
+
+		pipe, err := NewPipeline(cfg, eng, schema, nil, DDLCaptureModeEventTrigger)
+		require.NoError(t, err)
+
+		_, err = pipe.HandleDDLMessage(
+			DDLMessagePrefix,
+			`{"command_tag":"ALTER TABLE","object_type":"table","schema_name":"public","object_identity":"public.users","in_extension":false}`,
+		)
+		require.NoError(t, err)
+
+		_, err = pipe.HandleDDLMessage(
+			DDLMessagePrefix,
+			`{"command_tag":"DROP TABLE","object_type":"table","schema_name":"billing","object_identity":"billing.invoices","in_extension":false}`,
+		)
+		require.NoError(t, err)
+
+		st := pipe.Status()
+		assert.Equal(t, []string{"billing.invoices", "public.users"}, st.PendingResyncTables)
+		assert.NotContains(t, st.PendingResyncTables, "public.public.users")
+		assert.NotContains(t, st.PendingResyncTables, "billing.billing.invoices")
+	})
+
+	t.Run("fail_closed regression: unknown table and held columns NEVER leak raw PII", func(t *testing.T) {
 		cfg := &models.MaskingConfig{
 			Version:         "1",
 			SaltEnv:         "DBLAB_SALT",
@@ -365,21 +478,113 @@ func TestPipeline_InitialAndCDCMaskingConsistencyAndDrift(t *testing.T) {
 		pipe, err := NewPipeline(cfg, eng, schema, nil, DDLCaptureModeCatalogDiff)
 		require.NoError(t, err)
 
-		res, err := pipe.ProcessCDCEvent(CDCEvent{
+		// Regression 1: Unseen/unknown table MUST be held on BOTH initial copy and CDC — NEVER leak raw PII!
+		for i := 0; i < 3; i++ {
+			initRes, initErr := pipe.ProcessInitialRow("public.secret_cards", map[string]any{
+				"id":          int64(i + 1),
+				"card_number": "4111-2222-3333-4444",
+			})
+			require.ErrorIs(t, initErr, ErrSnapshotPromotionHeld)
+			assert.True(t, initRes.HeldPromotion)
+			assert.Nil(t, initRes.MaskedNewRow, "raw PII from unseen table must NEVER pass through initial copy")
+
+			cdcRes, cdcErr := pipe.ProcessCDCEvent(CDCEvent{
+				Operation: OpInsert,
+				Table:     "public.secret_cards",
+				NewRow: map[string]any{
+					"id":          int64(i + 1),
+					"card_number": "4111-2222-3333-4444",
+				},
+			})
+			require.ErrorIs(t, cdcErr, ErrSnapshotPromotionHeld)
+			assert.True(t, cdcRes.HeldPromotion)
+			assert.Nil(t, cdcRes.MaskedNewRow, "raw PII from unseen table must NEVER pass through CDC")
+		}
+
+		// Regression 2: HandleSchemaSnapshot detects a new column under fail_closed.
+		// It MUST NOT add the held column to knownColumns, so subsequent rows are ALSO held!
+		nextSchema := &models.DatabaseSchema{
+			Tables: []models.TableSchema{
+				{
+					Schema:     "public",
+					Name:       "users",
+					PrimaryKey: []string{"id"},
+					Columns: []models.ColumnSchema{
+						{Name: "id", DataType: "bigint", Nullable: false},
+						{Name: "email", DataType: "text", Nullable: false},
+						{Name: "tax_id_no", DataType: "text", Nullable: true},
+					},
+				},
+				schema.Tables[1],
+			},
+		}
+
+		_, snapDrifts, err := pipe.HandleSchemaSnapshot(nextSchema)
+		require.NoError(t, err)
+		require.Len(t, snapDrifts, 1)
+		assert.True(t, snapDrifts[0].HoldSnapshotPromotion)
+
+		// Subsequent CDC events AND initial rows carrying tax_id_no MUST ALL be held!
+		for i := 0; i < 5; i++ {
+			res, err := pipe.ProcessCDCEvent(CDCEvent{
+				Operation: OpInsert,
+				Table:     "public.users",
+				NewRow: map[string]any{
+					"id":        int64(888 + i),
+					"email":     "new@prod.example.com",
+					"tax_id_no": "999-99-9999",
+				},
+			})
+			require.ErrorIs(t, err, ErrSnapshotPromotionHeld)
+			assert.True(t, res.HeldPromotion)
+			assert.Nil(t, res.MaskedNewRow, "row %d leaked raw tax_id_no after HandleSchemaSnapshot!", i)
+		}
+
+		// Once explicitly approved, subsequent rows are allowed.
+		pipe.ApproveColumn("public.users", "tax_id_no")
+		okRes, err := pipe.ProcessCDCEvent(CDCEvent{
 			Operation: OpInsert,
 			Table:     "public.users",
 			NewRow: map[string]any{
-				"id":        int64(888),
-				"email":     "new@prod.example.com",
-				"tax_id_no": "999-99-9999",
+				"id":        int64(999),
+				"email":     "approved@prod.example.com",
+				"tax_id_no": "approved-placeholder",
 			},
 		})
-		require.ErrorIs(t, err, ErrSnapshotPromotionHeld)
-		assert.True(t, res.HeldPromotion)
-		assert.Nil(t, res.MaskedNewRow)
+		require.NoError(t, err)
+		assert.False(t, okRes.HeldPromotion)
+		require.NotNil(t, okRes.MaskedNewRow)
+	})
+
+	t.Run("holdReasons is bounded so memory cannot grow unboundedly", func(t *testing.T) {
+		cfg := &models.MaskingConfig{
+			Version:         "1",
+			SaltEnv:         "DBLAB_SALT",
+			NewColumnPolicy: models.NewColumnPolicyFailClosed,
+			Rules:           baseRules,
+		}
+		eng, err := masking.NewEngine(cfg, "shared-prod-boundary-salt")
+		require.NoError(t, err)
+
+		pipe, err := NewPipeline(cfg, eng, schema, nil, DDLCaptureModeCatalogDiff)
+		require.NoError(t, err)
+
+		for i := 0; i < MaxHoldReasons+50; i++ {
+			col := fmt.Sprintf("unmapped_pii_%d", i)
+			_, err := pipe.ProcessCDCEvent(CDCEvent{
+				Operation: OpInsert,
+				Table:     "public.users",
+				NewRow: map[string]any{
+					"id":    int64(i),
+					"email": "u@prod.example.com",
+					col:     "sensitive-value",
+				},
+			})
+			require.ErrorIs(t, err, ErrSnapshotPromotionHeld)
+		}
 
 		st := pipe.Status()
 		assert.True(t, st.HeldPromotion)
-		assert.NotEmpty(t, st.HoldReasons)
+		assert.Len(t, st.HoldReasons, MaxHoldReasons)
 	})
 }

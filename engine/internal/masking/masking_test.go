@@ -5,6 +5,10 @@
 package masking
 
 import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -24,9 +28,27 @@ func sampleEcommerceSchema() *models.DatabaseSchema {
 				ReplicaIdentity: "default",
 				Columns: []models.ColumnSchema{
 					{Name: "id", DataType: "bigint", Nullable: false},
-					{Name: "email", DataType: "varchar(255)", Nullable: false, MaxLength: 255, SampleValues: []string{"alice@realcorp.com", "bob@realcorp.com"}},
-					{Name: "phone", DataType: "varchar(32)", Nullable: true, MaxLength: 32, SampleValues: []string{"+1-415-555-2671"}},
-					{Name: "ssn", DataType: "varchar(16)", Nullable: true, MaxLength: 16, SampleValues: []string{"123-45-6789"}},
+					{
+						Name:         "email",
+						DataType:     "varchar(255)",
+						Nullable:     false,
+						MaxLength:    255,
+						SampleValues: []string{"alice@realcorp.com", "bob@realcorp.com"},
+					},
+					{
+						Name:         "phone",
+						DataType:     "varchar(32)",
+						Nullable:     true,
+						MaxLength:    32,
+						SampleValues: []string{"+1-415-555-2671"},
+					},
+					{
+						Name:         "ssn",
+						DataType:     "varchar(16)",
+						Nullable:     true,
+						MaxLength:    16,
+						SampleValues: []string{"123-45-6789"},
+					},
 					{Name: "full_name", DataType: "text", Nullable: false, IsTOASTable: true},
 					{Name: "status", DataType: "varchar(16)", Nullable: false, MaxLength: 16},
 					{Name: "bio", DataType: "text", Nullable: true, IsTOASTable: true},
@@ -114,6 +136,66 @@ func sampleEcommerceSchema() *models.DatabaseSchema {
 				},
 			},
 		},
+	}
+}
+
+var stagingTableRefRe = regexp.MustCompile(`"_dblab_subset"\."([^"]+)"`)
+
+func assertValidExtractExecutionOrder(t *testing.T, plan *SubsetPlan, schema *models.DatabaseSchema) {
+	t.Helper()
+
+	require.Equal(t, len(plan.LoadOrder), len(plan.ExtractQueries))
+
+	// ExtractQueries MUST execute in topological LoadOrder (parents before children).
+	execPos := make(map[string]int, len(plan.ExtractQueries))
+	for i, q := range plan.ExtractQueries {
+		assert.Equal(t, i+1, q.Order)
+		assert.Equal(t, plan.LoadOrder[i], q.Table, "ExtractQueries order must match topological LoadOrder")
+		assert.NotEmpty(t, q.SQL)
+		execPos[q.Table] = i
+	}
+
+	// Every FK parent table must appear before its child in ExtractQueries (for acyclic schemas).
+	if !plan.HasCycle {
+		for _, tbl := range schema.Tables {
+			childQN := tbl.QualifiedName()
+			childIdx, ok := execPos[childQN]
+			if !ok {
+				continue
+			}
+			for _, fk := range tbl.ForeignKeys {
+				parentQN := fk.ReferencedQualifiedName()
+				if parentQN == childQN {
+					continue
+				}
+				parentIdx, pOk := execPos[parentQN]
+				if !pOk {
+					continue
+				}
+				assert.Less(t, parentIdx, childIdx,
+					"parent %s must be populated before child %s", parentQN, childQN)
+			}
+		}
+	}
+
+	// Every staging table referenced in query i MUST already have been populated at index < i.
+	populatedStage := make(map[string]bool)
+	for i, q := range plan.ExtractQueries {
+		for _, dep := range q.Dependencies {
+			depIdx, ok := execPos[dep]
+			require.True(t, ok, "dependency %s missing from ExtractQueries", dep)
+			assert.Less(t, depIdx, i, "query %s depends on %s which has not been populated yet", q.Table, dep)
+		}
+
+		for _, m := range stagingTableRefRe.FindAllStringSubmatch(q.SQL, -1) {
+			stageName := m[1]
+			assert.True(t, populatedStage[stageName],
+				"query %d (%s) references unpopulated staging table %q in SQL: %s",
+				q.Order, q.Table, stageName, q.SQL)
+		}
+
+		s, tblName := models.SplitTableName(q.Table)
+		populatedStage[s+"__"+tblName] = true
 	}
 }
 
@@ -257,11 +339,182 @@ func TestMaskingTransforms_AllAndFKDeterminism(t *testing.T) {
 	assert.Nil(t, maskedSecret)
 }
 
+func TestDeterministicFKHash_CanonicalizationAndBitWidths(t *testing.T) {
+	cfg := &models.MaskingConfig{
+		Version: "1",
+		SaltEnv: "DBLAB_TEST_SALT",
+		Rules: []models.MaskingRule{
+			{Table: "public.t", Column: "id_default", Transform: models.TransformDeterministicFKHash, FKGroup: "g_def"},
+			{
+				Table:     "public.t",
+				Column:    "id_small",
+				Transform: models.TransformDeterministicFKHash,
+				FKGroup:   "g_small",
+				Params:    map[string]string{"output_type": "smallint"},
+			},
+			{
+				Table:     "public.t",
+				Column:    "id_int",
+				Transform: models.TransformDeterministicFKHash,
+				FKGroup:   "g_int",
+				Params:    map[string]string{"output_type": "integer"},
+			},
+			{
+				Table:     "public.t",
+				Column:    "id_big",
+				Transform: models.TransformDeterministicFKHash,
+				FKGroup:   "g_big",
+				Params:    map[string]string{"output_type": "bigint"},
+			},
+			{Table: "public.s_tbl", Column: "small_col", Transform: models.TransformDeterministicFKHash, FKGroup: "g_schema_small"},
+			{Table: "public.s_tbl", Column: "int_col", Transform: models.TransformDeterministicFKHash, FKGroup: "g_schema_int"},
+			{Table: "public.s_tbl", Column: "big_col", Transform: models.TransformDeterministicFKHash, FKGroup: "g_schema_big"},
+		},
+	}
+
+	eng, err := NewEngine(cfg, "fk-bitwidth-test-salt")
+	require.NoError(t, err)
+
+	eng.SetSchema(&models.DatabaseSchema{
+		Tables: []models.TableSchema{
+			{
+				Schema: "public",
+				Name:   "s_tbl",
+				Columns: []models.ColumnSchema{
+					{Name: "small_col", DataType: "smallint"},
+					{Name: "int_col", DataType: "integer"},
+					{Name: "big_col", DataType: "bigint"},
+				},
+			},
+		},
+	})
+
+	t.Run("int64(42) and string 42 and json.Number and int32 produce exact same hash", func(t *testing.T) {
+		rule, ok := eng.RuleFor("public.t", "id_default")
+		require.True(t, ok)
+
+		want, err := eng.TransformValue(rule, int64(42))
+		require.NoError(t, err)
+		require.IsType(t, int64(0), want)
+
+		variants := []any{
+			int(42),
+			int16(42),
+			int32(42),
+			int64(42),
+			uint64(42),
+			float64(42),
+			json.Number("42"),
+			"42",
+			" 42 ",
+			"+42",
+			[]byte("42"),
+		}
+
+		for _, v := range variants {
+			got, err := eng.TransformValue(rule, v)
+			require.NoError(t, err)
+			assert.Equal(t, want, got, "representation %T(%v) must hash identically to int64(42)", v, v)
+		}
+	})
+
+	t.Run("smallint, integer, bigint respect column bit-width bounds and match int64 vs string", func(t *testing.T) {
+		cases := []struct {
+			table   string
+			col     string
+			maxWant int64
+		}{
+			{"public.t", "id_small", math.MaxInt16},
+			{"public.t", "id_int", math.MaxInt32},
+			{"public.t", "id_big", math.MaxInt64},
+			{"public.s_tbl", "small_col", math.MaxInt16},
+			{"public.s_tbl", "int_col", math.MaxInt32},
+			{"public.s_tbl", "big_col", math.MaxInt64},
+		}
+
+		for _, tc := range cases {
+			rule, ok := eng.RuleFor(tc.table, tc.col)
+			require.True(t, ok)
+
+			for i := int64(1); i <= 500; i++ {
+				vInt, err := eng.TransformValue(rule, i)
+				require.NoError(t, err)
+				vStr, err := eng.TransformValue(rule, fmt.Sprintf("%d", i))
+				require.NoError(t, err)
+				vNum, err := eng.TransformValue(rule, json.Number(fmt.Sprintf("%d", i)))
+				require.NoError(t, err)
+
+				n, ok := vInt.(int64)
+				require.True(t, ok)
+				assert.GreaterOrEqual(t, n, int64(1), "%s.%s must be >= 1", tc.table, tc.col)
+				assert.LessOrEqual(t, n, tc.maxWant, "%s.%s must not overflow %d", tc.table, tc.col, tc.maxWant)
+				assert.Equal(t, vInt, vStr, "%s.%s: int64(%d) must equal string %q", tc.table, tc.col, i, fmt.Sprintf("%d", i))
+				assert.Equal(t, vInt, vNum, "%s.%s: int64(%d) must equal json.Number", tc.table, tc.col, i)
+			}
+		}
+	})
+}
+
+func TestCheckPreserving_RangeBoundsAndZeroDivisionGuard(t *testing.T) {
+	cfg := &models.MaskingConfig{
+		Version: "1",
+		SaltEnv: "DBLAB_TEST_SALT",
+		Rules:   []models.MaskingRule{},
+	}
+	eng, err := NewEngine(cfg, "check-range-salt")
+	require.NoError(t, err)
+
+	// max < min must return an error, never divide by zero or panic.
+	_, err = eng.TransformValue(models.MaskingRule{
+		Table:     "public.t",
+		Column:    "score",
+		Transform: models.TransformCheckPreserving,
+		Params:    map[string]string{"min": "100", "max": "50"},
+	}, int64(75))
+	require.Error(t, err)
+
+	// max == min must return min cleanly without modulo.
+	eqVal, err := eng.TransformValue(models.MaskingRule{
+		Table:     "public.t",
+		Column:    "score",
+		Transform: models.TransformCheckPreserving,
+		Params:    map[string]string{"min": "42", "max": "42"},
+	}, int64(99))
+	require.NoError(t, err)
+	assert.Equal(t, int64(42), eqVal)
+
+	// Full int64 range [MinInt64, MaxInt64] must NOT overflow uint64 span to 0 (divide-by-zero).
+	fullVal, err := eng.TransformValue(models.MaskingRule{
+		Table:     "public.t",
+		Column:    "score",
+		Transform: models.TransformCheckPreserving,
+		Params: map[string]string{
+			"min": fmt.Sprintf("%d", math.MinInt64),
+			"max": fmt.Sprintf("%d", math.MaxInt64),
+		},
+	}, int64(123))
+	require.NoError(t, err)
+	assert.IsType(t, int64(0), fullVal)
+
+	// Normal range [10, 20].
+	normVal, err := eng.TransformValue(models.MaskingRule{
+		Table:     "public.t",
+		Column:    "score",
+		Transform: models.TransformCheckPreserving,
+		Params:    map[string]string{"min": "10", "max": "20"},
+	}, int64(15))
+	require.NoError(t, err)
+	n, ok := normVal.(int64)
+	require.True(t, ok)
+	assert.GreaterOrEqual(t, n, int64(10))
+	assert.LessOrEqual(t, n, int64(20))
+}
+
 func TestSubsetPlan_FKClosureTimeWindowAndTenantSample(t *testing.T) {
 	schema := sampleEcommerceSchema()
 	excluded := map[string]bool{"public.audit_secrets": true}
 
-	t.Run("time_window closes both parents and children", func(t *testing.T) {
+	t.Run("time_window closes both parents and children in valid topological execution order", func(t *testing.T) {
 		subCfg := &models.SubsettingConfig{
 			Mode:       models.SubsettingModeTimeWindow,
 			Days:       30,
@@ -273,37 +526,34 @@ func TestSubsetPlan_FKClosureTimeWindowAndTenantSample(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, plan.HasCycle)
 
-		// Root: orders
-		// Parent ancestor of orders: users
-		// Child of orders: order_items
-		// Parent ancestor of order_items: products
 		assert.ElementsMatch(t,
 			[]string{"public.users", "public.orders", "public.order_items", "public.products"},
 			plan.IncludedTables,
 		)
 		assert.Contains(t, plan.ExcludedTables, "public.audit_secrets")
 
-		// LoadOrder must place parents before children!
-		pos := make(map[string]int)
-		for i, tbl := range plan.LoadOrder {
-			pos[tbl] = i
-		}
-		assert.Less(t, pos["public.users"], pos["public.orders"])
-		assert.Less(t, pos["public.orders"], pos["public.order_items"])
-		assert.Less(t, pos["public.products"], pos["public.order_items"])
+		// Verify strict parent-before-child LoadOrder AND ExtractQueries execution order.
+		assertValidExtractExecutionOrder(t, plan, schema)
 
-		// Verify generated SQL queries are valid lowercase SQL with time window + FK exists predicates.
 		sqlByTable := make(map[string]TableExtractQuery)
 		for _, q := range plan.ExtractQueries {
 			sqlByTable[q.Table] = q
 		}
+
+		// Parent users extracted BEFORE orders using orders' time_window root predicate.
+		assert.Contains(t, sqlByTable["public.users"].SQL, `from "public"."orders"`)
+		assert.Contains(t, sqlByTable["public.users"].SQL, `interval '30 days'`)
+		// Root orders extracted with time_window predicate.
 		assert.Contains(t, sqlByTable["public.orders"].SQL, `interval '30 days'`)
-		assert.Contains(t, sqlByTable["public.order_items"].SQL, `exists (select 1 from "_dblab_subset"."public__orders"`)
-		assert.Contains(t, sqlByTable["public.users"].SQL, `exists (select 1 from "_dblab_subset"."public__orders"`)
-		assert.Contains(t, sqlByTable["public.products"].SQL, `exists (select 1 from "_dblab_subset"."public__order_items"`)
+		// Parent products extracted BEFORE order_items referencing already-populated orders.
+		assert.Contains(t, sqlByTable["public.products"].SQL, `from "public"."order_items"`)
+		assert.Contains(t, sqlByTable["public.products"].SQL, `"_dblab_subset"."public__orders"`)
+		// Child order_items extracted LAST referencing BOTH already-populated orders AND products.
+		assert.Contains(t, sqlByTable["public.order_items"].SQL, `"_dblab_subset"."public__orders"`)
+		assert.Contains(t, sqlByTable["public.order_items"].SQL, `"_dblab_subset"."public__products"`)
 	})
 
-	t.Run("tenant_sample generates deterministic hash bucket query", func(t *testing.T) {
+	t.Run("tenant_sample generates deterministic hash bucket query in valid order", func(t *testing.T) {
 		subCfg := &models.SubsettingConfig{
 			Mode:          models.SubsettingModeTenantSample,
 			SamplePercent: 10,
@@ -313,7 +563,114 @@ func TestSubsetPlan_FKClosureTimeWindowAndTenantSample(t *testing.T) {
 
 		plan, err := BuildSubsetPlan(subCfg, schema, excluded)
 		require.NoError(t, err)
+		assertValidExtractExecutionOrder(t, plan, schema)
 		assert.Contains(t, plan.ExtractQueries[0].SQL, `abs(hashtext("tenant_id"::text)) % 10000 < 1000`)
+	})
+}
+
+func TestSubsetPlan_ThreeTableCustomersOrdersProductsTopologicalOrder(t *testing.T) {
+	// 3-table schema: customers <- orders -> products
+	// orders has FKs to BOTH customers and products.
+	threeTableSchema := &models.DatabaseSchema{
+		Tables: []models.TableSchema{
+			{
+				Schema:     "public",
+				Name:       "customers",
+				PrimaryKey: []string{"id"},
+				Columns: []models.ColumnSchema{
+					{Name: "id", DataType: "bigint", Nullable: false},
+					{Name: "tenant_id", DataType: "text", Nullable: false},
+					{Name: "created_at", DataType: "timestamptz", Nullable: false},
+				},
+			},
+			{
+				Schema:     "public",
+				Name:       "products",
+				PrimaryKey: []string{"id"},
+				Columns: []models.ColumnSchema{
+					{Name: "id", DataType: "bigint", Nullable: false},
+					{Name: "sku", DataType: "text", Nullable: false},
+				},
+			},
+			{
+				Schema:     "public",
+				Name:       "orders",
+				PrimaryKey: []string{"id"},
+				Columns: []models.ColumnSchema{
+					{Name: "id", DataType: "bigint", Nullable: false},
+					{Name: "customer_id", DataType: "bigint", Nullable: false},
+					{Name: "product_id", DataType: "bigint", Nullable: false},
+					{Name: "created_at", DataType: "timestamptz", Nullable: false},
+				},
+				ForeignKeys: []models.ForeignKey{
+					{
+						Name:              "orders_customer_id_fkey",
+						Columns:           []string{"customer_id"},
+						ReferencedSchema:  "public",
+						ReferencedTable:   "customers",
+						ReferencedColumns: []string{"id"},
+					},
+					{
+						Name:              "orders_product_id_fkey",
+						Columns:           []string{"product_id"},
+						ReferencedSchema:  "public",
+						ReferencedTable:   "products",
+						ReferencedColumns: []string{"id"},
+					},
+				},
+			},
+		},
+	}
+
+	t.Run("root=customers populates customers -> products -> orders so orders never reads empty products staging", func(t *testing.T) {
+		plan, err := BuildSubsetPlan(&models.SubsettingConfig{
+			Mode:       models.SubsettingModeTenantSample,
+			TenantIDs:  []string{"tenant-alpha"},
+			RootTables: []string{"customers"},
+			FKClosure:  true,
+		}, threeTableSchema, nil)
+		require.NoError(t, err)
+		assert.False(t, plan.HasCycle)
+
+		// Strict parent-before-child order: customers & products BEFORE orders!
+		assert.Equal(t, []string{"public.customers", "public.products", "public.orders"}, plan.LoadOrder)
+		assertValidExtractExecutionOrder(t, plan, threeTableSchema)
+
+		// Step 1: customers root predicate.
+		assert.Equal(t, "public.customers", plan.ExtractQueries[0].Table)
+		assert.Contains(t, plan.ExtractQueries[0].SQL, `"tenant_id"::text in ('tenant-alpha')`)
+
+		// Step 2: products extracted via source orders joined to already-populated customers staging.
+		assert.Equal(t, "public.products", plan.ExtractQueries[1].Table)
+		assert.Contains(t, plan.ExtractQueries[1].SQL, `from "public"."orders"`)
+		assert.Contains(t, plan.ExtractQueries[1].SQL, `"_dblab_subset"."public__customers"`)
+		assert.NotContains(t, plan.ExtractQueries[1].SQL, `"_dblab_subset"."public__orders"`)
+
+		// Step 3: orders extracted referencing BOTH already-populated customers AND products staging.
+		assert.Equal(t, "public.orders", plan.ExtractQueries[2].Table)
+		assert.Contains(t, plan.ExtractQueries[2].SQL, `"_dblab_subset"."public__customers"`)
+		assert.Contains(t, plan.ExtractQueries[2].SQL, `"_dblab_subset"."public__products"`)
+	})
+
+	t.Run("root=orders populates parents customers & products before root child orders", func(t *testing.T) {
+		plan, err := BuildSubsetPlan(&models.SubsettingConfig{
+			Mode:       models.SubsettingModeTimeWindow,
+			Days:       7,
+			RootTables: []string{"orders"},
+			FKClosure:  true,
+		}, threeTableSchema, nil)
+		require.NoError(t, err)
+		assert.False(t, plan.HasCycle)
+
+		assert.Equal(t, []string{"public.customers", "public.products", "public.orders"}, plan.LoadOrder)
+		assertValidExtractExecutionOrder(t, plan, threeTableSchema)
+
+		// Both parent tables are extracted FIRST via orders' time_window predicate.
+		assert.Contains(t, plan.ExtractQueries[0].SQL, `from "public"."orders"`)
+		assert.Contains(t, plan.ExtractQueries[0].SQL, `interval '7 days'`)
+		assert.Contains(t, plan.ExtractQueries[1].SQL, `from "public"."orders"`)
+		assert.Contains(t, plan.ExtractQueries[1].SQL, `interval '7 days'`)
+		assert.Contains(t, plan.ExtractQueries[2].SQL, `from "public"."orders" where "created_at" >= now() - interval '7 days'`)
 	})
 }
 
@@ -367,13 +724,9 @@ func TestMaskingValidateAndDryRun_ConstraintsAndProvenance(t *testing.T) {
 			Version: "1",
 			SaltEnv: "DBLAB_MASKING_SALT",
 			Rules: []models.MaskingRule{
-				// NOT NULL violation
 				{Table: "public.users", Column: "full_name", Transform: models.TransformNullify},
-				// UNIQUE + CHECK + functional index violation
 				{Table: "public.users", Column: "email", Transform: models.TransformRedact},
-				// CHECK IN violation
 				{Table: "public.users", Column: "status", Transform: models.TransformSaltedHash},
-				// Asymmetric FK masking (orders.user_id masked without users.id)
 				{Table: "public.orders", Column: "user_id", Transform: models.TransformDeterministicFKHash, FKGroup: "u"},
 			},
 		}

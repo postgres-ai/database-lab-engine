@@ -16,13 +16,19 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
+// MaxHoldReasons caps the number of hold reasons retained by Pipeline so memory stays bounded.
+const MaxHoldReasons = 100
+
 // ErrSnapshotPromotionHeld is returned when C6 fail_closed policy detects an unmapped new column
-// and blocks unreviewed data from landing in promoted snapshots.
-var ErrSnapshotPromotionHeld = errors.New("snapshot promotion held pending GitOps masking PR approval (fail_closed)")
+// or unseen table and blocks unreviewed data from landing in promoted snapshots.
+var ErrSnapshotPromotionHeld = errors.New(
+	"snapshot promotion held pending GitOps masking PR approval (fail_closed)",
+)
 
 // CDCOperation identifies a logical replication row change operation.
 type CDCOperation string
 
+// Supported CDC row change operations.
 const (
 	OpInsert CDCOperation = "INSERT"
 	OpUpdate CDCOperation = "UPDATE"
@@ -79,6 +85,7 @@ func NewPipeline(
 	if cfg == nil {
 		return nil, fmt.Errorf("masking config is nil")
 	}
+
 	if engine == nil {
 		return nil, fmt.Errorf("masking engine is nil")
 	}
@@ -92,14 +99,20 @@ func NewPipeline(
 		return nil, err
 	}
 
+	if schema != nil {
+		engine.SetSchema(schema)
+	}
+
 	knownCols := make(map[string]map[string]bool)
 	if schema != nil {
 		for _, tbl := range schema.Tables {
 			qn := tbl.QualifiedName()
 			cols := make(map[string]bool, len(tbl.Columns))
+
 			for _, c := range tbl.Columns {
 				cols[strings.ToLower(strings.TrimSpace(c.Name))] = true
 			}
+
 			knownCols[qn] = cols
 		}
 	}
@@ -123,6 +136,22 @@ func NewPipeline(
 	}, nil
 }
 
+// ApproveColumn explicitly approves a previously held column after GitOps PR review,
+// adding it to knownColumns so subsequent rows can proceed.
+func (p *Pipeline) ApproveColumn(table, column string) {
+	qn := models.NormalizeTableName("", table)
+	col := strings.ToLower(strings.TrimSpace(column))
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.knownColumns[qn] == nil {
+		p.knownColumns[qn] = make(map[string]bool)
+	}
+
+	p.knownColumns[qn][col] = true
+}
+
 // ProcessInitialRow masks a row during initial copy through the exact same deterministic
 // engine and C6 drift policy used by continuous CDC.
 func (p *Pipeline) ProcessInitialRow(table string, row map[string]any) (*ApplyResult, error) {
@@ -139,6 +168,7 @@ func (p *Pipeline) ProcessInitialRow(table string, row map[string]any) (*ApplyRe
 		DriftResults:  drifts,
 		HeldPromotion: held,
 	}
+
 	if err != nil {
 		return res, err
 	}
@@ -169,9 +199,11 @@ func (p *Pipeline) ProcessCDCEvent(ev CDCEvent) (*ApplyResult, error) {
 		maskedOld, drifts, held, err := p.maskRowWithDriftPolicy(qn, ev.OldRow)
 		res.MaskedOldRow = maskedOld
 		res.DriftResults = append(res.DriftResults, drifts...)
+
 		if held {
 			res.HeldPromotion = true
 		}
+
 		if err != nil {
 			return res, err
 		}
@@ -181,9 +213,11 @@ func (p *Pipeline) ProcessCDCEvent(ev CDCEvent) (*ApplyResult, error) {
 		maskedNew, drifts, held, err := p.maskRowWithDriftPolicy(qn, ev.NewRow)
 		res.MaskedNewRow = maskedNew
 		res.DriftResults = append(res.DriftResults, drifts...)
+
 		if held {
 			res.HeldPromotion = true
 		}
+
 		if err != nil {
 			return res, err
 		}
@@ -217,12 +251,17 @@ func (p *Pipeline) HandleDDLMessage(prefix, content string) (*DDLEvent, error) {
 
 // HandleSchemaSnapshot runs CatalogDiffFallback against the previous schema, queues automatic
 // table resyncs for breaking DDL, and enforces C6 drift policy on newly added columns.
-func (p *Pipeline) HandleSchemaSnapshot(currSchema *models.DatabaseSchema) (*CatalogDiffResult, []*masking.NewColumnDriftResult, error) {
+// Under fail_closed, held columns are NEVER added to knownColumns so subsequent rows continue
+// to be held until explicitly approved.
+func (p *Pipeline) HandleSchemaSnapshot(
+	currSchema *models.DatabaseSchema,
+) (*CatalogDiffResult, []*masking.NewColumnDriftResult, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	diff := CatalogDiffFallback(p.knownSchema, currSchema)
 	now := time.Now().UTC().Truncate(time.Second)
+
 	if len(diff.Changes) > 0 {
 		p.lastDDLAt = &now
 	}
@@ -234,6 +273,7 @@ func (p *Pipeline) HandleSchemaSnapshot(currSchema *models.DatabaseSchema) (*Cat
 	}
 
 	var drifts []*masking.NewColumnDriftResult
+
 	for _, nc := range diff.NewColumns {
 		if p.engine.IsTableExcluded(nc.Table) {
 			continue
@@ -241,24 +281,34 @@ func (p *Pipeline) HandleSchemaSnapshot(currSchema *models.DatabaseSchema) (*Cat
 
 		drift := masking.HandleNewColumn(p.cfg, nc.Table, nc.Column)
 		drifts = append(drifts, drift)
+		colLower := strings.ToLower(strings.TrimSpace(nc.Column.Name))
 
-		if drift.HoldSnapshotPromotion {
+		switch {
+		case drift.HoldSnapshotPromotion:
 			p.heldPromotion = true
-			p.holdReasons = append(p.holdReasons, drift.Warning)
-		} else if drift.Action == masking.DriftActionAutoObfuscated && drift.AppliedRule != nil {
+			p.recordHoldReasonLocked(drift.Warning)
+			// Do NOT add held columns to p.knownColumns; subsequent rows MUST also be held.
+			continue
+
+		case drift.Action == masking.DriftActionAutoObfuscated && drift.AppliedRule != nil:
 			if p.dynamicRules[nc.Table] == nil {
 				p.dynamicRules[nc.Table] = make(map[string]models.MaskingRule)
 			}
-			p.dynamicRules[nc.Table][strings.ToLower(nc.Column.Name)] = *drift.AppliedRule
+
+			p.dynamicRules[nc.Table][colLower] = *drift.AppliedRule
 		}
 
 		if p.knownColumns[nc.Table] == nil {
 			p.knownColumns[nc.Table] = make(map[string]bool)
 		}
-		p.knownColumns[nc.Table][strings.ToLower(nc.Column.Name)] = true
+
+		p.knownColumns[nc.Table][colLower] = true
 	}
 
 	p.knownSchema = currSchema
+	if currSchema != nil {
+		p.engine.SetSchema(currSchema)
+	}
 
 	return diff, drifts, nil
 }
@@ -279,16 +329,20 @@ func (p *Pipeline) Status() models.CDCStatus {
 	st.DDLCaptureMode = p.ddlCaptureMode
 	st.LastDDLAt = p.lastDDLAt
 	st.HeldPromotion = p.heldPromotion
+
 	if len(p.holdReasons) > 0 {
 		st.HoldReasons = append([]string(nil), p.holdReasons...)
 	}
+
 	if len(p.pendingResync) > 0 {
 		st.PendingResyncTables = make([]string, 0, len(p.pendingResync))
 		for t := range p.pendingResync {
 			st.PendingResyncTables = append(st.PendingResyncTables, t)
 		}
+
 		sort.Strings(st.PendingResyncTables)
 	}
+
 	if p.provenance != nil {
 		cp := *p.provenance
 		st.Provenance = &cp
@@ -297,58 +351,128 @@ func (p *Pipeline) Status() models.CDCStatus {
 	return st
 }
 
-func (p *Pipeline) maskRowWithDriftPolicy(qn string, row map[string]any) (map[string]any, []*masking.NewColumnDriftResult, bool, error) {
-	// Step 1: Detect any newly drifted columns not present in initial knownColumns.
+func (p *Pipeline) maskRowWithDriftPolicy(
+	qn string,
+	row map[string]any,
+) (map[string]any, []*masking.NewColumnDriftResult, bool, error) {
+	drifts, dynRules, held := p.evaluateRowDrift(qn, row)
+	if held {
+		return nil, drifts, true, fmt.Errorf("%w: table %s", ErrSnapshotPromotionHeld, qn)
+	}
+
+	masked, _, err := p.engine.TransformRow(qn, row)
+	if err != nil {
+		return nil, drifts, false, err
+	}
+
+	for col, val := range row {
+		colLower := strings.ToLower(col)
+		rule, ok := dynRules[colLower]
+
+		if !ok {
+			continue
+		}
+
+		mv, trErr := p.engine.TransformValue(rule, val)
+		if trErr != nil {
+			masked[col] = p.engine.AutoObfuscateValue(qn, colLower, val)
+			continue
+		}
+
+		masked[col] = mv
+	}
+
+	return masked, drifts, false, nil
+}
+
+func (p *Pipeline) evaluateRowDrift(
+	qn string,
+	row map[string]any,
+) ([]*masking.NewColumnDriftResult, map[string]models.MaskingRule, bool) {
 	var drifts []*masking.NewColumnDriftResult
+
 	held := false
+	policy := p.cfg.EffectiveNewColumnPolicy()
 
 	p.mu.Lock()
-	knownCols := p.knownColumns[qn]
-	if knownCols != nil {
-		// Sort keys for deterministic drift evaluation order.
-		keys := make([]string, 0, len(row))
-		for k := range row {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
+	defer p.mu.Unlock()
+
+	knownCols, tableKnown := p.knownColumns[qn]
+
+	keys := make([]string, 0, len(row))
+	for k := range row {
+		keys = append(keys, k)
+	}
+
+	sort.Strings(keys)
+
+	if !tableKnown && policy == models.NewColumnPolicyFailClosed {
+		held = true
+		p.heldPromotion = true
 
 		for _, col := range keys {
 			colLower := strings.ToLower(col)
-			if knownCols[colLower] {
-				continue
-			}
-
-			// Already configured explicitly in masking rules? Mark known and continue.
 			if _, ok := p.engine.RuleFor(qn, colLower); ok {
-				knownCols[colLower] = true
 				continue
-			}
-
-			// Already auto-obfuscated dynamically?
-			if p.dynamicRules[qn] != nil {
-				if _, ok := p.dynamicRules[qn][colLower]; ok {
-					continue
-				}
 			}
 
 			colSchema := inferColumnSchema(colLower, row[col])
 			drift := masking.HandleNewColumn(p.cfg, qn, colSchema)
 			drifts = append(drifts, drift)
+			p.recordHoldReasonLocked(drift.Warning)
+		}
 
-			if drift.HoldSnapshotPromotion {
-				held = true
-				p.heldPromotion = true
-				p.holdReasons = append(p.holdReasons, drift.Warning)
-			} else if drift.Action == masking.DriftActionAutoObfuscated && drift.AppliedRule != nil {
-				if p.dynamicRules[qn] == nil {
-					p.dynamicRules[qn] = make(map[string]models.MaskingRule)
-				}
-				p.dynamicRules[qn][colLower] = *drift.AppliedRule
+		if len(drifts) == 0 {
+			p.recordHoldReasonLocked(fmt.Sprintf(
+				"unknown table %s detected under fail_closed policy; "+
+					"snapshot promotion held until GitOps PR approval",
+				qn,
+			))
+		}
+
+		return drifts, nil, true
+	}
+
+	for _, col := range keys {
+		colLower := strings.ToLower(col)
+		if tableKnown && knownCols[colLower] {
+			continue
+		}
+
+		if _, ok := p.engine.RuleFor(qn, colLower); ok {
+			if tableKnown {
+				knownCols[colLower] = true
 			}
+
+			continue
+		}
+
+		if p.dynamicRules[qn] != nil {
+			if _, ok := p.dynamicRules[qn][colLower]; ok {
+				continue
+			}
+		}
+
+		colSchema := inferColumnSchema(colLower, row[col])
+		drift := masking.HandleNewColumn(p.cfg, qn, colSchema)
+		drifts = append(drifts, drift)
+
+		switch {
+		case drift.HoldSnapshotPromotion:
+			held = true
+			p.heldPromotion = true
+			p.recordHoldReasonLocked(drift.Warning)
+			// Never add held columns to knownCols so subsequent rows are also held.
+
+		case drift.Action == masking.DriftActionAutoObfuscated && drift.AppliedRule != nil:
+			if p.dynamicRules[qn] == nil {
+				p.dynamicRules[qn] = make(map[string]models.MaskingRule)
+			}
+
+			p.dynamicRules[qn][colLower] = *drift.AppliedRule
 		}
 	}
 
-	// Copy any dynamic rules for this table before releasing lock.
 	var dynRules map[string]models.MaskingRule
 	if len(p.dynamicRules[qn]) > 0 {
 		dynRules = make(map[string]models.MaskingRule, len(p.dynamicRules[qn]))
@@ -356,38 +480,37 @@ func (p *Pipeline) maskRowWithDriftPolicy(qn string, row map[string]any) (map[st
 			dynRules[k] = v
 		}
 	}
-	p.mu.Unlock()
 
-	if held {
-		return nil, drifts, true, fmt.Errorf("%w: table %s", ErrSnapshotPromotionHeld, qn)
+	return drifts, dynRules, held
+}
+
+func (p *Pipeline) recordHoldReasonLocked(reason string) {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" {
+		return
 	}
 
-	// Step 2: Apply static configured masking rules through masking.Engine.TransformRow.
-	masked, _, err := p.engine.TransformRow(qn, row)
-	if err != nil {
-		return nil, drifts, false, err
-	}
-
-	// Step 3: Apply any C6 dynamic auto-obfuscation rules for newly drifted columns.
-	for col, val := range row {
-		colLower := strings.ToLower(col)
-		if rule, ok := dynRules[colLower]; ok {
-			mv, trErr := p.engine.TransformValue(rule, val)
-			if trErr != nil {
-				masked[col] = p.engine.AutoObfuscateValue(qn, colLower, val)
-			} else {
-				masked[col] = mv
-			}
+	for _, existing := range p.holdReasons {
+		if existing == trimmed {
+			return
 		}
 	}
 
-	return masked, drifts, false, nil
+	if len(p.holdReasons) >= MaxHoldReasons {
+		copy(p.holdReasons, p.holdReasons[1:])
+		p.holdReasons[len(p.holdReasons)-1] = trimmed
+
+		return
+	}
+
+	p.holdReasons = append(p.holdReasons, trimmed)
 }
 
 func inferColumnSchema(name string, val any) models.ColumnSchema {
 	dt := "text"
+
 	switch val.(type) {
-	case int, int32, int64, uint, uint32, uint64:
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		dt = "bigint"
 	case float32, float64:
 		dt = "numeric"
