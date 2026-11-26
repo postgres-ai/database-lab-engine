@@ -385,6 +385,7 @@ func (s *Server) newRouter() *mux.Router {
 
 	// Full refresh
 	r.HandleFunc("/full-refresh", authMW.Authorized(s.refresh)).Methods(http.MethodPost)
+	s.registerMaskingRoutes(r, authMW)
 
 	// Show Swagger UI on index page.
 	if err := attachAPI(r); err != nil {
