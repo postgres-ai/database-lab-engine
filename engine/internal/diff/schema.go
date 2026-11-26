@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -57,14 +58,31 @@ func NewSchemaSnapshot() *SchemaSnapshot {
 
 // Table is a regular or partitioned table.
 type Table struct {
-	Schema      string
-	Name        string
-	RLSEnabled  bool
-	RLSForced   bool
-	Columns     []Column
-	Indexes     map[string]Index
-	Constraints map[string]Constraint
-	Policies    map[string]Policy
+	Schema            string
+	Name              string
+	RLSEnabled        bool
+	RLSForced         bool
+	PartitionBy       string
+	PartitionOfSchema string
+	PartitionOfName   string
+	PartitionBound    string
+	Columns           []Column
+	Indexes           map[string]Index
+	Constraints       map[string]Constraint
+	Policies          map[string]Policy
+}
+
+func (t *Table) partitionSpec() *models.PartitionSpec {
+	if t.PartitionBy == "" && t.PartitionOfName == "" && t.PartitionBound == "" {
+		return nil
+	}
+
+	return &models.PartitionSpec{
+		PartitionBy:       t.PartitionBy,
+		PartitionOfSchema: t.PartitionOfSchema,
+		PartitionOfName:   t.PartitionOfName,
+		PartitionBound:    t.PartitionBound,
+	}
 }
 
 // NewTable returns a table with initialized collections.
@@ -106,22 +124,153 @@ type View struct {
 	Name         string
 	Def          string
 	Materialized bool
+	Options      []string
 	Columns      []Column
 }
 
-// Function is a function or procedure; Name carries the identity arguments to keep overloads apart.
+// Function is a function or procedure; Key uses the argument types only (without parameter names)
+// to match PostgreSQL overload identity.
 type Function struct {
-	Schema    string
-	Name      string
-	Arguments string
-	Result    string
-	Kind      string
-	Def       string
+	Schema            string
+	Name              string
+	Arguments         string
+	IdentityArguments string
+	Result            string
+	Kind              string
+	Def               string
 }
 
-// Key returns the snapshot key of the function.
+// IdentityArgs returns the types-only argument list used to identify the overload.
+func (f *Function) IdentityArgs() string {
+	if f.IdentityArguments != "" {
+		return f.IdentityArguments
+	}
+
+	return identityArgTypes(f.Arguments)
+}
+
+// Key returns the snapshot key of the function, keyed by schema, name, and argument types only.
 func (f *Function) Key() ObjectKey {
-	return ObjectKey{Schema: f.Schema, Name: f.Name + "(" + f.Arguments + ")"}
+	return ObjectKey{Schema: f.Schema, Name: f.Name + "(" + f.IdentityArgs() + ")"}
+}
+
+var multiWordTypes = []string{
+	"character varying", "double precision", "timestamp with time zone", "timestamp without time zone",
+	"time with time zone", "time without time zone", "bit varying",
+}
+
+// identityArgTypes extracts the comma-separated input argument types from a
+// pg_get_function_identity_arguments string when oidvectortypes was not loaded directly.
+func identityArgTypes(args string) string {
+	if strings.TrimSpace(args) == "" {
+		return ""
+	}
+
+	parts := splitTopLevelComma(args)
+	types := make([]string, 0, len(parts))
+
+	for _, part := range parts {
+		if typ, ok := extractArgType(part); ok {
+			types = append(types, typ)
+		}
+	}
+
+	return strings.Join(types, ", ")
+}
+
+func splitTopLevelComma(s string) []string {
+	var parts []string
+
+	depth := 0
+	inQuotes := false
+	start := 0
+
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			inQuotes = !inQuotes
+		case '(':
+			if !inQuotes {
+				depth++
+			}
+		case ')':
+			if !inQuotes && depth > 0 {
+				depth--
+			}
+		case ',':
+			if !inQuotes && depth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+
+	parts = append(parts, s[start:])
+
+	return parts
+}
+
+func extractArgType(arg string) (string, bool) {
+	s := strings.TrimSpace(arg)
+	if s == "" {
+		return "", false
+	}
+
+	upper := strings.ToUpper(s)
+
+	switch {
+	case strings.HasPrefix(upper, "OUT "):
+		return "", false
+	case strings.HasPrefix(upper, "INOUT "):
+		s = strings.TrimSpace(s[len("INOUT "):])
+	case strings.HasPrefix(upper, "IN "):
+		s = strings.TrimSpace(s[len("IN "):])
+	case strings.HasPrefix(upper, "VARIADIC "):
+		s = strings.TrimSpace(s[len("VARIADIC "):])
+	}
+
+	if strings.HasPrefix(s, `"`) {
+		if rest, ok := skipQuotedIdent(s); ok {
+			return rest, true
+		}
+
+		return s, true
+	}
+
+	lower := strings.ToLower(s)
+	for _, mw := range multiWordTypes {
+		if strings.HasPrefix(lower, mw) {
+			return s, true
+		}
+	}
+
+	if _, rest, ok := strings.Cut(s, " "); ok {
+		return strings.TrimSpace(rest), true
+	}
+
+	return s, true
+}
+
+func skipQuotedIdent(s string) (string, bool) {
+	for i := 1; i < len(s); i++ {
+		if s[i] != '"' {
+			continue
+		}
+
+		if i+1 < len(s) && s[i+1] == '"' {
+			i++
+			continue
+		}
+
+		rest := strings.TrimSpace(s[i+1:])
+		if rest != "" && !strings.HasPrefix(rest, ".") && !strings.HasPrefix(rest, "[") {
+			return rest, true
+		}
+
+		return "", false
+	}
+
+	return "", false
 }
 
 // Enum is an enum type with labels in sort order.
@@ -144,15 +293,22 @@ where n.nspname <> all($1) and n.nspname not like 'pg\_temp\_%' and n.nspname no
   and ` + fmt.Sprintf(notExtensionMember, "pg_namespace", "n.oid") + `
 order by 1`
 
-	tablesQuery = `select n.nspname, c.relname, c.relrowsecurity, c.relforcerowsecurity
-from pg_class c join pg_namespace n on n.oid = c.relnamespace
+	tablesQuery = `select n.nspname, c.relname, c.relrowsecurity, c.relforcerowsecurity,
+  case when c.relkind = 'p' then coalesce(pg_get_partkeydef(c.oid), '') else '' end,
+  coalesce(pn.nspname, ''), coalesce(pc.relname, ''),
+  case when c.relispartition then coalesce(pg_get_expr(c.relpartbound, c.oid), '') else '' end
+from pg_class c
+join pg_namespace n on n.oid = c.relnamespace
+left join pg_inherits inh on inh.inhrelid = c.oid and c.relispartition
+left join pg_class pc on pc.oid = inh.inhparent
+left join pg_namespace pn on pn.oid = pc.relnamespace
 where c.relkind in ('r', 'p') and n.nspname = any($1) and ` + notExtensionClass
 
-	viewsQuery = `select v.schemaname, v.viewname, v.definition, false
+	viewsQuery = `select v.schemaname, v.viewname, v.definition, false, coalesce(c.reloptions, array[]::text[])
 from pg_views v join pg_namespace n on n.nspname = v.schemaname join pg_class c on c.relnamespace = n.oid and c.relname = v.viewname
 where v.schemaname = any($1) and ` + notExtensionClass + `
 union all
-select v.schemaname, v.matviewname, v.definition, true
+select v.schemaname, v.matviewname, v.definition, true, coalesce(c.reloptions, array[]::text[])
 from pg_matviews v join pg_namespace n on n.nspname = v.schemaname join pg_class c on c.relnamespace = n.oid and c.relname = v.matviewname
 where v.schemaname = any($1) and ` + notExtensionClass
 
@@ -195,7 +351,7 @@ join pg_namespace n on n.oid = c.relnamespace
 where n.nspname = any($1)`
 
 	// prokind (11+) and proisagg (before 11) are read through to_jsonb for the same reason.
-	functionsQuery = `select n.nspname, p.proname, pg_get_function_identity_arguments(p.oid),
+	functionsQuery = `select n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), oidvectortypes(p.proargtypes),
   coalesce(pg_get_function_result(p.oid), ''), coalesce(to_jsonb(p) ->> 'prokind', 'f'), pg_get_functiondef(p.oid)
 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
 where coalesce(to_jsonb(p) ->> 'prokind', 'f') in ('f', 'p') and coalesce((to_jsonb(p) ->> 'proisagg')::bool, false) = false
@@ -286,16 +442,17 @@ func queryRows(ctx context.Context, q Querier, sql string, args []any, fn func(p
 }
 
 func (s *SchemaSnapshot) loadTable(rows pgx.Rows) error {
-	var schema, name string
+	var schema, name, partBy, partOfSchema, partOfName, partBound string
 
 	var enabled, forced bool
 
-	if err := rows.Scan(&schema, &name, &enabled, &forced); err != nil {
+	if err := rows.Scan(&schema, &name, &enabled, &forced, &partBy, &partOfSchema, &partOfName, &partBound); err != nil {
 		return err
 	}
 
 	t := NewTable(schema, name)
 	t.RLSEnabled, t.RLSForced = enabled, forced
+	t.PartitionBy, t.PartitionOfSchema, t.PartitionOfName, t.PartitionBound = partBy, partOfSchema, partOfName, partBound
 	s.Tables[ObjectKey{Schema: schema, Name: name}] = t
 
 	return nil
@@ -303,9 +460,15 @@ func (s *SchemaSnapshot) loadTable(rows pgx.Rows) error {
 
 func (s *SchemaSnapshot) loadView(rows pgx.Rows) error {
 	v := &View{}
-	if err := rows.Scan(&v.Schema, &v.Name, &v.Def, &v.Materialized); err != nil {
+	if err := rows.Scan(&v.Schema, &v.Name, &v.Def, &v.Materialized, &v.Options); err != nil {
 		return err
 	}
+
+	if len(v.Options) == 0 {
+		v.Options = nil
+	}
+
+	slices.Sort(v.Options)
 
 	s.Views[ObjectKey{Schema: v.Schema, Name: v.Name}] = v
 
@@ -402,7 +565,7 @@ func (s *SchemaSnapshot) loadFunction(rows pgx.Rows) error {
 	var kind string
 
 	f := &Function{}
-	if err := rows.Scan(&f.Schema, &f.Name, &f.Arguments, &f.Result, &kind, &f.Def); err != nil {
+	if err := rows.Scan(&f.Schema, &f.Name, &f.Arguments, &f.IdentityArguments, &f.Result, &kind, &f.Def); err != nil {
 		return err
 	}
 

@@ -186,15 +186,26 @@ func (p *postgRESTDetector) checkModifiedColumn(column string, c models.ColumnDi
 func (p *postgRESTDetector) checkFunction(f models.FunctionDiff) {
 	object := fmt.Sprintf("%s.%s(%s)", f.Schema, f.Name, f.Arguments)
 
-	switch {
-	case f.Change == models.DiffDropped && p.hasFunctionNamed(f.Schema, f.Name):
-		p.warn(models.PostgRESTBreaking, CodeRPCSignatureChanged, object,
-			"function %s changed its arguments; calls to /rpc/%s with the old parameters fail", object, f.Name)
-	case f.Change == models.DiffDropped:
+	switch f.Change {
+	case models.DiffDropped:
+		if p.hasFunctionNamed(f.Schema, f.Name) {
+			p.warn(models.PostgRESTBreaking, CodeRPCSignatureChanged, object,
+				"function %s changed its arguments; calls to /rpc/%s with the old parameters fail", object, f.Name)
+			return
+		}
+
 		p.warn(models.PostgRESTBreaking, CodeRPCDropped, object, "function %s was dropped; calls to /rpc/%s fail", object, f.Name)
-	case f.Change == models.DiffModified && f.SourceResult != f.TargetResult:
-		p.warn(models.PostgRESTBreaking, CodeRPCReturnTypeChanged, object,
-			"function %s now returns %s instead of %s; /rpc/%s responses change shape", object, f.TargetResult, f.SourceResult, f.Name)
+	case models.DiffModified:
+		if f.SourceArguments != "" && f.SourceArguments != f.Arguments {
+			p.warn(models.PostgRESTBreaking, CodeRPCSignatureChanged, object,
+				"function %s renamed its arguments from (%s); calls to /rpc/%s with the old parameter names fail",
+				object, f.SourceArguments, f.Name)
+		}
+
+		if f.SourceResult != f.TargetResult {
+			p.warn(models.PostgRESTBreaking, CodeRPCReturnTypeChanged, object,
+				"function %s now returns %s instead of %s; /rpc/%s responses change shape", object, f.TargetResult, f.SourceResult, f.Name)
+		}
 	}
 }
 

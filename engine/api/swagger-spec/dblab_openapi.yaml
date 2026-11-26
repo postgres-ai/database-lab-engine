@@ -2762,16 +2762,22 @@ components:
             type: string
     DiffRequest:
       type: object
-      required:
-      - sourceCloneId
-      - targetCloneId
       properties:
         sourceCloneId:
           type: string
-          description: Baseline clone
+          description: Baseline clone ID (alternative to sourceBranch)
         targetCloneId:
           type: string
-          description: Changed clone
+          description: Changed clone ID (alternative to targetBranch or checkpointName)
+        sourceBranch:
+          type: string
+          description: Baseline branch name; resolves to a running clone on that branch
+        targetBranch:
+          type: string
+          description: Changed branch name; resolves to a running clone on that branch
+        checkpointName:
+          type: string
+          description: Target checkpoint/snapshot name, suffix, or message; resolves to a running clone
         schemas:
           type: array
           description: "Schemas to compare; empty compares every non-system schema. When
@@ -2795,6 +2801,12 @@ components:
         sourceCloneId:
           type: string
         targetCloneId:
+          type: string
+        sourceBranch:
+          type: string
+        targetBranch:
+          type: string
+        checkpointName:
           type: string
         generatedAt:
           type: string

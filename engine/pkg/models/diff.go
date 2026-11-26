@@ -4,7 +4,10 @@
 
 package models
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // DiffChange describes how an object differs between the source and the target clone.
 type DiffChange string
@@ -28,12 +31,19 @@ const (
 	PostgRESTWarn PostgRESTSeverity = "warning"
 )
 
-// DiffRequest asks for the schema (and optionally data) difference between two clones.
-// The source clone is the baseline, the target clone holds the changes: the migration SQL
-// turns the source schema into the target schema.
+// DiffRequest asks for the schema (and optionally data) difference between two clones, branches,
+// or a checkpoint. The source side is the baseline, the target side holds the changes: the
+// migration SQL turns the source schema into the target schema.
 type DiffRequest struct {
-	SourceCloneID string `json:"sourceCloneId"`
-	TargetCloneID string `json:"targetCloneId"`
+	SourceCloneID string `json:"sourceCloneId,omitempty"`
+	TargetCloneID string `json:"targetCloneId,omitempty"`
+	// SourceBranch selects a running clone on this branch as the baseline when SourceCloneID is empty.
+	SourceBranch string `json:"sourceBranch,omitempty"`
+	// TargetBranch selects a running clone on this branch as the target when TargetCloneID is empty.
+	TargetBranch string `json:"targetBranch,omitempty"`
+	// CheckpointName selects a running clone backed by a snapshot/checkpoint with this ID, suffix, or
+	// message as the target (optionally narrowed by TargetBranch).
+	CheckpointName string `json:"checkpointName,omitempty"`
 	// Schemas restricts the comparison; empty means every non-system schema.
 	Schemas     []string `json:"schemas,omitempty"`
 	IncludeData bool     `json:"includeData"`
@@ -41,6 +51,50 @@ type DiffRequest struct {
 	IncludePostgREST bool `json:"includePostgREST"`
 	// PostgRESTSchemas lists the schemas PostgREST exposes; empty means ["public"].
 	PostgRESTSchemas []string `json:"postgrestSchemas,omitempty"`
+}
+
+// UnmarshalJSON accepts both the canonical camelCase field names and snake_case aliases for
+// clone, branch, and checkpoint selectors.
+func (r *DiffRequest) UnmarshalJSON(data []byte) error {
+	type alias DiffRequest
+
+	if err := json.Unmarshal(data, (*alias)(r)); err != nil {
+		return err
+	}
+
+	var snake struct {
+		SourceCloneID  string `json:"source_clone_id"`
+		TargetCloneID  string `json:"target_clone_id"`
+		SourceBranch   string `json:"source_branch"`
+		TargetBranch   string `json:"target_branch"`
+		CheckpointName string `json:"checkpoint_name"`
+	}
+
+	if err := json.Unmarshal(data, &snake); err != nil {
+		return err
+	}
+
+	if r.SourceCloneID == "" {
+		r.SourceCloneID = snake.SourceCloneID
+	}
+
+	if r.TargetCloneID == "" {
+		r.TargetCloneID = snake.TargetCloneID
+	}
+
+	if r.SourceBranch == "" {
+		r.SourceBranch = snake.SourceBranch
+	}
+
+	if r.TargetBranch == "" {
+		r.TargetBranch = snake.TargetBranch
+	}
+
+	if r.CheckpointName == "" {
+		r.CheckpointName = snake.CheckpointName
+	}
+
+	return nil
 }
 
 // SchemaDiff holds every structural difference between two clones, sorted by schema and name.
@@ -75,6 +129,22 @@ type TableDiff struct {
 	Policies    []PolicyDiff     `json:"policies,omitempty"`
 	// RLS is set when row level security settings differ, or for an added table that uses them.
 	RLS *RLSChange `json:"rls,omitempty"`
+	// Partition is set for partitioned tables or child partitions when added, dropped, or changed.
+	Partition *PartitionChange `json:"partition,omitempty"`
+}
+
+// PartitionSpec describes partitioning metadata for a partitioned parent table or a child partition.
+type PartitionSpec struct {
+	PartitionBy       string `json:"partitionBy,omitempty"`
+	PartitionOfSchema string `json:"partitionOfSchema,omitempty"`
+	PartitionOfName   string `json:"partitionOfName,omitempty"`
+	PartitionBound    string `json:"partitionBound,omitempty"`
+}
+
+// PartitionChange describes partitioning metadata on both sides of a table diff.
+type PartitionChange struct {
+	Source *PartitionSpec `json:"source,omitempty"`
+	Target *PartitionSpec `json:"target,omitempty"`
 }
 
 // RLSChange describes row level security settings on both sides.
@@ -150,28 +220,33 @@ type PolicyDiff struct {
 }
 
 // FunctionDiff describes the difference of one function or procedure, identified by its
-// name and identity arguments: a changed argument list shows up as a dropped and an added entry.
+// name and argument types: a changed argument type list shows up as a dropped and an added entry,
+// while a parameter rename shows up as a modified entry.
 type FunctionDiff struct {
-	Schema       string     `json:"schema"`
-	Name         string     `json:"name"`
-	Arguments    string     `json:"arguments"`
-	Kind         string     `json:"kind"`
-	Change       DiffChange `json:"change"`
-	SourceResult string     `json:"sourceResult,omitempty"`
-	TargetResult string     `json:"targetResult,omitempty"`
-	SourceDef    string     `json:"sourceDef,omitempty"`
-	TargetDef    string     `json:"targetDef,omitempty"`
+	Schema            string     `json:"schema"`
+	Name              string     `json:"name"`
+	Arguments         string     `json:"arguments"`
+	SourceArguments   string     `json:"sourceArguments,omitempty"`
+	IdentityArguments string     `json:"identityArguments,omitempty"`
+	Kind              string     `json:"kind"`
+	Change            DiffChange `json:"change"`
+	SourceResult      string     `json:"sourceResult,omitempty"`
+	TargetResult      string     `json:"targetResult,omitempty"`
+	SourceDef         string     `json:"sourceDef,omitempty"`
+	TargetDef         string     `json:"targetDef,omitempty"`
 }
 
 // ViewDiff describes the difference of one view or materialized view.
 type ViewDiff struct {
-	Schema       string       `json:"schema"`
-	Name         string       `json:"name"`
-	Change       DiffChange   `json:"change"`
-	Materialized bool         `json:"materialized"`
-	SourceDef    string       `json:"sourceDef,omitempty"`
-	TargetDef    string       `json:"targetDef,omitempty"`
-	Columns      []ColumnDiff `json:"columns,omitempty"`
+	Schema        string       `json:"schema"`
+	Name          string       `json:"name"`
+	Change        DiffChange   `json:"change"`
+	Materialized  bool         `json:"materialized"`
+	SourceDef     string       `json:"sourceDef,omitempty"`
+	TargetDef     string       `json:"targetDef,omitempty"`
+	SourceOptions []string     `json:"sourceOptions,omitempty"`
+	TargetOptions []string     `json:"targetOptions,omitempty"`
+	Columns       []ColumnDiff `json:"columns,omitempty"`
 }
 
 // EnumDiff describes the difference of one enum type.
@@ -227,6 +302,9 @@ type DiffSummary struct {
 type DiffResponse struct {
 	SourceCloneID        string             `json:"sourceCloneId"`
 	TargetCloneID        string             `json:"targetCloneId"`
+	SourceBranch         string             `json:"sourceBranch,omitempty"`
+	TargetBranch         string             `json:"targetBranch,omitempty"`
+	CheckpointName       string             `json:"checkpointName,omitempty"`
 	GeneratedAt          time.Time          `json:"generatedAt"`
 	HasSchemaChanges     bool               `json:"hasSchemaChanges"`
 	HasBreakingPostgREST bool               `json:"hasBreakingPostgREST"`

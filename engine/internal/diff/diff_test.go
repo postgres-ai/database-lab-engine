@@ -101,8 +101,12 @@ func addView(s *SchemaSnapshot, v *View) {
 func TestDiffIntrospect_LoadsSnapshot(t *testing.T) {
 	q := &fakeQuerier{results: map[string][][]any{
 		schemasQuery: {{"public"}, {"app"}},
-		tablesQuery:  {{"public", "users", true, false}},
-		viewsQuery:   {{"public", "v_users", " SELECT id FROM public.users;", false}},
+		tablesQuery: {
+			{"public", "users", true, false, "", "", "", ""},
+			{"public", "events", false, false, "RANGE (created_at)", "", "", ""},
+			{"public", "events_2026", false, false, "", "public", "events", "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')"},
+		},
+		viewsQuery: {{"public", "v_users", " SELECT id FROM public.users;", false, []string{"security_invoker=true", "security_barrier=true"}}},
 		columnsQuery: {
 			{"public", "users", "id", "bigint", true, "", "always", ""},
 			{"public", "users", "email", "text", false, "'x'::text", "", ""},
@@ -112,7 +116,7 @@ func TestDiffIntrospect_LoadsSnapshot(t *testing.T) {
 		indexesQuery:     {{"public", "users", "users_email_idx", "CREATE INDEX users_email_idx ON public.users USING btree (email)"}},
 		constraintsQuery: {{"public", "users", "users_pkey", "p", "PRIMARY KEY (id)"}},
 		policiesQuery:    {{"public", "users", "p_read", "select", true, []string{"public"}, "true", ""}},
-		functionsQuery:   {{"public", "f", "a integer", "integer", "f", "CREATE OR REPLACE FUNCTION public.f(a integer)"}},
+		functionsQuery:   {{"public", "f", "a integer", "integer", "integer", "f", "CREATE OR REPLACE FUNCTION public.f(a integer)"}},
 		enumsQuery:       {{"public", "mood", []string{"sad", "happy"}}},
 	}}
 
@@ -133,13 +137,26 @@ func TestDiffIntrospect_LoadsSnapshot(t *testing.T) {
 	assert.Contains(t, users.Indexes, "users_email_idx")
 	assert.Equal(t, []string{"public"}, users.Policies["p_read"].Roles)
 
+	events := snap.Tables[ObjectKey{Schema: "public", Name: "events"}]
+	require.NotNil(t, events)
+	assert.Equal(t, "RANGE (created_at)", events.PartitionBy)
+
+	eventsPart := snap.Tables[ObjectKey{Schema: "public", Name: "events_2026"}]
+	require.NotNil(t, eventsPart)
+	assert.Equal(t, "public", eventsPart.PartitionOfSchema)
+	assert.Equal(t, "events", eventsPart.PartitionOfName)
+	assert.Equal(t, "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')", eventsPart.PartitionBound)
+
 	view := snap.Views[ObjectKey{Schema: "public", Name: "v_users"}]
 	require.NotNil(t, view)
 	assert.Len(t, view.Columns, 1)
+	assert.Equal(t, []string{"security_barrier=true", "security_invoker=true"}, view.Options)
 
-	fn := snap.Functions[ObjectKey{Schema: "public", Name: "f(a integer)"}]
+	fn := snap.Functions[ObjectKey{Schema: "public", Name: "f(integer)"}]
 	require.NotNil(t, fn)
 	assert.Equal(t, KindFunction, fn.Kind)
+	assert.Equal(t, "a integer", fn.Arguments)
+	assert.Equal(t, "integer", fn.IdentityArguments)
 	assert.Equal(t, []string{"sad", "happy"}, snap.Enums[ObjectKey{Schema: "public", Name: "mood"}].Labels)
 }
 
@@ -364,7 +381,7 @@ var idempotentStatement = regexp.MustCompile(`^(create schema if not exists|crea
 	`create (unique )?index (concurrently )?if not exists|drop index (concurrently )?if exists|drop policy if exists|create policy|` +
 	`create or replace (view|function|procedure)|create materialized view if not exists|drop (materialized view|view) if exists|` +
 	`drop (function|procedure) if exists|drop table if exists|drop type if exists|drop schema if exists|` +
-	`alter type .* add value if not exists|do \$dblab\$ begin)`)
+	`alter type .* add value if not exists|do \$dblab(?:_\d+)?\$ begin)`)
 
 func sqlStatements(sql string) []string {
 	var stmts []string
@@ -425,7 +442,7 @@ func TestSQLGen_EveryStatementIsIdempotent(t *testing.T) {
 	require.NotEmpty(t, stmts)
 
 	for _, stmt := range stmts {
-		if strings.HasPrefix(stmt, "end $dblab$") || stmt == ");" || strings.HasPrefix(stmt, "SELECT") || strings.HasPrefix(stmt, "as $function$") {
+		if strings.HasPrefix(stmt, "end $dblab") || stmt == ");" || strings.HasPrefix(stmt, "SELECT") || strings.HasPrefix(stmt, "as $function$") {
 			continue
 		}
 
@@ -461,7 +478,7 @@ func TestSQLGen_Statements(t *testing.T) {
 		`alter table "public"."users" add constraint "users_pkey" primary key (id);`,
 		`alter table "app"."orders" add constraint "orders_user_fk" foreign key (user_id) references public.users(id) on delete cascade;`,
 		`create unique index concurrently if not exists users_email_idx on public.users using btree (email) where (age > 0);`,
-		`drop function if exists "public"."f"(x integer);`,
+		`drop function if exists "public"."f"(integer);`,
 		"create or replace function public.f(x integer)\n returns bigint\n language sql\n immutable\n set search_path to 'public'\n" +
 			"as $function$ SELECT 1 $function$;",
 		`alter table "public"."users" enable row level security;`,
@@ -482,6 +499,7 @@ func TestSQLGen_Statements(t *testing.T) {
 
 	assert.NotContains(t, sql, "ok' after", "a removed label must not be re-added")
 	assert.True(t, strings.HasPrefix(sql, "-- migration generated by dblab schema diff"))
+	assertOrder(t, sql, `create or replace function public.f`, `create table if not exists "app"."orders"`)
 	assertOrder(t, sql, `create table if not exists "app"."orders"`, `add constraint "orders_user_fk"`)
 	assertOrder(t, sql, `add constraint "users_pkey"`, `add constraint "orders_user_fk"`)
 	assertOrder(t, sql, `drop view if exists "public"."v"`, `alter column "age" type bigint`)
@@ -640,6 +658,227 @@ func TestSQLGen_DestructiveSchemaAndEnum(t *testing.T) {
 func TestSQLGen_QuotesIdentifiers(t *testing.T) {
 	assert.Equal(t, `"we""ird"."Name"`, quoteName(`we"ird`, "Name"))
 	assert.Equal(t, `'it''s'`, quoteLiteral("it's"))
+}
+
+func TestSQLGen_CommentInjectionSanitized(t *testing.T) {
+	payload := "foo\nDROP TABLE users;--"
+	crPayload := "bar\r\nDROP TABLE secrets;\x00--"
+
+	assert.Equal(t, "foo DROP TABLE users;--", sanitizeComment(payload))
+	assert.Equal(t, "bar  DROP TABLE secrets; --", sanitizeComment(crPayload))
+
+	src := snapshot(
+		table("public", payload, col("id", "int")),
+		table("public", "items", col("id", "int"), col(crPayload, "text"), col("gen", "int")),
+	)
+	src.Schemas[payload] = struct{}{}
+	src.Enums[ObjectKey{Schema: "public", Name: payload}] = &Enum{Schema: "public", Name: payload, Labels: []string{"a"}}
+	src.Enums[ObjectKey{Schema: "public", Name: "mood"}] = &Enum{Schema: "public", Name: "mood", Labels: []string{"ok", payload}}
+	src.Tables[ObjectKey{Schema: "public", Name: "items"}].PartitionBy = "RANGE (id)"
+
+	dst := snapshot(
+		table("public", "items",
+			col("id", "int"),
+			Column{Name: payload, ColumnSpec: models.ColumnSpec{Type: "text", NotNull: true}},
+			Column{Name: "gen", ColumnSpec: models.ColumnSpec{Type: "int", Identity: "always"}},
+		),
+	)
+	dst.Enums[ObjectKey{Schema: "public", Name: "mood"}] = &Enum{Schema: "public", Name: "mood", Labels: []string{"ok"}}
+	dst.Tables[ObjectKey{Schema: "public", Name: "items"}].PartitionBy = "HASH (id)"
+
+	sql := GenerateMigrationSQL(DiffSchemas(src, dst))
+
+	// strip single-line comments, single-quoted literals, and double-quoted identifiers:
+	// zero injected sql may escape into executable unquoted sql.
+	unquoted := stripCommentsAndQuotes(sql)
+	assert.NotContains(t, unquoted, "DROP TABLE users")
+	assert.NotContains(t, unquoted, "DROP TABLE secrets")
+
+	for _, line := range strings.Split(sql, "\n") {
+		if strings.HasPrefix(line, "--") {
+			assert.NotContains(t, line, "\r")
+			assert.NotContains(t, line, "\x00")
+		}
+	}
+
+	assert.Contains(t, sql, `-- warning: destructive, drops table "public"."foo DROP TABLE users;--" and all its rows`)
+	assert.Contains(t, sql, `-- warning: destructive, drops column "public"."items"."bar  DROP TABLE secrets; --" and its data`)
+	assert.Contains(t, sql, `-- warning: "public"."items"."foo DROP TABLE users;--" is not null without a default`)
+	assert.Contains(t, sql, `-- warning: labels 'foo DROP TABLE users;--' were removed from "public"."mood"`)
+	assert.Contains(t, sql, `-- warning: destructive, drops type "public"."foo DROP TABLE users;--"`)
+	assert.Contains(t, sql, `-- warning: destructive, drops schema "foo DROP TABLE users;--"`)
+	assert.Contains(t, sql, `-- review: partitioning of "public"."items" changed`)
+}
+
+// stripCommentsAndQuotes removes SQL line comments and quoted strings/identifiers so tests can
+// verify no payload escaped into executable unquoted SQL.
+func stripCommentsAndQuotes(sql string) string {
+	var out strings.Builder
+
+	for i := 0; i < len(sql); i++ {
+		switch {
+		case sql[i] == '-' && i+1 < len(sql) && sql[i+1] == '-':
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+
+			out.WriteByte('\n')
+		case sql[i] == '"', sql[i] == '\'':
+			q := sql[i]
+			for i++; i < len(sql); i++ {
+				if sql[i] == q {
+					if i+1 < len(sql) && sql[i+1] == q {
+						i++
+						continue
+					}
+
+					break
+				}
+			}
+		default:
+			out.WriteByte(sql[i])
+		}
+	}
+
+	return out.String()
+}
+
+func TestSQLGen_DollarQuoteBreakout(t *testing.T) {
+	payload := "$dblab$; DROP TABLE x; $dblab$"
+
+	assert.Equal(t, "$dblab$plain$dblab$", dollarQuote("plain"))
+	assert.Equal(t, "$dblab_1$has $dblab$ inside$dblab_1$", dollarQuote("has $dblab$ inside"))
+	assert.Equal(t, "$dblab_2$has $dblab$ and $dblab_1$$dblab_2$", dollarQuote("has $dblab$ and $dblab_1$"))
+
+	src := snapshot(table("public", "t", col("note", "text")))
+	dst := snapshot(table("public", "t", col("note", "text")))
+	dst.Enums[ObjectKey{Schema: "public", Name: "evil_enum"}] = &Enum{Schema: "public", Name: "evil_enum", Labels: []string{"ok", payload}}
+	dst.Tables[ObjectKey{Schema: "public", Name: "t"}].Constraints["t_note_check"] = Constraint{
+		Name: "t_note_check",
+		Type: ConstraintCheck,
+		Def:  "CHECK ((note <> '" + payload + "'::text))",
+	}
+
+	sql := GenerateMigrationSQL(DiffSchemas(src, dst))
+
+	assert.Contains(t, sql, `do $dblab_1$ begin create type "public"."evil_enum" as enum ('ok', '$dblab$; DROP TABLE x; $dblab$');`)
+	assert.Contains(t, sql, "end $dblab_1$;")
+	assert.Contains(t, sql, "do $dblab_1$ begin\n  if not exists (select 1 from pg_constraint where conname = 't_note_check'")
+	assert.NotContains(t, sql, "do $dblab$ begin")
+}
+
+func TestSQLGen_ViewOptions(t *testing.T) {
+	src, dst := snapshot(), snapshot()
+
+	addView(src, &View{Schema: "public", Name: "v_opt_added", Def: "SELECT 1"})
+	addView(dst, &View{Schema: "public", Name: "v_opt_added", Def: "SELECT 1", Options: []string{"security_invoker=true"}})
+
+	addView(src, &View{Schema: "public", Name: "v_opt_removed", Def: "SELECT 1", Options: []string{"security_invoker=true"}})
+	addView(dst, &View{Schema: "public", Name: "v_opt_removed", Def: "SELECT 1"})
+
+	addView(dst, &View{Schema: "public", Name: "v_multi", Def: "SELECT 1",
+		Options: []string{"security_invoker=true", "security_barrier=true", "check_option=local"}})
+	addView(dst, &View{Schema: "public", Name: "mv_opt", Def: "SELECT 1", Materialized: true, Options: []string{"fillfactor=70"}})
+
+	d := DiffSchemas(src, dst)
+	require.Len(t, d.Views, 4)
+
+	sql := GenerateMigrationSQL(d)
+	assert.Contains(t, sql, "create or replace view \"public\".\"v_opt_added\" with (security_invoker = true) as\nSELECT 1;")
+	assert.Contains(t, sql, "create or replace view \"public\".\"v_opt_removed\" as\nSELECT 1;")
+	assert.Contains(t, sql, "create or replace view \"public\".\"v_multi\" with (check_option = local, security_barrier = true, security_invoker = true) as\nSELECT 1;")
+	assert.Contains(t, sql, "create materialized view if not exists \"public\".\"mv_opt\" with (fillfactor = 70) as\nSELECT 1;")
+}
+
+func TestSQLGen_PartitionedTables(t *testing.T) {
+	// child partition name sorts alphabetically before parent to verify topological ordering.
+	srcParent := table("public", "legacy_events", col("id", "bigint"))
+	srcParent.PartitionBy = "RANGE (id)"
+	srcChild := table("public", "z_legacy_p1", col("id", "bigint"))
+	srcChild.PartitionOfSchema, srcChild.PartitionOfName, srcChild.PartitionBound = "public", "legacy_events", "FOR VALUES FROM (0) TO (100)"
+
+	dstParent := table("public", "events", col("id", "bigint"), col("created_at", "timestamptz"), col("region", "text"))
+	dstParent.PartitionBy = "RANGE (created_at)"
+	dstSub := table("public", "a_events_2026", col("id", "bigint"), col("created_at", "timestamptz"), col("region", "text"))
+	dstSub.PartitionOfSchema, dstSub.PartitionOfName = "public", "events"
+	dstSub.PartitionBound = "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')"
+	dstSub.PartitionBy = "LIST (region)"
+	dstLeaf := table("public", "a_events_2026_us", col("id", "bigint"), col("created_at", "timestamptz"), col("region", "text"))
+	dstLeaf.PartitionOfSchema, dstLeaf.PartitionOfName = "public", "a_events_2026"
+	dstLeaf.PartitionBound = "FOR VALUES IN ('us')"
+	dstDefault := table("public", "a_events_default", col("id", "bigint"), col("created_at", "timestamptz"), col("region", "text"))
+	dstDefault.PartitionOfSchema, dstDefault.PartitionOfName = "public", "events"
+	dstDefault.PartitionBound = "DEFAULT"
+
+	d := DiffSchemas(snapshot(srcParent, srcChild), snapshot(dstParent, dstSub, dstLeaf, dstDefault))
+	sql := GenerateMigrationSQL(d)
+
+	assert.Contains(t, sql, "create table if not exists \"public\".\"events\" (\n  \"id\" bigint,\n  \"created_at\" timestamptz,\n  \"region\" text\n) partition by range (created_at);")
+	assert.Contains(t, sql, `create table if not exists "public"."a_events_2026" partition of "public"."events" for values from ('2026-01-01') TO ('2027-01-01') partition by list (region);`)
+	assert.Contains(t, sql, `create table if not exists "public"."a_events_2026_us" partition of "public"."a_events_2026" for values in ('us');`)
+	assert.Contains(t, sql, `create table if not exists "public"."a_events_default" partition of "public"."events" default;`)
+
+	assertOrder(t, sql, `create table if not exists "public"."events"`, `create table if not exists "public"."a_events_2026"`)
+	assertOrder(t, sql, `create table if not exists "public"."a_events_2026"`, `create table if not exists "public"."a_events_2026_us"`)
+	assertOrder(t, sql, `drop table if exists "public"."z_legacy_p1";`, `drop table if exists "public"."legacy_events";`)
+}
+
+func TestSQLGen_FunctionIdentityAndOrdering(t *testing.T) {
+	src, dst := snapshot(), snapshot()
+
+	// reverse-alphabetical parameter rename (z -> a) must produce one modified diff with drop-before-create.
+	addFunction(src, &Function{
+		Schema: "public", Name: "norm", Arguments: "z text", IdentityArguments: "text", Result: "text", Kind: KindFunction,
+		Def: "CREATE OR REPLACE FUNCTION public.norm(z text)\n RETURNS text\n LANGUAGE sql\n IMMUTABLE\nAS $function$ SELECT lower(z) $function$",
+	})
+	addFunction(dst, &Function{
+		Schema: "public", Name: "norm", Arguments: "a text", IdentityArguments: "text", Result: "text", Kind: KindFunction,
+		Def: "CREATE OR REPLACE FUNCTION public.norm(a text)\n RETURNS text\n LANGUAGE sql\n IMMUTABLE\nAS $function$ SELECT lower(a) $function$",
+	})
+
+	// new table with default, check constraint, and functional index referencing public.norm.
+	newTable := table("public", "docs", Column{Name: "slug", ColumnSpec: models.ColumnSpec{Type: "text", Default: "public.norm('x')"}})
+	newTable.Constraints["docs_slug_chk"] = Constraint{Name: "docs_slug_chk", Type: ConstraintCheck, Def: "CHECK ((public.norm(slug) = slug))"}
+	newTable.Indexes["docs_slug_idx"] = Index{Name: "docs_slug_idx", Def: "CREATE INDEX docs_slug_idx ON public.docs USING btree (public.norm(slug))"}
+	dst.Tables[ObjectKey{Schema: "public", Name: "docs"}] = newTable
+
+	d := DiffSchemas(src, dst)
+	require.Len(t, d.Functions, 1)
+	assert.Equal(t, models.DiffModified, d.Functions[0].Change)
+	assert.Equal(t, "z text", d.Functions[0].SourceArguments)
+	assert.Equal(t, "a text", d.Functions[0].Arguments)
+	assert.Equal(t, "text", d.Functions[0].IdentityArguments)
+
+	sql := GenerateMigrationSQL(d)
+	assertOrder(t, sql, `drop function if exists "public"."norm"(text);`, `create or replace function public.norm(a text)`)
+	assertOrder(t, sql, `create or replace function public.norm(a text)`, `create table if not exists "public"."docs"`)
+	assertOrder(t, sql, `create or replace function public.norm(a text)`, `add constraint "docs_slug_chk"`)
+	assertOrder(t, sql, `create or replace function public.norm(a text)`, `create index concurrently if not exists docs_slug_idx`)
+
+	// postgrest must flag parameter renames as breaking rpc signature changes.
+	warnings := DetectPostgRESTBreaking(d, dst, nil)
+	assert.Contains(t, postgrestCodes(warnings), "breaking:rpc_signature_changed:public.norm(a text)")
+}
+
+func TestIdentityArgTypes(t *testing.T) {
+	testCases := []struct {
+		in   string
+		want string
+	}{
+		{in: "", want: ""},
+		{in: "a integer", want: "integer"},
+		{in: "a integer, b text", want: "integer, text"},
+		{in: "integer, character varying", want: "integer, character varying"},
+		{in: "x timestamp with time zone, y double precision", want: "timestamp with time zone, double precision"},
+		{in: "IN a integer, OUT b text, INOUT c bigint", want: "integer, bigint"},
+		{in: `VARIADIC "my vals" integer[]`, want: "integer[]"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, identityArgTypes(tc.in))
+		})
+	}
 }
 
 func postgrestCodes(warnings []models.PostgRESTWarning) []string {
