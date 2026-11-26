@@ -116,7 +116,8 @@ func (a *Assistant) Register(ctx context.Context) error {
 	}
 
 	go func() {
-		if err := a.client.RunContext(ctx); err != nil && !errors.Is(err, context.Canceled) { //nolint:staticcheck // SA4023: slack-go RunContext return signature varies by version
+		//nolint:staticcheck // SA4023: slack-go RunContext return signature varies by version
+		if err := a.client.RunContext(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			log.Errf("failed to run slack SocketMode assistant: %s", err)
 		}
 	}()

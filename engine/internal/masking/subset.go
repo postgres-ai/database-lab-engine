@@ -87,6 +87,7 @@ func BuildSubsetPlan(
 	}
 
 	excluded := make(map[string]bool, len(excludedTables))
+
 	for t, v := range excludedTables {
 		if v {
 			excluded[models.NormalizeTableName("", t)] = true
@@ -184,6 +185,7 @@ func buildFKAdjacency(
 			}
 
 			parentsOf[childQN] = append(parentsOf[childQN], fk)
+
 			if parentQN != childQN {
 				childrenOf[parentQN] = appendUnique(childrenOf[parentQN], childQN)
 			}
@@ -388,6 +390,7 @@ func topologicalOrder(
 	for len(queue) > 0 {
 		curr := queue[0]
 		queue = queue[1:]
+
 		order = append(order, curr)
 
 		nextChildren := append([]string(nil), dependents[curr]...)
@@ -528,6 +531,7 @@ func (b *subsetQueryBuilder) buildRootSQL(
 	}
 
 	sort.Strings(b.deps)
+
 	allPreds := append([]string{aliasedRootPred}, parentPreds...)
 
 	return fmt.Sprintf("select r.* from %s as r where %s;",
@@ -536,6 +540,7 @@ func (b *subsetQueryBuilder) buildRootSQL(
 
 func (b *subsetQueryBuilder) buildChildSQL(qn, quotedTbl string) (string, []string, error) {
 	var predicates []string
+
 	pendingBytes := 0
 
 	visited := map[string]bool{qn: true}
@@ -553,6 +558,7 @@ func (b *subsetQueryBuilder) buildChildSQL(qn, quotedTbl string) (string, []stri
 			stageTbl := stagingTableIdent(parentQN)
 			pred := fmt.Sprintf(sqlExistsFmt, stageTbl, pAlias, strings.Join(joinConds, sqlAndSep))
 			pendingBytes += len(pred) + len(sqlAndSep)
+
 			if err := b.checkSQLBudget(pendingBytes); err != nil {
 				return "", nil, err
 			}
@@ -592,6 +598,7 @@ func (b *subsetQueryBuilder) buildChildSQL(qn, quotedTbl string) (string, []stri
 
 		pred := fmt.Sprintf(sqlExistsFmt, quoteQualifiedTable(parentQN), pAlias, whereClause)
 		pendingBytes += len(pred) + len(sqlAndSep)
+
 		if err := b.checkSQLBudget(pendingBytes); err != nil {
 			return "", nil, err
 		}
@@ -662,6 +669,7 @@ func (b *subsetQueryBuilder) buildChildInclusionPredicate(
 	visited map[string]bool,
 ) (string, bool, error) {
 	var preds []string
+
 	pendingBytes := 0
 
 	for _, fk := range b.parentsOf[qn] {
@@ -678,6 +686,7 @@ func (b *subsetQueryBuilder) buildChildInclusionPredicate(
 			stageTbl := stagingTableIdent(parentQN)
 			pred := fmt.Sprintf(sqlExistsFmt, stageTbl, pAlias, strings.Join(joinConds, sqlAndSep))
 			pendingBytes += len(pred) + len(sqlAndSep)
+
 			if err := b.checkSQLBudget(pendingBytes); err != nil {
 				return "", false, err
 			}
@@ -711,6 +720,7 @@ func (b *subsetQueryBuilder) buildChildInclusionPredicate(
 
 		pred := fmt.Sprintf(sqlExistsFmt, quoteQualifiedTable(parentQN), pAlias, whereClause)
 		pendingBytes += len(pred) + len(sqlAndSep)
+
 		if err := b.checkSQLBudget(pendingBytes); err != nil {
 			return "", false, err
 		}
@@ -730,6 +740,7 @@ func (b *subsetQueryBuilder) buildParentInclusionPredicate(
 	visited map[string]bool,
 ) (string, bool, error) {
 	var preds []string
+
 	pendingBytes := 0
 
 	for _, childQN := range b.childrenOf[qn] {
@@ -751,6 +762,7 @@ func (b *subsetQueryBuilder) buildParentInclusionPredicate(
 				stageTbl := stagingTableIdent(childQN)
 				pred := fmt.Sprintf(sqlExistsFmt, stageTbl, cAlias, strings.Join(joinConds, sqlAndSep))
 				pendingBytes += len(pred) + len(" or ")
+
 				if err := b.checkSQLBudget(pendingBytes); err != nil {
 					return "", false, err
 				}
@@ -784,6 +796,7 @@ func (b *subsetQueryBuilder) buildParentInclusionPredicate(
 
 			pred := fmt.Sprintf(sqlExistsFmt, quoteQualifiedTable(childQN), cAlias, whereClause)
 			pendingBytes += len(pred) + len(" or ")
+
 			if err := b.checkSQLBudget(pendingBytes); err != nil {
 				return "", false, err
 			}
@@ -963,6 +976,7 @@ func appendUnique(slice []string, item string) []string {
 
 func sortedKeys(m map[string]bool) []string {
 	keys := make([]string, 0, len(m))
+
 	for k, v := range m {
 		if v {
 			keys = append(keys, k)

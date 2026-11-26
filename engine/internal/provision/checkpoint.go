@@ -35,6 +35,8 @@ const (
 	// pendingRewindFilePrefix names the per-revision marker file persisted in CloneRevisionLocation
 	// (the parent directory of the clone's revision dataset) while a rewind is in flight.
 	pendingRewindFilePrefix = ".dblab_pending_rewind_r"
+
+	pendingRewindFilePerm = 0o600
 )
 
 // RewindState records an in-flight rewind on disk so an engine restart knows to bring the clone
@@ -181,7 +183,7 @@ func writePendingRewindFile(pool *resources.Pool, clone *models.Clone, state Rew
 		return fmt.Errorf("failed to write pending rewind state: %w", err)
 	}
 
-	if err := tmpFile.Chmod(0600); err != nil {
+	if err := tmpFile.Chmod(pendingRewindFilePerm); err != nil {
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpPath)
 

@@ -167,15 +167,13 @@ func (s *Server) runSyncHealthPoller(ctx context.Context, interval time.Duration
 	}
 }
 
-func (s *Server) pollSyncHealthOnce(ctx context.Context) (*models.Sync, bool) {
+func (s *Server) pollSyncHealthOnce(ctx context.Context) {
 	if s.Retrieval == nil || s.Retrieval.State.Mode() != models.Physical {
-		return nil, false
+		return
 	}
 
 	st, err := s.Retrieval.ReportSyncStatus(ctx)
 	s.syncLagMonitor().Evaluate(ctx, sampleFromSyncStatus(st, err))
-
-	return st, true
 }
 
 func sampleFromSyncStatus(st *models.Sync, err error) physical.SyncHealthSample {
@@ -327,6 +325,7 @@ func resolveParityMinorCheck(
 
 func (s *Server) getSyncHealth(w http.ResponseWriter, r *http.Request) {
 	mode := "unknown"
+
 	var syncStatus *models.Sync
 
 	mon := s.syncLagMonitor()

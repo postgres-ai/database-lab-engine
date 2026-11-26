@@ -410,54 +410,47 @@ func partitionDepth(key ObjectKey, parents map[ObjectKey]ObjectKey) int {
 
 // orderTablesForCreate returns added tables with parent partitioned tables before their child partitions.
 func orderTablesForCreate(tables []models.TableDiff) []models.TableDiff {
-	added := make([]models.TableDiff, 0, len(tables))
-	parents := map[ObjectKey]ObjectKey{}
-
-	for _, t := range tables {
-		if t.Change != models.DiffAdded {
-			continue
-		}
-
-		added = append(added, t)
-		if parent, ok := partitionParentKey(t, true); ok {
-			parents[ObjectKey{Schema: t.Schema, Name: t.Name}] = parent
-		}
-	}
-
-	slices.SortStableFunc(added, func(a, b models.TableDiff) int {
-		da := partitionDepth(ObjectKey{Schema: a.Schema, Name: a.Name}, parents)
-		db := partitionDepth(ObjectKey{Schema: b.Schema, Name: b.Name}, parents)
-
-		return cmp.Compare(da, db)
-	})
-
-	return added
+	return orderTablesForChange(tables, models.DiffAdded, true, true)
 }
 
 // orderTablesForDrop returns dropped tables with child partitions before their parent partitioned tables.
 func orderTablesForDrop(tables []models.TableDiff) []models.TableDiff {
-	dropped := make([]models.TableDiff, 0, len(tables))
+	return orderTablesForChange(tables, models.DiffDropped, false, false)
+}
+
+func orderTablesForChange(
+	tables []models.TableDiff,
+	change models.DiffChange,
+	useTargetParent bool,
+	parentsFirst bool,
+) []models.TableDiff {
+	ordered := make([]models.TableDiff, 0, len(tables))
 	parents := map[ObjectKey]ObjectKey{}
 
 	for _, t := range tables {
-		if t.Change != models.DiffDropped {
+		if t.Change != change {
 			continue
 		}
 
-		dropped = append(dropped, t)
-		if parent, ok := partitionParentKey(t, false); ok {
+		ordered = append(ordered, t)
+
+		if parent, ok := partitionParentKey(t, useTargetParent); ok {
 			parents[ObjectKey{Schema: t.Schema, Name: t.Name}] = parent
 		}
 	}
 
-	slices.SortStableFunc(dropped, func(a, b models.TableDiff) int {
+	slices.SortStableFunc(ordered, func(a, b models.TableDiff) int {
 		da := partitionDepth(ObjectKey{Schema: a.Schema, Name: a.Name}, parents)
 		db := partitionDepth(ObjectKey{Schema: b.Schema, Name: b.Name}, parents)
+
+		if parentsFirst {
+			return cmp.Compare(da, db)
+		}
 
 		return cmp.Compare(db, da)
 	})
 
-	return dropped
+	return ordered
 }
 
 func createTableStatements(t models.TableDiff) []string {

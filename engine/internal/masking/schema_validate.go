@@ -525,8 +525,8 @@ func validateCheckConstraints(tbl models.TableSchema, colName string, rule model
 		}
 
 		exprLower := strings.ToLower(chk.Expression)
-		chkNameMsg := truncateForMsg(chk.Name, maxConstraintExprMsgLen)
-		chkExprMsg := truncateForMsg(chk.Expression, maxConstraintExprMsgLen)
+		chkNameMsg := truncateForMsg(chk.Name)
+		chkExprMsg := truncateForMsg(chk.Expression)
 
 		if strings.Contains(exprLower, "@") &&
 			rule.Transform != models.TransformFormatPreservingEmail &&
@@ -586,8 +586,8 @@ func validateFunctionalIndexes(tbl models.TableSchema, colName string, rule mode
 			continue
 		}
 
-		idxNameMsg := truncateForMsg(idx.Name, maxConstraintExprMsgLen)
-		idxExprMsg := truncateForMsg(idx.Expression, maxConstraintExprMsgLen)
+		idxNameMsg := truncateForMsg(idx.Name)
+		idxExprMsg := truncateForMsg(idx.Expression)
 
 		if idx.Unique && (rule.Transform == models.TransformRedact || rule.Transform == models.TransformNullify) {
 			issues = append(issues, ValidationIssue{
@@ -619,17 +619,14 @@ func validateFunctionalIndexes(tbl models.TableSchema, colName string, rule mode
 	return issues
 }
 
-func truncateForMsg(s string, maxLen int) string {
-	if maxLen <= 0 || len(s) <= maxLen {
+func truncateForMsg(s string) string {
+	if len(s) <= maxConstraintExprMsgLen {
 		return s
 	}
 
 	const ellipsis = "..."
-	if maxLen <= len(ellipsis) {
-		return s[:maxLen]
-	}
 
-	limit := maxLen - len(ellipsis)
+	limit := maxConstraintExprMsgLen - len(ellipsis)
 	cut := 0
 
 	for i := range s {

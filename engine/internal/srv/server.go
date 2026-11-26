@@ -54,42 +54,42 @@ const metricsCollectionInterval = 15 * time.Second
 
 // Server defines an HTTP server of the Database Lab.
 type Server struct {
-	validator        validator.Service
-	Cloning          *cloning.Base
-	provisioner      *provision.Provisioner
-	Config           *srvCfg.Config
-	configMu         sync.RWMutex
-	retention        srvCfg.Retention
-	retentionMu      sync.RWMutex
-	globalCfg        global.Config
-	globalMu         sync.RWMutex
-	engProps         *global.EngineProps
-	Retrieval        *retrieval.Retrieval
-	Platform         *platform.Service
-	Observer         *observer.Observer
-	billingSvc       *billing.Billing
-	wsService        WSService
-	httpSrv          *http.Server
-	docker           *client.Client
-	pm               *pool.Manager
-	tm               *telemetry.Agent
-	startedAt        *models.LocalTime
-	filtering        *log.Filtering
-	reloadFn         func(server *Server) error
-	webhookCh        chan webhooks.EventTyper
-	metricsRegistry  *prometheus.Registry
-	metricsCollector *metrics.Collector
-	metricsCancel    context.CancelFunc
-	imageRegistry    *probe.Registry
-	syncMonitor      *physical.SyncLagMonitor
-	syncMonitorOnce  sync.Once
+	validator            validator.Service
+	Cloning              *cloning.Base
+	provisioner          *provision.Provisioner
+	Config               *srvCfg.Config
+	configMu             sync.RWMutex
+	retention            srvCfg.Retention
+	retentionMu          sync.RWMutex
+	globalCfg            global.Config
+	globalMu             sync.RWMutex
+	engProps             *global.EngineProps
+	Retrieval            *retrieval.Retrieval
+	Platform             *platform.Service
+	Observer             *observer.Observer
+	billingSvc           *billing.Billing
+	wsService            WSService
+	httpSrv              *http.Server
+	docker               *client.Client
+	pm                   *pool.Manager
+	tm                   *telemetry.Agent
+	startedAt            *models.LocalTime
+	filtering            *log.Filtering
+	reloadFn             func(server *Server) error
+	webhookCh            chan webhooks.EventTyper
+	metricsRegistry      *prometheus.Registry
+	metricsCollector     *metrics.Collector
+	metricsCancel        context.CancelFunc
+	imageRegistry        *probe.Registry
+	syncMonitor          *physical.SyncLagMonitor
+	syncMonitorOnce      sync.Once
 	governanceOnce       sync.Once
 	governance           *governanceAPI
 	governancePolicyPath string
 	joeService           *joe.Service
-	cdcTrackerMu     sync.Mutex
-	cdcTracker       *logicalcdc.StatusTracker
-	v5API            *v5.API
+	cdcTrackerMu         sync.Mutex
+	cdcTracker           *logicalcdc.StatusTracker
+	v5API                *v5.API
 }
 
 // WSService defines a service to manage web-sockets.

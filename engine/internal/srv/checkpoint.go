@@ -24,8 +24,8 @@ type checkpointService interface {
 }
 
 type checkpointHandlers struct {
-	svc      checkpointService
-	getClone func(cloneID string) (*models.Clone, error)
+	svc       checkpointService
+	getClone  func(cloneID string) (*models.Clone, error)
 	authorize func(r *http.Request, clone *models.Clone) error
 	// isObserved reports whether an observation session watches the clone.
 	isObserved func(cloneID string) bool
@@ -125,6 +125,7 @@ func (h checkpointHandlers) list(w http.ResponseWriter, r *http.Request) {
 func (h checkpointHandlers) rewind(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	cloneID, name := vars["id"], vars["name"]
+
 	if !h.authorizeClone(w, r, cloneID) {
 		return
 	}
@@ -150,6 +151,7 @@ func (h checkpointHandlers) rewind(w http.ResponseWriter, r *http.Request) {
 func (h checkpointHandlers) delete(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	cloneID := vars["id"]
+
 	if !h.authorizeClone(w, r, cloneID) {
 		return
 	}

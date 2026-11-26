@@ -39,14 +39,15 @@ const (
 	// DefaultMaxOverlayBytes is the default per-branch disk quota (256 MiB) for CoW overlay objects.
 	DefaultMaxOverlayBytes int64 = 256 << 20
 
-	defaultUpstreamTimeout = 15 * time.Second
-	headerStorageSource    = "X-DBLab-Storage-Source"
-	storageSourceOverlay   = "overlay"
-	storageSourceUpstream  = "upstream"
-	storageSourceTombstone = "tombstone"
-	storageSourceSynthetic = "synthetic-placeholder"
-	overlayDirPerm         = 0o700
-	mimeSniffBytes         = 512
+	defaultUpstreamTimeout   = 15 * time.Second
+	defaultUpstreamKeepAlive = 30 * time.Second
+	headerStorageSource      = "X-DBLab-Storage-Source"
+	storageSourceOverlay     = "overlay"
+	storageSourceUpstream    = "upstream"
+	storageSourceTombstone   = "tombstone"
+	storageSourceSynthetic   = "synthetic-placeholder"
+	overlayDirPerm           = 0o700
+	mimeSniffBytes           = 512
 )
 
 var (
@@ -135,6 +136,7 @@ func NewStorageProxy(
 	opt := storageProxyOptions{
 		maxOverlayBytes: DefaultMaxOverlayBytes,
 	}
+
 	for _, fn := range opts {
 		if fn != nil {
 			fn(&opt)
@@ -210,7 +212,7 @@ func buildSafeUpstreamHTTPClient(base *http.Client, allowLoopback bool) *http.Cl
 
 	dialer := &net.Dialer{
 		Timeout:   defaultUpstreamTimeout,
-		KeepAlive: 30 * time.Second,
+		KeepAlive: defaultUpstreamKeepAlive,
 		Control:   makeUpstreamDialControl(allowLoopback),
 	}
 
@@ -218,13 +220,11 @@ func buildSafeUpstreamHTTPClient(base *http.Client, allowLoopback bool) *http.Cl
 	case *http.Transport:
 		cloned := tr.Clone()
 		cloned.DialContext = dialer.DialContext
-		cloned.Dial = nil
 		clientCopy.Transport = cloned
 	case nil:
 		if defTr, ok := http.DefaultTransport.(*http.Transport); ok {
 			cloned := defTr.Clone()
 			cloned.DialContext = dialer.DialContext
-			cloned.Dial = nil
 			clientCopy.Transport = cloned
 		} else {
 			clientCopy.Transport = &http.Transport{DialContext: dialer.DialContext}
@@ -476,6 +476,7 @@ func (p *StorageProxy) handleWrite(w http.ResponseWriter, r *http.Request, bucke
 	written, err := io.Copy(io.MultiWriter(tmp, hasher, sniff), limited)
 	if err != nil {
 		_ = tmp.Close()
+
 		http.Error(w, "failed to read object body", http.StatusBadRequest)
 
 		return
@@ -523,6 +524,7 @@ func (p *StorageProxy) handleWrite(w http.ResponseWriter, r *http.Request, bucke
 
 	renamed = true
 	p.overlayBytes = newTotal
+
 	if p.overlayBytes < 0 {
 		p.overlayBytes = 0
 	}

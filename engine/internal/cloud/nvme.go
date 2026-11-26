@@ -157,7 +157,8 @@ func GenerateL2ARCSLOGPlan(pool PoolPlan, nvmeDevices []string) (PoolPlan, error
 	}
 
 	pool.Warnings = append(pool.Warnings,
-		"l2arc/slog is optional and postponed for most setups; prefer ephemeral nvme with fast reseed for smaller dbs, or a 3-node cluster (2 standbys) for ha",
+		"l2arc/slog is optional and postponed for most setups; "+
+			"prefer ephemeral nvme with fast reseed for smaller dbs, or a 3-node cluster (2 standbys) for ha",
 		"after a stop the cache and log devices come back empty; import with zpool import -m and re-add them")
 
 	return pool, nil
@@ -219,6 +220,7 @@ func GenerateMultiDiskPlan(p models.CloudProfileConfig, devicePrefix string) (Po
 	}
 
 	vdevs := int(math.Ceil(v.TargetTiB / (diskSize * float64(dataPerVdev))))
+
 	disks := vdevs * width
 	if disks > MaxPoolDisks {
 		return PoolPlan{}, fmt.Errorf("pool plan requires %d disks, which exceeds maximum %d", disks, MaxPoolDisks)

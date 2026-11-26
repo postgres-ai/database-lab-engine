@@ -406,11 +406,13 @@ func classifyColumn(qualifiedTable string, col models.ColumnSchema) (PIIFinding,
 
 		if nameMatch {
 			confidence += piiNameMatchConfidence
+
 			evidence = append(evidence, fmt.Sprintf("column_name_match:%s", pat.category))
 		}
 
 		if sampleMatches > 0 && sampleRatio >= piiMinSampleMatchRatio {
 			confidence += piiSampleConfidenceScale * sampleRatio
+
 			evidence = append(evidence, fmt.Sprintf(
 				"sample_pattern_match:%s:%d/%d", pat.category, sampleMatches, nonEmptySamples,
 			))

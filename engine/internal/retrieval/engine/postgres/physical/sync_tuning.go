@@ -467,94 +467,85 @@ func (m *SyncLagMonitor) evaluateAlertsLocked(sample SyncHealthSample, now time.
 		}
 	}
 
-	if !sample.PostgresUp {
-		promoteSeverity(SyncSeverityCritical)
+	addAlert := func(sev SyncAlertSeverity, kind, msg string, stallIntervals int) {
+		promoteSeverity(sev)
+
 		alerts = append(alerts, SyncAlert{
-			Severity:        SyncSeverityCritical,
-			Kind:            "down",
-			Message:         "Sync PostgreSQL instance is not accepting connections or exited.",
+			Severity:        sev,
+			Kind:            kind,
+			Message:         msg,
 			LagSeconds:      sample.ReplayLagSeconds,
 			BacklogBytes:    sample.WALBacklogBytes,
 			LastReplayedLSN: sample.LastReplayedLSN,
+			StallIntervals:  stallIntervals,
 			Timestamp:       now,
 		})
+	}
+
+	if !sample.PostgresUp {
+		addAlert(
+			SyncSeverityCritical,
+			"down",
+			"Sync PostgreSQL instance is not accepting connections or exited.",
+			0,
+		)
 	}
 
 	switch {
 	case sample.ReplayLagSeconds >= m.cfg.CriticalLagSeconds:
-		promoteSeverity(SyncSeverityCritical)
-		alerts = append(alerts, SyncAlert{
-			Severity: SyncSeverityCritical,
-			Kind:     "lag",
-			Message: fmt.Sprintf(
+		addAlert(
+			SyncSeverityCritical,
+			"lag",
+			fmt.Sprintf(
 				"WAL replay lag %.1fs exceeded critical threshold %.1fs.",
 				sample.ReplayLagSeconds, m.cfg.CriticalLagSeconds,
 			),
-			LagSeconds:      sample.ReplayLagSeconds,
-			BacklogBytes:    sample.WALBacklogBytes,
-			LastReplayedLSN: sample.LastReplayedLSN,
-			Timestamp:       now,
-		})
+			0,
+		)
 	case sample.ReplayLagSeconds >= m.cfg.WarnLagSeconds:
-		promoteSeverity(SyncSeverityWarning)
-		alerts = append(alerts, SyncAlert{
-			Severity: SyncSeverityWarning,
-			Kind:     "lag",
-			Message: fmt.Sprintf(
+		addAlert(
+			SyncSeverityWarning,
+			"lag",
+			fmt.Sprintf(
 				"WAL replay lag %.1fs exceeded warning threshold %.1fs.",
 				sample.ReplayLagSeconds, m.cfg.WarnLagSeconds,
 			),
-			LagSeconds:      sample.ReplayLagSeconds,
-			BacklogBytes:    sample.WALBacklogBytes,
-			LastReplayedLSN: sample.LastReplayedLSN,
-			Timestamp:       now,
-		})
+			0,
+		)
 	}
 
 	switch {
 	case sample.WALBacklogBytes >= m.cfg.CriticalBacklogBytes:
-		promoteSeverity(SyncSeverityCritical)
-		alerts = append(alerts, SyncAlert{
-			Severity: SyncSeverityCritical,
-			Kind:     "backlog",
-			Message: fmt.Sprintf(
+		addAlert(
+			SyncSeverityCritical,
+			"backlog",
+			fmt.Sprintf(
 				"WAL backlog %d bytes exceeded critical threshold %d bytes.",
 				sample.WALBacklogBytes, m.cfg.CriticalBacklogBytes,
 			),
-			LagSeconds:      sample.ReplayLagSeconds,
-			BacklogBytes:    sample.WALBacklogBytes,
-			LastReplayedLSN: sample.LastReplayedLSN,
-			Timestamp:       now,
-		})
+			0,
+		)
 	case sample.WALBacklogBytes >= m.cfg.WarnBacklogBytes:
-		promoteSeverity(SyncSeverityWarning)
-		alerts = append(alerts, SyncAlert{
-			Severity: SyncSeverityWarning,
-			Kind:     "backlog",
-			Message: fmt.Sprintf(
+		addAlert(
+			SyncSeverityWarning,
+			"backlog",
+			fmt.Sprintf(
 				"WAL backlog %d bytes exceeded warning threshold %d bytes.",
 				sample.WALBacklogBytes, m.cfg.WarnBacklogBytes,
 			),
-			LagSeconds:      sample.ReplayLagSeconds,
-			BacklogBytes:    sample.WALBacklogBytes,
-			LastReplayedLSN: sample.LastReplayedLSN,
-			Timestamp:       now,
-		})
+			0,
+		)
 	}
 
 	if m.stallCount >= m.cfg.StallIntervals {
 		stalled = true
-		promoteSeverity(SyncSeverityCritical)
-		alerts = append(alerts, SyncAlert{
-			Severity:        SyncSeverityCritical,
-			Kind:            "stall",
-			Message:         fmt.Sprintf("WAL replay LSN %s has not advanced for %d consecutive intervals.", sample.LastReplayedLSN, m.stallCount),
-			LagSeconds:      sample.ReplayLagSeconds,
-			BacklogBytes:    sample.WALBacklogBytes,
-			LastReplayedLSN: sample.LastReplayedLSN,
-			StallIntervals:  m.stallCount,
-			Timestamp:       now,
-		})
+
+		addAlert(
+			SyncSeverityCritical,
+			"stall",
+			fmt.Sprintf("WAL replay LSN %s has not advanced for %d consecutive intervals.", sample.LastReplayedLSN, m.stallCount),
+			m.stallCount,
+		)
 	}
 
 	return alerts, severity, stalled
@@ -726,9 +717,11 @@ func RecommendSyncTuning(hostRAMBytes uint64, pgMajor int) SyncTuningRecommendat
 		))
 	case pgMajor == 0:
 		ioWorkers = 0
+
 		notes = append(notes, "PostgreSQL major version was not detected; omitted PG18+ io_method/io_workers parameters.")
 	default:
 		ioWorkers = 0
+
 		notes = append(notes, fmt.Sprintf(
 			"Omitted io_method/io_workers because PostgreSQL %d does not support PG18+ asynchronous I/O GUCs.",
 			pgMajor,

@@ -20,6 +20,9 @@ const (
 	providerLibc    = "libc"
 	providerICU     = "icu"
 	providerBuiltin = "builtin"
+
+	archLinuxAMD64 = "linux/amd64"
+	archLinuxARM64 = "linux/arm64"
 )
 
 // GlibcEntry maps a GNU libc version to the curated LTS OS base image and
@@ -44,7 +47,7 @@ var curatedGlibcMatrix = []GlibcEntry{
 		Distro:          "debian-11",
 		DistroCodename:  "bullseye",
 		BaseImage:       "debian:bullseye-slim",
-		SupportedArches: []string{"linux/amd64", "linux/arm64"},
+		SupportedArches: []string{archLinuxAMD64, archLinuxARM64},
 		LTSUntil:        "2026-08",
 		Deprecated:      true,
 		Notes:           "Matches Debian 11 Bullseye and Ubuntu 20.04 Focal (glibc 2.31). Legacy LTS; plan collation reindex and OS upgrade.",
@@ -55,7 +58,7 @@ var curatedGlibcMatrix = []GlibcEntry{
 		Distro:          "ubuntu-22.04",
 		DistroCodename:  "jammy",
 		BaseImage:       "ubuntu:22.04",
-		SupportedArches: []string{"linux/amd64", "linux/arm64"},
+		SupportedArches: []string{archLinuxAMD64, archLinuxARM64},
 		LTSUntil:        "2027-04",
 		Notes:           "Matches Ubuntu 22.04 Jammy LTS (glibc 2.35).",
 	},
@@ -65,7 +68,7 @@ var curatedGlibcMatrix = []GlibcEntry{
 		Distro:          "debian-12",
 		DistroCodename:  "bookworm",
 		BaseImage:       "debian:bookworm-slim",
-		SupportedArches: []string{"linux/amd64", "linux/arm64"},
+		SupportedArches: []string{archLinuxAMD64, archLinuxARM64},
 		LTSUntil:        "2028-06",
 		Notes:           "Matches Debian 12 Bookworm LTS (glibc 2.36); default base for PostgreSQL 14–18.",
 	},
@@ -75,7 +78,7 @@ var curatedGlibcMatrix = []GlibcEntry{
 		Distro:          "ubuntu-24.04",
 		DistroCodename:  "noble",
 		BaseImage:       "ubuntu:24.04",
-		SupportedArches: []string{"linux/amd64", "linux/arm64"},
+		SupportedArches: []string{archLinuxAMD64, archLinuxARM64},
 		LTSUntil:        "2029-05",
 		Notes:           "Matches Ubuntu 24.04 Noble Numbat LTS (glibc 2.39).",
 	},
@@ -85,7 +88,7 @@ var curatedGlibcMatrix = []GlibcEntry{
 		Distro:          "debian-13",
 		DistroCodename:  "trixie",
 		BaseImage:       "debian:trixie-slim",
-		SupportedArches: []string{"linux/amd64", "linux/arm64"},
+		SupportedArches: []string{archLinuxAMD64, archLinuxARM64},
 		LTSUntil:        "2030-06",
 		Notes:           "Matches Debian 13 Trixie (glibc 2.41); recommended base for PostgreSQL 18 and 19.",
 	},
@@ -94,6 +97,7 @@ var curatedGlibcMatrix = []GlibcEntry{
 // GlibcMatrix returns a copy of the curated OS/glibc matrix.
 func GlibcMatrix() []GlibcEntry {
 	out := make([]GlibcEntry, len(curatedGlibcMatrix))
+
 	for i, entry := range curatedGlibcMatrix {
 		cp := entry
 		cp.SupportedArches = append([]string(nil), entry.SupportedArches...)
@@ -172,10 +176,10 @@ func normalizeArch(arch string) string {
 	switch strings.ToLower(strings.TrimSpace(arch)) {
 	case "":
 		return ""
-	case "amd64", "x86_64", "linux/amd64":
-		return "linux/amd64"
-	case "arm64", "aarch64", "linux/arm64":
-		return "linux/arm64"
+	case "amd64", "x86_64", archLinuxAMD64:
+		return archLinuxAMD64
+	case "arm64", "aarch64", archLinuxARM64:
+		return archLinuxARM64
 	default:
 		return strings.ToLower(strings.TrimSpace(arch))
 	}

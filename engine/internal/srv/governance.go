@@ -536,6 +536,7 @@ func (g *governanceAPI) createSubclones(w http.ResponseWriter, r *http.Request) 
 	templateDB, sourceDB, err := resolveTemplateTarget(clone, req)
 	if err != nil {
 		api.SendError(w, r, err)
+
 		return
 	}
 
@@ -559,6 +560,7 @@ func (g *governanceAPI) createSubclones(w http.ResponseWriter, r *http.Request) 
 	warnings, err := g.preflight(ctx, conn, clone, templateDB, sourceDB, req)
 	if err != nil {
 		api.SendError(w, r, err)
+
 		return
 	}
 
@@ -590,6 +592,7 @@ func (g *governanceAPI) createSubclones(w http.ResponseWriter, r *http.Request) 
 		}
 
 		api.SendError(w, r, err)
+
 		return
 	}
 
@@ -629,6 +632,7 @@ func (g *governanceAPI) preflight(
 	}
 
 	countDB := templateDB
+
 	if sourceDB != "" {
 		exists, err := cloning.DatabaseExists(ctx, conn, templateDB)
 		if err != nil {
@@ -821,6 +825,7 @@ func (g *governanceAPI) setPolicy(w http.ResponseWriter, r *http.Request) {
 
 	if err := saveGovernancePolicy(g.policyPath, validated); err != nil {
 		api.SendError(w, r, err)
+
 		return
 	}
 

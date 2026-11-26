@@ -534,6 +534,7 @@ func ValidateQuery(query string) error {
 	body := strings.TrimSpace(stripped)
 	body = strings.TrimSuffix(body, ";")
 	body = strings.TrimSpace(body)
+
 	if body == "" {
 		return errors.New("query is empty")
 	}
@@ -564,6 +565,7 @@ func stripLiterals(q string) (string, error) {
 		switch {
 		case strings.HasPrefix(q[i:], "--"):
 			b.WriteByte(' ')
+
 			i = indexToNewline(q, i)
 		case strings.HasPrefix(q[i:], "/*"):
 			end, ok := blockCommentEnd(q, i)
@@ -572,6 +574,7 @@ func stripLiterals(q string) (string, error) {
 			}
 
 			b.WriteByte(' ')
+
 			i = end
 		case (c == 'e' || c == 'E') && i+1 < len(q) && q[i+1] == '\'':
 			end, ok := quotedEnd(q, i+1, '\'', true)
@@ -580,6 +583,7 @@ func stripLiterals(q string) (string, error) {
 			}
 
 			b.WriteByte(' ')
+
 			i = end
 		case c == '\'' || c == '"':
 			end, ok := quotedEnd(q, i, c, false)
@@ -588,6 +592,7 @@ func stripLiterals(q string) (string, error) {
 			}
 
 			b.WriteByte(' ')
+
 			i = end
 		case c == '$':
 			tag := dollarTag(q[i:])
@@ -602,6 +607,7 @@ func stripLiterals(q string) (string, error) {
 			}
 
 			b.WriteByte(' ')
+
 			i = i + len(tag) + idx + len(tag) - 1
 		case isSQLIdentStart(c):
 			j := i + 1

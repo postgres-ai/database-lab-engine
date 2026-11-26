@@ -104,6 +104,7 @@ func NewPipeline(
 	}
 
 	knownCols := make(map[string]map[string]bool)
+
 	if schema != nil {
 		for _, tbl := range schema.Tables {
 			qn := tbl.QualifiedName()
@@ -239,6 +240,7 @@ func (p *Pipeline) HandleDDLMessage(prefix, content string) (*DDLEvent, error) {
 	defer p.mu.Unlock()
 
 	p.lastDDLAt = &now
+
 	if ev.RequiresResync && strings.TrimSpace(ev.ObjectIdentity) != "" {
 		qn := models.NormalizeTableName(ev.SchemaName, ev.ObjectIdentity)
 		if !p.engine.IsTableExcluded(qn) {
@@ -412,7 +414,6 @@ func (p *Pipeline) evaluateRowDrift(
 	sort.Strings(keys)
 
 	if !tableKnown && policy == models.NewColumnPolicyFailClosed {
-		held = true
 		p.heldPromotion = true
 
 		for _, col := range keys {

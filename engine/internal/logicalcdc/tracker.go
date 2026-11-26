@@ -111,6 +111,7 @@ func (t *StatusTracker) Status() models.CDCStatus {
 	switch {
 	case pipeline != nil:
 		st = pipeline.Status()
+
 		if guard != nil && samples > 0 {
 			gst := guard.Status()
 			st.SlotName = gst.SlotName

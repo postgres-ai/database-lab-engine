@@ -18,8 +18,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"gitlab.com/postgres-ai/database-lab/v3/internal/cloud"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/cloning"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/cloud"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/diff"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/governance"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/observer"
@@ -172,9 +172,11 @@ func TestCloneOwnershipEnforcedAcrossAllV5Handlers(t *testing.T) {
 	}
 	govConnStub := &govConn{major: 18}
 	govAPI := &governanceAPI{
-		clones:    func() governanceClones { return govSource },
-		connect:   func(_ context.Context, _, _ string) (subcloneConn, error) { return govConnStub, nil },
-		probe:     func(string) (cloning.BlockCloningProbe, error) { return cloning.BlockCloningProbe{ZFSVersion: "zfs-2.3.1-1\nzfs-kmod-2.3.1-1", BlockCloning: "enabled", BcloneEnabled: "1"}, nil },
+		clones:  func() governanceClones { return govSource },
+		connect: func(_ context.Context, _, _ string) (subcloneConn, error) { return govConnStub, nil },
+		probe: func(string) (cloning.BlockCloningProbe, error) {
+			return cloning.BlockCloningProbe{ZFSVersion: "zfs-2.3.1-1\nzfs-kmod-2.3.1-1", BlockCloning: "enabled", BcloneEnabled: "1"}, nil
+		},
 		authorize: s.authorizeCloneAccess,
 		policy:    governance.NewPolicyStore(models.QuotaPolicy{}),
 		stamper:   governance.NewStamper(nil),

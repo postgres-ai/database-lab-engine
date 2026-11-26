@@ -136,7 +136,8 @@ func CheckPreviewIsolation(policy models.QuotaPolicy, isUnmasked bool, piiIsolat
 
 	return deny(
 		RuleNetworkIsolationForPII,
-		"unmasked preview environments require zero-egress PII network isolation; set piiIsolated=true (or networkIsolation=\"pii_isolated\") or use a masked snapshot",
+		"unmasked preview environments require zero-egress PII network isolation; "+
+			"set piiIsolated=true (or networkIsolation=\"pii_isolated\") or use a masked snapshot",
 	)
 }
 

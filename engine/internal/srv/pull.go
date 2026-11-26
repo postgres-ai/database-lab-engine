@@ -33,6 +33,7 @@ const (
 	remotesFileName                = "remotes.json"
 	defaultFallbackMetaDir         = "/var/lib/dblab/meta"
 	defaultPullHoldCleanupInterval = time.Hour
+	extraManifestPropsCount        = 3
 )
 
 // PullManifestProvider resolves a branch name to its SnapshotManifest.
@@ -597,6 +598,7 @@ func (s *Server) receivePullStream(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 
 	dryRun := false
+
 	if raw := strings.TrimSpace(q.Get("dry_run")); raw != "" {
 		parsed, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -608,6 +610,7 @@ func (s *Server) receivePullStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	force := false
+
 	if raw := strings.TrimSpace(q.Get("force")); raw != "" {
 		parsed, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -648,6 +651,7 @@ func (s *Server) receivePullStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	branch := strings.TrimSpace(q.Get("branch"))
+
 	manifest, err := pull.ManifestFromHeaders(r.Header, branch)
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
@@ -864,7 +868,8 @@ func (s *Server) evaluatePushGovernance(r *http.Request, manifest models.Snapsho
 }
 
 func pushRequestToManifest(branch string, req models.PushPlanRequest) models.SnapshotManifest {
-	props := make(map[string]string, len(req.DLEProperties)+3)
+	props := make(map[string]string, len(req.DLEProperties)+extraManifestPropsCount)
+
 	for k, v := range req.DLEProperties {
 		if pull.IsAllowedUserPropertyKey(k) {
 			props[k] = strings.TrimSpace(v)

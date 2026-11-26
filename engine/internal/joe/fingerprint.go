@@ -155,6 +155,7 @@ func NormalizeQuery(query string) string {
 		// Unquoted identifier or keyword -> lowercase.
 		if isIdentStart(ch) {
 			start := i
+
 			for i < n && isIdentPart(query[i]) {
 				i++
 			}

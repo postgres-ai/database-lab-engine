@@ -50,6 +50,7 @@ func ReceiveStream(
 	}
 
 	resumeToken := strings.TrimSpace(opts.ResumeToken)
+
 	var decodedToken ResumeTokenInfo
 
 	if resumeToken != "" {

@@ -151,15 +151,11 @@ func TestV5API_CapabilitiesCoverEveryRootRoute(t *testing.T) {
 		}
 	}
 
-	checkWalkedRoute := func(route *mux.Route, skipRootAlias bool) error {
+	checkWalkedRoute := func(route *mux.Route) {
 		template, err := route.GetPathTemplate()
 		if err != nil || route.GetHandler() == nil || template == "/api/" || template == v5.DefaultPrefix ||
-			template == v5.DefaultPrefix+"/" {
-			return nil
-		}
-
-		if template == "/" && skipRootAlias {
-			return nil
+			template == v5.DefaultPrefix+"/" || template == "/" {
+			return
 		}
 
 		methods, err := route.GetMethods()
@@ -177,19 +173,21 @@ func TestV5API_CapabilitiesCoverEveryRootRoute(t *testing.T) {
 			assert.True(t, known, "%s is served by the engine and missing in the v5 catalog and in openapi-v5.yaml", key)
 			assert.True(t, served || !known, "%s is in the catalog and reported as not available", key)
 		}
-
-		return nil
 	}
 
 	// Inspect every root route (registered via HandleFunc, Handle, or subrouters).
 	require.NoError(t, router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
-		return checkWalkedRoute(route, true)
+		checkWalkedRoute(route)
+
+		return nil
 	}))
 
 	// Inspect every native v5 endpoint registered via v5.API.Handle.
 	require.NotNil(t, server.v5API, "v5 API must be mounted")
 	require.NoError(t, server.v5API.WalkNative(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
-		return checkWalkedRoute(route, true)
+		checkWalkedRoute(route)
+
+		return nil
 	}))
 }
 

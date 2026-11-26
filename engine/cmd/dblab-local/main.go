@@ -50,10 +50,14 @@ const (
 )
 
 func main() {
+	os.Exit(mainExit())
+}
+
+func mainExit() int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr, nil))
+	return run(ctx, os.Args[1:], os.Stdout, os.Stderr, nil)
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, runner local.CommandRunner) int {
@@ -118,7 +122,11 @@ func runGenConfig(args []string, stdout, stderr io.Writer) error {
 	mountDir := fs.String("mount-dir", defaultMountDir, "Base mount directory")
 	serverPort := fs.Uint("port", defaultServerPort, "DBLab API port")
 	uiPort := fs.Int("ui-port", defaultUIPort, "Embedded UI port")
-	token := fs.String("token", os.Getenv("DBLAB_VERIFICATION_TOKEN"), "API verification token (defaults to DBLAB_VERIFICATION_TOKEN; auto-generated if omitted)")
+	token := fs.String(
+		"token",
+		os.Getenv("DBLAB_VERIFICATION_TOKEN"),
+		"API verification token (defaults to DBLAB_VERIFICATION_TOKEN; auto-generated if omitted)",
+	)
 	platformStr := fs.String("platform", "", "Target platform override: macos-colima | ubuntu")
 	archStr := fs.String("arch", "", "Target arch override: arm64 | amd64")
 	dbImage := fs.String("db-image", "", "Database container image override")
@@ -322,6 +330,7 @@ func runTTLSweep(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	}
 
 	maxIdleTTL := *idleTTL
+
 	for _, c := range clones {
 		if c == nil || c.Metadata.MaxIdleMinutes == 0 {
 			continue

@@ -417,6 +417,7 @@ func (c *Base) destroyPreChecks(cloneID string, w *CloneWrapper) error {
 	}
 
 	c.cloneMutex.Lock()
+
 	cur, ok := c.clones[cloneID]
 	if !ok {
 		c.cloneMutex.Unlock()
@@ -686,6 +687,7 @@ func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) 
 	}
 
 	c.cloneMutex.Lock()
+
 	cur, ok := c.clones[cloneID]
 	if !ok {
 		c.cloneMutex.Unlock()

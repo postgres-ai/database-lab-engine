@@ -103,6 +103,7 @@ func validateFailClosedCoverage(
 
 	for _, r := range cfg.Rules {
 		qn := models.NormalizeTableName("", r.Table)
+
 		if r.Transform == models.TransformExcludeTable {
 			excludedTables[qn] = true
 			continue
@@ -157,6 +158,7 @@ func validateSubsettingForReport(
 	report *DryRunReport,
 ) {
 	excluded := make(map[string]bool)
+
 	for _, r := range cfg.Rules {
 		if r.Transform == models.TransformExcludeTable {
 			excluded[models.NormalizeTableName("", r.Table)] = true

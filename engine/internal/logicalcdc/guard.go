@@ -179,6 +179,7 @@ func CheckReplicaIdentity(
 	}
 
 	normMasked := make(map[string]map[string]bool, len(maskedColsByTable))
+
 	for tbl, cols := range maskedColsByTable {
 		qn := models.NormalizeTableName("", tbl)
 		colSet := make(map[string]bool, len(cols))

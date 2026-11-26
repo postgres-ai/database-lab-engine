@@ -100,12 +100,14 @@ func NewEngine(cfg *models.MaskingConfig, salt string) (*Engine, error) {
 
 	for _, rule := range cfg.Rules {
 		qn := models.NormalizeTableName("", rule.Table)
+
 		if rule.Transform == models.TransformExcludeTable {
 			e.excludedTables[qn] = true
 			continue
 		}
 
 		col := strings.ToLower(strings.TrimSpace(rule.Column))
+
 		if e.rulesByTable[qn] == nil {
 			e.rulesByTable[qn] = make(map[string]models.MaskingRule)
 		}
@@ -219,6 +221,7 @@ func (e *Engine) DroppedColumns(table string) map[string]bool {
 	rules := e.rulesByTable[qn]
 
 	dropped := make(map[string]bool)
+
 	for col, rule := range rules {
 		if rule.Transform == models.TransformDropColumn {
 			dropped[col] = true
@@ -240,6 +243,7 @@ func (e *Engine) FilterActiveColumns(table string, cols []models.ColumnSchema) [
 	}
 
 	out := make([]models.ColumnSchema, 0, len(cols))
+
 	for _, col := range cols {
 		if dropped[strings.ToLower(strings.TrimSpace(col.Name))] {
 			continue

@@ -34,6 +34,9 @@ const (
 	largeComputeMonthlyUSD  = 280.00
 	xlargeComputeMonthlyUSD = 560.00
 	usdRoundingFactor       = 100.0
+	defaultIdentTokenCap    = 4
+	confidenceHigh          = riskHigh
+	confidenceMedium        = "medium"
 )
 
 // ColumnMeta describes a source table column inspected during source probing.
@@ -358,55 +361,55 @@ type piiRule struct {
 var piiRules = []piiRule{
 	{
 		category:   "email",
-		confidence: "high",
+		confidence: confidenceHigh,
 		tokens:     []string{"email", "e_mail", "mail_addr"},
 		reason:     "Column name indicates an email address.",
 	},
 	{
 		category:   "ssn",
-		confidence: "high",
+		confidence: confidenceHigh,
 		tokens:     []string{"ssn", "social_security", "tax_id", "tin", "national_id", "passport"},
 		reason:     "Column name indicates a government-issued identifier.",
 	},
 	{
 		category:   "credit_card",
-		confidence: "high",
+		confidence: confidenceHigh,
 		tokens:     []string{"credit_card", "card_number", "card_num", "cvv", "cvc", "iban", "bank_account", "routing_number"},
 		reason:     "Column name indicates payment or banking credentials.",
 	},
 	{
 		category:   "secret",
-		confidence: "high",
+		confidence: confidenceHigh,
 		tokens:     []string{"password", "passwd", "pwd_hash", "secret", "api_key", "access_token", "refresh_token", "private_key"},
 		reason:     "Column name indicates authentication secrets or tokens.",
 	},
 	{
 		category:   "phone",
-		confidence: "high",
+		confidence: confidenceHigh,
 		tokens:     []string{"phone", "mobile", "telephone", "msisdn", "cell_number"},
 		reason:     "Column name indicates a phone number.",
 	},
 	{
 		category:   "dob",
-		confidence: "high",
+		confidence: confidenceHigh,
 		tokens:     []string{"dob", "date_of_birth", "birth_date", "birthdate"},
 		reason:     "Column name indicates a date of birth.",
 	},
 	{
 		category:   "name",
-		confidence: "medium",
+		confidence: confidenceMedium,
 		tokens:     []string{"first_name", "last_name", "full_name", "surname", "given_name", "middle_name"},
 		reason:     "Column name indicates a personal name.",
 	},
 	{
 		category:   "address",
-		confidence: "medium",
+		confidence: confidenceMedium,
 		tokens:     []string{"street_address", "home_address", "billing_address", "shipping_address", "postal_code", "zip_code", "address_line"},
 		reason:     "Column name indicates a physical street or postal address.",
 	},
 	{
 		category:   "ip_address",
-		confidence: "medium",
+		confidence: confidenceMedium,
 		tokens:     []string{"ip_address", "ip_addr", "client_ip", "remote_ip", "ipv4", "ipv6"},
 		reason:     "Column name or type indicates a network IP address.",
 	},
@@ -451,7 +454,7 @@ func detectPIIHints(columns []ColumnMeta) []PIIHint {
 				Column:     col.Column,
 				DataType:   col.DataType,
 				Category:   "ip_address",
-				Confidence: "medium",
+				Confidence: confidenceMedium,
 				Reason:     fmt.Sprintf("Column uses PostgreSQL %s type, which commonly stores client IP addresses.", typeLower),
 			})
 		}
@@ -466,7 +469,7 @@ func detectPIIHints(columns []ColumnMeta) []PIIHint {
 // like "rating" or "settings".
 func tokenizeIdentifier(name string) []string {
 	runes := []rune(name)
-	tokens := make([]string, 0, 4)
+	tokens := make([]string, 0, defaultIdentTokenCap)
 
 	var cur strings.Builder
 

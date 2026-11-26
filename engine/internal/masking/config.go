@@ -267,6 +267,7 @@ func ComputePolicySHA(cfg *models.MaskingConfig) (string, error) {
 	}
 
 	rulesCopy := make([]models.MaskingRule, len(cfg.Rules))
+
 	for i, r := range cfg.Rules {
 		rc := r
 		rc.Table = models.NormalizeTableName("", r.Table)

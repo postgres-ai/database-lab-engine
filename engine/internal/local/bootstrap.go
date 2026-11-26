@@ -282,6 +282,7 @@ func BuildBootstrapPlan(opts BootstrapOptions) (*BootstrapPlan, error) {
 
 	if source.Kind == SourceDSN && source.Password != "" {
 		envVars[pgPasswordEnvVar] = source.Password
+
 		warnings = append(warnings,
 			"password was stripped from connectionString; pass it via the PGPASSWORD environment variable")
 	}
@@ -505,6 +506,7 @@ func parseURIDSN(raw string) (SourceSpec, error) {
 			}
 
 			query.Del(key)
+
 			queryChanged = true
 		}
 	}
@@ -602,6 +604,7 @@ func splitKeywordDSN(raw string) ([]string, error) {
 
 		if escaped {
 			current.WriteByte(ch)
+
 			escaped = false
 
 			continue
@@ -610,9 +613,10 @@ func splitKeywordDSN(raw string) ([]string, error) {
 		if inQuote != 0 {
 			current.WriteByte(ch)
 
-			if ch == '\\' {
+			switch ch {
+			case '\\':
 				escaped = true
-			} else if ch == inQuote {
+			case inQuote:
 				inQuote = 0
 			}
 

@@ -271,6 +271,7 @@ func MacroMetricsFromPGSS(prev, curr PGSSSnapshot) (map[string]models.Monitoring
 	for fp, a := range after {
 		statsReset := false
 		b := before[fp]
+
 		if a.calls < b.calls {
 			b = pgssTotals{}
 			statsReset = true

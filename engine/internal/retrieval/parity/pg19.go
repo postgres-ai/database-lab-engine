@@ -21,10 +21,13 @@ const (
 	// (shared by 19devel, 19betaN, 19rcN, and 19.0).
 	PG19MinVersionNum = 190000
 
-	versionNumMajorStep = 10000
-	versionNumMinorStep = 100
-	firstTwoPartMajor   = 10
-	twoPartVersionNum   = 100000
+	versionNumMajorStep    = 10000
+	versionNumMinorStep    = 100
+	firstTwoPartMajor      = 10
+	twoPartVersionNum      = 100000
+	minSupportedVersionNum = 90000
+
+	pg19ContribNote = "Shipped in PostgreSQL 19 contrib."
 )
 
 // PGVersion represents a parsed PostgreSQL version, including pre-release tags
@@ -89,7 +92,7 @@ var (
 // ParseServerVersionNum converts a numeric PostgreSQL server_version_num (such as
 // 190000 for PG 19.0/19beta1 or 170006 for PG 17.6) into a PGVersion.
 func ParseServerVersionNum(num int) (PGVersion, error) {
-	if num < 90000 {
+	if num < minSupportedVersionNum {
 		return PGVersion{}, fmt.Errorf("unsupported server_version_num: %d", num)
 	}
 
@@ -264,31 +267,31 @@ var pg19ExtensionCatalog = []ExtensionCompatibility{
 		Name:    "btree_gin",
 		Status:  ExtensionBuiltIn,
 		BuiltIn: true,
-		Notes:   "Shipped in PostgreSQL 19 contrib.",
+		Notes:   pg19ContribNote,
 	},
 	{
 		Name:    "btree_gist",
 		Status:  ExtensionBuiltIn,
 		BuiltIn: true,
-		Notes:   "Shipped in PostgreSQL 19 contrib.",
+		Notes:   pg19ContribNote,
 	},
 	{
 		Name:    "citext",
 		Status:  ExtensionBuiltIn,
 		BuiltIn: true,
-		Notes:   "Shipped in PostgreSQL 19 contrib.",
+		Notes:   pg19ContribNote,
 	},
 	{
 		Name:    "hstore",
 		Status:  ExtensionBuiltIn,
 		BuiltIn: true,
-		Notes:   "Shipped in PostgreSQL 19 contrib.",
+		Notes:   pg19ContribNote,
 	},
 	{
 		Name:    "pgcrypto",
 		Status:  ExtensionBuiltIn,
 		BuiltIn: true,
-		Notes:   "Shipped in PostgreSQL 19 contrib.",
+		Notes:   pg19ContribNote,
 	},
 	{
 		Name:    "uuid-ossp",
@@ -300,7 +303,7 @@ var pg19ExtensionCatalog = []ExtensionCompatibility{
 		Name:    "pg_buffercache",
 		Status:  ExtensionBuiltIn,
 		BuiltIn: true,
-		Notes:   "Shipped in PostgreSQL 19 contrib.",
+		Notes:   pg19ContribNote,
 	},
 	{
 		Name:       "pgvector",
@@ -388,6 +391,7 @@ var pg19ExtensionCatalog = []ExtensionCompatibility{
 // PG19ExtensionMatrix returns a copy of the curated PostgreSQL 19 extension matrix.
 func PG19ExtensionMatrix() []ExtensionCompatibility {
 	out := make([]ExtensionCompatibility, len(pg19ExtensionCatalog))
+
 	for i, item := range pg19ExtensionCatalog {
 		cp := item
 		if len(item.Aliases) > 0 {

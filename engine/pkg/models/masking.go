@@ -125,6 +125,7 @@ func NormalizeTableName(schema, table string) string {
 	}
 
 	n = trimIdentPart(n)
+
 	if s == "" {
 		s = defaultSchemaName
 	}

@@ -165,10 +165,14 @@ func (r *compatZFSRunner) Run(cmd string, _ ...bool) (string, error) {
 		return r.handleClone(cmd), nil
 
 	case strings.HasPrefix(cmd, "zfs snapshot "):
-		return r.handleSnapshot(cmd), nil
+		r.handleSnapshot(cmd)
+
+		return "", nil
 
 	case strings.HasPrefix(cmd, "zfs destroy "):
-		return r.handleDestroy(cmd), nil
+		r.handleDestroy(cmd)
+
+		return "", nil
 
 	case strings.HasPrefix(cmd, "zfs create "):
 		fields := strings.Fields(cmd)
@@ -451,10 +455,10 @@ func (r *compatZFSRunner) handleClone(cmd string) string {
 	return ""
 }
 
-func (r *compatZFSRunner) handleSnapshot(cmd string) string {
+func (r *compatZFSRunner) handleSnapshot(cmd string) {
 	fields := strings.Fields(cmd)
 	if len(fields) == 0 {
-		return ""
+		return
 	}
 
 	snapName := fields[len(fields)-1]
@@ -470,14 +474,12 @@ func (r *compatZFSRunner) handleSnapshot(cmd string) string {
 		creationUnix: time.Now().UTC().Unix(),
 	}
 	r.snapOrder = append([]string{snapName}, r.snapOrder...)
-
-	return ""
 }
 
-func (r *compatZFSRunner) handleDestroy(cmd string) string {
+func (r *compatZFSRunner) handleDestroy(cmd string) {
 	fields := strings.Fields(cmd)
 	if len(fields) == 0 {
-		return ""
+		return
 	}
 
 	target := fields[len(fields)-1]
@@ -485,7 +487,7 @@ func (r *compatZFSRunner) handleDestroy(cmd string) string {
 		delete(r.snapshots, target)
 		r.snapOrder = slices.DeleteFunc(r.snapOrder, func(s string) bool { return s == target })
 
-		return ""
+		return
 	}
 
 	// Recursive dataset destroy removes the dataset, its children, and their snapshots.
@@ -506,8 +508,6 @@ func (r *compatZFSRunner) handleDestroy(cmd string) string {
 		_, exists := r.snapshots[s]
 		return !exists
 	})
-
-	return ""
 }
 
 type gitlabCompatEnv struct {

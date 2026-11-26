@@ -22,6 +22,7 @@ const (
 	maxHistoryFieldBytes   = 16 * 1024        // 16 KiB cap per Query / PlanText field
 	defaultMaxHistoryBytes = 16 * 1024 * 1024 // 16 MiB total history ring budget
 	historyTruncatedMarker = "…[truncated]"
+	historyBufGrowthFactor = 2
 )
 
 // History returns normalized plan and command history ordered newest-first, enforcing caller
@@ -85,6 +86,7 @@ func (s *Service) History(ctx context.Context, filter HistoryFilter) (HistoryRes
 	s.mu.RUnlock()
 
 	total := len(matched)
+
 	if len(matched) > limit {
 		matched = matched[:limit]
 	}
@@ -129,6 +131,7 @@ func (s *Service) evictOldestHistoryLocked() {
 
 	oldest := s.historyBuf[s.historyHead]
 	s.historyBytes -= historyEntryBytes(oldest)
+
 	if s.historyBytes < 0 {
 		s.historyBytes = 0
 	}
@@ -167,7 +170,11 @@ func (s *Service) recordHistory(entry HistoryEntry) {
 
 			if s.historyCount == len(s.historyBuf) && len(s.historyBuf) < s.maxHistory {
 				if s.historyHead != 0 {
-					reordered := make([]HistoryEntry, s.historyCount, min(s.maxHistory, max(len(s.historyBuf)*2, s.historyCount+1)))
+					reordered := make(
+						[]HistoryEntry,
+						s.historyCount,
+						min(s.maxHistory, max(len(s.historyBuf)*historyBufGrowthFactor, s.historyCount+1)),
+					)
 					first := copy(reordered, s.historyBuf[s.historyHead:])
 					copy(reordered[first:], s.historyBuf[:s.historyHead])
 					s.historyBuf = reordered
