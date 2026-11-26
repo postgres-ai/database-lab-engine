@@ -1568,7 +1568,7 @@ func TestSupabasePIIIsolation_CloneContainerNetworkAttachAndDetach(t *testing.T)
 
 	expectedNet := "dblab-pii-pii-clone-1-internal"
 	expectedAlias := "dblab-clone-pii-clone-1"
-	expectedInternalDSN := "postgres://postgres:secret@dblab-clone-pii-clone-1:5432/appdb?sslmode=disable"
+	expectedInternalDSN := "postgres://postgres:secret@dblab-clone-pii-clone-1:6011/appdb?sslmode=disable"
 
 	assert.Equal(t, expectedNet, st.InternalNetwork)
 	assert.Equal(t, expectedInternalDSN, st.URLs.Postgres)
@@ -1624,7 +1624,8 @@ func TestSupabasePIIIsolation_CloneContainerNetworkAttachAndDetach(t *testing.T)
 	require.Error(t, nilRT.RemoveNetwork(ctx, expectedNet))
 	assert.True(t, isAlreadyConnectedToNetworkErr(errors.New("endpoint with name dblab_clone_6011 already exists in network dblab-pii-x-internal")))
 	assert.True(t, isNotConnectedToNetworkErr(errors.New("container dblab_clone_6011 is not connected to network dblab-pii-x-internal")))
-	assert.Equal(t, "host=dblab-clone-s port=5432 user=postgres dbname=test", rewriteIsolatedDBConnStr("host=127.0.0.1 port=6011 user=postgres dbname=test", "dblab-clone-s"))
+	assert.Equal(t, "host=dblab-clone-s port=6011 user=postgres dbname=test", rewriteIsolatedDBConnStr("host=127.0.0.1 port=6011 user=postgres dbname=test", "dblab-clone-s"))
+	assert.Equal(t, "host=dblab-clone-s user=postgres dbname=test port=5432", rewriteIsolatedDBConnStr("host=127.0.0.1 user=postgres dbname=test", "dblab-clone-s"))
 }
 
 func TestSupabasePIIIsolation_StudioPortsFailClosedRollbackReloadAndSinks(t *testing.T) {

@@ -428,8 +428,17 @@ func (p *Provisioner) stopPostgresFast(ctx context.Context, containerName, dataD
 		return fmt.Errorf("failed to detect PostgreSQL version: %w", err)
 	}
 
-	stopCommand := []string{fmt.Sprintf("/usr/lib/postgresql/%g/bin/pg_ctl", pgVersion),
-		"-D", dataDir, "-m", "fast", "-w", "--timeout", strconv.Itoa(checkpointStopTimeout), "stop"}
+	// Resolve pg_ctl from PATH first (Alpine / custom images use /usr/local/bin/pg_ctl),
+	// falling back to Debian's versioned path (/usr/lib/postgresql/<major>/bin/pg_ctl).
+	stopCommand := []string{
+		"sh", "-c",
+		`PG_CTL=$(command -v pg_ctl 2>/dev/null || echo "/usr/lib/postgresql/$1/bin/pg_ctl"); ` +
+			`exec "$PG_CTL" -D "$2" -m fast -w --timeout "$3" stop`,
+		"_",
+		fmt.Sprintf("%g", pgVersion),
+		dataDir,
+		strconv.Itoa(checkpointStopTimeout),
+	}
 
 	output, err := tools.ExecCommandWithOutput(ctx, p.dockerClient, containerName, client.ExecCreateOptions{
 		User: defaults.Username,

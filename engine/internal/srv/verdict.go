@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/pkg/errors"
@@ -68,7 +69,36 @@ var (
 			return errors.New("cloning service is not initialized")
 		}
 
-		return s.Cloning.ResetClone(cloneID, types.ResetCloneRequest{})
+		if err := s.Cloning.ResetClone(cloneID, types.ResetCloneRequest{}); err != nil {
+			return err
+		}
+
+		// Wait until the asynchronous reset brings the clone back to StatusOK so immediate
+		// follow-up calls against the clone do not observe connection refused / EOF.
+		const (
+			resetPollInterval = 100 * time.Millisecond
+			resetWaitTimeout  = 60 * time.Second
+		)
+
+		deadline := time.Now().Add(resetWaitTimeout)
+
+		for time.Now().Before(deadline) {
+			cl, err := s.Cloning.GetClone(cloneID)
+			if err != nil {
+				return err
+			}
+
+			switch cl.Status.Code {
+			case models.StatusOK:
+				return nil
+			case models.StatusFatal:
+				return fmt.Errorf("clone reset failed: %s", cl.Status.Message)
+			}
+
+			time.Sleep(resetPollInterval)
+		}
+
+		return fmt.Errorf("timed out waiting for clone %s to become ready after reset", cloneID)
 	}
 )
 

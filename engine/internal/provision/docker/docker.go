@@ -43,6 +43,29 @@ type imagePullProgress struct {
 	Progress string `json:"progress"`
 }
 
+// isRunningInsideContainer reports whether the current process is executing inside a container
+// (rather than a KVM/cloud VM where gopsutil reports VirtualizationRole == "guest").
+func isRunningInsideContainer(hostInfo *host.InfoStat) bool {
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return true
+	}
+
+	if _, err := os.Stat("/run/.containerenv"); err == nil {
+		return true
+	}
+
+	if hostInfo == nil {
+		return false
+	}
+
+	switch strings.ToLower(strings.TrimSpace(hostInfo.VirtualizationSystem)) {
+	case "docker", "containerd", "podman", "lxc", "kubepods":
+		return hostInfo.VirtualizationRole == "guest"
+	default:
+		return false
+	}
+}
+
 // RunContainer runs specified container.
 func RunContainer(r runners.Runner, c *resources.AppConfig) error {
 	hostInfo, err := host.Info()
@@ -54,7 +77,7 @@ func RunContainer(r runners.Runner, c *resources.AppConfig) error {
 
 	log.Dbg(fmt.Sprintf("Host info: %#v", hostInfo))
 
-	if hostInfo.VirtualizationRole == "guest" {
+	if isRunningInsideContainer(hostInfo) {
 		// build custom mounts rely on mounts of the Database Lab instance if it's running inside Docker container.
 		// we cannot use --volumes-from because it removes the ZFS mount point.
 		volumes, err = getMountVolumes(r, c, hostInfo.Hostname)

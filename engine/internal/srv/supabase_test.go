@@ -673,7 +673,7 @@ func TestSupabaseHTTPHandlers_PIIIsolationAndGovernance(t *testing.T) {
 	assert.NotEmpty(t, status.URLs.App)
 	assert.True(t, strings.HasPrefix(status.URLs.API, "http://127.0.0.1:"))
 	assert.NotContains(t, status.URLs.API, ":8000")
-	assert.Equal(t, "postgres://postgres:pw@dblab-clone-pii-unmasked:5432/postgres?sslmode=disable", status.URLs.Postgres)
+	assert.Equal(t, "postgres://postgres:pw@dblab-clone-pii-unmasked:6011/postgres?sslmode=disable", status.URLs.Postgres)
 
 	cloneAliases, cloneConnected := rt.NetworkAliasesFor("dblab-pii-pii-unmasked-internal", "pii-unmasked")
 	require.True(t, cloneConnected, "clone container must be attached to the PII internal network")

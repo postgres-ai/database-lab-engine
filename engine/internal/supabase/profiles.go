@@ -230,25 +230,30 @@ func ComputeContainerSpecHash(spec ContainerSpec) string {
 }
 
 // rewriteIsolatedDBConnStr rewrites a Postgres connection string so isolated containers connect
-// directly to internalHost:5432 over the zero-egress internal bridge instead of loopback/host IPs.
+// directly to internalHost over the zero-egress internal bridge instead of loopback/host IPs.
+// It preserves the clone's actual PG_SERVER_PORT (e.g. 6000) when present, falling back to 5432.
 func rewriteIsolatedDBConnStr(rawDSN, internalHost string) string {
 	trimmed := strings.TrimSpace(rawDSN)
+	defaultPortStr := strconv.Itoa(PortPostgres)
 	defaultDSN := fmt.Sprintf(
-		"postgres://postgres:postgres@%s:%d/postgres?sslmode=disable",
+		"postgres://postgres:postgres@%s:%s/postgres?sslmode=disable",
 		internalHost,
-		PortPostgres,
+		defaultPortStr,
 	)
 
 	if trimmed == "" {
 		return defaultDSN
 	}
 
-	portStr := strconv.Itoa(PortPostgres)
-
 	if strings.HasPrefix(trimmed, "postgres://") || strings.HasPrefix(trimmed, "postgresql://") {
 		u, err := url.Parse(trimmed)
 		if err != nil {
 			return defaultDSN
+		}
+
+		portStr := strings.TrimSpace(u.Port())
+		if portStr == "" {
+			portStr = defaultPortStr
 		}
 
 		u.Host = net.JoinHostPort(internalHost, portStr)
@@ -262,7 +267,7 @@ func rewriteIsolatedDBConnStr(rawDSN, internalHost string) string {
 	}
 
 	replacedHost := false
-	replacedPort := false
+	hasPort := false
 
 	for i, field := range fields {
 		lower := strings.ToLower(field)
@@ -272,8 +277,12 @@ func rewriteIsolatedDBConnStr(rawDSN, internalHost string) string {
 			fields[i] = "host=" + internalHost
 			replacedHost = true
 		case strings.HasPrefix(lower, "port="):
-			fields[i] = "port=" + portStr
-			replacedPort = true
+			if strings.TrimSpace(field[len("port="):]) != "" {
+				hasPort = true
+			} else {
+				fields[i] = "port=" + defaultPortStr
+				hasPort = true
+			}
 		}
 	}
 
@@ -281,8 +290,8 @@ func rewriteIsolatedDBConnStr(rawDSN, internalHost string) string {
 		fields = append(fields, "host="+internalHost)
 	}
 
-	if !replacedPort {
-		fields = append(fields, "port="+portStr)
+	if !hasPort {
+		fields = append(fields, "port="+defaultPortStr)
 	}
 
 	return strings.Join(fields, " ")
