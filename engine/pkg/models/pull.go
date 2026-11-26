@@ -112,3 +112,39 @@ type PullResult struct {
 	DurationMS        int64     `json:"duration_ms"`
 	Plan              *PullPlan `json:"plan,omitempty"`
 }
+
+// PushPlanRequest requests a dry-run compatibility and receive plan before pushing a ZFS stream.
+type PushPlanRequest struct {
+	Branch           string            `json:"branch"`
+	TargetDataset    string            `json:"target_dataset,omitempty"`
+	SnapshotName     string            `json:"snapshot_name,omitempty"`
+	SnapshotGUID     string            `json:"snapshot_guid,omitempty"`
+	BaseGUID         string            `json:"base_guid,omitempty"`
+	ResumeToken      string            `json:"resume_token,omitempty"`
+	Force            bool              `json:"force,omitempty"`
+	Arch             string            `json:"arch"`
+	PGMajor          int               `json:"pg_major"`
+	PGMinor          int               `json:"pg_minor,omitempty"`
+	GlibcVersion     string            `json:"glibc_version,omitempty"`
+	CollationVersion string            `json:"collation_version,omitempty"`
+	ZFSFeatures      []string          `json:"zfs_features,omitempty"`
+	MaskedOnly       bool              `json:"masked_only,omitempty"`
+	MaskingPolicySHA string            `json:"masking_policy_sha,omitempty"`
+	HasBRTSubclones  bool              `json:"has_brt_subclones,omitempty"`
+	DataStateAt      string            `json:"data_state_at,omitempty"`
+	DLEProperties    map[string]string `json:"dle_properties,omitempty"`
+}
+
+// PushReceiveResult summarizes the outcome of a ZFS push receive or dry-run push plan.
+type PushReceiveResult struct {
+	Branch            string              `json:"branch"`
+	Dataset           string              `json:"dataset"`
+	Snapshot          string              `json:"snapshot,omitempty"`
+	BytesReceived     int64               `json:"bytes_received"`
+	Resumed           bool                `json:"resumed"`
+	ResumeToken       string              `json:"resume_token,omitempty"`
+	DryRun            bool                `json:"dry_run"`
+	Compatible        bool                `json:"compatible"`
+	PropertiesApplied int                 `json:"properties_applied,omitempty"`
+	Compatibility     CompatibilityReport `json:"compatibility"`
+}

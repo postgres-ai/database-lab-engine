@@ -18,6 +18,7 @@ import (
 
 	"github.com/gorilla/mux"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/governance"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/pull"
@@ -184,8 +185,9 @@ func (s *Server) detectLocalEnv(
 	return env
 }
 
-// registerPullRoutes registers all cloud-to-local incremental ZFS pull endpoints
-// behind admin authentication (shared verification token only; personal tokens rejected).
+// registerPullRoutes registers bidirectional ZFS send/receive endpoints (cloud-to-local pull
+// and local-to-cloud push) behind admin authentication (shared verification token only;
+// personal tokens are rejected).
 func (s *Server) registerPullRoutes(r *mux.Router, authMW *mw.Auth) {
 	pullR := r.PathPrefix("/pull").Subrouter()
 	pullR.Use(authMW.AdminMW)
@@ -195,6 +197,8 @@ func (s *Server) registerPullRoutes(r *mux.Router, authMW *mw.Auth) {
 	pullR.HandleFunc("/remotes", s.listPullRemotes).Methods(http.MethodGet)
 	pullR.HandleFunc("/remotes/{name}", s.deletePullRemote).Methods(http.MethodDelete)
 	pullR.HandleFunc("/sync", s.syncPull).Methods(http.MethodPost)
+	pullR.HandleFunc("/push-plan", s.planPullPush).Methods(http.MethodPost)
+	pullR.HandleFunc("/receive", s.receivePullStream).Methods(http.MethodPost)
 }
 
 // runPullHoldCleanup periodically sweeps expired dle_pull_* holds and bookmarks.
@@ -574,6 +578,330 @@ func (s *Server) syncPull(w http.ResponseWriter, r *http.Request) {
 
 	if err := api.WriteJSON(w, http.StatusOK, result); err != nil {
 		api.SendError(w, r, err)
+	}
+}
+
+func (s *Server) planPullPush(w http.ResponseWriter, r *http.Request) {
+	var req models.PushPlanRequest
+	if err := api.ReadJSON(r, &req); err != nil {
+		api.SendDecodeError(w, r, err)
+		return
+	}
+
+	svc := s.getPullService()
+	s.executePushReceive(w, r, svc, req, true, false)
+}
+
+func (s *Server) receivePullStream(w http.ResponseWriter, r *http.Request) {
+	svc := s.getPullService()
+	q := r.URL.Query()
+
+	dryRun := false
+	if raw := strings.TrimSpace(q.Get("dry_run")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			api.SendBadRequestError(w, r, fmt.Sprintf("invalid dry_run value %q", raw))
+			return
+		}
+
+		dryRun = parsed
+	}
+
+	force := false
+	if raw := strings.TrimSpace(q.Get("force")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			api.SendBadRequestError(w, r, fmt.Sprintf("invalid force value %q", raw))
+			return
+		}
+
+		force = parsed
+	}
+
+	contentType := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if dryRun && strings.HasPrefix(contentType, "application/json") && r.ContentLength != 0 {
+		var req models.PushPlanRequest
+		if err := api.ReadJSON(r, &req); err != nil {
+			api.SendDecodeError(w, r, err)
+			return
+		}
+
+		if req.Branch == "" {
+			req.Branch = strings.TrimSpace(q.Get("branch"))
+		}
+
+		if req.TargetDataset == "" {
+			req.TargetDataset = strings.TrimSpace(q.Get("target_dataset"))
+		}
+
+		if req.ResumeToken == "" {
+			req.ResumeToken = strings.TrimSpace(q.Get("resume_token"))
+		}
+
+		if force {
+			req.Force = true
+		}
+
+		s.executePushReceive(w, r, svc, req, true, false)
+
+		return
+	}
+
+	branch := strings.TrimSpace(q.Get("branch"))
+	manifest, err := pull.ManifestFromHeaders(r.Header, branch)
+	if err != nil {
+		api.SendBadRequestError(w, r, err.Error())
+		return
+	}
+
+	req := models.PushPlanRequest{
+		Branch:           branch,
+		TargetDataset:    strings.TrimSpace(q.Get("target_dataset")),
+		SnapshotName:     manifest.SnapshotName,
+		SnapshotGUID:     manifest.GUID,
+		ResumeToken:      strings.TrimSpace(q.Get("resume_token")),
+		Force:            force,
+		Arch:             manifest.Arch,
+		PGMajor:          manifest.PGMajor,
+		PGMinor:          manifest.PGMinor,
+		GlibcVersion:     manifest.GlibcVersion,
+		CollationVersion: manifest.CollationVersion,
+		ZFSFeatures:      manifest.ZFSFeatures,
+		MaskedOnly:       manifest.MaskedOnly,
+		MaskingPolicySHA: manifest.MaskingPolicySHA,
+		HasBRTSubclones:  manifest.HasBRTSubclones,
+		DataStateAt:      manifest.DataStateAt,
+		DLEProperties:    manifest.DLEProperties,
+	}
+
+	s.executePushReceive(w, r, svc, req, dryRun, true)
+}
+
+func (s *Server) executePushReceive(
+	w http.ResponseWriter,
+	r *http.Request,
+	svc *PullService,
+	req models.PushPlanRequest,
+	dryRun bool,
+	hasStreamBody bool,
+) {
+	branch := strings.TrimSpace(req.Branch)
+	if branch == "" {
+		api.SendBadRequestError(w, r, "branch is required")
+		return
+	}
+
+	if !pull.IsValidBranchName(branch) {
+		api.SendBadRequestError(w, r, fmt.Sprintf("invalid branch name %q", branch))
+		return
+	}
+
+	targetDataset, err := s.resolvePushTargetDataset(svc, req.TargetDataset)
+	if err != nil {
+		api.SendBadRequestError(w, r, err.Error())
+		return
+	}
+
+	resumeToken := strings.TrimSpace(req.ResumeToken)
+	if resumeToken != "" {
+		if !pull.IsValidResumeToken(resumeToken) {
+			api.SendBadRequestError(w, r, fmt.Sprintf("invalid resume_token %q", resumeToken))
+			return
+		}
+
+		if _, tokErr := pull.ValidateResumeTokenForBranch(resumeToken, targetDataset, nil, ""); tokErr != nil {
+			if errors.Is(tokErr, pull.ErrResumeTokenUnauthorized) {
+				_ = api.WriteJSON(w, http.StatusForbidden, models.New(models.ErrCodeBadRequest, tokErr.Error()))
+				return
+			}
+
+			api.SendBadRequestError(w, r, tokErr.Error())
+
+			return
+		}
+	}
+
+	manifest := pushRequestToManifest(branch, req)
+
+	// Enforce live governance policy (requireMaskedForPull) before compatibility or ZFS receive.
+	if decision := s.evaluatePushGovernance(r, manifest); !decision.Allowed {
+		if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
+			api.SendError(w, r, err)
+		}
+
+		return
+	}
+
+	serverEnv := s.resolvePushServerEnv(r.Context(), svc, targetDataset)
+
+	if !dryRun && svc.StreamRunner == nil {
+		api.SendError(w, r, errors.New("stream runner is not configured"))
+		return
+	}
+
+	var streamBody = r.Body
+	if !hasStreamBody || dryRun {
+		streamBody = nil
+	}
+
+	result, err := pull.ReceiveStream(r.Context(), svc.StreamRunner, streamBody, pull.ReceiveOptions{
+		Branch:        branch,
+		TargetDataset: targetDataset,
+		Force:         req.Force,
+		DryRun:        dryRun,
+		ResumeToken:   resumeToken,
+		Manifest:      manifest,
+		ServerEnv:     serverEnv,
+	})
+	if err != nil {
+		if errors.Is(err, pull.ErrResumeTokenUnauthorized) {
+			_ = api.WriteJSON(w, http.StatusForbidden, models.New(models.ErrCodeBadRequest, err.Error()))
+			return
+		}
+
+		if result != nil && !result.Compatible {
+			_ = api.WriteJSON(w, http.StatusConflict, result)
+			return
+		}
+
+		api.SendBadRequestError(w, r, err.Error())
+
+		return
+	}
+
+	if err := api.WriteJSON(w, http.StatusOK, result); err != nil {
+		api.SendError(w, r, err)
+	}
+}
+
+func (s *Server) resolvePushTargetDataset(svc *PullService, requested string) (string, error) {
+	target := strings.TrimSpace(requested)
+	if target == "" {
+		switch {
+		case svc != nil && strings.TrimSpace(svc.PoolName) != "":
+			target = pull.DefaultReceiveDataset(svc.PoolName)
+		case svc != nil && svc.FSManager != nil && svc.FSManager.Pool() != nil:
+			target = pull.DefaultReceiveDataset(svc.FSManager.Pool().Name)
+		case svc != nil && svc.Syncer != nil && strings.TrimSpace(svc.Syncer.DefaultDataset) != "":
+			target = pull.DefaultReceiveDataset(svc.Syncer.DefaultDataset)
+		case s.pm != nil && s.pm.First() != nil && s.pm.First().Pool() != nil:
+			target = pull.DefaultReceiveDataset(s.pm.First().Pool().Name)
+		}
+	}
+
+	if target == "" {
+		return "", errors.New("cannot accept push stream: no configured DBLab storage pools")
+	}
+
+	if err := s.validatePullTargetDataset(svc, target); err != nil {
+		return "", err
+	}
+
+	return target, nil
+}
+
+func (s *Server) resolvePushServerEnv(ctx context.Context, svc *PullService, targetDataset string) pull.LocalEnv {
+	var (
+		runner  runners.StreamRunner
+		fsm     pool.FSManager
+		img     string
+		baseEnv pull.LocalEnv
+	)
+
+	if svc != nil {
+		runner = svc.StreamRunner
+		fsm = svc.FSManager
+		img = svc.DockerImage
+		baseEnv = svc.LocalEnv
+	}
+
+	env := baseEnv
+	if env.Arch == "" || env.PGMajor <= 0 || env.GlibcVersion == "" ||
+		env.CollationVersion == "" || len(env.ZFSFeatures) == 0 {
+		detected := s.detectLocalEnv(ctx, runner, fsm, targetDataset, img, false)
+		env = mergeLocalEnv(baseEnv, detected)
+	}
+
+	if svc != nil && svc.RequireMasked {
+		env.RequireMasked = true
+
+		if len(env.AllowedMaskingPolicySHAs) == 0 {
+			switch {
+			case len(svc.AllowedMaskingPolicySHAs) > 0:
+				env.AllowedMaskingPolicySHAs = svc.AllowedMaskingPolicySHAs
+			case svc.MaskingPolicySHA != "":
+				env.AllowedMaskingPolicySHAs = []string{svc.MaskingPolicySHA}
+			}
+		}
+	}
+
+	return env
+}
+
+func (s *Server) evaluatePushGovernance(r *http.Request, manifest models.SnapshotManifest) governance.Decision {
+	gov := s.getGovernance()
+	actor := governance.Actor{
+		User:  authenticatedUserFromRequest(r),
+		Agent: r.Header.Get(AgentHeader),
+	}
+
+	prov := models.Provenance{
+		SnapshotID:       manifest.SnapshotName,
+		ParentBranch:     manifest.Branch,
+		Masked:           manifest.MaskedOnly && pull.IsValidMaskingPolicySHA(manifest.MaskingPolicySHA),
+		MaskingPolicySHA: manifest.MaskingPolicySHA,
+	}
+
+	return governance.Evaluate(
+		gov.policy.Get(),
+		governance.Request{
+			Actor:      actor,
+			Action:     governance.ActionPull,
+			Provenance: &prov,
+		},
+		gov.usage(),
+	)
+}
+
+func pushRequestToManifest(branch string, req models.PushPlanRequest) models.SnapshotManifest {
+	props := make(map[string]string, len(req.DLEProperties)+3)
+	for k, v := range req.DLEProperties {
+		if pull.IsAllowedUserPropertyKey(k) {
+			props[k] = strings.TrimSpace(v)
+		}
+	}
+
+	if req.MaskedOnly {
+		props["dle:masked_only"] = "true"
+	}
+
+	if sha := strings.TrimSpace(req.MaskingPolicySHA); sha != "" {
+		if _, exists := props["dle:masking_policy_sha"]; !exists {
+			props["dle:masking_policy_sha"] = sha
+		}
+	}
+
+	if dsa := strings.TrimSpace(req.DataStateAt); dsa != "" {
+		if _, exists := props["dblab:datastateat"]; !exists {
+			props["dblab:datastateat"] = dsa
+		}
+	}
+
+	return models.SnapshotManifest{
+		GUID:             strings.TrimSpace(req.SnapshotGUID),
+		SnapshotName:     strings.TrimSpace(req.SnapshotName),
+		Branch:           branch,
+		DataStateAt:      strings.TrimSpace(req.DataStateAt),
+		Arch:             strings.TrimSpace(req.Arch),
+		PGMajor:          req.PGMajor,
+		PGMinor:          req.PGMinor,
+		GlibcVersion:     strings.TrimSpace(req.GlibcVersion),
+		CollationVersion: strings.TrimSpace(req.CollationVersion),
+		ZFSFeatures:      append([]string(nil), req.ZFSFeatures...),
+		MaskingPolicySHA: strings.TrimSpace(req.MaskingPolicySHA),
+		MaskedOnly:       req.MaskedOnly,
+		HasBRTSubclones:  req.HasBRTSubclones,
+		DLEProperties:    props,
 	}
 }
 

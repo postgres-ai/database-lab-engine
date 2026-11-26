@@ -221,7 +221,7 @@ func runSyntheticPreview(
 			continue
 		}
 
-		checkDryRunRowConstraints(qn, tbl, maskedRow, report)
+		checkDryRunRowConstraints(qn, tbl, maskedRow, engine, report)
 
 		report.Previews = append(report.Previews, DryRunTablePreview{
 			Table:          qn,
@@ -236,10 +236,15 @@ func checkDryRunRowConstraints(
 	qn string,
 	tbl models.TableSchema,
 	maskedRow map[string]any,
+	engine *Engine,
 	report *DryRunReport,
 ) {
 	for _, col := range tbl.Columns {
-		val := maskedRow[col.Name]
+		val, exists := maskedRow[col.Name]
+		if !exists && engine != nil && engine.IsColumnDropped(qn, col.Name) {
+			continue
+		}
+
 		if !col.Nullable && val == nil {
 			report.Errors = append(report.Errors, ValidationIssue{
 				Severity: SeverityError,

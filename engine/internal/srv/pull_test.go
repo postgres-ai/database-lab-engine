@@ -159,6 +159,8 @@ func TestPullRoutes_AdminAuthEnforcedOnAllEndpoints(t *testing.T) {
 		{http.MethodPost, "/pull/remotes", `{"name":"c","url":"https://cloud.example.com"}`},
 		{http.MethodDelete, "/pull/remotes/c", ""},
 		{http.MethodPost, "/pull/sync", `{"remote":"c","branch":"main"}`},
+		{http.MethodPost, "/pull/push-plan", `{"branch":"main","arch":"arm64","pg_major":18}`},
+		{http.MethodPost, "/pull/receive?branch=main&dry_run=true", ""},
 	}
 
 	for _, ep := range endpoints {
@@ -764,4 +766,284 @@ func TestPullRoutes_SyncEndpoint(t *testing.T) {
 	assert.Equal(t, "local_pool/dataset_1@snap_02", res.LocalSnapshot)
 	assert.Equal(t, int64(len("INCREMENTAL-ZFS-BYTES")), res.BytesTransferred)
 	assert.Equal(t, "dle_pull_cloud", res.HoldTag)
+}
+
+func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
+	serverEnv := pull.LocalEnv{
+		Arch:                     "arm64",
+		PGMajor:                  18,
+		PGMinor:                  1,
+		GlibcVersion:             "2.39",
+		CollationVersion:         "2.39",
+		ZFSFeatures:              []string{"lz4_compress", "bookmarks"},
+		RequireMasked:            true,
+		AllowedMaskingPolicySHAs: []string{testPullPolicySHA},
+	}
+
+	newPushServer := func(t *testing.T, stub *stubStreamRunner) (*Server, http.Handler) {
+		t.Helper()
+		s := newTestPullServer(t, "admin-secret")
+		s.governancePolicyPath = filepath.Join(t.TempDir(), "governance_policy.json")
+		s.SetPullService(&PullService{
+			StreamRunner:             stub,
+			PoolName:                 "cloud_pool/dataset_1",
+			LocalEnv:                 serverEnv,
+			RequireMasked:            true,
+			AllowedMaskingPolicySHAs: []string{testPullPolicySHA},
+		})
+		return s, s.newRouter()
+	}
+
+	t.Run("POST /pull/push-plan returns dry-run compatibility plan without invoking zfs receive", func(t *testing.T) {
+		stub := &stubStreamRunner{}
+		_, router := newPushServer(t, stub)
+
+		body, err := json.Marshal(models.PushPlanRequest{
+			Branch:           "agent-feature",
+			TargetDataset:    "cloud_pool/dataset_1",
+			Arch:             "arm64",
+			PGMajor:          18,
+			PGMinor:          1,
+			GlibcVersion:     "2.39",
+			CollationVersion: "2.39",
+			ZFSFeatures:      []string{"lz4_compress"},
+			MaskedOnly:       true,
+			MaskingPolicySHA: testPullPolicySHA,
+		})
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/pull/push-plan", bytes.NewReader(body))
+		req.Header.Set("Verification-Token", "admin-secret")
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var res models.PushReceiveResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+		assert.True(t, res.DryRun)
+		assert.True(t, res.Compatible)
+		assert.Equal(t, "agent-feature", res.Branch)
+		assert.Equal(t, "cloud_pool/dataset_1", res.Dataset)
+		assert.Equal(t, int64(0), res.BytesReceived)
+		assert.Empty(t, stub.calls)
+	})
+
+	t.Run("POST /pull/push-plan rejects incompatible arch/PG/ZFS with 409", func(t *testing.T) {
+		stub := &stubStreamRunner{}
+		_, router := newPushServer(t, stub)
+
+		body, err := json.Marshal(models.PushPlanRequest{
+			Branch:           "agent-feature",
+			Arch:             "amd64",
+			PGMajor:          17,
+			GlibcVersion:     "2.36",
+			CollationVersion: "2.36",
+			ZFSFeatures:      []string{"unsupported_feat"},
+			MaskedOnly:       true,
+			MaskingPolicySHA: testPullPolicySHA,
+		})
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/pull/push-plan", bytes.NewReader(body))
+		req.Header.Set("Verification-Token", "admin-secret")
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		var res models.PushReceiveResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+		assert.False(t, res.Compatible)
+		assert.GreaterOrEqual(t, len(res.Compatibility.Issues), 3)
+		assert.Empty(t, stub.calls)
+	})
+
+	t.Run("POST /pull/receive streams request body directly into zfs receive -s -u and applies dle metadata", func(t *testing.T) {
+		var receivedPayload string
+		var appliedSets []string
+
+		stub := &stubStreamRunner{
+			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if len(args) >= 1 && args[0] == "receive" {
+					data, err := io.ReadAll(opts.Stdin)
+					receivedPayload = string(data)
+					return &runners.StreamResult{BytesIn: int64(len(data))}, err
+				}
+				if len(args) >= 7 && args[0] == "get" && args[6] == "dle:branch" {
+					_, _ = io.WriteString(opts.Stdout, "cloud_pool/dataset_1@snap_prev\tagent-feature\n")
+					return &runners.StreamResult{}, nil
+				}
+				if len(args) >= 3 && args[0] == "set" {
+					appliedSets = append(appliedSets, args[1]+" "+args[2])
+				}
+				return &runners.StreamResult{}, nil
+			},
+		}
+
+		_, router := newPushServer(t, stub)
+
+		streamPayload := "50GB-AGENT-PROCESSED-ZFS-STREAM"
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(
+			http.MethodPost,
+			"/pull/receive?branch=agent-feature&target_dataset=cloud_pool/dataset_1",
+			strings.NewReader(streamPayload),
+		)
+		req.Header.Set("Verification-Token", "admin-secret")
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set(pull.HeaderArch, "arm64")
+		req.Header.Set(pull.HeaderPGMajor, "18")
+		req.Header.Set(pull.HeaderPGMinor, "1")
+		req.Header.Set(pull.HeaderGlibcVersion, "2.39")
+		req.Header.Set(pull.HeaderCollationVersion, "2.39")
+		req.Header.Set(pull.HeaderZFSFeatures, "lz4_compress")
+		req.Header.Set(pull.HeaderMaskedOnly, "true")
+		req.Header.Set(pull.HeaderMaskingPolicySHA, testPullPolicySHA)
+		req.Header.Set(pull.HeaderSnapshotName, "local_pool/dataset_1@snap_pushed")
+		req.Header.Set(pull.HeaderDataStateAt, "20261126150000")
+		req.Header.Set(pull.HeaderDLEProperties, `{"dle:message":"pushed-from-laptop"}`)
+
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var res models.PushReceiveResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+		assert.Equal(t, "agent-feature", res.Branch)
+		assert.Equal(t, "cloud_pool/dataset_1", res.Dataset)
+		assert.Equal(t, "cloud_pool/dataset_1@snap_pushed", res.Snapshot)
+		assert.Equal(t, int64(len(streamPayload)), res.BytesReceived)
+		assert.False(t, res.Resumed)
+		assert.False(t, res.DryRun)
+		assert.True(t, res.Compatible)
+		assert.Equal(t, streamPayload, receivedPayload)
+
+		joinedSets := strings.Join(appliedSets, "\n")
+		assert.Contains(t, joinedSets, "dle:branch=agent-feature cloud_pool/dataset_1@snap_pushed")
+		assert.Contains(t, joinedSets, "dle:message=pushed-from-laptop cloud_pool/dataset_1@snap_pushed")
+		assert.Contains(t, joinedSets, "dle:branch=- cloud_pool/dataset_1@snap_prev")
+	})
+
+	t.Run("POST /pull/receive?dry_run=true returns plan without invoking zfs receive", func(t *testing.T) {
+		stub := &stubStreamRunner{}
+		_, router := newPushServer(t, stub)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/pull/receive?branch=agent-feature&dry_run=true", nil)
+		req.Header.Set("Verification-Token", "admin-secret")
+		req.Header.Set(pull.HeaderArch, "arm64")
+		req.Header.Set(pull.HeaderPGMajor, "18")
+		req.Header.Set(pull.HeaderGlibcVersion, "2.39")
+		req.Header.Set(pull.HeaderCollationVersion, "2.39")
+		req.Header.Set(pull.HeaderMaskedOnly, "true")
+		req.Header.Set(pull.HeaderMaskingPolicySHA, testPullPolicySHA)
+
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var res models.PushReceiveResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+		assert.True(t, res.DryRun)
+		assert.True(t, res.Compatible)
+		assert.Empty(t, stub.calls)
+	})
+
+	t.Run("rejects path traversal, foreign pool, bare pool root, and invalid branch with 400", func(t *testing.T) {
+		stub := &stubStreamRunner{}
+		_, router := newPushServer(t, stub)
+
+		badCases := []string{
+			"/pull/receive?branch=main&target_dataset=rpool/ROOT/ubuntu",
+			"/pull/receive?branch=main&target_dataset=cloud_pool_evil/dataset_1",
+			"/pull/receive?branch=main&target_dataset=cloud_pool/../rpool/dataset_1",
+			"/pull/receive?branch=main&target_dataset=cloud_pool/a..b",
+			"/pull/receive?branch=main&target_dataset=cloud_pool",
+			"/pull/receive?branch=../escape&target_dataset=cloud_pool/dataset_1",
+		}
+
+		for _, urlPath := range badCases {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, urlPath, strings.NewReader("bytes"))
+			req.Header.Set("Verification-Token", "admin-secret")
+			req.Header.Set(pull.HeaderArch, "arm64")
+			req.Header.Set(pull.HeaderPGMajor, "18")
+			req.Header.Set(pull.HeaderMaskedOnly, "true")
+			req.Header.Set(pull.HeaderMaskingPolicySHA, testPullPolicySHA)
+			router.ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "expected 400 for %s, got %d: %s", urlPath, rec.Code, rec.Body.String())
+		}
+
+		assert.Empty(t, stub.calls)
+	})
+
+	t.Run("rejects unauthorized XDR resume_token targeting foreign dataset with 403", func(t *testing.T) {
+		stub := &stubStreamRunner{}
+		_, router := newPushServer(t, stub)
+
+		evilTok, err := pull.EncodeResumeToken(pull.ResumeTokenInfo{
+			ToName: "rpool/other@snap_1",
+			ToGUID: "5555",
+		})
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(
+			http.MethodPost,
+			"/pull/receive?branch=agent-feature&target_dataset=cloud_pool/dataset_1&resume_token="+evilTok,
+			strings.NewReader("partial"),
+		)
+		req.Header.Set("Verification-Token", "admin-secret")
+		req.Header.Set(pull.HeaderArch, "arm64")
+		req.Header.Set(pull.HeaderPGMajor, "18")
+		req.Header.Set(pull.HeaderGlibcVersion, "2.39")
+		req.Header.Set(pull.HeaderCollationVersion, "2.39")
+		req.Header.Set(pull.HeaderMaskedOnly, "true")
+		req.Header.Set(pull.HeaderMaskingPolicySHA, testPullPolicySHA)
+
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Empty(t, stub.calls)
+	})
+
+	t.Run("enforces live governance RequireMaskedForPull policy on push with 403", func(t *testing.T) {
+		stub := &stubStreamRunner{}
+		s := newTestPullServer(t, "admin-secret")
+		s.governancePolicyPath = filepath.Join(t.TempDir(), "governance_policy.json")
+		s.SetPullService(&PullService{
+			StreamRunner: stub,
+			PoolName:     "cloud_pool/dataset_1",
+			LocalEnv: pull.LocalEnv{
+				Arch:             "arm64",
+				PGMajor:          18,
+				GlibcVersion:     "2.39",
+				CollationVersion: "2.39",
+			},
+			// Even if PullService.RequireMasked is false, live governance policy must block unmasked push!
+			RequireMasked: false,
+		})
+
+		gov := s.getGovernance()
+		_, err := gov.policy.Set(models.QuotaPolicy{RequireMaskedForPull: true})
+		require.NoError(t, err)
+
+		router := s.newRouter()
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/pull/receive?branch=main", strings.NewReader("raw-stream"))
+		req.Header.Set("Verification-Token", "admin-secret")
+		req.Header.Set(pull.HeaderArch, "arm64")
+		req.Header.Set(pull.HeaderPGMajor, "18")
+		req.Header.Set(pull.HeaderGlibcVersion, "2.39")
+		req.Header.Set(pull.HeaderCollationVersion, "2.39")
+		req.Header.Set(pull.HeaderMaskedOnly, "false")
+
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Empty(t, stub.calls)
+
+		var decision governance.Decision
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &decision))
+		assert.False(t, decision.Allowed)
+		assert.Equal(t, governance.RuleMaskedForPull, decision.Rule)
+	})
 }

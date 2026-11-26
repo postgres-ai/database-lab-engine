@@ -373,6 +373,11 @@ func (p *Pipeline) maskRowWithDriftPolicy(
 			continue
 		}
 
+		if rule.Transform == models.TransformDropColumn {
+			delete(masked, col)
+			continue
+		}
+
 		mv, trErr := p.engine.TransformValue(rule, val)
 		if trErr != nil {
 			masked[col] = p.engine.AutoObfuscateValue(qn, colLower, val)

@@ -25,6 +25,7 @@ const (
 	TransformSaltedHash            = "salted_hash"
 	TransformRedact                = "redact"
 	TransformNullify               = "nullify"
+	TransformDropColumn            = "drop_column"
 	TransformExcludeTable          = "exclude_table"
 	TransformUniqueGenerator       = "unique_generator"
 	TransformCheckPreserving       = "check_preserving"

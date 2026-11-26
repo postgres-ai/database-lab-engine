@@ -206,8 +206,54 @@ func (e *Engine) RuleFor(table, column string) (models.MaskingRule, bool) {
 	return rule, exists
 }
 
+// IsColumnDropped reports whether (table, column) is configured with transform drop_column.
+func (e *Engine) IsColumnDropped(table, column string) bool {
+	rule, ok := e.RuleFor(table, column)
+
+	return ok && rule.Transform == models.TransformDropColumn
+}
+
+// DroppedColumns returns a copy of the lowercase column names dropped on table.
+func (e *Engine) DroppedColumns(table string) map[string]bool {
+	qn := models.NormalizeTableName("", table)
+	rules := e.rulesByTable[qn]
+
+	dropped := make(map[string]bool)
+	for col, rule := range rules {
+		if rule.Transform == models.TransformDropColumn {
+			dropped[col] = true
+		}
+	}
+
+	return dropped
+}
+
+// FilterActiveColumns returns the subset of cols not dropped by a drop_column rule for table,
+// preserving original column order for initial snapshot extraction and schema projection.
+func (e *Engine) FilterActiveColumns(table string, cols []models.ColumnSchema) []models.ColumnSchema {
+	dropped := e.DroppedColumns(table)
+	if len(dropped) == 0 {
+		out := make([]models.ColumnSchema, len(cols))
+		copy(out, cols)
+
+		return out
+	}
+
+	out := make([]models.ColumnSchema, 0, len(cols))
+	for _, col := range cols {
+		if dropped[strings.ToLower(strings.TrimSpace(col.Name))] {
+			continue
+		}
+
+		out = append(out, col)
+	}
+
+	return out
+}
+
 // TransformRow applies all configured rules for table to row and returns a new masked map
-// without mutating the input map. If the table is excluded, returns (nil, true, nil).
+// without mutating the input map. Columns configured with drop_column are omitted from the
+// output map so raw values never pass through. If the table is excluded, returns (nil, true, nil).
 func (e *Engine) TransformRow(table string, row map[string]any) (map[string]any, bool, error) {
 	qn := models.NormalizeTableName("", table)
 	if e.excludedTables[qn] {
@@ -224,6 +270,10 @@ func (e *Engine) TransformRow(table string, row map[string]any) (map[string]any,
 			continue
 		}
 
+		if rule.Transform == models.TransformDropColumn {
+			continue
+		}
+
 		masked, err := e.TransformValue(rule, val)
 		if err != nil {
 			return nil, false, fmt.Errorf("mask %s.%s (%s): %w", qn, col, rule.Transform, err)
@@ -237,7 +287,7 @@ func (e *Engine) TransformRow(table string, row map[string]any) (map[string]any,
 
 // TransformValue applies a single deterministic rule to a value.
 func (e *Engine) TransformValue(rule models.MaskingRule, val any) (any, error) {
-	if rule.Transform == models.TransformNullify || val == nil {
+	if rule.Transform == models.TransformDropColumn || rule.Transform == models.TransformNullify || val == nil {
 		return nil, nil
 	}
 

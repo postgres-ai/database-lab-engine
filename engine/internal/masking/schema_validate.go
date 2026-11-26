@@ -139,6 +139,26 @@ func validateRuleAgainstSchema(
 
 	ruleByTableCol[qn][colName] = rule
 
+	if rule.Transform == models.TransformDropColumn {
+		if isPrimaryKeyColumn(tbl, colName) {
+			issues = append(issues, ValidationIssue{
+				Severity: SeverityError,
+				Code:     "DROP_PK_COLUMN",
+				Table:    qn,
+				Column:   colName,
+				Message: fmt.Sprintf(
+					"transform drop_column cannot drop primary key column %s.%s without breaking referential integrity; "+
+						"use exclude_table to omit the entire table",
+					qn, colName,
+				),
+			})
+		}
+
+		issues = append(issues, validateFunctionalIndexes(tbl, colName, rule)...)
+
+		return issues
+	}
+
 	if rule.Transform == models.TransformNullify && !col.Nullable {
 		issues = append(issues, ValidationIssue{
 			Severity: SeverityError,
@@ -279,6 +299,41 @@ func validateSingleFKColumns(
 		parentRule, parentMasked := ruleByTableCol[parentQN][parentCol]
 
 		if !childMasked && !parentMasked {
+			continue
+		}
+
+		// Dropping either side of a foreign key breaks referential integrity unless the table is excluded.
+		if (childMasked && childRule.Transform == models.TransformDropColumn) ||
+			(parentMasked && parentRule.Transform == models.TransformDropColumn) {
+			if childMasked && childRule.Transform == models.TransformDropColumn {
+				issues = append(issues, ValidationIssue{
+					Severity: SeverityError,
+					Code:     "DROP_FK_COLUMN",
+					Table:    childQN,
+					Column:   childCol,
+					Message: fmt.Sprintf(
+						"transform drop_column cannot drop foreign key column %s.%s (FK %q -> %s.%s) "+
+							"without breaking referential integrity; use exclude_table to omit the entire table",
+						childQN, childCol, fk.Name, parentQN, parentCol,
+					),
+				})
+			}
+
+			if parentMasked && parentRule.Transform == models.TransformDropColumn {
+				issues = append(issues, ValidationIssue{
+					Severity: SeverityError,
+					Code:     "DROP_FK_COLUMN",
+					Table:    parentQN,
+					Column:   parentCol,
+					Message: fmt.Sprintf(
+						"transform drop_column cannot drop referenced foreign key column %s.%s "+
+							"(referenced by %s.%s via FK %q) without breaking referential integrity; "+
+							"use exclude_table to omit the entire table",
+						parentQN, parentCol, childQN, childCol, fk.Name,
+					),
+				})
+			}
+
 			continue
 		}
 
@@ -429,6 +484,16 @@ func minimumTransformOutputLength(rule models.MaskingRule) int {
 	default:
 		return 0
 	}
+}
+
+func isPrimaryKeyColumn(tbl models.TableSchema, colName string) bool {
+	for _, pk := range tbl.PrimaryKey {
+		if strings.EqualFold(pk, colName) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func isColumnUnique(tbl models.TableSchema, colName string) bool {

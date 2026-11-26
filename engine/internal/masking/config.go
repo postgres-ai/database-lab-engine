@@ -57,6 +57,7 @@ var validTransforms = map[string]bool{
 	models.TransformSaltedHash:            true,
 	models.TransformRedact:                true,
 	models.TransformNullify:               true,
+	models.TransformDropColumn:            true,
 	models.TransformExcludeTable:          true,
 	models.TransformUniqueGenerator:       true,
 	models.TransformCheckPreserving:       true,

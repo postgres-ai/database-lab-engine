@@ -6,6 +6,7 @@
 package pull
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -16,7 +17,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
-// Compatibility and provenance HTTP headers exchanged during pull streaming.
+// Compatibility and provenance HTTP headers exchanged during pull/push streaming.
 const (
 	HeaderArch             = "X-DLE-Arch"
 	HeaderPGMajor          = "X-DLE-PG-Major"
@@ -31,11 +32,14 @@ const (
 	HeaderSnapshotGUID     = "X-DLE-Snapshot-GUID"
 	HeaderSnapshotName     = "X-DLE-Snapshot-Name"
 	HeaderPullMode         = "X-DLE-Pull-Mode"
+	HeaderDataStateAt      = "X-DLE-Data-State-At"
+	HeaderDLEProperties    = "X-DLE-Properties"
 )
 
 const (
-	severityError   = "error"
-	severityWarning = "warning"
+	severityError         = "error"
+	severityWarning       = "warning"
+	maxDLEPropsHeaderSize = 16 * 1024
 )
 
 var maskingPolicySHARegexp = regexp.MustCompile(`^(sha256:)?[0-9a-fA-F]{64}$`)
@@ -359,6 +363,106 @@ func ApplyManifestHeaders(h http.Header, m models.SnapshotManifest, mode models.
 	}
 
 	h.Set(HeaderHasBRTSubclones, strconv.FormatBool(m.HasBRTSubclones))
+
+	if m.DataStateAt != "" {
+		h.Set(HeaderDataStateAt, m.DataStateAt)
+	}
+}
+
+// ManifestFromHeaders parses incoming snapshot compatibility and provenance headers on a push receive endpoint.
+func ManifestFromHeaders(h http.Header, branch string) (models.SnapshotManifest, error) {
+	m := models.SnapshotManifest{
+		Branch:           strings.TrimSpace(branch),
+		GUID:             strings.TrimSpace(h.Get(HeaderSnapshotGUID)),
+		SnapshotName:     strings.TrimSpace(h.Get(HeaderSnapshotName)),
+		DataStateAt:      strings.TrimSpace(h.Get(HeaderDataStateAt)),
+		Arch:             normalizeArch(h.Get(HeaderArch)),
+		GlibcVersion:     strings.TrimSpace(h.Get(HeaderGlibcVersion)),
+		CollationVersion: strings.TrimSpace(h.Get(HeaderCollationVersion)),
+		MaskingPolicySHA: strings.TrimSpace(h.Get(HeaderMaskingPolicySHA)),
+		DLEProperties:    make(map[string]string),
+	}
+
+	if raw := strings.TrimSpace(h.Get(HeaderPGMajor)); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			return models.SnapshotManifest{}, fmt.Errorf("invalid %s header %q", HeaderPGMajor, raw)
+		}
+
+		m.PGMajor = v
+	}
+
+	if raw := strings.TrimSpace(h.Get(HeaderPGMinor)); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			return models.SnapshotManifest{}, fmt.Errorf("invalid %s header %q", HeaderPGMinor, raw)
+		}
+
+		m.PGMinor = v
+	}
+
+	if raw := strings.TrimSpace(h.Get(HeaderZFSFeatures)); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if norm := normalizeFeature(part); norm != "" {
+				m.ZFSFeatures = append(m.ZFSFeatures, norm)
+			}
+		}
+	}
+
+	if raw := strings.TrimSpace(h.Get(HeaderMaskedOnly)); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return models.SnapshotManifest{}, fmt.Errorf("invalid %s header %q", HeaderMaskedOnly, raw)
+		}
+
+		m.MaskedOnly = v
+	}
+
+	if raw := strings.TrimSpace(h.Get(HeaderHasBRTSubclones)); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return models.SnapshotManifest{}, fmt.Errorf("invalid %s header %q", HeaderHasBRTSubclones, raw)
+		}
+
+		m.HasBRTSubclones = v
+	}
+
+	if raw := strings.TrimSpace(h.Get(HeaderDLEProperties)); raw != "" {
+		if len(raw) > maxDLEPropsHeaderSize {
+			return models.SnapshotManifest{}, fmt.Errorf("%s header exceeds maximum size", HeaderDLEProperties)
+		}
+
+		var parsed map[string]string
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			return models.SnapshotManifest{}, fmt.Errorf("invalid %s JSON header: %w", HeaderDLEProperties, err)
+		}
+
+		for k, v := range parsed {
+			if !IsAllowedUserPropertyKey(k) {
+				return models.SnapshotManifest{}, fmt.Errorf("disallowed ZFS property key %q in %s", k, HeaderDLEProperties)
+			}
+
+			m.DLEProperties[k] = strings.TrimSpace(v)
+		}
+	}
+
+	if m.MaskedOnly {
+		m.DLEProperties[maskedOnlyPropKey] = "true"
+	}
+
+	if m.MaskingPolicySHA != "" {
+		if _, exists := m.DLEProperties[maskingPolicySHAPropKey]; !exists {
+			m.DLEProperties[maskingPolicySHAPropKey] = m.MaskingPolicySHA
+		}
+	}
+
+	if m.DataStateAt != "" {
+		if _, exists := m.DLEProperties[dataStateAtKey]; !exists {
+			m.DLEProperties[dataStateAtKey] = m.DataStateAt
+		}
+	}
+
+	return m, nil
 }
 
 func normalizeArch(arch string) string {
