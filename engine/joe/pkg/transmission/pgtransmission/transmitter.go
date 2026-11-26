@@ -1,0 +1,144 @@
+/*
+2019 © Postgres.ai
+*/
+
+// Package pgtransmission provides psql-commands transmission to retrieve meta information from a PostgreSQL clone.
+package pgtransmission
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+
+	"github.com/pkg/errors"
+
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/transmission"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
+)
+
+const (
+	LogsEnabledDefault = true
+	Hidden             = "HIDDEN"
+)
+
+type Transmitter struct {
+	clone      models.Clone
+	logEnabled bool
+}
+
+func NewPgTransmitter(clone models.Clone, logEnabled bool) *Transmitter {
+	return &Transmitter{
+		clone:      clone,
+		logEnabled: logEnabled,
+	}
+}
+
+func (tr Transmitter) Run(commandParam string) (string, error) {
+	cmdStr, err := prepareCommandParam(commandParam)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to prepare command")
+	}
+
+	out, err := tr.runPsql(cmdStr)
+	if err != nil {
+		if runnerError, ok := err.(runners.RunnerError); ok {
+			if runnerError.ExitStatus == 0 {
+				errMessage := runnerError.Stderr
+				if _, after, found := strings.Cut(runnerError.Stderr, "error: "); found {
+					errMessage = after
+				}
+
+				return "", errors.New(errMessage)
+			}
+
+			return "", fmt.Errorf("psql error: %w", runnerError)
+		}
+
+		return "", errors.Wrapf(err, "failed to execute command")
+	}
+
+	outFormatted := tr.format(out)
+
+	return outFormatted, nil
+}
+
+func (tr Transmitter) runPsql(command string) ([]byte, error) {
+	tempFile, err := os.CreateTemp("", "psql-query-*")
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+
+	defer func() {
+		err := os.Remove(tempFile.Name())
+		if err != nil {
+			log.Err(err)
+		}
+	}()
+
+	if _, err := tempFile.WriteString(command); err != nil {
+		return nil, errors.WithStack(err)
+	}
+
+	if err := tempFile.Close(); err != nil {
+		return nil, errors.WithStack(err)
+	}
+
+	cmd := exec.Command("psql",
+		"--host="+tr.clone.Host, "--port="+tr.clone.Port,
+		"--user="+tr.clone.Username, "--dbname="+tr.clone.Name,
+		"-X", "-f", tempFile.Name())
+	cmd.Env = append(cmd.Environ(), "PGPASSWORD="+tr.clone.Password, "PGSSLMODE="+tr.clone.SSLMode)
+
+	return executeCommand(cmd)
+}
+
+// format formats output.
+func (tr Transmitter) format(out []byte) string {
+	outFormatted := bytes.Trim(out, " \n")
+
+	logOut := []byte(Hidden)
+	if tr.logEnabled {
+		logOut = outFormatted
+	}
+
+	log.Dbg(fmt.Sprintf(`SQLRun: output "%s"`, string(logOut)))
+
+	return string(outFormatted)
+}
+
+// prepareCommandParam validates a single supported metadata command.
+func prepareCommandParam(command string) (string, error) {
+	if err := transmission.ValidateCommand(command); err != nil {
+		return "", err
+	}
+
+	return strings.Trim(command, " \t"), nil
+}
+
+func executeCommand(cmd *exec.Cmd) ([]byte, error) {
+	cmdStr := fmt.Sprintf("%q", cmd.Args)
+	log.Dbg(fmt.Sprintf("sql run: %s", cmdStr))
+
+	var out, stderr bytes.Buffer
+
+	cmd.Stdout = &out
+	cmd.Stderr = &stderr
+
+	// Psql with the file option returns error response to stderr with
+	// success exit code. In that case err will be nil, but we need
+	// to treat the case as error and read proper output.
+	err := cmd.Run()
+	if err != nil || stderr.String() != "" {
+		runnerError := runners.NewRunnerError(cmdStr, stderr.String(), err)
+
+		log.Err(runnerError)
+
+		return nil, runnerError
+	}
+
+	return out.Bytes(), nil
+}

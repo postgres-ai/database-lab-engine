@@ -1,0 +1,13 @@
+.DS_Store
+.idea/
+
+/bin/
+/joe-run/
+
+# Deploy contains Kubernetes configs with secrets, remove from .gitignore when generalized.
+/deploy/
+
+config/config.yml
+configs/config.yml
+configs/joe.yml
+meta/sessions.json

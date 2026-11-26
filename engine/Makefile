@@ -4,6 +4,7 @@ SERVER_BINARY = dblab-server
 RUN_CI_BINARY = run-ci
 CLI_BINARY = dblab
 RDS_REFRESH_BINARY = rds-refresh
+JOE_BINARY = joe
 GOARCH = amd64
 GOLANGCI_LINT_VERSION = v2.14.0
 
@@ -60,6 +61,9 @@ build-ci-checker: ## Build the Database Lab CI Checker binary
 
 build-rds-refresh: ## Build the RDS Refresh binary
 	${GOBUILD} -o bin/${RDS_REFRESH_BINARY} ./cmd/rds-refresh/main.go
+
+build-joe: ## Build the Joe Bot binary
+	${GOBUILD} -o bin/${JOE_BINARY} ./joe/cmd/joe/main.go
 
 build-client: ## Build Database Lab CLI binaries for all supported operating systems and platforms
 	$(foreach GOOS, $(CLIENT_PLATFORMS),\
