@@ -51,3 +51,24 @@
     background: $color-gray-darkest;
   }
 }
+
+.nav {
+  display: flex;
+  flex-direction: column;
+  margin-top: 24px;
+}
+
+.navLink {
+  background: transparent;
+  font-weight: 500;
+  border: 1px solid transparent;
+
+  &:hover {
+    background: $color-gray-darkest;
+  }
+
+  &.navActive {
+    background: $color-gray-darkest;
+    border-color: rgb(255 255 255 / 0.18);
+  }
+}

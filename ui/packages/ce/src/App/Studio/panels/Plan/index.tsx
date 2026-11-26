@@ -1,0 +1,148 @@
+import { useMemo, useState } from 'react'
+
+import { ExplainPass, explainQuery, PassMode, Source } from 'api/v5/client'
+import { useStudio } from 'App/Studio/context'
+import { parsePlan, planToText, PlanSummary } from 'App/Studio/lib/plan'
+import { btn, Card, CopyButton, ErrorNotice, isSubmitShortcut, Segmented, SourceBadge } from 'App/Studio/components'
+import { CloneSelect } from 'App/Studio/components/CloneSelect'
+
+import { Breakdown, Flamegraph, PlanTotals, PlanTree } from './PlanViews'
+
+import styles from '../../styles.module.scss'
+
+const PASSES: { value: PassMode; label: string }[] = [
+  { value: 'cold', label: 'Cold' },
+  { value: 'warm', label: 'Warm' },
+  { value: 'both', label: 'Cold + warm' },
+]
+
+const DEFAULT_SQL = `select o.id, o.total, u.email
+from orders o
+join users u on u.id = o.user_id
+where o.status = 'pending'
+order by o.created_at desc
+limit 50;`
+
+export const parseClaims = (input: string): { claims?: Record<string, unknown>; error: string | null } => {
+  if (!input.trim()) return { error: null }
+  try {
+    const parsed = JSON.parse(input)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { error: 'claims must be a JSON object' }
+    return { claims: parsed, error: null }
+  } catch {
+    return { error: 'claims are not valid JSON' }
+  }
+}
+
+const safeParse = (pass: ExplainPass | undefined): { summary: PlanSummary | null; error: string | null } => {
+  if (!pass) return { summary: null, error: null }
+  try {
+    return { summary: parsePlan(pass.plan), error: null }
+  } catch (e) {
+    return { summary: null, error: e instanceof Error ? e.message : 'cannot read plan' }
+  }
+}
+
+export const PlanVisualizer = () => {
+  const { clone } = useStudio()
+  const [sql, setSql] = useState(DEFAULT_SQL)
+  const [passes, setPasses] = useState<PassMode>('both')
+  const [claimsInput, setClaimsInput] = useState('')
+  const [result, setResult] = useState<ExplainPass[]>([])
+  const [active, setActive] = useState<'cold' | 'warm'>('cold')
+  const [source, setSource] = useState<Source | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [running, setRunning] = useState(false)
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+
+  const claims = parseClaims(claimsInput)
+  const pass = result.find((p) => p.name === active) ?? result[0]
+  const parsed = useMemo(() => safeParse(pass), [pass])
+  const canRun = Boolean(clone && sql.trim() && !claims.error && !running)
+
+  const run = async () => {
+    if (!clone || !canRun) return
+    setRunning(true)
+    const r = await explainQuery({ cloneId: clone.id, sql, passes, rlsClaims: claims.claims })
+    setRunning(false)
+    setSource(r.source)
+    setError(r.error)
+    setResult(r.data?.passes ?? [])
+    setActive(r.data?.passes[0]?.name ?? 'cold')
+    setSelectedId(null)
+  }
+
+  return (
+    <div className={styles.stack}>
+      <Card
+        eyebrow="E1 · E4 · E6"
+        title="Buffers-first plan"
+        description="EXPLAIN (ANALYZE, BUFFERS) on a thin clone. Read pages first, then time."
+        actions={source && <SourceBadge source={source} />}
+      >
+        <div className={styles.row}>
+          <CloneSelect />
+          <label className={styles.label}>
+            Passes
+            <Segmented label="Cache passes" value={passes} options={PASSES} onChange={setPasses} />
+          </label>
+        </div>
+        <textarea
+          className={styles.textarea}
+          aria-label="SQL"
+          spellCheck={false}
+          value={sql}
+          onChange={(e) => setSql(e.target.value)}
+          onKeyDown={(e) => isSubmitShortcut(e) && run()}
+        />
+        <label className={styles.label}>
+          Supabase RLS JWT claims (optional)
+          <input
+            className={styles.input}
+            placeholder='{"role": "authenticated", "sub": "…"}'
+            value={claimsInput}
+            onChange={(e) => setClaimsInput(e.target.value)}
+            spellCheck={false}
+          />
+        </label>
+        <ErrorNotice error={claims.error ?? error ?? parsed.error} />
+        <div className={styles.row}>
+          <button type="button" className={btn('primary')} onClick={run} disabled={!canRun}>
+            {running ? 'Running…' : 'Explain'}
+          </button>
+          <span className={styles.muted}>
+            <span className={styles.kbd}>⌘</span> <span className={styles.kbd}>↵</span> to run
+          </span>
+        </div>
+      </Card>
+      {parsed.summary && pass && (
+        <Card
+          title="Plan"
+          actions={
+            <div className={styles.row}>
+              {result.length > 1 && (
+                <Segmented
+                  label="Pass"
+                  value={active}
+                  options={result.map((p) => ({ value: p.name, label: p.name }))}
+                  onChange={setActive}
+                />
+              )}
+              <span className={styles.copyGroup}>
+                <CopyButton text={planToText(parsed.summary)} label="Copy text" />
+                <CopyButton text={JSON.stringify(pass.plan, null, 2)} label="Copy JSON" />
+              </span>
+            </div>
+          }
+        >
+          <PlanTotals summary={parsed.summary} />
+          <PlanTree summary={parsed.summary} selectedId={selectedId} onSelect={setSelectedId} />
+          <div className={styles.split}>
+            <Breakdown summary={parsed.summary} />
+            <Flamegraph summary={parsed.summary} onSelect={setSelectedId} />
+          </div>
+        </Card>
+      )}
+    </div>
+  )
+}

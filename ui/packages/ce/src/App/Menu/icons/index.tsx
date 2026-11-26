@@ -146,3 +146,20 @@ export const Profile = () => (
     />
   </svg>
 )
+
+export const InstanceIcon = ({ className }: { className?: string }) => (
+  <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" className={className}>
+    <ellipse cx="10" cy="4.5" rx="7" ry="2.5" stroke="white" strokeWidth="1.6" />
+    <path d="M3 4.5v11c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5v-11" stroke="white" strokeWidth="1.6" />
+    <path d="M3 10c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5" stroke="white" strokeWidth="1.6" />
+  </svg>
+)
+
+export const StudioIcon = ({ className }: { className?: string }) => (
+  <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" className={className}>
+    <rect x="2" y="2" width="7" height="7" rx="1.5" stroke="white" strokeWidth="1.6" />
+    <rect x="11" y="2" width="7" height="7" rx="1.5" stroke="white" strokeWidth="1.6" />
+    <rect x="2" y="11" width="7" height="7" rx="1.5" stroke="white" strokeWidth="1.6" />
+    <path d="M14.5 11.5v6M11.5 14.5h6" stroke="white" strokeWidth="1.6" strokeLinecap="round" />
+  </svg>
+)

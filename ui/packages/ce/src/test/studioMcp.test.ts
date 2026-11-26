@@ -1,0 +1,59 @@
+import { describe, it, expect } from 'vitest'
+
+import { apiUrlFromLocation, mcpJson, mcpSnippet, quickCommands, TOKEN_PLACEHOLDER } from 'App/Studio/lib/mcp'
+
+const input = { apiUrl: 'https://dblab.example.com/api' }
+
+describe('mcp snippets', () => {
+  it('builds an mcpServers JSON config that runs pgai via npx', () => {
+    expect(JSON.parse(mcpJson(input))).toEqual({
+      mcpServers: {
+        dblab: {
+          command: 'npx',
+          args: ['-y', 'pgai@latest', 'mcp', 'start'],
+          env: { DBLAB_URL: 'https://dblab.example.com/api', DBLAB_TOKEN: TOKEN_PLACEHOLDER },
+        },
+      },
+    })
+  })
+
+  it('honors a custom server name', () => {
+    expect(Object.keys(JSON.parse(mcpJson({ ...input, serverName: 'staging' })).mcpServers)).toEqual(['staging'])
+  })
+
+  it.each([
+    ['claude', 'bash', 'terminal', 'claude mcp add dblab'],
+    ['cursor', 'json', '.cursor/mcp.json', '"mcpServers"'],
+    ['codex', 'toml', '~/.codex/config.toml', '[mcp_servers.dblab]'],
+  ] as const)('renders the %s snippet', (client, language, file, marker) => {
+    const s = mcpSnippet(client, input)
+    expect(s).toMatchObject({ client, language, file })
+    expect(s.body).toContain(marker)
+    expect(s.body).toContain('pgai@latest')
+    expect(s.body).toContain(TOKEN_PLACEHOLDER)
+  })
+
+  it('renders codex args as a toml array', () => {
+    expect(mcpSnippet('codex', input).body).toContain('args = ["-y", "pgai@latest", "mcp", "start"]')
+  })
+
+  it('never embeds a real token', () => {
+    const all = (['claude', 'cursor', 'codex'] as const).map((c) => mcpSnippet(c, input).body).join('\n')
+    const commands = quickCommands(input).map((c) => c.command).join('\n')
+    expect(`${all}\n${commands}`).not.toMatch(/DBLAB_TOKEN[=:]\s*"?(?!<DBLAB_TOKEN>)[A-Za-z0-9]/)
+  })
+
+  it('offers copy-ready npx commands', () => {
+    const commands = quickCommands(input)
+    expect(commands.map((c) => c.label)).toContain('Verify a migration')
+    commands.forEach((c) => expect(c.command).toContain('npx'))
+  })
+
+  it.each([
+    ['', 'https://dblab.example.com/api'],
+    ['/api', 'https://dblab.example.com/api'],
+    ['"/custom"', 'https://dblab.example.com/custom'],
+  ])('derives the api url from prefix %j', (prefix, url) => {
+    expect(apiUrlFromLocation({ origin: 'https://dblab.example.com' }, prefix)).toBe(url)
+  })
+})
