@@ -171,21 +171,22 @@ type SupabaseURLs struct {
 
 // SupabaseStackStatus describes the active Supabase companion stack attached to a branch.
 type SupabaseStackStatus struct {
-	BranchID          string                  `json:"branchId"`
-	Profile           SupabaseProfile         `json:"profile"`
-	State             string                  `json:"state"`
-	PerBranchMemoryMB int64                   `json:"perBranchMemoryMB"`
-	SharedMemoryMB    int64                   `json:"sharedMemoryMB"`
-	Services          []SupabaseServiceStatus `json:"services"`
-	URLs              SupabaseURLs            `json:"urls"`
-	AnonKey           string                  `json:"anonKey,omitempty"`
-	ServiceRoleKey    string                  `json:"serviceRoleKey,omitempty"`
-	SafeSinksEnabled  bool                    `json:"safeSinksEnabled"`
-	SinksApplied      bool                    `json:"sinksApplied"`
-	NetworkIsolated   bool                    `json:"networkIsolated"`
-	InternalNetwork   string                  `json:"internalNetwork,omitempty"`
-	IssueRef          string                  `json:"issueRef,omitempty"`
-	UpdatedAt         time.Time               `json:"updatedAt"`
+	BranchID           string                  `json:"branchId"`
+	Profile            SupabaseProfile         `json:"profile"`
+	State              string                  `json:"state"`
+	PerBranchMemoryMB  int64                   `json:"perBranchMemoryMB"`
+	SharedMemoryMB     int64                   `json:"sharedMemoryMB"`
+	Services           []SupabaseServiceStatus `json:"services"`
+	URLs               SupabaseURLs            `json:"urls"`
+	AnonKey            string                  `json:"anonKey,omitempty"`
+	ServiceRoleKey     string                  `json:"serviceRoleKey,omitempty"`
+	SafeSinksEnabled   bool                    `json:"safeSinksEnabled"`
+	SinksApplied       bool                    `json:"sinksApplied"`
+	NetworkIsolated    bool                    `json:"networkIsolated"`
+	InternalNetwork    string                  `json:"internalNetwork,omitempty"`
+	CloneEgressWarning string                  `json:"cloneEgressWarning,omitempty"`
+	IssueRef           string                  `json:"issueRef,omitempty"`
+	UpdatedAt          time.Time               `json:"updatedAt"`
 }
 
 // AuthImpersonateRequest requests a Supabase HS256 JWT and RLS session SQL for a user or role.

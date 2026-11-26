@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,11 +41,20 @@ const (
 	maxDLEPropsHeaderSize = 16 * 1024
 )
 
-var maskingPolicySHARegexp = regexp.MustCompile(`^(sha256:)?[0-9a-fA-F]{64}$`)
-
 // IsValidMaskingPolicySHA reports whether sha is a valid SHA-256 hex digest (with optional sha256: prefix).
 func IsValidMaskingPolicySHA(sha string) bool {
-	return maskingPolicySHARegexp.MatchString(strings.TrimSpace(sha))
+	return models.IsValidMaskingPolicySHA(sha)
+}
+
+func containsNormalizedMaskingSHA(allowed []string, target string) bool {
+	normTarget := models.NormalizeMaskingPolicySHA(target)
+	for _, entry := range allowed {
+		if models.NormalizeMaskingPolicySHA(entry) == normTarget {
+			return true
+		}
+	}
+
+	return false
 }
 
 // LocalEnv describes the local host, Postgres, ZFS pool, and masking policy requirements.
@@ -177,7 +185,9 @@ func CheckCompatibility(local LocalEnv, remote models.SnapshotManifest) models.C
 	// without verifying masking_policy_sha against local allowed policy SHAs.
 	if local.RequireMasked {
 		remotePolicySHA := strings.TrimSpace(remote.MaskingPolicySHA)
+		normRemoteSHA := models.NormalizeMaskingPolicySHA(remotePolicySHA)
 		dlePolicySHA := strings.TrimSpace(remote.DLEProperties[maskingPolicySHAPropKey])
+		normDLESHA := models.NormalizeMaskingPolicySHA(dlePolicySHA)
 
 		switch {
 		case !remote.MaskedOnly:
@@ -189,13 +199,13 @@ func CheckCompatibility(local LocalEnv, remote models.SnapshotManifest) models.C
 		case !IsValidMaskingPolicySHA(remotePolicySHA):
 			addError("masking_provenance", "valid sha256 digest", remotePolicySHA,
 				fmt.Sprintf("snapshot rejected: masking_policy_sha %q is not a valid sha256 digest", remotePolicySHA))
-		case dlePolicySHA != "" && dlePolicySHA != remotePolicySHA:
+		case dlePolicySHA != "" && normDLESHA != normRemoteSHA:
 			addError("masking_provenance", dlePolicySHA, remotePolicySHA,
 				"snapshot rejected: manifest masking_policy_sha does not match dle:masking_policy_sha property")
 		case len(local.AllowedMaskingPolicySHAs) == 0:
 			addError("masking_provenance", "allowed_masking_policy_shas required", remotePolicySHA,
 				"snapshot rejected: local masked-only policy has no allowed masking_policy_sha configured")
-		case !slices.Contains(local.AllowedMaskingPolicySHAs, remotePolicySHA):
+		case !containsNormalizedMaskingSHA(local.AllowedMaskingPolicySHAs, normRemoteSHA):
 			addError("masking_provenance",
 				strings.Join(local.AllowedMaskingPolicySHAs, ","),
 				remotePolicySHA,

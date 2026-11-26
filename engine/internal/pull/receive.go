@@ -56,7 +56,7 @@ func ReceiveStream(
 	if resumeToken != "" {
 		var err error
 
-		decodedToken, err = ValidateResumeTokenForBranch(resumeToken, targetDataset, nil, "")
+		decodedToken, err = ValidateReceiveResumeToken(ctx, runner, targetDataset, resumeToken)
 		if err != nil {
 			return nil, err
 		}

@@ -1,9 +1,11 @@
 # ADR-0002: Security and isolation rules for DBLab 5
 
-- Status: accepted for `v5/integration`
+- Status: accepted for `v5/integration` (amended 2026-11-26: LVM removed — ZFS-only; Rule 5 extended to authenticated admin-only bidirectional push)
 - Date: 2026-11-25
 - Language: [CONTEXT.md](../../CONTEXT.md)
 - Related: [ADR-0001](ADR-0001-v5-agent-first-architecture.md) (modules and seams), [SECURITY.md](../../SECURITY.md) (how to report a vulnerability)
+
+> **2026-11-26 Amendment:** LVM thin cloning was removed in DBLab 5 (`pool.ErrLVMRemoved`; storage is ZFS-only). Rule 5 was amended to allow authenticated admin-only bidirectional push (`POST /pull/push`, `POST /pull/push-plan`, `POST /pull/receive`, protected by `AdminMW`) with strict child-dataset pool containment, pre-transfer compatibility checks, untrusted ZFS property stripping (`-x`), masking governance enforcement, and receiver-side `receive_resume_token` verification; see [docs/v5-specification.md](../v5-specification.md).
 
 ## Context
 

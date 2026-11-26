@@ -4,7 +4,37 @@
 
 package models
 
-import "time"
+import (
+	"encoding/hex"
+	"encoding/json"
+	"strings"
+	"time"
+)
+
+// MaskingPolicySHALength is the length of a canonical hex-encoded SHA-256 masking policy digest.
+const MaskingPolicySHALength = 64
+
+// NormalizeMaskingPolicySHA strips surrounding whitespace and an optional case-insensitive
+// "sha256:" prefix, returning a lowercase hex string.
+func NormalizeMaskingPolicySHA(sha string) string {
+	s := strings.ToLower(strings.TrimSpace(sha))
+	s = strings.TrimPrefix(s, "sha256:")
+
+	return strings.TrimSpace(s)
+}
+
+// IsValidMaskingPolicySHA reports whether sha is a valid 64-character SHA-256 hex digest
+// (with an optional "sha256:" prefix).
+func IsValidMaskingPolicySHA(sha string) bool {
+	norm := NormalizeMaskingPolicySHA(sha)
+	if len(norm) != MaskingPolicySHALength {
+		return false
+	}
+
+	_, err := hex.DecodeString(norm)
+
+	return err == nil
+}
 
 // Provenance describes where the data of a snapshot, branch, or clone comes from. It is stamped
 // once and never rewritten, so a consumer can trust it as the origin record of the data.
@@ -32,6 +62,30 @@ type QuotaPolicy struct {
 	RequireMaskedForPull          bool     `json:"requireMaskedForPull"`
 	RequireNetworkIsolationForPII bool     `json:"require_network_isolation_for_pii"`
 	AllowedMaskingSHAs            []string `json:"allowedMaskingShas,omitempty"`
+}
+
+// UnmarshalJSON accepts both canonical require_network_isolation_for_pii and its camelCase alias
+// requireNetworkIsolationForPII.
+func (p *QuotaPolicy) UnmarshalJSON(data []byte) error {
+	type alias QuotaPolicy
+
+	if err := json.Unmarshal(data, (*alias)(p)); err != nil {
+		return err
+	}
+
+	var camel struct {
+		RequireNetworkIsolationForPII *bool `json:"requireNetworkIsolationForPII"`
+	}
+
+	if err := json.Unmarshal(data, &camel); err != nil {
+		return err
+	}
+
+	if !p.RequireNetworkIsolationForPII && camel.RequireNetworkIsolationForPII != nil {
+		p.RequireNetworkIsolationForPII = *camel.RequireNetworkIsolationForPII
+	}
+
+	return nil
 }
 
 // SubcloneConfig describes a request to mint logical database subclones inside a clone.

@@ -1003,7 +1003,11 @@ func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
 
 		router.ServeHTTP(rec, req)
 		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-		assert.Empty(t, stub.calls)
+		for _, c := range stub.calls {
+			if len(c) > 1 {
+				assert.NotEqual(t, "receive", c[1], "zfs receive must not be invoked on unauthorized resume token")
+			}
+		}
 	})
 
 	t.Run("enforces live governance RequireMaskedForPull policy on push with 403", func(t *testing.T) {
@@ -1417,5 +1421,86 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
 		assert.Contains(t, rec.Body.String(), "redirects are disabled")
 		assert.Empty(t, leakedToken, "Verification-Token must NEVER be sent to redirect target")
+	})
+
+	t.Run("cross-pool resumable receive succeeds and stamps governance provenance", func(t *testing.T) {
+		crossPoolTok, err := pull.EncodeResumeToken(pull.ResumeTokenInfo{
+			ToName: "laptop_pool/branch/main@snap1",
+			ToGUID: "88888",
+		})
+		require.NoError(t, err)
+
+		stub := &stubStreamRunner{
+			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
+					_, _ = io.WriteString(opts.Stdout, crossPoolTok+"\n")
+					return &runners.StreamResult{}, nil
+				}
+				if len(args) >= 1 && args[0] == "receive" {
+					data, readErr := io.ReadAll(opts.Stdin)
+					return &runners.StreamResult{BytesIn: int64(len(data))}, readErr
+				}
+				return &runners.StreamResult{}, nil
+			},
+		}
+
+		s := newTestPullServer(t, "admin-secret")
+		s.governancePolicyPath = filepath.Join(t.TempDir(), "governance_policy.json")
+		bareSHA := strings.TrimPrefix(testPullPolicySHA, "sha256:")
+		_, err = s.getGovernance().policy.Set(models.QuotaPolicy{
+			RequireMaskedForPull: true,
+			AllowedMaskingSHAs:   []string{bareSHA},
+		})
+		require.NoError(t, err)
+
+		s.SetPullService(&PullService{
+			StreamRunner: stub,
+			PoolName:     "cloud_pool",
+			LocalEnv: pull.LocalEnv{
+				Arch:                     "arm64",
+				PGMajor:                  18,
+				PGMinor:                  1,
+				GlibcVersion:             "2.39",
+				CollationVersion:         "2.39",
+				ZFSFeatures:              []string{"lz4_compress"},
+				RequireMasked:            true,
+				AllowedMaskingPolicySHAs: []string{bareSHA},
+			},
+		})
+		router := s.newRouter()
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(
+			http.MethodPost,
+			"/pull/receive?branch=main&target_dataset=cloud_pool/branch/main&resume_token="+crossPoolTok,
+			strings.NewReader("CROSS-POOL-RESUME-STREAM"),
+		)
+		req.Header.Set("Verification-Token", "admin-secret")
+		req.Header.Set(pull.HeaderArch, "arm64")
+		req.Header.Set(pull.HeaderPGMajor, "18")
+		req.Header.Set(pull.HeaderPGMinor, "1")
+		req.Header.Set(pull.HeaderGlibcVersion, "2.39")
+		req.Header.Set(pull.HeaderCollationVersion, "2.39")
+		req.Header.Set(pull.HeaderZFSFeatures, "lz4_compress")
+		req.Header.Set(pull.HeaderMaskedOnly, "true")
+		req.Header.Set(pull.HeaderMaskingPolicySHA, "SHA256:"+strings.ToUpper(bareSHA))
+		req.Header.Set(pull.HeaderSnapshotName, "laptop_pool/branch/main@snap1")
+		req.Header.Set(pull.HeaderDataStateAt, "20261126120000")
+
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var recvRes models.PushReceiveResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &recvRes))
+		assert.True(t, recvRes.Resumed)
+		assert.Equal(t, "cloud_pool/branch/main@snap1", recvRes.Snapshot)
+
+		// Verify governance provenance was stamped for the received snapshot.
+		prov, ok := s.getGovernance().stamper.Get(governance.KindSnapshot, "cloud_pool/branch/main@snap1")
+		require.True(t, ok, "governance provenance must be stamped after ReceiveStream succeeds")
+		assert.True(t, prov.Masked)
+		assert.Equal(t, bareSHA, prov.MaskingPolicySHA)
+		assert.Equal(t, "main", prov.ParentBranch)
+		assert.Equal(t, "18.1", prov.PGVersion)
 	})
 }

@@ -1,9 +1,11 @@
 # ADR-0001: DBLab 5 is a set of deep modules behind an agent-first API
 
-- Status: accepted for `v5/integration`
+- Status: accepted for `v5/integration` (amended 2026-11-26: LVM removed — ZFS-only; Pull extended to bidirectional admin-only push/pull)
 - Date: 2026-11-25
 - Language: [CONTEXT.md](../../CONTEXT.md)
 - Related: [ADR-0002](ADR-0002-v5-security-and-isolation.md) (security and isolation), [OpenAPI v5](../../engine/api/openapi-v5.yaml)
+
+> **2026-11-26 Amendment:** LVM thin cloning was removed in DBLab 5 (`pool.ErrLVMRemoved`; `pool.FSManager` is ZFS-only). The Pull module was extended to authenticated admin-only bidirectional ZFS send/receive (`POST /pull/push`, `POST /pull/push-plan`, `POST /pull/receive`) enforcing compatibility, pool containment, property stripping, and masking governance on both ends; see [docs/v5-specification.md](../v5-specification.md).
 
 ## Context
 

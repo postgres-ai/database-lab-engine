@@ -1104,3 +1104,112 @@ func TestPull_DialTimeIPGuardAndSanitizedHTTPErrors(t *testing.T) {
 		assert.NotContains(t, err.Error(), secretBody)
 	})
 }
+
+func TestSyncer_Pull_DisablesRedirectsAndNeverLeaksVerificationToken(t *testing.T) {
+	const secretToken = "super-secret-pull-token"
+	t.Setenv("DBLAB_REMOTE_PULL_REDIR_TOKEN", secretToken)
+
+	var leakedToken string
+	var sinkHits int
+
+	sinkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sinkHits++
+		leakedToken = r.Header.Get(verificationTokenHeader)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sinkSrv.Close()
+
+	// Case 1: 302 redirect on /pull/manifest/{branch}.
+	manifestRedirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, sinkSrv.URL+"/steal", http.StatusFound)
+	}))
+	defer manifestRedirSrv.Close()
+
+	store := NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
+	store.AllowLoopback = true
+	_, err := store.AddRemote(models.RemoteConfig{
+		Name:     "redir-manifest",
+		URL:      manifestRedirSrv.URL,
+		TokenEnv: "DBLAB_REMOTE_PULL_REDIR_TOKEN",
+	})
+	require.NoError(t, err)
+
+	fake := &fakeStreamRunner{}
+	syncer := NewSyncer(store, fake, baseCompatibleEnv(), "local_pool/dataset_1")
+	syncer.AllowLoopback = true
+
+	_, err = syncer.Pull(context.Background(), models.PullRequest{Remote: "redir-manifest", Branch: "main"}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "302")
+	assert.Equal(t, 0, sinkHits, "redirect target must never be contacted during Pull manifest fetch")
+	assert.Empty(t, leakedToken, "Verification-Token must never leak to redirect target")
+
+	// Case 2: manifest succeeds, then /pull/stream returns 302 redirect.
+	streamRedirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/pull/manifest/") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(models.SnapshotManifest{
+				GUID:             "99999",
+				SnapshotName:     "cloud_pool/dataset_1@snap_1",
+				Branch:           "main",
+				Arch:             "arm64",
+				PGMajor:          18,
+				PGMinor:          1,
+				GlibcVersion:     "2.39",
+				CollationVersion: "2.39",
+				ZFSFeatures:      []string{"lz4_compress"},
+				MaskedOnly:       true,
+				MaskingPolicySHA: testValidPolicySHA,
+			})
+			return
+		}
+		http.Redirect(w, r, sinkSrv.URL+"/steal-stream", http.StatusFound)
+	}))
+	defer streamRedirSrv.Close()
+
+	_, err = store.AddRemote(models.RemoteConfig{
+		Name:     "redir-stream",
+		URL:      streamRedirSrv.URL,
+		TokenEnv: "DBLAB_REMOTE_PULL_REDIR_TOKEN",
+	})
+	require.NoError(t, err)
+
+	fake.handler = func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+		if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
+			_, _ = io.WriteString(opts.Stdout, "-\n")
+		}
+		return &runners.StreamResult{}, nil
+	}
+
+	_, err = syncer.Pull(context.Background(), models.PullRequest{Remote: "redir-stream", Branch: "main"}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "302")
+	assert.Equal(t, 0, sinkHits, "redirect target must never be contacted during Pull stream fetch")
+	assert.Empty(t, leakedToken, "Verification-Token must never leak on stream redirect")
+}
+
+func TestCheckCompatibility_NormalizesMaskingPolicySHAs(t *testing.T) {
+	bareLower := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	prefixedUpper := "SHA256:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+
+	env := baseCompatibleEnv()
+	env.RequireMasked = true
+	env.AllowedMaskingPolicySHAs = []string{bareLower}
+
+	manifest := models.SnapshotManifest{
+		Arch:             env.Arch,
+		PGMajor:          env.PGMajor,
+		PGMinor:          env.PGMinor,
+		GlibcVersion:     env.GlibcVersion,
+		CollationVersion: env.CollationVersion,
+		ZFSFeatures:      []string{"lz4_compress"},
+		MaskedOnly:       true,
+		MaskingPolicySHA: prefixedUpper,
+		DLEProperties: map[string]string{
+			"dle:masking_policy_sha": bareLower,
+		},
+	}
+
+	report := CheckCompatibility(env, manifest)
+	assert.True(t, report.Compatible, "sha256:-prefixed uppercase SHA must match bare lowercase allowed SHA: %+v", report.Issues)
+}

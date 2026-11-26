@@ -27,7 +27,6 @@ const (
 	maxErrorBodyBytes       = 16 * 1024
 	pullDialTimeout         = 30 * time.Second
 	pullKeepAlive           = 30 * time.Second
-	maxPullRedirects        = 5
 )
 
 // ErrNonFastForward is returned when a pull would move a local branch head to a snapshot
@@ -67,8 +66,12 @@ func NewSyncer(
 	return s
 }
 
+func noPullRedirects(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 // newPullHTTPClient builds an HTTP client that enforces dial-time IP checks via net.Dialer.Control
-// so DNS rebinding or redirects cannot reach loopback, RFC 1918 private, link-local, or CGNAT IPs.
+// and disables redirects so Verification-Token is never forwarded to a redirect target.
 func newPullHTTPClient(allowLoopback func() bool) *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   pullDialTimeout,
@@ -100,40 +103,8 @@ func newPullHTTPClient(allowLoopback func() bool) *http.Client {
 	transport.DialContext = dialer.DialContext
 
 	return &http.Client{
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= maxPullRedirects {
-				return errors.New("too many redirects")
-			}
-
-			allow := allowLoopback != nil && allowLoopback()
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return fmt.Errorf("blocked redirect to disallowed scheme %q", req.URL.Scheme)
-			}
-
-			if req.URL.User != nil {
-				return errors.New("blocked redirect with embedded credentials")
-			}
-
-			host := strings.ToLower(strings.TrimSpace(req.URL.Hostname()))
-			if host == "" {
-				return errors.New("blocked redirect to empty host")
-			}
-
-			if host == "metadata.google.internal" || host == "metadata.goog" || strings.HasSuffix(host, ".internal.metadata") {
-				return errors.New("blocked redirect to cloud metadata host")
-			}
-
-			if (host == "localhost" || strings.HasSuffix(host, ".localhost")) && !allow {
-				return errors.New("blocked redirect to loopback host")
-			}
-
-			if ip := net.ParseIP(host); ip != nil {
-				return validateRemoteIP(ip, allow)
-			}
-
-			return nil
-		},
+		Transport:     transport,
+		CheckRedirect: noPullRedirects,
 	}
 }
 
@@ -353,7 +324,10 @@ func (s *Syncer) allowLoopback() bool {
 
 func (s *Syncer) httpClient() *http.Client {
 	if s.HTTPClient != nil {
-		return s.HTTPClient
+		cloned := *s.HTTPClient
+		cloned.CheckRedirect = noPullRedirects
+
+		return &cloned
 	}
 
 	return newPullHTTPClient(s.allowLoopback)

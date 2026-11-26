@@ -13,9 +13,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/gorilla/mux"
 
@@ -29,6 +29,9 @@ import (
 var (
 	errCloneNotFound      = errors.New("clone not found")
 	errCloningUnavailable = errors.New("cloning service is not initialized")
+
+	// supabaseBranchIDRegexp matches clone IDs (ADR-0002, allowing dots) and branch names.
+	supabaseBranchIDRegexp = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
 )
 
 type cloneGetter func(id string) (*models.Clone, error)
@@ -39,25 +42,20 @@ type supabaseController struct {
 	getClone      cloneGetter
 }
 
-var (
-	supabaseControllersMu sync.RWMutex
-	supabaseControllers   = make(map[*Server]*supabaseController)
-)
-
 func (s *Server) supabaseCtrl() *supabaseController {
-	supabaseControllersMu.RLock()
-	ctrl, ok := supabaseControllers[s]
-	supabaseControllersMu.RUnlock()
+	s.supabaseCtrlMu.RLock()
+	ctrl := s.supabaseController
+	s.supabaseCtrlMu.RUnlock()
 
-	if ok {
+	if ctrl != nil {
 		return ctrl
 	}
 
-	supabaseControllersMu.Lock()
-	defer supabaseControllersMu.Unlock()
+	s.supabaseCtrlMu.Lock()
+	defer s.supabaseCtrlMu.Unlock()
 
-	if ctrl, ok = supabaseControllers[s]; ok {
-		return ctrl
+	if s.supabaseController != nil {
+		return s.supabaseController
 	}
 
 	var opts []supabase.OrchestratorOption
@@ -69,7 +67,7 @@ func (s *Server) supabaseCtrl() *supabaseController {
 		orchestrator:  supabase.NewOrchestrator(supabase.NewDockerRuntime(s.docker), opts...),
 		mailpitClient: supabase.NewMailpitClient(nil),
 	}
-	supabaseControllers[s] = ctrl
+	s.supabaseController = ctrl
 
 	return ctrl
 }
@@ -80,28 +78,28 @@ func (s *Server) setSupabaseController(orch *supabase.Orchestrator, mailpit *sup
 		mailpit = supabase.NewMailpitClient(nil)
 	}
 
-	supabaseControllersMu.Lock()
-	supabaseControllers[s] = &supabaseController{
+	s.supabaseCtrlMu.Lock()
+	s.supabaseController = &supabaseController{
 		orchestrator:  orch,
 		mailpitClient: mailpit,
 	}
-	supabaseControllersMu.Unlock()
+	s.supabaseCtrlMu.Unlock()
 }
 
 // setSupabaseCloneGetter overrides clone lookup for tests that simulate s.Cloning.GetClone.
 func (s *Server) setSupabaseCloneGetter(fn cloneGetter) {
 	ctrl := s.supabaseCtrl()
 
-	supabaseControllersMu.Lock()
+	s.supabaseCtrlMu.Lock()
 	ctrl.getClone = fn
-	supabaseControllersMu.Unlock()
+	s.supabaseCtrlMu.Unlock()
 }
 
 // clearSupabaseController removes the server's Supabase controller entry (for test cleanup).
 func (s *Server) clearSupabaseController() {
-	supabaseControllersMu.Lock()
-	delete(supabaseControllers, s)
-	supabaseControllersMu.Unlock()
+	s.supabaseCtrlMu.Lock()
+	s.supabaseController = nil
+	s.supabaseCtrlMu.Unlock()
 }
 
 func (s *Server) registerSupabaseRoutes(r *mux.Router, authMW *mw.Auth) {
@@ -119,7 +117,7 @@ func (s *Server) registerSupabaseRoutes(r *mux.Router, authMW *mw.Auth) {
 
 func parseSupabaseBranchID(r *http.Request) (string, bool) {
 	id := strings.TrimSpace(mux.Vars(r)["id"])
-	if id == "" || !branchNameRegexp.MatchString(id) {
+	if id == "" || strings.Contains(id, "..") || !supabaseBranchIDRegexp.MatchString(id) {
 		return "", false
 	}
 
@@ -129,9 +127,9 @@ func parseSupabaseBranchID(r *http.Request) (string, bool) {
 func (s *Server) resolveClone(branchID string) (*models.Clone, error) {
 	ctrl := s.supabaseCtrl()
 
-	supabaseControllersMu.RLock()
+	s.supabaseCtrlMu.RLock()
 	getClone := ctrl.getClone
-	supabaseControllersMu.RUnlock()
+	s.supabaseCtrlMu.RUnlock()
 
 	if getClone == nil {
 		if s.Cloning == nil {
@@ -147,6 +145,41 @@ func (s *Server) resolveClone(branchID string) (*models.Clone, error) {
 	}
 
 	return clone, nil
+}
+
+// authorizeSupabaseClone resolves the branch clone (when cloning is available) and enforces
+// clone ownership via authorizeCloneAccess. It writes the HTTP error response and returns false
+// when the caller is unauthorized or clone resolution fails.
+func (s *Server) authorizeSupabaseClone(
+	w http.ResponseWriter,
+	r *http.Request,
+	branchID string,
+) (*models.Clone, bool) {
+	clone, err := s.resolveClone(branchID)
+	if err != nil {
+		if errors.Is(err, errCloningUnavailable) {
+			return nil, true
+		}
+
+		if errors.Is(err, errCloneNotFound) {
+			api.SendNotFoundError(w, r)
+
+			return nil, false
+		}
+
+		log.Err("failed to resolve clone for supabase handler:", err)
+		api.SendError(w, r, errors.New("failed to resolve branch clone database"))
+
+		return nil, false
+	}
+
+	if err := s.authorizeCloneAccess(r, clone); err != nil {
+		api.SendError(w, r, err)
+
+		return nil, false
+	}
+
+	return clone, true
 }
 
 func (s *Server) resolveBranchHeadSnapshotID(branchID string) string {
@@ -165,15 +198,6 @@ func (s *Server) resolveBranchHeadSnapshotID(branchID string) string {
 	}
 
 	return strings.TrimSpace(branches[branchID])
-}
-
-func (s *Server) resolveCloneDSN(branchID string) (string, error) {
-	clone, err := s.resolveClone(branchID)
-	if err != nil {
-		return "", err
-	}
-
-	return buildCloneDSN(clone)
 }
 
 func buildCloneDSN(clone *models.Clone) (string, error) {
@@ -318,29 +342,18 @@ func (s *Server) upsertSupabaseStack(w http.ResponseWriter, r *http.Request) {
 	cloneContainerName := ""
 	req.SnapshotID = ""
 
-	clone, err := s.resolveClone(branchID)
-	if err != nil {
-		if errors.Is(err, errCloneNotFound) {
-			api.SendNotFoundError(w, r)
+	clone, ok := s.authorizeSupabaseClone(w, r, branchID)
+	if !ok {
+		return
+	}
 
-			return
-		}
-
-		if !errors.Is(err, errCloningUnavailable) {
-			log.Err("failed to resolve clone for supabase stack:", err)
-			api.SendError(w, r, errors.New("failed to resolve branch clone database"))
-
-			return
-		}
-
+	if clone == nil {
 		snapshotID = s.resolveBranchHeadSnapshotID(branchID)
 	} else {
-		if clone != nil {
-			cloneContainerName = strings.TrimSpace(clone.ID)
+		cloneContainerName = strings.TrimSpace(clone.ID)
 
-			if clone.Snapshot != nil {
-				snapshotID = strings.TrimSpace(clone.Snapshot.ID)
-			}
+		if clone.Snapshot != nil {
+			snapshotID = strings.TrimSpace(clone.Snapshot.ID)
 		}
 
 		dsn, dsnErr := buildCloneDSN(clone)
@@ -395,6 +408,10 @@ func (s *Server) getSupabaseStack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, ok := s.authorizeSupabaseClone(w, r, branchID); !ok {
+		return
+	}
+
 	status, err := s.supabaseCtrl().orchestrator.Status(r.Context(), branchID)
 	if err != nil {
 		if errors.Is(err, supabase.ErrStackNotFound) {
@@ -418,6 +435,10 @@ func (s *Server) deleteSupabaseStack(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		api.SendBadRequestError(w, r, "invalid branch id")
 
+		return
+	}
+
+	if _, ok := s.authorizeSupabaseClone(w, r, branchID); !ok {
 		return
 	}
 
@@ -451,6 +472,10 @@ func (s *Server) impersonateSupabaseAuth(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if _, ok := s.authorizeSupabaseClone(w, r, branchID); !ok {
+		return
+	}
+
 	var req models.AuthImpersonateRequest
 	if err := api.ReadJSON(r, &req); err != nil {
 		api.SendDecodeError(w, r, err)
@@ -477,6 +502,10 @@ func (s *Server) getSupabaseInbox(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		api.SendBadRequestError(w, r, "invalid branch id")
 
+		return
+	}
+
+	if _, ok := s.authorizeSupabaseClone(w, r, branchID); !ok {
 		return
 	}
 
@@ -545,17 +574,23 @@ func (s *Server) applySupabaseSinks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	clone, ok := s.authorizeSupabaseClone(w, r, branchID)
+	if !ok {
+		return
+	}
+
 	var resolvedDSN string
 
 	if !req.DryRun {
-		dsn, err := s.resolveCloneDSN(branchID)
+		if clone == nil {
+			log.Err("failed to resolve clone dsn for supabase sinks:", errCloningUnavailable)
+			api.SendError(w, r, errors.New("failed to resolve branch clone database"))
+
+			return
+		}
+
+		dsn, err := buildCloneDSN(clone)
 		if err != nil {
-			if errors.Is(err, errCloneNotFound) {
-				api.SendNotFoundError(w, r)
-
-				return
-			}
-
 			log.Err("failed to resolve clone dsn for supabase sinks:", err)
 			api.SendError(w, r, errors.New("failed to resolve branch clone database"))
 
@@ -583,6 +618,10 @@ func (s *Server) proxySupabaseStorage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		api.SendBadRequestError(w, r, "invalid branch id")
 
+		return
+	}
+
+	if _, ok := s.authorizeSupabaseClone(w, r, branchID); !ok {
 		return
 	}
 

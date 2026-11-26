@@ -68,6 +68,7 @@ func (r *DiffRequest) UnmarshalJSON(data []byte) error {
 		SourceBranch   string `json:"source_branch"`
 		TargetBranch   string `json:"target_branch"`
 		CheckpointName string `json:"checkpoint_name"`
+		IncludeData    bool   `json:"include_data"`
 	}
 
 	if err := json.Unmarshal(data, &snake); err != nil {
@@ -92,6 +93,10 @@ func (r *DiffRequest) UnmarshalJSON(data []byte) error {
 
 	if r.CheckpointName == "" {
 		r.CheckpointName = snake.CheckpointName
+	}
+
+	if !r.IncludeData && snake.IncludeData {
+		r.IncludeData = true
 	}
 
 	return nil

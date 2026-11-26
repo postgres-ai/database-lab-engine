@@ -4735,29 +4735,42 @@ components:
       additionalProperties: false
     GovernancePolicy:
       type: object
-      required:
-      - maskedOnly
       properties:
-        maskedOnly:
+        maxClonesPerUser:
+          type: integer
+          minimum: 0
+          description: Maximum concurrent clones per user (0 means unlimited).
+        maxClonesPerAgent:
+          type: integer
+          minimum: 0
+          description: Maximum concurrent clones per AI agent (0 means unlimited).
+        maxStorageBytesPerUser:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Maximum storage bytes per user (0 means unlimited).
+        defaultIdleTTLMinutes:
+          type: integer
+          minimum: 0
+          description: Default idle timeout in minutes before an idle clone is deleted (0 disables).
+        requireMaskedForAgents:
           type: boolean
-          description: True when agents and pulls can use only snapshots made with an approved masking policy.
-        approvedMaskingPolicies:
+          description: Require snapshots with approved masked provenance for AI agent clones.
+        requireMaskedForPull:
+          type: boolean
+          description: Require snapshots with approved masked provenance for pull and push transfers.
+        require_network_isolation_for_pii:
+          type: boolean
+          description: Require zero-egress PII network isolation for unmasked preview stacks.
+        requireNetworkIsolationForPII:
+          type: boolean
+          description: CamelCase alias for require_network_isolation_for_pii.
+        allowedMaskingShas:
           type: array
-          description: Git SHAs of the approved masking configs.
+          description: Approved SHA-256 hex digests of masking policies.
           items:
             type: string
-        idleTtlMinutes:
-          type: integer
-          description: An idle clone is deleted after this time.
-        quotas:
-          type: object
-          properties:
-            maxClonesPerUser:
-              type: integer
-            maxClonesPerAgent:
-              type: integer
-            maxStorageBytesPerUser:
-              type: integer
+      additionalProperties: false
     GovernanceUsage:
       type: object
       required:

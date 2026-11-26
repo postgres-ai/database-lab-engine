@@ -49,6 +49,8 @@ type Manager struct {
 	runner runners.Runner
 	// fsInfo reports the pool mode of a mount directory.
 	fsInfo func(path string) (string, error)
+	// lvmCheck reports whether a mount directory is backed by an LVM block device.
+	lvmCheck func(path string) bool
 }
 
 // updateCandidate is a pool that may be selected for a data update.
@@ -79,6 +81,13 @@ func WithFSInfo(fsInfo func(path string) (string, error)) Option {
 	}
 }
 
+// WithLVMDetector sets the function that checks whether an ext4/xfs mount directory is backed by LVM.
+func WithLVMDetector(lvmCheck func(path string) bool) Option {
+	return func(pm *Manager) {
+		pm.lvmCheck = lvmCheck
+	}
+}
+
 // NewPoolManager creates a new pool manager.
 func NewPoolManager(cfg *Config, runner runners.Runner, opts ...Option) *Manager {
 	pm := &Manager{
@@ -87,6 +96,7 @@ func NewPoolManager(cfg *Config, runner runners.Runner, opts ...Option) *Manager
 		fsManagerPool: make(map[string]FSManager),
 		runner:        runner,
 		fsInfo:        getFSInfo,
+		lvmCheck:      isLVMMountPath,
 		fsManagerList: list.New(),
 	}
 
@@ -373,6 +383,10 @@ func (pm *Manager) examineEntries(entries []os.DirEntry) (map[string]FSManager, 
 		if err != nil {
 			log.Msg("failed to get a filesystem info: ", err.Error())
 			continue
+		}
+
+		if (fsType == ext4 || fsType == xfs) && pm.lvmCheck != nil && pm.lvmCheck(dataPath) {
+			fsType = removedLVMMode
 		}
 
 		if strings.EqualFold(strings.TrimSpace(fsType), removedLVMMode) {

@@ -217,6 +217,7 @@ type MonitoringMacroMetrics struct {
 type LinkedPlanEntry struct {
 	Fingerprint   string                  `json:"fingerprint"`
 	NormalizedSQL string                  `json:"normalizedSql"`
+	Owner         string                  `json:"owner,omitempty"`
 	BeforePlan    json.RawMessage         `json:"beforePlan,omitempty"`
 	AfterPlan     json.RawMessage         `json:"afterPlan,omitempty"`
 	Label         string                  `json:"label,omitempty"`

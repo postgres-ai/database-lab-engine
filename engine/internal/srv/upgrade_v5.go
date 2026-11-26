@@ -457,6 +457,18 @@ func (a *upgradeV5API) listPlanHistory(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	filter := cloud.HistoryFilter{Fingerprint: q.Get("fingerprint"), Query: q.Get("query")}
 
+	if identity, hasIdentity := mw.UserIdentityFromContext(r.Context()); hasIdentity {
+		owner := callerOwnerFromEmail(identity.Email)
+		if owner == "" {
+			writeOrFail(w, r, http.StatusOK, []models.LinkedPlanEntry{})
+			return
+		}
+
+		filter.Owner = owner
+	} else if owner := strings.TrimSpace(q.Get("owner")); owner != "" {
+		filter.Owner = callerOwnerFromEmail(owner)
+	}
+
 	if raw := q.Get("limit"); raw != "" {
 		limit, err := strconv.Atoi(raw)
 		if err != nil || limit < 0 {
@@ -475,6 +487,18 @@ func (a *upgradeV5API) recordPlanHistory(w http.ResponseWriter, r *http.Request)
 	if err := api.ReadJSON(r, &in); err != nil {
 		api.SendDecodeError(w, r, err)
 		return
+	}
+
+	if identity, hasIdentity := mw.UserIdentityFromContext(r.Context()); hasIdentity {
+		owner := callerOwnerFromEmail(identity.Email)
+		if owner == "" {
+			api.SendError(w, r, models.New(models.ErrCodeForbidden, "authenticated user identity has no email"))
+			return
+		}
+
+		in.Owner = owner
+	} else if strings.TrimSpace(in.Owner) != "" {
+		in.Owner = callerOwnerFromEmail(in.Owner)
 	}
 
 	entry, err := a.history.Record(in)
