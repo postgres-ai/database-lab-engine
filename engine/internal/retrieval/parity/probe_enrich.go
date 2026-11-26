@@ -5,9 +5,11 @@
 package parity
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -16,6 +18,22 @@ const (
 	// physicalModeThresholdBytes is the database size (100 GiB) above which
 	// physical retrieval is strongly preferred over logical dump/restore.
 	physicalModeThresholdBytes = 100 * giB
+
+	modePhysical = "physical"
+	modeLogical  = "logical"
+
+	storageUSDPerGBMonth    = 0.12
+	minStorageGB            = 50.0
+	logicalHeadroomFactor   = 2.0
+	physicalHeadroomFactor  = 1.5
+	smallTierMaxGB          = 50.0
+	mediumTierMaxGB         = 250.0
+	largeTierMaxGB          = 1000.0
+	smallComputeMonthlyUSD  = 60.00
+	mediumComputeMonthlyUSD = 140.00
+	largeComputeMonthlyUSD  = 280.00
+	xlargeComputeMonthlyUSD = 560.00
+	usdRoundingFactor       = 100.0
 )
 
 // ColumnMeta describes a source table column inspected during source probing.
@@ -49,24 +67,25 @@ type CostEstimate struct {
 
 // SourceProbeInput contains source database metadata gathered by the probe step.
 type SourceProbeInput struct {
-	PGVersion         string             `json:"pg_version"`
-	ServerVersionNum  int                `json:"server_version_num,omitempty"`
-	GlibcVersion      string             `json:"glibc_version,omitempty"`
-	CollationProvider string             `json:"collation_provider,omitempty"`
-	CollationVersion  string             `json:"collation_version,omitempty"`
-	SourceLocale      string             `json:"source_locale,omitempty"`
-	Extensions        []string           `json:"extensions,omitempty"`
-	DatabaseSizeBytes int64              `json:"database_size_bytes,omitempty"`
-	Columns           []ColumnMeta       `json:"columns,omitempty"`
-	Provider          string             `json:"provider,omitempty"`
-	Arch              string             `json:"arch,omitempty"`
-	TargetImage       string             `json:"target_image,omitempty"`
-	TargetGlibc       string             `json:"target_glibc,omitempty"`
-	MinorPolicy       MinorVersionPolicy `json:"minor_policy,omitempty"`
-	PinnedDigest      string             `json:"pinned_digest,omitempty"`
+	PGVersion              string             `json:"pg_version"`
+	ServerVersionNum       int                `json:"server_version_num,omitempty"`
+	GlibcVersion           string             `json:"glibc_version,omitempty"`
+	CollationProvider      string             `json:"collation_provider,omitempty"`
+	CollationVersion       string             `json:"collation_version,omitempty"`
+	TargetCollationVersion string             `json:"target_collation_version,omitempty"`
+	SourceLocale           string             `json:"source_locale,omitempty"`
+	Extensions             []string           `json:"extensions,omitempty"`
+	DatabaseSizeBytes      int64              `json:"database_size_bytes,omitempty"`
+	Columns                []ColumnMeta       `json:"columns,omitempty"`
+	Provider               string             `json:"provider,omitempty"`
+	Arch                   string             `json:"arch,omitempty"`
+	TargetImage            string             `json:"target_image,omitempty"`
+	TargetGlibc            string             `json:"target_glibc,omitempty"`
+	MinorPolicy            MinorVersionPolicy `json:"minor_policy,omitempty"`
+	PinnedDigest           string             `json:"pinned_digest,omitempty"`
 }
 
-// EnrichedProbeResult is the enriched A1 backend payload derived from source metadata.
+// EnrichedProbeResult is the enriched backend payload derived from source metadata.
 type EnrichedProbeResult struct {
 	PIIHints              []PIIHint             `json:"pii_hints"`
 	RecommendedMode       string                `json:"recommended_mode"` // "physical" or "logical"
@@ -74,6 +93,7 @@ type EnrichedProbeResult struct {
 	EstimatedMonthlyUSD   float64               `json:"estimated_monthly_usd"`
 	CostBreakdown         CostEstimate          `json:"cost_breakdown"`
 	RecommendedImage      string                `json:"recommended_image"`
+	CustomBuildArgs       *CustomBuildArgs      `json:"custom_build_args,omitempty"`
 	ParityWarnings        []string              `json:"parity_warnings"`
 	PG19ExtensionReport   *PG19ExtensionReport  `json:"pg19_extension_report,omitempty"`
 	ParsedVersion         PGVersion             `json:"parsed_version"`
@@ -82,16 +102,23 @@ type EnrichedProbeResult struct {
 	CollationCheck        *CollationCheckResult `json:"collation_check,omitempty"`
 }
 
-// EnrichProbe analyzes source database metadata and produces PII hints, retrieval
-// mode & monthly cost estimates, recommended container image, parity warnings,
-// and (for PG19+) an extension readiness report.
+// EnrichProbe analyzes source database metadata using the embedded offline image
+// catalog and produces PII hints, retrieval mode & monthly cost estimates,
+// recommended container image, optional custom build args, parity warnings, and
+// (for PG19+) an extension readiness report.
 func EnrichProbe(in SourceProbeInput) EnrichedProbeResult {
+	return EnrichProbeWithResolver(context.Background(), in, nil)
+}
+
+// EnrichProbeWithResolver analyzes source database metadata using resolver for live
+// registry image resolution (falling back to the embedded snapshot when resolver is nil).
+func EnrichProbeWithResolver(ctx context.Context, in SourceProbeInput, resolver ImageResolver) EnrichedProbeResult {
 	res := EnrichedProbeResult{
 		PIIHints:       detectPIIHints(in.Columns),
 		ParityWarnings: []string{},
 	}
 
-	// 1. Parse source PostgreSQL version.
+	// 1. parse source postgresql version.
 	ver, err := resolveSourceVersion(in.PGVersion, in.ServerVersionNum)
 	if err != nil {
 		res.ParityWarnings = append(res.ParityWarnings,
@@ -100,68 +127,76 @@ func EnrichProbe(in SourceProbeInput) EnrichedProbeResult {
 		res.ParsedVersion = ver
 	}
 
-	// 2. Retrieval mode recommendation (physical vs logical).
+	// 2. retrieval mode recommendation (physical vs logical).
 	res.RecommendedMode, res.RecommendedModeReason = recommendRetrievalMode(in.DatabaseSizeBytes, in.Provider)
-	if res.RecommendedMode == "logical" && in.DatabaseSizeBytes >= physicalModeThresholdBytes {
+	if res.RecommendedMode == modeLogical && in.DatabaseSizeBytes >= physicalModeThresholdBytes {
 		res.ParityWarnings = append(res.ParityWarnings,
-			fmt.Sprintf("Database size is %.1f GiB on managed provider %q; logical dump/restore may be slow — consider RDS/cloud snapshot cloning or parallel dump tuning.",
+			fmt.Sprintf("Database size is %.1f GiB on managed provider %q; logical dump/restore may be slow — "+
+				"consider cloud snapshot cloning or parallel dump tuning.",
 				float64(in.DatabaseSizeBytes)/float64(giB), in.Provider))
 	}
 
-	// 3. Monthly cost estimate.
+	// 3. monthly cost estimate.
 	res.CostBreakdown = estimateMonthlyCost(in.DatabaseSizeBytes, res.RecommendedMode)
 	res.EstimatedMonthlyUSD = res.CostBreakdown.TotalMonthlyUSD
 
-	// 4. Collation & glibc parity + image recommendation.
-	baseRepo := providerRepoForImage(in.Provider)
-	collVersion := firstNonEmpty(in.CollationVersion, in.GlibcVersion)
-	collCheck := CheckCollationParity(CollationCheckInput{
+	// 4. collation & glibc parity + pullable image resolution.
+	collProvider := normalizeCollationProvider(in.CollationProvider)
+	providerKey := resolveProviderKey(in.Provider, in.TargetImage)
+	sourceColl := resolveSourceCollationVersion(collProvider, in.CollationVersion, in.GlibcVersion)
+
+	collCheck := CheckCollationParityWithContext(ctx, CollationCheckInput{
 		SourceProvider:       in.CollationProvider,
 		SourceLocale:         in.SourceLocale,
-		SourceDatCollVersion: collVersion,
+		SourceDatCollVersion: sourceColl,
+		TargetDatCollVersion: in.TargetCollationVersion,
 		TargetGlibcVersion:   in.TargetGlibc,
 		SourceVersion:        ver,
+		Provider:             providerKey,
 		Arch:                 in.Arch,
-		BaseRepo:             baseRepo,
 		PinnedDigest:         in.PinnedDigest,
+		Resolver:             resolver,
 	})
 	res.CollationCheck = &collCheck
 	res.GlibcEntry = collCheck.RecommendedEntry
 
-	glibcSuffix := ""
-	if collCheck.RecommendedEntry != nil {
-		glibcSuffix = collCheck.RecommendedEntry.TagSuffix
-	} else if norm := NormalizeGlibcVersion(collVersion); norm != "" {
-		glibcSuffix = norm
-	}
+	glibcForImage := resolveGlibcForImage(collProvider, in.SourceLocale, &collCheck, sourceColl)
+	requireMinor := !ver.IsZero() && (ver.Minor > 0 || ver.PreRelease != "")
 
-	if !ver.IsZero() {
-		res.RecommendedImage = ResolveImageTag(baseRepo, ver, glibcSuffix, in.PinnedDigest)
-	} else if collCheck.RecommendedImage != "" {
+	switch {
+	case !ver.IsZero():
+		res.RecommendedImage, res.CustomBuildArgs = ResolveImagePlan(
+			ctx, resolver, providerKey, "", ver, glibcForImage, in.Arch, in.PinnedDigest, requireMinor,
+		)
+	case collCheck.RecommendedImage != "":
 		res.RecommendedImage = collCheck.RecommendedImage
+		res.CustomBuildArgs = collCheck.CustomBuildArgs
 	}
 
-	if !collCheck.Match && collCheck.MismatchReason != "" {
+	switch {
+	case !collCheck.Match && collCheck.MismatchReason != "":
 		res.ParityWarnings = append(res.ParityWarnings, collCheck.MismatchReason)
-	} else if collCheck.RiskLevel == "low" && collCheck.Remediation != "" {
+	case collCheck.RiskLevel == riskLow && collCheck.Remediation != "":
 		res.ParityWarnings = append(res.ParityWarnings, collCheck.Remediation)
 	}
 
-	// 5. Minor version check if target image was supplied.
+	// 5. minor version check if target image was supplied.
 	if in.TargetImage != "" && !ver.IsZero() {
 		if targetVer, ok := ParseMinorFromImage(in.TargetImage); ok {
-			minorRes := CheckMinorVersion(ver, targetVer, in.MinorPolicy, baseRepo, glibcSuffix, in.PinnedDigest)
+			minorRes := CheckMinorVersionWithResolver(
+				ctx, resolver, providerKey, ver, targetVer, in.MinorPolicy, in.TargetImage, glibcForImage, in.Arch, in.PinnedDigest,
+			)
 			res.MinorCheck = &minorRes
 
 			for _, d := range minorRes.Diagnostics {
-				if d.Severity == "error" || d.Severity == "warning" {
+				if d.Severity == severityError || d.Severity == severityWarning {
 					res.ParityWarnings = append(res.ParityWarnings, d.Summary)
 				}
 			}
 		}
 	}
 
-	// 6. PG19 pre-release & extension readiness.
+	// 6. pg19 pre-release & extension readiness.
 	if ver.IsPG19OrNewer() {
 		if ver.IsPreRelease() {
 			res.ParityWarnings = append(res.ParityWarnings,
@@ -176,13 +211,39 @@ func EnrichProbe(in SourceProbeInput) EnrichedProbeResult {
 		}
 	}
 
-	// 7. PII masking reminder.
+	// 7. pii masking reminder.
 	if len(res.PIIHints) > 0 {
 		res.ParityWarnings = append(res.ParityWarnings,
 			fmt.Sprintf("Detected %d potential PII column(s); configure masking/anonymization before sharing clones.", len(res.PIIHints)))
 	}
 
 	return res
+}
+
+func resolveSourceCollationVersion(collProvider, collationVersion, glibcVersion string) string {
+	// icu and builtin providers never inherit glibc_version as their collation version.
+	if collProvider == providerICU || collProvider == providerBuiltin {
+		return strings.TrimSpace(collationVersion)
+	}
+
+	return firstNonEmpty(collationVersion, glibcVersion)
+}
+
+func resolveGlibcForImage(
+	collProvider string,
+	sourceLocale string,
+	collCheck *CollationCheckResult,
+	sourceColl string,
+) string {
+	if collProvider == providerICU || collProvider == providerBuiltin || isImmuneLocale(strings.ToUpper(strings.TrimSpace(sourceLocale))) {
+		return ""
+	}
+
+	if collCheck != nil && collCheck.RecommendedEntry != nil {
+		return collCheck.RecommendedEntry.GlibcVersion
+	}
+
+	return NormalizeGlibcVersion(sourceColl)
 }
 
 func resolveSourceVersion(raw string, versionNum int) (PGVersion, error) {
@@ -223,32 +284,31 @@ func recommendRetrievalMode(sizeBytes int64, provider string) (string, string) {
 	prov := strings.ToLower(strings.TrimSpace(provider))
 
 	if managedLogicalProviders[prov] {
-		return "logical", fmt.Sprintf("Managed provider %q restricts physical WAL/basebackup access; logical dump/restore is recommended.", prov)
+		return modeLogical, fmt.Sprintf(
+			"Managed provider %q restricts physical WAL/basebackup access; logical dump/restore is recommended.", prov,
+		)
 	}
 
 	if sizeBytes >= physicalModeThresholdBytes {
-		return "physical", fmt.Sprintf("Database size (%.1f GiB) is at or above 100 GiB; physical mode (WAL-G / pgBackRest) provides faster refresh and continuous sync.",
-			float64(sizeBytes)/float64(giB))
+		return modePhysical, fmt.Sprintf(
+			"Database size (%.1f GiB) is at or above 100 GiB; physical mode (WAL-G / pgBackRest) provides faster refresh and continuous sync.",
+			float64(sizeBytes)/float64(giB),
+		)
 	}
 
-	return "logical", "Database is under 100 GiB; logical mode offers the simplest setup with low operational overhead."
+	return modeLogical, "Database is under 100 GiB; logical mode offers the simplest setup with low operational overhead."
 }
 
 func estimateMonthlyCost(sizeBytes int64, mode string) CostEstimate {
-	const (
-		storageUSDPerGBMonth = 0.12 // gp3 / pd-ssd equivalent
-		minStorageGB         = 50.0
-	)
-
 	sizeGB := float64(sizeBytes) / float64(giB)
 	if sizeGB < 0 {
 		sizeGB = 0
 	}
 
-	// Logical mode needs 2x pool headroom for double-buffering refreshes; physical uses 1.5x for ZFS snapshots + WAL.
-	multiplier := 2.0
-	if mode == "physical" {
-		multiplier = 1.5
+	// logical mode needs 2x pool headroom for double-buffering refreshes; physical uses 1.5x for zfs snapshots + wal.
+	multiplier := logicalHeadroomFactor
+	if mode == modePhysical {
+		multiplier = physicalHeadroomFactor
 	}
 
 	provisionedGB := math.Max(minStorageGB, math.Ceil(sizeGB*multiplier))
@@ -260,18 +320,18 @@ func estimateMonthlyCost(sizeBytes int64, mode string) CostEstimate {
 	)
 
 	switch {
-	case sizeGB < 50:
+	case sizeGB < smallTierMaxGB:
 		tier = "small (2 vCPU, 8 GiB RAM)"
-		computeUSD = 60.00
-	case sizeGB < 250:
+		computeUSD = smallComputeMonthlyUSD
+	case sizeGB < mediumTierMaxGB:
 		tier = "medium (4 vCPU, 16 GiB RAM)"
-		computeUSD = 140.00
-	case sizeGB < 1000:
+		computeUSD = mediumComputeMonthlyUSD
+	case sizeGB < largeTierMaxGB:
 		tier = "large (8 vCPU, 32 GiB RAM)"
-		computeUSD = 280.00
+		computeUSD = largeComputeMonthlyUSD
 	default:
 		tier = "xlarge (16 vCPU, 64 GiB RAM)"
-		computeUSD = 560.00
+		computeUSD = xlargeComputeMonthlyUSD
 	}
 
 	return CostEstimate{
@@ -285,20 +345,7 @@ func estimateMonthlyCost(sizeBytes int64, mode string) CostEstimate {
 }
 
 func roundUSD(v float64) float64 {
-	return math.Round(v*100) / 100
-}
-
-func providerRepoForImage(provider string) string {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "", "generic", "azure", "self-managed":
-		return defaultExtendedRepo
-	case "cloudsql":
-		return "registry.gitlab.com/postgres-ai/se-images/google-cloud-sql"
-	case "timescale":
-		return "registry.gitlab.com/postgres-ai/se-images/timescale-cloud"
-	default:
-		return "registry.gitlab.com/postgres-ai/se-images/" + strings.ToLower(strings.TrimSpace(provider))
-	}
+	return math.Round(v*usdRoundingFactor) / usdRoundingFactor
 }
 
 type piiRule struct {
@@ -369,17 +416,18 @@ func detectPIIHints(columns []ColumnMeta) []PIIHint {
 	hints := []PIIHint{}
 
 	for _, col := range columns {
-		colLower := strings.ToLower(strings.TrimSpace(col.Column))
+		trimmedCol := strings.TrimSpace(col.Column)
 		typeLower := strings.ToLower(strings.TrimSpace(col.DataType))
 
-		if colLower == "" {
+		if trimmedCol == "" {
 			continue
 		}
 
+		colTokens := tokenizeIdentifier(trimmedCol)
 		matched := false
 
 		for _, rule := range piiRules {
-			if matchesAnyToken(colLower, rule.tokens) {
+			if matchesAnyToken(colTokens, rule.tokens) {
 				hints = append(hints, PIIHint{
 					Schema:     col.Schema,
 					Table:      col.Table,
@@ -395,7 +443,7 @@ func detectPIIHints(columns []ColumnMeta) []PIIHint {
 			}
 		}
 
-		// Also flag PostgreSQL inet/cidr columns as IP-address PII when not already matched.
+		// also flag postgresql inet/cidr columns as ip-address pii when not already matched.
 		if !matched && (typeLower == "inet" || typeLower == "cidr") {
 			hints = append(hints, PIIHint{
 				Schema:     col.Schema,
@@ -412,9 +460,72 @@ func detectPIIHints(columns []ColumnMeta) []PIIHint {
 	return hints
 }
 
-func matchesAnyToken(colLower string, tokens []string) bool {
-	for _, tok := range tokens {
-		if colLower == tok || strings.Contains(colLower, tok) {
+// tokenizeIdentifier splits a column name on non-alphanumeric separators and
+// camelCase boundaries so short PII tokens like "tin" or "dob" match only whole
+// identifier words (e.g. "tin", "user_tin", "userTin") and never substrings
+// like "rating" or "settings".
+func tokenizeIdentifier(name string) []string {
+	runes := []rune(name)
+	tokens := make([]string, 0, 4)
+
+	var cur strings.Builder
+
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, strings.ToLower(cur.String()))
+			cur.Reset()
+		}
+	}
+
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+
+		if i > 0 && unicode.IsUpper(r) && unicode.IsLower(runes[i-1]) {
+			flush()
+		}
+
+		cur.WriteRune(r)
+	}
+
+	flush()
+
+	return tokens
+}
+
+func matchesAnyToken(colTokens []string, ruleTokens []string) bool {
+	if len(colTokens) == 0 {
+		return false
+	}
+
+	for _, tok := range ruleTokens {
+		parts := strings.Split(tok, "_")
+		if containsTokenSequence(colTokens, parts) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func containsTokenSequence(haystack, needle []string) bool {
+	if len(needle) == 0 || len(needle) > len(haystack) {
+		return false
+	}
+
+	for start := 0; start <= len(haystack)-len(needle); start++ {
+		matched := true
+
+		for j := range needle {
+			if haystack[start+j] != needle[j] {
+				matched = false
+				break
+			}
+		}
+
+		if matched {
 			return true
 		}
 	}

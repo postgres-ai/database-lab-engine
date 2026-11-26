@@ -344,7 +344,8 @@ var pg19ExtensionCatalog = []ExtensionCompatibility{
 		Status:     ExtensionCatchingUp,
 		BuiltIn:    false,
 		MinVersion: "3.6.0",
-		Notes:      "Major PG19 catalog/planner API updates often land in PostGIS minor/major releases after PG19 beta/GA; pin image with verified PostGIS 3.6+ build.",
+		Notes: "Major PG19 catalog/planner API updates often land in PostGIS releases after PG19 beta/GA; " +
+			"pin image with a verified PostGIS 3.6+ build.",
 	},
 	{
 		Name:       "pg_repack",
@@ -358,7 +359,8 @@ var pg19ExtensionCatalog = []ExtensionCompatibility{
 		Status:     ExtensionCatchingUp,
 		BuiltIn:    false,
 		MinVersion: "2.20.0",
-		Notes:      "Deeply hooks planner and executor internals; PG19 support lags GA. Keep source on PG17/18 until Timescale announces PG19 GA support.",
+		Notes: "Deeply hooks planner and executor internals; PG19 support lags GA. " +
+			"Keep source on PG17/18 until Timescale announces PG19 GA support.",
 	},
 	{
 		Name:       "pg_stat_kcache",

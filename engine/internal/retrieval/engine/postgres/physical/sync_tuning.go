@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,16 +28,51 @@ const (
 	defaultCriticalBacklog    = 10 << 30 // 10 GiB
 	defaultStallIntervals     = 6
 	defaultWebhookTimeout     = 5 * time.Second
+	maxRecordedSamples        = 60
 
-	syncGiB = uint64(1 << 30)
+	syncGiB            = uint64(1 << 30)
+	minHostRAMGiBFloor = 4
+	smallHostMaxGiB    = 8
+	mediumHostMaxGiB   = 32
+	largeHostMaxGiB    = 128
+	xlargeHostMaxGiB   = 256
+	hugeHostMinGiB     = 512
+
+	smallSharedBuffersGB   = 1
+	mediumMinBuffersGB     = 2
+	xlargeSharedBuffersGB  = 32
+	highRAMSharedBuffersGB = 48
+	hugeRAMSharedBuffersGB = 64
+	sharedBuffersDivisor   = 4
+
+	bgwriterPagesSmall  = 200
+	bgwriterPagesMedium = 400
+	bgwriterPagesLarge  = 600
+	bgwriterPagesXLarge = 800
+	bgwriterPagesHigh   = 1000
+
+	ioWorkersSmall  = 2
+	ioWorkersMedium = 4
+	ioWorkersLarge  = 6
+	ioWorkersHigh   = 8
+
+	pgAsyncIOMinMajor = 18
+	maxAlertsCap      = 4
+	httpOKMin         = 200
+	httpOKMax         = 300
 )
 
 // SyncAlertSeverity categorizes the severity of a sync health alert.
 type SyncAlertSeverity string
 
 const (
-	SyncSeverityOK       SyncAlertSeverity = "ok"
-	SyncSeverityWarning  SyncAlertSeverity = "warning"
+	// SyncSeverityOK indicates healthy WAL replay within all thresholds.
+	SyncSeverityOK SyncAlertSeverity = "ok"
+
+	// SyncSeverityWarning indicates lag or backlog crossed a warning threshold.
+	SyncSeverityWarning SyncAlertSeverity = "warning"
+
+	// SyncSeverityCritical indicates Postgres is down, stalled, or past a critical threshold.
 	SyncSeverityCritical SyncAlertSeverity = "critical"
 )
 
@@ -61,6 +98,66 @@ func DefaultSyncLagAlertConfig() SyncLagAlertConfig {
 		CriticalBacklogBytes: defaultCriticalBacklog,
 		StallIntervals:       defaultStallIntervals,
 	}
+}
+
+// SyncLagAlertConfigFromEnv overlays DBLAB_SYNC_* environment variables onto base
+// and applies defaults for any unset values.
+func SyncLagAlertConfigFromEnv(base SyncLagAlertConfig) SyncLagAlertConfig {
+	cfg := base
+
+	if v := strings.TrimSpace(os.Getenv("DBLAB_SYNC_WEBHOOK_URL")); v != "" {
+		cfg.WebhookURL = v
+	}
+
+	if v, ok := parsePositiveFloatEnv("DBLAB_SYNC_WARN_LAG_SECONDS"); ok {
+		cfg.WarnLagSeconds = v
+	}
+
+	if v, ok := parsePositiveFloatEnv("DBLAB_SYNC_CRITICAL_LAG_SECONDS"); ok {
+		cfg.CriticalLagSeconds = v
+	}
+
+	if v, ok := parsePositiveInt64Env("DBLAB_SYNC_WARN_BACKLOG_BYTES"); ok {
+		cfg.WarnBacklogBytes = v
+	}
+
+	if v, ok := parsePositiveInt64Env("DBLAB_SYNC_CRITICAL_BACKLOG_BYTES"); ok {
+		cfg.CriticalBacklogBytes = v
+	}
+
+	if v, ok := parsePositiveInt64Env("DBLAB_SYNC_STALL_INTERVALS"); ok {
+		cfg.StallIntervals = int(v)
+	}
+
+	return cfg.withDefaults()
+}
+
+func parsePositiveFloatEnv(key string) (float64, bool) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return 0, false
+	}
+
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+
+	return v, true
+}
+
+func parsePositiveInt64Env(key string) (int64, bool) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return 0, false
+	}
+
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+
+	return v, true
 }
 
 func (c SyncLagAlertConfig) withDefaults() SyncLagAlertConfig {
@@ -184,7 +281,8 @@ func (m *SyncMetrics) Register(reg prometheus.Registerer) error {
 }
 
 // SyncLagMonitor tracks WAL replay lag, backlog, and stall detection across
-// periodic samples, updates Prometheus metrics, and dispatches alerts.
+// periodic samples, updates Prometheus metrics, retains recent lag samples,
+// and dispatches alerts.
 type SyncLagMonitor struct {
 	mu      sync.Mutex
 	cfg     SyncLagAlertConfig
@@ -194,19 +292,32 @@ type SyncLagMonitor struct {
 	stallCount int
 	restarts   uint64
 	lastStatus SyncHealthStatus
+	samples    []SyncHealthSample
 }
 
 // NewSyncLagMonitor creates a new SyncLagMonitor with the supplied config.
 func NewSyncLagMonitor(cfg SyncLagAlertConfig) *SyncLagMonitor {
+	metrics := NewSyncMetrics()
+	metrics.Healthy.Set(1)
+
 	return &SyncLagMonitor{
 		cfg:     cfg.withDefaults(),
-		metrics: NewSyncMetrics(),
+		metrics: metrics,
 		lastStatus: SyncHealthStatus{
 			Healthy:      true,
 			Severity:     SyncSeverityOK,
 			ActiveAlerts: []SyncAlert{},
 		},
+		samples: make([]SyncHealthSample, 0, maxRecordedSamples),
 	}
+}
+
+// Config returns a copy of the active alert configuration.
+func (m *SyncLagMonitor) Config() SyncLagAlertConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.cfg
 }
 
 // Metrics returns the Prometheus metrics owned by this monitor.
@@ -235,13 +346,25 @@ func (m *SyncLagMonitor) Status() SyncHealthStatus {
 	return cp
 }
 
+// Samples returns a copy of the recently recorded sync health samples in chronological order.
+func (m *SyncLagMonitor) Samples() []SyncHealthSample {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	out := make([]SyncHealthSample, len(m.samples))
+	copy(out, m.samples)
+
+	return out
+}
+
 // Evaluate processes a new sync observation, updates Prometheus gauges, detects
 // stalls (unchanged replay LSN across N intervals while backlog or lag is present),
-// and fires callbacks/webhooks for any active alerts.
+// stores the sample in the bounded history, and fires callbacks/webhooks for any active alerts.
 func (m *SyncLagMonitor) Evaluate(ctx context.Context, sample SyncHealthSample) SyncHealthStatus {
 	now := sample.Timestamp
 	if now.IsZero() {
 		now = time.Now().UTC()
+		sample.Timestamp = now
 	}
 
 	if sample.ReplayLagSeconds < 0 {
@@ -254,103 +377,10 @@ func (m *SyncLagMonitor) Evaluate(ctx context.Context, sample SyncHealthSample) 
 
 	m.mu.Lock()
 
-	// Update stall tracking.
-	hasPendingWork := sample.WALBacklogBytes > 0 || sample.ReplayLagSeconds > 0
-	if sample.LastReplayedLSN != "" && sample.LastReplayedLSN == m.lastLSN && hasPendingWork {
-		m.stallCount++
-	} else {
-		m.stallCount = 0
-		if sample.LastReplayedLSN != "" {
-			m.lastLSN = sample.LastReplayedLSN
-		}
-	}
+	m.recordSampleLocked(sample)
+	m.updateStallLocked(sample)
 
-	alerts := make([]SyncAlert, 0, 4)
-	severity := SyncSeverityOK
-	stalled := false
-
-	promoteSeverity := func(s SyncAlertSeverity) {
-		if s == SyncSeverityCritical || (s == SyncSeverityWarning && severity == SyncSeverityOK) {
-			severity = s
-		}
-	}
-
-	if !sample.PostgresUp {
-		promoteSeverity(SyncSeverityCritical)
-		alerts = append(alerts, SyncAlert{
-			Severity:        SyncSeverityCritical,
-			Kind:            "down",
-			Message:         "Sync PostgreSQL instance is not accepting connections or exited.",
-			LagSeconds:      sample.ReplayLagSeconds,
-			BacklogBytes:    sample.WALBacklogBytes,
-			LastReplayedLSN: sample.LastReplayedLSN,
-			Timestamp:       now,
-		})
-	}
-
-	if sample.ReplayLagSeconds >= m.cfg.CriticalLagSeconds {
-		promoteSeverity(SyncSeverityCritical)
-		alerts = append(alerts, SyncAlert{
-			Severity:        SyncSeverityCritical,
-			Kind:            "lag",
-			Message:         fmt.Sprintf("WAL replay lag %.1fs exceeded critical threshold %.1fs.", sample.ReplayLagSeconds, m.cfg.CriticalLagSeconds),
-			LagSeconds:      sample.ReplayLagSeconds,
-			BacklogBytes:    sample.WALBacklogBytes,
-			LastReplayedLSN: sample.LastReplayedLSN,
-			Timestamp:       now,
-		})
-	} else if sample.ReplayLagSeconds >= m.cfg.WarnLagSeconds {
-		promoteSeverity(SyncSeverityWarning)
-		alerts = append(alerts, SyncAlert{
-			Severity:        SyncSeverityWarning,
-			Kind:            "lag",
-			Message:         fmt.Sprintf("WAL replay lag %.1fs exceeded warning threshold %.1fs.", sample.ReplayLagSeconds, m.cfg.WarnLagSeconds),
-			LagSeconds:      sample.ReplayLagSeconds,
-			BacklogBytes:    sample.WALBacklogBytes,
-			LastReplayedLSN: sample.LastReplayedLSN,
-			Timestamp:       now,
-		})
-	}
-
-	if sample.WALBacklogBytes >= m.cfg.CriticalBacklogBytes {
-		promoteSeverity(SyncSeverityCritical)
-		alerts = append(alerts, SyncAlert{
-			Severity:        SyncSeverityCritical,
-			Kind:            "backlog",
-			Message:         fmt.Sprintf("WAL backlog %d bytes exceeded critical threshold %d bytes.", sample.WALBacklogBytes, m.cfg.CriticalBacklogBytes),
-			LagSeconds:      sample.ReplayLagSeconds,
-			BacklogBytes:    sample.WALBacklogBytes,
-			LastReplayedLSN: sample.LastReplayedLSN,
-			Timestamp:       now,
-		})
-	} else if sample.WALBacklogBytes >= m.cfg.WarnBacklogBytes {
-		promoteSeverity(SyncSeverityWarning)
-		alerts = append(alerts, SyncAlert{
-			Severity:        SyncSeverityWarning,
-			Kind:            "backlog",
-			Message:         fmt.Sprintf("WAL backlog %d bytes exceeded warning threshold %d bytes.", sample.WALBacklogBytes, m.cfg.WarnBacklogBytes),
-			LagSeconds:      sample.ReplayLagSeconds,
-			BacklogBytes:    sample.WALBacklogBytes,
-			LastReplayedLSN: sample.LastReplayedLSN,
-			Timestamp:       now,
-		})
-	}
-
-	if m.stallCount >= m.cfg.StallIntervals {
-		stalled = true
-		promoteSeverity(SyncSeverityCritical)
-		alerts = append(alerts, SyncAlert{
-			Severity:        SyncSeverityCritical,
-			Kind:            "stall",
-			Message:         fmt.Sprintf("WAL replay LSN %s has not advanced for %d consecutive intervals.", sample.LastReplayedLSN, m.stallCount),
-			LagSeconds:      sample.ReplayLagSeconds,
-			BacklogBytes:    sample.WALBacklogBytes,
-			LastReplayedLSN: sample.LastReplayedLSN,
-			StallIntervals:  m.stallCount,
-			Timestamp:       now,
-		})
-	}
-
+	alerts, severity, stalled := m.evaluateAlertsLocked(sample, now)
 	healthy := sample.PostgresUp && severity != SyncSeverityCritical && !stalled
 
 	status := SyncHealthStatus{
@@ -374,7 +404,7 @@ func (m *SyncLagMonitor) Evaluate(ctx context.Context, sample SyncHealthSample) 
 
 	m.mu.Unlock()
 
-	// Update Prometheus metrics outside lock.
+	// update prometheus metrics outside lock.
 	m.metrics.ReplayLagSeconds.Set(sample.ReplayLagSeconds)
 	m.metrics.WALBacklogBytes.Set(float64(sample.WALBacklogBytes))
 
@@ -384,7 +414,7 @@ func (m *SyncLagMonitor) Evaluate(ctx context.Context, sample SyncHealthSample) 
 		m.metrics.Healthy.Set(0)
 	}
 
-	// Dispatch alert callbacks and optional webhook.
+	// dispatch alert callbacks and optional webhook.
 	for _, alert := range alerts {
 		if onAlert != nil {
 			onAlert(alert)
@@ -398,6 +428,136 @@ func (m *SyncLagMonitor) Evaluate(ctx context.Context, sample SyncHealthSample) 
 	}
 
 	return status
+}
+
+func (m *SyncLagMonitor) recordSampleLocked(sample SyncHealthSample) {
+	if len(m.samples) >= maxRecordedSamples {
+		copy(m.samples, m.samples[1:])
+		m.samples[len(m.samples)-1] = sample
+
+		return
+	}
+
+	m.samples = append(m.samples, sample)
+}
+
+func (m *SyncLagMonitor) updateStallLocked(sample SyncHealthSample) {
+	hasPendingWork := sample.WALBacklogBytes > 0 || sample.ReplayLagSeconds > 0
+	if sample.LastReplayedLSN != "" && sample.LastReplayedLSN == m.lastLSN && hasPendingWork {
+		m.stallCount++
+
+		return
+	}
+
+	m.stallCount = 0
+
+	if sample.LastReplayedLSN != "" {
+		m.lastLSN = sample.LastReplayedLSN
+	}
+}
+
+func (m *SyncLagMonitor) evaluateAlertsLocked(sample SyncHealthSample, now time.Time) ([]SyncAlert, SyncAlertSeverity, bool) {
+	alerts := make([]SyncAlert, 0, maxAlertsCap)
+	severity := SyncSeverityOK
+	stalled := false
+
+	promoteSeverity := func(s SyncAlertSeverity) {
+		if s == SyncSeverityCritical || (s == SyncSeverityWarning && severity == SyncSeverityOK) {
+			severity = s
+		}
+	}
+
+	if !sample.PostgresUp {
+		promoteSeverity(SyncSeverityCritical)
+		alerts = append(alerts, SyncAlert{
+			Severity:        SyncSeverityCritical,
+			Kind:            "down",
+			Message:         "Sync PostgreSQL instance is not accepting connections or exited.",
+			LagSeconds:      sample.ReplayLagSeconds,
+			BacklogBytes:    sample.WALBacklogBytes,
+			LastReplayedLSN: sample.LastReplayedLSN,
+			Timestamp:       now,
+		})
+	}
+
+	switch {
+	case sample.ReplayLagSeconds >= m.cfg.CriticalLagSeconds:
+		promoteSeverity(SyncSeverityCritical)
+		alerts = append(alerts, SyncAlert{
+			Severity: SyncSeverityCritical,
+			Kind:     "lag",
+			Message: fmt.Sprintf(
+				"WAL replay lag %.1fs exceeded critical threshold %.1fs.",
+				sample.ReplayLagSeconds, m.cfg.CriticalLagSeconds,
+			),
+			LagSeconds:      sample.ReplayLagSeconds,
+			BacklogBytes:    sample.WALBacklogBytes,
+			LastReplayedLSN: sample.LastReplayedLSN,
+			Timestamp:       now,
+		})
+	case sample.ReplayLagSeconds >= m.cfg.WarnLagSeconds:
+		promoteSeverity(SyncSeverityWarning)
+		alerts = append(alerts, SyncAlert{
+			Severity: SyncSeverityWarning,
+			Kind:     "lag",
+			Message: fmt.Sprintf(
+				"WAL replay lag %.1fs exceeded warning threshold %.1fs.",
+				sample.ReplayLagSeconds, m.cfg.WarnLagSeconds,
+			),
+			LagSeconds:      sample.ReplayLagSeconds,
+			BacklogBytes:    sample.WALBacklogBytes,
+			LastReplayedLSN: sample.LastReplayedLSN,
+			Timestamp:       now,
+		})
+	}
+
+	switch {
+	case sample.WALBacklogBytes >= m.cfg.CriticalBacklogBytes:
+		promoteSeverity(SyncSeverityCritical)
+		alerts = append(alerts, SyncAlert{
+			Severity: SyncSeverityCritical,
+			Kind:     "backlog",
+			Message: fmt.Sprintf(
+				"WAL backlog %d bytes exceeded critical threshold %d bytes.",
+				sample.WALBacklogBytes, m.cfg.CriticalBacklogBytes,
+			),
+			LagSeconds:      sample.ReplayLagSeconds,
+			BacklogBytes:    sample.WALBacklogBytes,
+			LastReplayedLSN: sample.LastReplayedLSN,
+			Timestamp:       now,
+		})
+	case sample.WALBacklogBytes >= m.cfg.WarnBacklogBytes:
+		promoteSeverity(SyncSeverityWarning)
+		alerts = append(alerts, SyncAlert{
+			Severity: SyncSeverityWarning,
+			Kind:     "backlog",
+			Message: fmt.Sprintf(
+				"WAL backlog %d bytes exceeded warning threshold %d bytes.",
+				sample.WALBacklogBytes, m.cfg.WarnBacklogBytes,
+			),
+			LagSeconds:      sample.ReplayLagSeconds,
+			BacklogBytes:    sample.WALBacklogBytes,
+			LastReplayedLSN: sample.LastReplayedLSN,
+			Timestamp:       now,
+		})
+	}
+
+	if m.stallCount >= m.cfg.StallIntervals {
+		stalled = true
+		promoteSeverity(SyncSeverityCritical)
+		alerts = append(alerts, SyncAlert{
+			Severity:        SyncSeverityCritical,
+			Kind:            "stall",
+			Message:         fmt.Sprintf("WAL replay LSN %s has not advanced for %d consecutive intervals.", sample.LastReplayedLSN, m.stallCount),
+			LagSeconds:      sample.ReplayLagSeconds,
+			BacklogBytes:    sample.WALBacklogBytes,
+			LastReplayedLSN: sample.LastReplayedLSN,
+			StallIntervals:  m.stallCount,
+			Timestamp:       now,
+		})
+	}
+
+	return alerts, severity, stalled
 }
 
 func postSyncAlertWebhook(ctx context.Context, client *http.Client, url string, alert SyncAlert) error {
@@ -423,7 +583,7 @@ func postSyncAlertWebhook(ctx context.Context, client *http.Client, url string, 
 
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode < httpOKMin || resp.StatusCode >= httpOKMax {
 		return fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
 	}
 
@@ -461,13 +621,13 @@ type SyncTuningRecommendation struct {
 // RecommendSyncTuning computes high-write WAL replay tuning parameters for a
 // physical sync instance based on host RAM (in bytes) and PostgreSQL major version.
 //
-// Scaling shared_buffers and bgwriter_lru_maxpages on high-RAM hosts avoids the
-// replay bottleneck documented in #799, where a tiny buffer pool caused constant
-// buffer eviction and checkpoint I/O storms under sustained production WAL rates.
+// Asynchronous I/O parameters (io_method=worker, io_workers) are emitted only
+// when pgMajor >= 18; older versions (PG 14-17) or an undetected pgMajor (0)
+// omit them so PostgreSQL startup never fails on unknown GUCs.
 func RecommendSyncTuning(hostRAMBytes uint64, pgMajor int) SyncTuningRecommendation {
 	ramGiB := hostRAMBytes / syncGiB
 	if ramGiB == 0 {
-		ramGiB = 4 // conservative floor when host memory could not be probed
+		ramGiB = minHostRAMGiBFloor
 	}
 
 	var (
@@ -481,56 +641,56 @@ func RecommendSyncTuning(hostRAMBytes uint64, pgMajor int) SyncTuningRecommendat
 	)
 
 	switch {
-	case ramGiB < 8:
-		sharedBuffersGB = 1
-		bgwriterMaxPages = 200
+	case ramGiB < smallHostMaxGiB:
+		sharedBuffersGB = smallSharedBuffersGB
+		bgwriterMaxPages = bgwriterPagesSmall
 		bgwriterDelay = "100ms"
 		maxWALSize = "8GB"
 		minWALSize = "1GB"
 		checkpointTimeout = "15min"
-		ioWorkers = 2
-	case ramGiB < 32:
-		sharedBuffersGB = ramGiB / 4
-		if sharedBuffersGB < 2 {
-			sharedBuffersGB = 2
+		ioWorkers = ioWorkersSmall
+	case ramGiB < mediumHostMaxGiB:
+		sharedBuffersGB = ramGiB / sharedBuffersDivisor
+		if sharedBuffersGB < mediumMinBuffersGB {
+			sharedBuffersGB = mediumMinBuffersGB
 		}
 
-		bgwriterMaxPages = 400
+		bgwriterMaxPages = bgwriterPagesMedium
 		bgwriterDelay = "100ms"
 		maxWALSize = "16GB"
 		minWALSize = "2GB"
 		checkpointTimeout = "15min"
-		ioWorkers = 4
-	case ramGiB < 128:
-		sharedBuffersGB = ramGiB / 4
-		bgwriterMaxPages = 600
+		ioWorkers = ioWorkersMedium
+	case ramGiB < largeHostMaxGiB:
+		sharedBuffersGB = ramGiB / sharedBuffersDivisor
+		bgwriterMaxPages = bgwriterPagesLarge
 		bgwriterDelay = "50ms"
 		maxWALSize = "32GB"
 		minWALSize = "4GB"
 		checkpointTimeout = "30min"
-		ioWorkers = 6
-	case ramGiB < 256:
-		sharedBuffersGB = 32
-		bgwriterMaxPages = 800
+		ioWorkers = ioWorkersLarge
+	case ramGiB < xlargeHostMaxGiB:
+		sharedBuffersGB = xlargeSharedBuffersGB
+		bgwriterMaxPages = bgwriterPagesXLarge
 		bgwriterDelay = "50ms"
 		maxWALSize = "48GB"
 		minWALSize = "8GB"
 		checkpointTimeout = "30min"
-		ioWorkers = 8
+		ioWorkers = ioWorkersHigh
 	default:
-		// High-RAM hosts (>= 256 GiB): scale up to 48–64 GiB shared_buffers (#799)
-		// while leaving ample memory for ZFS ARC and concurrent thin clones.
-		sharedBuffersGB = 48
-		if ramGiB >= 512 {
-			sharedBuffersGB = 64
+		// high-ram hosts (>= 256 gib): scale up to 48-64 gib shared_buffers while
+		// leaving headroom for zfs arc and concurrent thin clones.
+		sharedBuffersGB = highRAMSharedBuffersGB
+		if ramGiB >= hugeHostMinGiB {
+			sharedBuffersGB = hugeRAMSharedBuffersGB
 		}
 
-		bgwriterMaxPages = 1000
+		bgwriterMaxPages = bgwriterPagesHigh
 		bgwriterDelay = "50ms"
 		maxWALSize = "64GB"
 		minWALSize = "8GB"
 		checkpointTimeout = "30min"
-		ioWorkers = 8
+		ioWorkers = ioWorkersHigh
 	}
 
 	sharedBuffers := fmt.Sprintf("%dGB", sharedBuffersGB)
@@ -546,18 +706,33 @@ func RecommendSyncTuning(hostRAMBytes uint64, pgMajor int) SyncTuningRecommendat
 	}
 
 	notes := []string{
-		fmt.Sprintf("Sized shared_buffers=%s for %d GiB host RAM to keep hot replay pages resident and leave headroom for ZFS ARC and clones.", sharedBuffers, ramGiB),
+		fmt.Sprintf(
+			"Sized shared_buffers=%s for %d GiB host RAM to keep hot replay pages resident and leave headroom for ZFS ARC and clones.",
+			sharedBuffers, ramGiB,
+		),
 		"Match ZFS dataset recordsize=8K to PostgreSQL 8 KiB pages to prevent read-modify-write amplification during random WAL replay.",
 	}
 
 	ioMethod := ""
-	if pgMajor >= 18 {
+
+	switch {
+	case pgMajor >= pgAsyncIOMinMajor:
 		ioMethod = "worker"
 		params["io_method"] = ioMethod
 		params["io_workers"] = strconv.Itoa(ioWorkers)
-		notes = append(notes, fmt.Sprintf("Enabled PostgreSQL %d asynchronous I/O (io_method=worker, io_workers=%d) for faster WAL replay prefetch.", pgMajor, ioWorkers))
-	} else {
+		notes = append(notes, fmt.Sprintf(
+			"Enabled PostgreSQL %d asynchronous I/O (io_method=worker, io_workers=%d) for faster WAL replay prefetch.",
+			pgMajor, ioWorkers,
+		))
+	case pgMajor == 0:
 		ioWorkers = 0
+		notes = append(notes, "PostgreSQL major version was not detected; omitted PG18+ io_method/io_workers parameters.")
+	default:
+		ioWorkers = 0
+		notes = append(notes, fmt.Sprintf(
+			"Omitted io_method/io_workers because PostgreSQL %d does not support PG18+ asynchronous I/O GUCs.",
+			pgMajor,
+		))
 	}
 
 	return SyncTuningRecommendation{
@@ -577,7 +752,8 @@ func RecommendSyncTuning(hostRAMBytes uint64, pgMajor int) SyncTuningRecommendat
 			WALRecordsize:  "128K",
 			Logbias:        "throughput",
 			Compression:    "lz4",
-			Notes:          "Set recordsize=8K on the PGDATA dataset (matches 8 KiB Postgres pages), recordsize=128K on pg_wal if separated, compression=lz4, and atime=off.",
+			Notes: "Set recordsize=8K on the PGDATA dataset (matches 8 KiB Postgres pages), " +
+				"recordsize=128K on pg_wal if separated, compression=lz4, and atime=off.",
 		},
 		PostgresParams: params,
 		Notes:          notes,

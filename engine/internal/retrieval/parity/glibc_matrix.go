@@ -5,9 +5,21 @@
 package parity
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strings"
+)
+
+const (
+	riskNone     = "none"
+	riskLow      = "low"
+	riskHigh     = "high"
+	riskCritical = "critical"
+
+	providerLibc    = "libc"
+	providerICU     = "icu"
+	providerBuiltin = "builtin"
 )
 
 // GlibcEntry maps a GNU libc version to the curated LTS OS base image and
@@ -172,90 +184,139 @@ func normalizeArch(arch string) string {
 // CollationCheckInput captures source and target collation/glibc metadata
 // (from pg_database.datcollversion and pg_collation.collversion).
 type CollationCheckInput struct {
-	SourceProvider       string    `json:"source_provider"`       // "c"/"libc", "icu", "builtin"
-	SourceLocale         string    `json:"source_locale"`         // e.g. "en_US.UTF-8", "C", "POSIX"
-	SourceDatCollVersion string    `json:"source_datcollversion"` // pg_database.datcollversion
-	SourceCollVersion    string    `json:"source_collversion"`    // pg_collation.collversion
-	TargetProvider       string    `json:"target_provider"`
-	TargetGlibcVersion   string    `json:"target_glibc_version"`
-	TargetDatCollVersion string    `json:"target_datcollversion"`
-	TargetCollVersion    string    `json:"target_collversion"`
-	SourceVersion        PGVersion `json:"source_version"`
-	Arch                 string    `json:"arch"`
-	BaseRepo             string    `json:"base_repo"`
-	PinnedDigest         string    `json:"pinned_digest"`
+	SourceProvider       string        `json:"source_provider"`       // "c"/"libc", "icu", "builtin"
+	SourceLocale         string        `json:"source_locale"`         // e.g. "en_US.UTF-8", "C", "POSIX"
+	SourceDatCollVersion string        `json:"source_datcollversion"` // pg_database.datcollversion
+	SourceCollVersion    string        `json:"source_collversion"`    // pg_collation.collversion
+	TargetProvider       string        `json:"target_provider"`
+	TargetGlibcVersion   string        `json:"target_glibc_version"`
+	TargetDatCollVersion string        `json:"target_datcollversion"`
+	TargetCollVersion    string        `json:"target_collversion"`
+	SourceVersion        PGVersion     `json:"source_version"`
+	Provider             string        `json:"provider,omitempty"`
+	Arch                 string        `json:"arch"`
+	BaseRepo             string        `json:"base_repo"`
+	PinnedDigest         string        `json:"pinned_digest"`
+	Resolver             ImageResolver `json:"-"`
 }
 
 // CollationCheckResult reports whether source and target collation/glibc versions
 // match, whether B-tree index corruption is a risk, and which image to select.
 type CollationCheckResult struct {
-	Match               bool        `json:"match"`
-	RiskLevel           string      `json:"risk_level"` // "none", "low", "high", "critical"
-	IndexCorruptionRisk bool        `json:"index_corruption_risk"`
-	SourceVersion       string      `json:"source_collation_version,omitempty"`
-	TargetVersion       string      `json:"target_collation_version,omitempty"`
-	MismatchReason      string      `json:"mismatch_reason,omitempty"`
-	RecommendedEntry    *GlibcEntry `json:"recommended_entry,omitempty"`
-	RecommendedImage    string      `json:"recommended_image,omitempty"`
-	Remediation         string      `json:"remediation,omitempty"`
+	Match               bool             `json:"match"`
+	RiskLevel           string           `json:"risk_level"` // "none", "low", "high", "critical"
+	IndexCorruptionRisk bool             `json:"index_corruption_risk"`
+	SourceVersion       string           `json:"source_collation_version,omitempty"`
+	TargetVersion       string           `json:"target_collation_version,omitempty"`
+	MismatchReason      string           `json:"mismatch_reason,omitempty"`
+	RecommendedEntry    *GlibcEntry      `json:"recommended_entry,omitempty"`
+	RecommendedImage    string           `json:"recommended_image,omitempty"`
+	CustomBuildArgs     *CustomBuildArgs `json:"custom_build_args,omitempty"`
+	Remediation         string           `json:"remediation,omitempty"`
 }
 
 // CheckCollationParity detects glibc/collation mismatches (datcollversion / collversion)
-// and recommends the exact OS/glibc container image for the target architecture.
+// and recommends a pullable base image from the registry/fallback catalog plus custom
+// multi-arch build args when an exact OS/glibc build is needed.
 func CheckCollationParity(in CollationCheckInput) CollationCheckResult {
+	return CheckCollationParityWithContext(context.Background(), in)
+}
+
+// CheckCollationParityWithContext runs CheckCollationParity using ctx for registry image resolution.
+func CheckCollationParityWithContext(ctx context.Context, in CollationCheckInput) CollationCheckResult {
 	provider := normalizeCollationProvider(in.SourceProvider)
 	locale := strings.ToUpper(strings.TrimSpace(in.SourceLocale))
+	providerKey := resolveProviderKey(in.Provider, in.BaseRepo)
 
-	repo := extractRepo(in.BaseRepo)
-	if repo == "" {
-		repo = defaultExtendedRepo
-	}
-
-	// C / POSIX / builtin locales do not depend on glibc collation sort order.
-	if locale == "C" || locale == "POSIX" || locale == "C.UTF-8" || locale == "C.UTF8" || provider == "builtin" {
-		res := CollationCheckResult{
-			Match:               true,
-			RiskLevel:           "none",
-			IndexCorruptionRisk: false,
-			Remediation:         "C/POSIX or builtin collation provider is immune to glibc collation drift.",
-		}
-		if !in.SourceVersion.IsZero() {
-			res.RecommendedImage = ResolveImageTag(repo, in.SourceVersion, "", in.PinnedDigest)
-		}
-
-		return res
+	// c, posix, and builtin locales do not depend on glibc collation sort order.
+	if isImmuneLocale(locale) || provider == providerBuiltin {
+		return buildImmuneCollationResult(ctx, in, providerKey)
 	}
 
 	sourceColl := firstNonEmpty(in.SourceDatCollVersion, in.SourceCollVersion)
-	targetColl := firstNonEmpty(in.TargetDatCollVersion, in.TargetCollVersion, in.TargetGlibcVersion)
 
-	// ICU provider: compare ICU collation versions directly (not glibc).
-	if provider == "icu" {
-		res := CollationCheckResult{
-			SourceVersion: sourceColl,
-			TargetVersion: targetColl,
-		}
-
-		if sourceColl == "" || targetColl == "" || sourceColl == targetColl {
-			res.Match = true
-			res.RiskLevel = "none"
-		} else {
-			res.Match = false
-			res.RiskLevel = "high"
-			res.IndexCorruptionRisk = true
-			res.MismatchReason = fmt.Sprintf("ICU collation version mismatch: source datcollversion/collversion is %q, target is %q.",
-				sourceColl, targetColl)
-			res.Remediation = "Match libicu versions between source and container image, or run REINDEX DATABASE after clone/upgrade."
-		}
-
-		if !in.SourceVersion.IsZero() {
-			res.RecommendedImage = ResolveImageTag(repo, in.SourceVersion, "", in.PinnedDigest)
-		}
-
-		return res
+	if provider == providerICU {
+		return checkICUCollationParity(ctx, in, providerKey, sourceColl)
 	}
 
-	// libc / glibc collation provider (default when unset).
+	return checkLibcCollationParity(ctx, in, providerKey, sourceColl)
+}
+
+func isImmuneLocale(locale string) bool {
+	switch locale {
+	case "C", "POSIX", "C.UTF-8", "C.UTF8":
+		return true
+	default:
+		return false
+	}
+}
+
+func buildImmuneCollationResult(ctx context.Context, in CollationCheckInput, providerKey string) CollationCheckResult {
+	res := CollationCheckResult{
+		Match:               true,
+		RiskLevel:           riskNone,
+		IndexCorruptionRisk: false,
+		Remediation:         "C/POSIX or builtin collation provider is immune to glibc collation drift.",
+	}
+
+	if !in.SourceVersion.IsZero() {
+		res.RecommendedImage, res.CustomBuildArgs = ResolveImagePlan(
+			ctx, in.Resolver, providerKey, in.BaseRepo, in.SourceVersion, "", in.Arch, in.PinnedDigest, false,
+		)
+	}
+
+	return res
+}
+
+func checkICUCollationParity(
+	ctx context.Context,
+	in CollationCheckInput,
+	providerKey string,
+	sourceColl string,
+) CollationCheckResult {
+	// icu collations are independent of glibc; never compare against TargetGlibcVersion.
+	targetColl := firstNonEmpty(in.TargetDatCollVersion, in.TargetCollVersion)
+
+	res := CollationCheckResult{
+		SourceVersion: sourceColl,
+		TargetVersion: targetColl,
+	}
+
+	switch {
+	case sourceColl == "" || targetColl == "":
+		res.Match = true
+		res.RiskLevel = riskNone
+		res.Remediation = "ICU collation provider does not depend on glibc; ensure container libicu version matches the source."
+	case sourceColl == targetColl:
+		res.Match = true
+		res.RiskLevel = riskNone
+	default:
+		res.Match = false
+		res.RiskLevel = riskHigh
+		res.IndexCorruptionRisk = true
+		res.MismatchReason = fmt.Sprintf(
+			"ICU collation version mismatch: source datcollversion/collversion is %q, target is %q.",
+			sourceColl, targetColl,
+		)
+		res.Remediation = "Match libicu versions between source and container image, or run REINDEX DATABASE after clone/upgrade."
+	}
+
+	if !in.SourceVersion.IsZero() {
+		res.RecommendedImage, res.CustomBuildArgs = ResolveImagePlan(
+			ctx, in.Resolver, providerKey, in.BaseRepo, in.SourceVersion, "", in.Arch, in.PinnedDigest, false,
+		)
+	}
+
+	return res
+}
+
+func checkLibcCollationParity(
+	ctx context.Context,
+	in CollationCheckInput,
+	providerKey string,
+	sourceColl string,
+) CollationCheckResult {
+	targetColl := firstNonEmpty(in.TargetDatCollVersion, in.TargetCollVersion, in.TargetGlibcVersion)
 	srcGlibc := NormalizeGlibcVersion(sourceColl)
 	tgtGlibc := NormalizeGlibcVersion(targetColl)
 
@@ -265,28 +326,14 @@ func CheckCollationParity(in CollationCheckInput) CollationCheckResult {
 	}
 
 	if srcGlibc == "" {
-		res.Match = true
-		res.RiskLevel = "low"
-		res.MismatchReason = "Source glibc/datcollversion was not reported (e.g. PG<15 or empty datcollversion); verify glibc manually for physical clones."
-
-		if !in.SourceVersion.IsZero() {
-			defaultEntry, _ := LookupGlibc("2.36")
-			if in.SourceVersion.IsPG19OrNewer() {
-				defaultEntry, _ = LookupGlibc("2.41")
-			}
-
-			res.RecommendedEntry = &defaultEntry
-			res.RecommendedImage = ResolveImageTag(repo, in.SourceVersion, defaultEntry.TagSuffix, in.PinnedDigest)
-		}
-
-		return res
+		return buildUnknownSourceGlibcResult(ctx, in, providerKey, res)
 	}
 
 	entry, known := LookupGlibc(srcGlibc)
 	if known {
 		if !entry.SupportsArch(in.Arch) {
 			res.Match = false
-			res.RiskLevel = "high"
+			res.RiskLevel = riskHigh
 			res.MismatchReason = fmt.Sprintf("Architecture %q is not supported for glibc %s (%s).",
 				in.Arch, entry.GlibcVersion, entry.Distro)
 			res.Remediation = "Run on linux/amd64 or linux/arm64, or build a custom multi-arch image from Dockerfile.dblab-postgres-multiarch."
@@ -295,73 +342,120 @@ func CheckCollationParity(in CollationCheckInput) CollationCheckResult {
 		}
 
 		res.RecommendedEntry = &entry
-		if !in.SourceVersion.IsZero() {
-			res.RecommendedImage = ResolveImageTag(repo, in.SourceVersion, entry.TagSuffix, in.PinnedDigest)
-		}
-	} else {
-		if !in.SourceVersion.IsZero() {
-			res.RecommendedImage = ResolveImageTag(repo, in.SourceVersion, srcGlibc, in.PinnedDigest)
-		}
+	}
+
+	if !in.SourceVersion.IsZero() {
+		res.RecommendedImage, res.CustomBuildArgs = ResolveImagePlan(
+			ctx, in.Resolver, providerKey, in.BaseRepo, in.SourceVersion, srcGlibc, in.Arch, in.PinnedDigest, false,
+		)
 	}
 
 	if tgtGlibc == "" {
-		// Caller asked for recommendation without specifying a target glibc.
-		res.Match = known
-		if known {
-			res.RiskLevel = "none"
-			res.Remediation = fmt.Sprintf("Use %s (%s, glibc %s) to preserve exact collation sort order.",
-				entry.BaseImage, entry.Distro, entry.GlibcVersion)
-		} else {
-			res.RiskLevel = "high"
-			res.MismatchReason = fmt.Sprintf("Source glibc %s is not in the curated LTS matrix.", srcGlibc)
-			res.Remediation = "Build a custom image matching the source OS glibc or switch to logical mode / ICU collations."
-		}
-
-		return res
+		return finalizeRecommendationOnly(res, srcGlibc, entry, known)
 	}
 
 	if srcGlibc == tgtGlibc {
 		res.Match = true
-		res.RiskLevel = "none"
+		res.RiskLevel = riskNone
+
 		if known && entry.Deprecated {
-			res.RiskLevel = "low"
-			res.Remediation = fmt.Sprintf("glibc %s matches, but %s is nearing EOL (%s); schedule an OS upgrade with REINDEX.",
-				entry.GlibcVersion, entry.Distro, entry.LTSUntil)
+			res.RiskLevel = riskLow
+			res.Remediation = fmt.Sprintf(
+				"glibc %s matches, but %s is nearing EOL (%s); schedule an OS upgrade with REINDEX.",
+				entry.GlibcVersion, entry.Distro, entry.LTSUntil,
+			)
 		}
 
 		return res
 	}
 
-	// Mismatched glibc versions: silent B-tree index corruption risk!
+	// mismatched glibc versions carry silent b-tree index corruption risk.
 	res.Match = false
-	res.RiskLevel = "critical"
+	res.RiskLevel = riskCritical
 	res.IndexCorruptionRisk = true
-	res.MismatchReason = fmt.Sprintf("glibc collation mismatch: source datcollversion/collversion is %s while target container uses glibc %s.",
-		srcGlibc, tgtGlibc)
+	res.MismatchReason = fmt.Sprintf(
+		"glibc collation mismatch: source datcollversion/collversion is %s while target container uses glibc %s.",
+		srcGlibc, tgtGlibc,
+	)
 
 	if known {
 		res.Remediation = fmt.Sprintf(
-			"Switch container image to %s (base %s, glibc %s) to avoid B-tree index corruption and missing rows; otherwise rebuild affected indexes with REINDEX.",
-			firstNonEmpty(res.RecommendedImage, entry.BaseImage), entry.BaseImage, entry.GlibcVersion,
+			"Use a container built on %s (%s, glibc %s) via custom_build_args or matching base %s to avoid B-tree index corruption; "+
+				"otherwise rebuild affected indexes with REINDEX.",
+			entry.BaseImage, entry.Distro, entry.GlibcVersion, firstNonEmpty(res.RecommendedImage, entry.BaseImage),
 		)
-	} else {
-		res.Remediation = fmt.Sprintf(
-			"Build a container image with glibc %s to match source collation order, or run REINDEX DATABASE and ALTER DATABASE ... REFRESH COLLATION VERSION.",
-			srcGlibc,
+
+		return res
+	}
+
+	res.Remediation = fmt.Sprintf(
+		"Build a container image with glibc %s to match source collation order, or run REINDEX DATABASE and "+
+			"ALTER DATABASE ... REFRESH COLLATION VERSION.",
+		srcGlibc,
+	)
+
+	return res
+}
+
+func buildUnknownSourceGlibcResult(
+	ctx context.Context,
+	in CollationCheckInput,
+	providerKey string,
+	res CollationCheckResult,
+) CollationCheckResult {
+	res.Match = true
+	res.RiskLevel = riskLow
+	res.MismatchReason = "Source glibc/datcollversion was not reported (e.g. PG<15 or empty datcollversion); " +
+		"verify glibc manually for physical clones."
+
+	if !in.SourceVersion.IsZero() {
+		defaultEntry, _ := LookupGlibc("2.36")
+		if in.SourceVersion.IsPG19OrNewer() {
+			defaultEntry, _ = LookupGlibc("2.41")
+		}
+
+		res.RecommendedEntry = &defaultEntry
+		res.RecommendedImage, _ = ResolveImagePlan(
+			ctx, in.Resolver, providerKey, in.BaseRepo, in.SourceVersion, "", in.Arch, in.PinnedDigest, false,
 		)
 	}
 
 	return res
 }
 
+func finalizeRecommendationOnly(
+	res CollationCheckResult,
+	srcGlibc string,
+	entry GlibcEntry,
+	known bool,
+) CollationCheckResult {
+	res.Match = known
+
+	if known {
+		res.RiskLevel = riskNone
+		res.Remediation = fmt.Sprintf(
+			"Use %s (%s, glibc %s) to preserve exact collation sort order.",
+			entry.BaseImage, entry.Distro, entry.GlibcVersion,
+		)
+
+		return res
+	}
+
+	res.RiskLevel = riskHigh
+	res.MismatchReason = fmt.Sprintf("Source glibc %s is not in the curated LTS matrix.", srcGlibc)
+	res.Remediation = "Build a custom image matching the source OS glibc or switch to logical mode / ICU collations."
+
+	return res
+}
+
 func normalizeCollationProvider(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "c", "libc":
-		return "libc"
-	case "i", "icu":
-		return "icu"
-	case "b", "builtin":
-		return "builtin"
+	case "", "c", providerLibc:
+		return providerLibc
+	case "i", providerICU:
+		return providerICU
+	case "b", providerBuiltin:
+		return providerBuiltin
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}

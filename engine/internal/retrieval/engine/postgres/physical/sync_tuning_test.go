@@ -37,6 +37,41 @@ func counterValue(t *testing.T, c prometheus.Counter) float64 {
 	return m.GetCounter().GetValue()
 }
 
+func TestSyncLagAlertConfigFromEnv(t *testing.T) {
+	t.Setenv("DBLAB_SYNC_WEBHOOK_URL", "https://alerts.example.com/hook")
+	t.Setenv("DBLAB_SYNC_WARN_LAG_SECONDS", "15")
+	t.Setenv("DBLAB_SYNC_CRITICAL_LAG_SECONDS", "90")
+	t.Setenv("DBLAB_SYNC_WARN_BACKLOG_BYTES", "1048576")
+	t.Setenv("DBLAB_SYNC_CRITICAL_BACKLOG_BYTES", "2097152")
+	t.Setenv("DBLAB_SYNC_STALL_INTERVALS", "4")
+
+	cfg := SyncLagAlertConfigFromEnv(SyncLagAlertConfig{})
+	assert.Equal(t, "https://alerts.example.com/hook", cfg.WebhookURL)
+	assert.Equal(t, 15.0, cfg.WarnLagSeconds)
+	assert.Equal(t, 90.0, cfg.CriticalLagSeconds)
+	assert.Equal(t, int64(1048576), cfg.WarnBacklogBytes)
+	assert.Equal(t, int64(2097152), cfg.CriticalBacklogBytes)
+	assert.Equal(t, 4, cfg.StallIntervals)
+
+	t.Run("critical below warn clamps to warn and ignores invalid env", func(t *testing.T) {
+		t.Setenv("DBLAB_SYNC_WARN_LAG_SECONDS", "invalid")
+		t.Setenv("DBLAB_SYNC_CRITICAL_LAG_SECONDS", "-5")
+		t.Setenv("DBLAB_SYNC_WARN_BACKLOG_BYTES", "0")
+		t.Setenv("DBLAB_SYNC_CRITICAL_BACKLOG_BYTES", "abc")
+		t.Setenv("DBLAB_SYNC_STALL_INTERVALS", "0")
+
+		clamped := SyncLagAlertConfigFromEnv(SyncLagAlertConfig{
+			WarnLagSeconds:       200,
+			CriticalLagSeconds:   50,
+			WarnBacklogBytes:     5000,
+			CriticalBacklogBytes: 1000,
+		})
+		assert.Equal(t, 200.0, clamped.CriticalLagSeconds)
+		assert.Equal(t, int64(5000), clamped.CriticalBacklogBytes)
+		assert.Equal(t, defaultStallIntervals, clamped.StallIntervals)
+	})
+}
+
 func TestSyncLagMonitorAlertsAndMetrics(t *testing.T) {
 	var (
 		mu       sync.Mutex
@@ -57,28 +92,28 @@ func TestSyncLagMonitorAlertsAndMetrics(t *testing.T) {
 	}
 
 	mon := NewSyncLagMonitor(cfg)
+	assert.Equal(t, 30.0, mon.Config().WarnLagSeconds)
+
 	reg := prometheus.NewRegistry()
 	require.NoError(t, mon.Metrics().Register(reg))
 
 	ctx := context.Background()
 	now := time.Date(2026, 11, 26, 6, 0, 0, 0, time.UTC)
 
-	// 1. Healthy sample.
 	st := mon.Evaluate(ctx, SyncHealthSample{
-		ReplayLagSeconds: 5,
-		WALBacklogBytes:  16 << 20,
+		ReplayLagSeconds: -5,
+		WALBacklogBytes:  -10,
 		LastReplayedLSN:  "0/1000000",
 		PostgresUp:       true,
 		Timestamp:        now,
 	})
 	assert.True(t, st.Healthy)
 	assert.Equal(t, SyncSeverityOK, st.Severity)
+	assert.Equal(t, 0.0, st.ReplayLagSeconds)
+	assert.Equal(t, int64(0), st.WALBacklogBytes)
 	assert.Empty(t, st.ActiveAlerts)
-	assert.Equal(t, float64(5), gaugeValue(t, mon.Metrics().ReplayLagSeconds))
-	assert.Equal(t, float64(16<<20), gaugeValue(t, mon.Metrics().WALBacklogBytes))
 	assert.Equal(t, float64(1), gaugeValue(t, mon.Metrics().Healthy))
 
-	// 2. Warning lag & backlog.
 	st = mon.Evaluate(ctx, SyncHealthSample{
 		ReplayLagSeconds: 45,
 		WALBacklogBytes:  1 << 30,
@@ -90,13 +125,12 @@ func TestSyncLagMonitorAlertsAndMetrics(t *testing.T) {
 	assert.Equal(t, SyncSeverityWarning, st.Severity)
 	assert.Len(t, st.ActiveAlerts, 2)
 
-	// 3. Critical lag & restart recorded.
 	mon.RecordRestart()
 	st = mon.Evaluate(ctx, SyncHealthSample{
 		ReplayLagSeconds: 200,
 		WALBacklogBytes:  3 << 30,
 		LastReplayedLSN:  "0/3000000",
-		PostgresUp:       true,
+		PostgresUp:       false,
 		Timestamp:        now.Add(20 * time.Second),
 	})
 	assert.False(t, st.Healthy)
@@ -104,8 +138,9 @@ func TestSyncLagMonitorAlertsAndMetrics(t *testing.T) {
 	assert.Equal(t, uint64(1), st.Restarts)
 	assert.Equal(t, float64(0), gaugeValue(t, mon.Metrics().Healthy))
 	assert.Equal(t, float64(1), counterValue(t, mon.Metrics().RestartsTotal))
+	assert.Len(t, mon.Samples(), 3)
+	assert.Equal(t, st, mon.Status())
 
-	// Verify exact metric names exist in Prometheus gather output.
 	families, err := reg.Gather()
 	require.NoError(t, err)
 
@@ -120,8 +155,25 @@ func TestSyncLagMonitorAlertsAndMetrics(t *testing.T) {
 	assert.True(t, names["dblab_sync_healthy"])
 
 	mu.Lock()
-	assert.GreaterOrEqual(t, len(received), 4)
+	assert.GreaterOrEqual(t, len(received), 5)
 	mu.Unlock()
+}
+
+func TestSyncLagMonitorSampleRingBuffer(t *testing.T) {
+	mon := NewSyncLagMonitor(DefaultSyncLagAlertConfig())
+	ctx := context.Background()
+
+	for i := 0; i < maxRecordedSamples+10; i++ {
+		mon.Evaluate(ctx, SyncHealthSample{
+			ReplayLagSeconds: float64(i),
+			PostgresUp:       true,
+		})
+	}
+
+	samples := mon.Samples()
+	require.Len(t, samples, maxRecordedSamples)
+	assert.Equal(t, float64(10), samples[0].ReplayLagSeconds)
+	assert.Equal(t, float64(maxRecordedSamples+9), samples[len(samples)-1].ReplayLagSeconds)
 }
 
 func TestSyncLagMonitorStallDetection(t *testing.T) {
@@ -132,7 +184,6 @@ func TestSyncLagMonitorStallDetection(t *testing.T) {
 	ctx := context.Background()
 	ts := time.Date(2026, 11, 26, 6, 0, 0, 0, time.UTC)
 
-	// Idle database (no lag, no backlog, unchanged LSN) must not trigger a stall.
 	for i := 0; i < 5; i++ {
 		st := mon.Evaluate(ctx, SyncHealthSample{
 			ReplayLagSeconds: 0,
@@ -145,7 +196,6 @@ func TestSyncLagMonitorStallDetection(t *testing.T) {
 		assert.True(t, st.Healthy)
 	}
 
-	// Now lag > 0 while LSN stops advancing: stall fires on the 3rd unchanged interval.
 	for i := 1; i <= 3; i++ {
 		st := mon.Evaluate(ctx, SyncHealthSample{
 			ReplayLagSeconds: 15,
@@ -165,7 +215,6 @@ func TestSyncLagMonitorStallDetection(t *testing.T) {
 		}
 	}
 
-	// Advancing LSN clears the stall immediately.
 	st := mon.Evaluate(ctx, SyncHealthSample{
 		ReplayLagSeconds: 5,
 		WALBacklogBytes:  0,
@@ -217,10 +266,22 @@ func TestSyncLagMonitorWebhookDelivery(t *testing.T) {
 	assert.False(t, st.Healthy)
 
 	mu.Lock()
-	defer mu.Unlock()
 	assert.Equal(t, 1, hits)
 	assert.Equal(t, "lag", gotBody.Kind)
 	assert.Equal(t, SyncSeverityCritical, gotBody.Severity)
+	mu.Unlock()
+
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer errSrv.Close()
+
+	errCfg := DefaultSyncLagAlertConfig()
+	errCfg.WebhookURL = errSrv.URL
+	errCfg.HTTPClient = errSrv.Client()
+	errMon := NewSyncLagMonitor(errCfg)
+	stErr := errMon.Evaluate(context.Background(), SyncHealthSample{ReplayLagSeconds: 600, PostgresUp: true})
+	assert.False(t, stErr.Healthy)
 }
 
 func TestSyncTuningRecommendations(t *testing.T) {
@@ -237,23 +298,37 @@ func TestSyncTuningRecommendations(t *testing.T) {
 		assert.Equal(t, "8K", rec.ZFS.DataRecordsize)
 		assert.Equal(t, "worker", rec.PostgresParams["io_method"])
 		assert.Equal(t, "48GB", rec.PostgresParams["shared_buffers"])
+
+		huge := RecommendSyncTuning(512*gib, 18)
+		assert.Equal(t, "64GB", huge.SharedBuffers)
+		assert.Equal(t, "worker", huge.IOMethod)
 	})
 
-	t.Run("PG17 omits io_method", func(t *testing.T) {
-		rec := RecommendSyncTuning(64*gib, 17)
-		assert.Equal(t, "16GB", rec.SharedBuffers)
-		assert.Equal(t, 600, rec.BgwriterLRUMaxpages)
-		assert.Equal(t, "32GB", rec.MaxWALSize)
-		assert.Empty(t, rec.IOMethod)
-		_, hasIOMethod := rec.PostgresParams["io_method"]
-		assert.False(t, hasIOMethod)
+	t.Run("PG14 through PG17 and undetected PG0 omit io_method", func(t *testing.T) {
+		for _, major := range []int{0, 14, 15, 16, 17} {
+			rec := RecommendSyncTuning(64*gib, major)
+			assert.Equal(t, "16GB", rec.SharedBuffers)
+			assert.Equal(t, 600, rec.BgwriterLRUMaxpages)
+			assert.Equal(t, "32GB", rec.MaxWALSize)
+			assert.Empty(t, rec.IOMethod, "pg %d must not set io_method", major)
+			assert.Zero(t, rec.IOWorkers, "pg %d must not set io_workers", major)
+			_, hasIOMethod := rec.PostgresParams["io_method"]
+			assert.False(t, hasIOMethod, "pg %d must omit io_method from params", major)
+		}
 	})
 
-	t.Run("small host stays conservative", func(t *testing.T) {
-		rec := RecommendSyncTuning(4*gib, 18)
-		assert.Equal(t, "1GB", rec.SharedBuffers)
-		assert.Equal(t, 200, rec.BgwriterLRUMaxpages)
-		assert.Equal(t, "worker", rec.IOMethod)
-		assert.Equal(t, "8K", rec.ZFS.DataRecordsize)
+	t.Run("RAM tiers scale cleanly", func(t *testing.T) {
+		tiny := RecommendSyncTuning(0, 18)
+		assert.Equal(t, uint64(4), tiny.HostRAMGiB)
+		assert.Equal(t, "1GB", tiny.SharedBuffers)
+		assert.Equal(t, "worker", tiny.IOMethod)
+
+		med := RecommendSyncTuning(16*gib, 17)
+		assert.Equal(t, "4GB", med.SharedBuffers)
+		assert.Empty(t, med.IOMethod)
+
+		xl := RecommendSyncTuning(192*gib, 18)
+		assert.Equal(t, "32GB", xl.SharedBuffers)
+		assert.Equal(t, 8, xl.IOWorkers)
 	})
 }
