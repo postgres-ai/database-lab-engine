@@ -378,3 +378,68 @@ func TestQuota_PolicyStore(t *testing.T) {
 	require.ErrorContains(t, err, "sha256 hex digest")
 	assert.Equal(t, 3, store.Get().MaxClonesPerUser)
 }
+
+func TestQuota_CheckPreviewIsolation(t *testing.T) {
+	tests := []struct {
+		name        string
+		policy      models.QuotaPolicy
+		isUnmasked  bool
+		piiIsolated bool
+		wantAllowed bool
+	}{
+		{
+			name:        "policy disabled allows unmasked non-isolated preview",
+			policy:      models.QuotaPolicy{RequireNetworkIsolationForPII: false},
+			isUnmasked:  true,
+			piiIsolated: false,
+			wantAllowed: true,
+		},
+		{
+			name:        "policy enabled denies unmasked non-isolated preview",
+			policy:      models.QuotaPolicy{RequireNetworkIsolationForPII: true},
+			isUnmasked:  true,
+			piiIsolated: false,
+			wantAllowed: false,
+		},
+		{
+			name:        "policy enabled allows unmasked isolated preview",
+			policy:      models.QuotaPolicy{RequireNetworkIsolationForPII: true},
+			isUnmasked:  true,
+			piiIsolated: true,
+			wantAllowed: true,
+		},
+		{
+			name:        "policy enabled allows masked non-isolated preview",
+			policy:      models.QuotaPolicy{RequireNetworkIsolationForPII: true},
+			isUnmasked:  false,
+			piiIsolated: false,
+			wantAllowed: true,
+		},
+		{
+			name:        "policy enabled allows masked isolated preview",
+			policy:      models.QuotaPolicy{RequireNetworkIsolationForPII: true},
+			isUnmasked:  false,
+			piiIsolated: true,
+			wantAllowed: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := CheckPreviewIsolation(tc.policy, tc.isUnmasked, tc.piiIsolated)
+			assert.Equal(t, tc.wantAllowed, d.Allowed)
+
+			if tc.wantAllowed {
+				assert.Equal(t, ExitCodeAllowed, d.ExitCode)
+				assert.Empty(t, d.Rule)
+			} else {
+				assert.Equal(t, ExitCodePolicyDenied, d.ExitCode)
+				assert.Equal(t, RuleNetworkIsolationForPII, d.Rule)
+				assert.NotEmpty(t, d.Reason)
+			}
+
+			store := NewPolicyStore(tc.policy)
+			assert.Equal(t, d, store.CheckPreviewIsolation(tc.isUnmasked, tc.piiIsolated))
+		})
+	}
+}

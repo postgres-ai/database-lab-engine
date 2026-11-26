@@ -17,7 +17,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones"
-	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/lvm"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/zfs"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/config"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/logical"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/telemetry"
@@ -588,14 +588,39 @@ func (p *refreshProbe) InitBranching() error {
 	return p.onInitBranching()
 }
 
+func (p *refreshProbe) GetFilesystemState() (models.FileSystem, error) {
+	return models.FileSystem{Mode: zfs.PoolMode}, nil
+}
+
+type zfsStubRunner struct {
+	mountDir  string
+	poolNames []string
+}
+
+func (r *zfsStubRunner) Run(cmd string, _ ...bool) (string, error) {
+	if len(r.poolNames) > 0 && len(cmd) >= 8 && cmd[:8] == "zfs list" {
+		if len(cmd) >= 25 && cmd[:25] == "zfs list -Ho name,mountpo" {
+			out := ""
+			for _, name := range r.poolNames {
+				out += fmt.Sprintf("%s\t%s\n", name, path.Join(r.mountDir, name))
+			}
+
+			return out, nil
+		}
+	}
+
+	return "", nil
+}
+
 func newRunTestRetrieval(t *testing.T, poolName string) (*Retrieval, *pool.Manager) {
 	t.Helper()
 
 	mountDir := t.TempDir()
 	require.NoError(t, os.MkdirAll(path.Join(mountDir, poolName, "data"), 0700))
 
-	pm := pool.NewPoolManager(&pool.Config{MountDir: mountDir, DataSubDir: "data"}, nil,
-		pool.WithFSInfo(func(string) (string, error) { return lvm.PoolMode, nil }))
+	runner := &zfsStubRunner{mountDir: mountDir, poolNames: []string{poolName}}
+	pm := pool.NewPoolManager(&pool.Config{MountDir: mountDir, DataSubDir: "data", PreSnapshotSuffix: "_pre"}, runner,
+		pool.WithFSInfo(func(string) (string, error) { return zfs.PoolMode, nil }))
 	require.NoError(t, pm.ReloadPools())
 
 	r := &Retrieval{

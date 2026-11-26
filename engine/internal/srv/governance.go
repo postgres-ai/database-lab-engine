@@ -76,8 +76,9 @@ func defaultGovernancePolicyPath() string {
 
 func failClosedGovernancePolicy() models.QuotaPolicy {
 	return models.QuotaPolicy{
-		RequireMaskedForAgents: true,
-		RequireMaskedForPull:   true,
+		RequireMaskedForAgents:        true,
+		RequireMaskedForPull:          true,
+		RequireNetworkIsolationForPII: true,
 	}
 }
 
@@ -366,6 +367,29 @@ func (g *governanceAPI) evaluatePull(
 	}
 
 	return governance.Evaluate(g.policy.Get(), policyReq, g.usage())
+}
+
+func (g *governanceAPI) evaluatePreviewIsolation(branchID, snapshotID string, piiIsolated bool) governance.Decision {
+	policy := g.policy.Get()
+	if !policy.RequireNetworkIsolationForPII {
+		return governance.CheckPreviewIsolation(policy, false, piiIsolated)
+	}
+
+	isMasked := false
+
+	for _, candidate := range []string{snapshotID, branchID} {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" {
+			continue
+		}
+
+		if resp, ok := g.resolveProvenance(candidate); ok && governance.IsMaskedProvenance(policy, &resp.Provenance) {
+			isMasked = true
+			break
+		}
+	}
+
+	return governance.CheckPreviewIsolation(policy, !isMasked, piiIsolated)
 }
 
 func (g *governanceAPI) recordCloneCreated(r *http.Request, clone *models.Clone) {

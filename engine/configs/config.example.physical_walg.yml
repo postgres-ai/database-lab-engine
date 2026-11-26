@@ -36,7 +36,7 @@ global:
     username: postgres # DB user, default: "postgres" (user must exist)
     dbname: postgres # DB name, default: "postgres" (DB must exist)
 
-poolManager: # Manages filesystem pools (ZFS) or volume groups (LVM)
+poolManager: # Manages filesystem pools (ZFS)
   mountDir: /var/lib/dblab # Pool mount directory; can contain multiple pools; default: "/var/lib/dblab"
   dataSubDir: data  # The "golden copy" data directory location, relative to mountDir; must exist; default: "data"
                     # Example: for "/var/lib/dblab/dblab_pool/data" set mountDir: "/var/lib/dblab" and dataSubDir: "data" (assuming mount point is "/var/lib/dblab/dblab_pool")
@@ -67,7 +67,7 @@ provision: # Defines how data is provisioned
   portPool: # Range of ports for Postgres clones; ports will be allocated sequentially, starting from the lowest value
     from: 6000 # First port in the range
     to: 6099 # Last port in the range
-  useSudo: false # Use sudo for ZFS/LVM and Docker commands if DBLab server running outside a container (not recommended)
+  useSudo: false # Use sudo for ZFS and Docker commands if DBLab server running outside a container (not recommended)
   keepUserPasswords: false # Keep user passwords in clones; default: "false"
   cloneAccessAddresses: "127.0.0.1" # IP addresses that can be used to access clones; supports multiple IPs and IPv6; default: "127.0.0.1" (loop-back)
   # pgUpgradeImage: "postgresai/pg-upgrade:17" # Image running pg_upgrade for "dblab clone upgrade"; its major is the version clones are upgraded to.

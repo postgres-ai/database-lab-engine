@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/cloning"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/governance"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
 	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
@@ -52,8 +54,9 @@ func newTestSupabaseServer(
 	require.NoError(t, err)
 
 	s := &Server{
-		Config:   &srvCfg.Config{VerificationToken: "secret-token", Port: 2345},
-		Platform: pl,
+		Config:               &srvCfg.Config{VerificationToken: "secret-token", Port: 2345},
+		Platform:             pl,
+		governancePolicyPath: filepath.Join(t.TempDir(), "governance_policy.json"),
 	}
 	if orch != nil {
 		s.setSupabaseController(orch, mailpit)
@@ -594,4 +597,133 @@ func TestBuildCloneDSN(t *testing.T) {
 
 	_, err = buildCloneDSN(&models.Clone{ID: "empty"})
 	require.Error(t, err)
+}
+
+func TestSupabaseHTTPHandlers_PIIIsolationAndGovernance(t *testing.T) {
+	rt := supabase.NewMemoryRuntime()
+	orch := supabase.NewOrchestrator(
+		rt,
+		supabase.WithStorageBaseDir(t.TempDir()),
+		supabase.WithKongConfigDir(t.TempDir()),
+	)
+
+	s, router := newTestSupabaseServer(t, orch, nil)
+
+	// Register governance policy enforcement: require_network_isolation_for_pii = true.
+	rec := doSupabaseReq(router, http.MethodPut, "/governance/policy", `{"require_network_isolation_for_pii": true}`, true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var savedPolicy models.QuotaPolicy
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &savedPolicy))
+	assert.True(t, savedPolicy.RequireNetworkIsolationForPII)
+
+	// Stamp one masked snapshot for the masked branch test.
+	_, err := s.getGovernance().stamper.Stamp(
+		governance.KindSnapshot,
+		"pool@masked_snap",
+		"",
+		models.Provenance{SnapshotID: "pool@masked_snap", Masked: true},
+	)
+	require.NoError(t, err)
+
+	s.setSupabaseCloneGetter(func(id string) (*models.Clone, error) {
+		snapID := "pool@unmasked_snap"
+		if id == "masked-branch" {
+			snapID = "pool@masked_snap"
+		}
+
+		return &models.Clone{
+			ID:       id,
+			Snapshot: &models.Snapshot{ID: snapID},
+			DB: models.Database{
+				Host:     "127.0.0.1",
+				Port:     "6011",
+				Username: "postgres",
+				Password: "pw",
+				DBName:   "postgres",
+			},
+		}, nil
+	})
+
+	// 1. Unmasked branch without PII isolation -> 403 Forbidden with governance decision.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/pii-unmasked/stack", `{"profile":"api"}`, true)
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+
+	var denied governance.Decision
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &denied))
+	assert.False(t, denied.Allowed)
+	assert.Equal(t, governance.ExitCodePolicyDenied, denied.ExitCode)
+	assert.Equal(t, governance.RuleNetworkIsolationForPII, denied.Rule)
+
+	// 2. Unmasked branch WITH piiIsolated=true and preview app container -> 200 OK.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/pii-unmasked/stack", `{
+		"profile": "api",
+		"piiIsolated": true,
+		"appContainerImage": "ghcr.io/acme/preview-app:pr-7",
+		"appContainerEnv": {"NODE_ENV": "preview"}
+	}`, true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var status models.SupabaseStackStatus
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &status))
+	assert.True(t, status.NetworkIsolated)
+	assert.Equal(t, "dblab-pii-pii-unmasked-internal", status.InternalNetwork)
+	assert.True(t, status.SafeSinksEnabled)
+	assert.True(t, rt.IsInternalNetwork("dblab-pii-pii-unmasked-internal"))
+	assert.NotEmpty(t, status.URLs.App)
+
+	appFound := false
+	for _, svc := range status.Services {
+		if svc.Name == supabase.ServicePreviewApp {
+			appFound = true
+			assert.Equal(t, "ghcr.io/acme/preview-app:pr-7", svc.Image)
+			assert.Equal(t, supabase.MemLimitPreviewAppDefaultMB, svc.MemoryLimitMB)
+		}
+	}
+	assert.True(t, appFound, "preview app container should be present in stack services")
+
+	// 3. Unmasked branch WITH networkIsolation="pii_isolated" -> 200 OK.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/pii-mode/stack", `{
+		"profile": "db",
+		"networkIsolation": "pii_isolated"
+	}`, true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var modeStatus models.SupabaseStackStatus
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &modeStatus))
+	assert.True(t, modeStatus.NetworkIsolated)
+	assert.Equal(t, "dblab-pii-pii-mode-internal", modeStatus.InternalNetwork)
+
+	// 4. Explicit blockExternalWebhooks=false with piiIsolated=true -> 400 Bad Request.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/pii-bad-sink/stack", `{
+		"profile": "api",
+		"piiIsolated": true,
+		"blockExternalWebhooks": false
+	}`, true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// 5. Malicious appContainerImage -> 400 Bad Request.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/pii-bad-img/stack", `{
+		"profile": "api",
+		"piiIsolated": true,
+		"appContainerImage": "nginx:1.27; rm -rf /"
+	}`, true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// 6. Conflicting isolation flags -> 400 Bad Request.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/pii-conflict/stack", `{
+		"profile": "api",
+		"piiIsolated": true,
+		"networkIsolation": "none"
+	}`, true)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// 7. Masked branch without piiIsolated -> 200 OK (allowed because source is masked).
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/masked-branch/stack", `{"profile":"api"}`, true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var maskedStatus models.SupabaseStackStatus
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &maskedStatus))
+	assert.False(t, maskedStatus.NetworkIsolated)
+	assert.Empty(t, maskedStatus.InternalNetwork)
 }

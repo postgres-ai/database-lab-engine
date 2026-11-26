@@ -24,13 +24,14 @@ type Provenance struct {
 // QuotaPolicy defines per-user and per-agent limits plus masking guardrails. A zero limit means
 // the limit is not enforced.
 type QuotaPolicy struct {
-	MaxClonesPerUser       int      `json:"maxClonesPerUser"`
-	MaxClonesPerAgent      int      `json:"maxClonesPerAgent"`
-	MaxStorageBytesPerUser uint64   `json:"maxStorageBytesPerUser"`
-	DefaultIdleTTLMinutes  uint     `json:"defaultIdleTTLMinutes"`
-	RequireMaskedForAgents bool     `json:"requireMaskedForAgents"`
-	RequireMaskedForPull   bool     `json:"requireMaskedForPull"`
-	AllowedMaskingSHAs     []string `json:"allowedMaskingShas,omitempty"`
+	MaxClonesPerUser              int      `json:"maxClonesPerUser"`
+	MaxClonesPerAgent             int      `json:"maxClonesPerAgent"`
+	MaxStorageBytesPerUser        uint64   `json:"maxStorageBytesPerUser"`
+	DefaultIdleTTLMinutes         uint     `json:"defaultIdleTTLMinutes"`
+	RequireMaskedForAgents        bool     `json:"requireMaskedForAgents"`
+	RequireMaskedForPull          bool     `json:"requireMaskedForPull"`
+	RequireNetworkIsolationForPII bool     `json:"require_network_isolation_for_pii"`
+	AllowedMaskingSHAs            []string `json:"allowedMaskingShas,omitempty"`
 }
 
 // SubcloneConfig describes a request to mint logical database subclones inside a clone.

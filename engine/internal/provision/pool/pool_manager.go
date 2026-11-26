@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,7 +18,6 @@ import (
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
-	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/lvm"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/zfs"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/dbmarker"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools"
@@ -35,11 +35,10 @@ var ErrNoPools = errors.New("no available pools")
 
 // Manager describes a pool manager.
 type Manager struct {
-	// reloadMu serializes reloads, which arrive from both SIGHUP and the admin API. It guards cfg and
-	// blockDeviceTypes, which are used only while reloading.
-	reloadMu         sync.Mutex
-	cfg              *Config
-	blockDeviceTypes map[string]string
+	// reloadMu serializes reloads, which arrive from both SIGHUP and the admin API. It guards cfg,
+	// which is used while reloading.
+	reloadMu sync.Mutex
+	cfg      *Config
 	// mu guards fsManagerList, fsManagerPool and refreshingPool. A reload swaps the list and the map
 	// together, and the elements of the list are moved under mu as well.
 	mu             *sync.Mutex
@@ -83,13 +82,12 @@ func WithFSInfo(fsInfo func(path string) (string, error)) Option {
 // NewPoolManager creates a new pool manager.
 func NewPoolManager(cfg *Config, runner runners.Runner, opts ...Option) *Manager {
 	pm := &Manager{
-		cfg:              cfg,
-		mu:               &sync.Mutex{},
-		fsManagerPool:    make(map[string]FSManager),
-		runner:           runner,
-		fsInfo:           getFSInfo,
-		blockDeviceTypes: make(map[string]string),
-		fsManagerList:    list.New(),
+		cfg:           cfg,
+		mu:            &sync.Mutex{},
+		fsManagerPool: make(map[string]FSManager),
+		runner:        runner,
+		fsInfo:        getFSInfo,
+		fsManagerList: list.New(),
 	}
 
 	for _, opt := range opts {
@@ -322,11 +320,10 @@ func (pm *Manager) reloadPools() error {
 		return err
 	}
 
-	if err := pm.reloadBlockDevices(); err != nil {
+	fsPools, fsManagerList, err := pm.examineEntries(dirEntries)
+	if err != nil {
 		return err
 	}
-
-	fsPools, fsManagerList := pm.examineEntries(dirEntries)
 
 	if len(fsPools) == 0 {
 		return ErrNoPools
@@ -347,11 +344,12 @@ func (pm *Manager) setPools(fsPools map[string]FSManager, fsManagerList *list.Li
 	pm.mu.Unlock()
 }
 
-func (pm *Manager) examineEntries(entries []os.DirEntry) (map[string]FSManager, *list.List) {
+func (pm *Manager) examineEntries(entries []os.DirEntry) (map[string]FSManager, *list.List, error) {
 	fsManagers := make(map[string]FSManager)
 	poolList := &list.List{}
 
 	poolMappings := make(map[string]string)
+	lvmDetected := false
 
 	pm.mu.Lock()
 	originalPools := pm.fsManagerPool
@@ -377,7 +375,19 @@ func (pm *Manager) examineEntries(entries []os.DirEntry) (map[string]FSManager, 
 			continue
 		}
 
-		if fsType != zfs.PoolMode && fsType != lvm.PoolMode {
+		if strings.EqualFold(strings.TrimSpace(fsType), removedLVMMode) {
+			log.Err(fmt.Sprintf("Unsupported LVM pool %q: %s", entry.Name(), ErrLVMRemoved.Error()))
+
+			if pm.cfg.SelectedPool == entry.Name() {
+				return nil, nil, ErrLVMRemoved
+			}
+
+			lvmDetected = true
+
+			continue
+		}
+
+		if fsType != zfs.PoolMode {
 			log.Msg("Unsupported filesystem: ", fsType, entry.Name())
 			continue
 		}
@@ -406,19 +416,16 @@ func (pm *Manager) examineEntries(entries []os.DirEntry) (map[string]FSManager, 
 			log.Msg(pool.DSA.String())
 		}
 
-		// A custom pool name is not available for LVM.
-		if fsType == zfs.PoolMode {
-			if len(poolMappings) == 0 {
-				poolMappings, err = zfs.PoolMappings(pm.runner, pm.cfg.MountDir, pm.cfg.PreSnapshotSuffix)
-				if err != nil {
-					log.Msg("failed to get pool mappings:", err.Error())
-					continue
-				}
+		if len(poolMappings) == 0 {
+			poolMappings, err = zfs.PoolMappings(pm.runner, pm.cfg.MountDir, pm.cfg.PreSnapshotSuffix)
+			if err != nil {
+				log.Msg("failed to get pool mappings:", err.Error())
+				continue
 			}
+		}
 
-			if poolName, ok := poolMappings[entry.Name()]; ok {
-				pool.Name = poolName
-			}
+		if poolName, ok := poolMappings[entry.Name()]; ok {
+			pool.Name = poolName
 		}
 
 		var fsm FSManager
@@ -458,7 +465,11 @@ func (pm *Manager) examineEntries(entries []os.DirEntry) (map[string]FSManager, 
 		poolList.PushBack(fsm.Pool().Name)
 	}
 
-	return fsManagers, poolList
+	if len(fsManagers) == 0 && lvmDetected {
+		return nil, nil, ErrLVMRemoved
+	}
+
+	return fsManagers, poolList, nil
 }
 
 // keepRefreshState carries the state of a pool under a running refresh over a reload. The marker
@@ -476,19 +487,6 @@ func (pm *Manager) keepRefreshState(pool, previous *resources.Pool) {
 
 	pool.DSA = previous.DataStateAt()
 	pool.SetStatus(resources.RefreshingPool)
-}
-
-// reloadBlockDevices gets filesystem types of block devices.
-// Temporarily switched off because cannot detect LVM types inside a container.
-func (pm *Manager) reloadBlockDevices() error {
-	blockDeviceTypes, err := getBlockDeviceTypes()
-	if err != nil {
-		return err
-	}
-
-	pm.blockDeviceTypes = blockDeviceTypes
-
-	return nil
 }
 
 func extractDataStateAt(dataPath string) (*time.Time, error) {

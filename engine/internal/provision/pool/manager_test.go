@@ -2,7 +2,6 @@ package pool
 
 import (
 	"fmt"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,169 +10,140 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
-	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/lvm"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/zfs"
-	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/branching"
 )
 
-type recordingRunner struct {
-	mu       sync.Mutex
-	commands []string
+func TestNewManager_ZFSAndLVMRejection(t *testing.T) {
+	t.Run("accepts ZFS pool mode", func(t *testing.T) {
+		p := &resources.Pool{Name: "dblab_pool", Mode: zfs.PoolMode, MountDir: "/var/lib/dblab", DataSubDir: "data"}
+
+		fsm, err := NewManager(nil, ManagerConfig{Pool: p, PreSnapshotSuffix: "_pre"})
+		require.NoError(t, err)
+		require.NotNil(t, fsm)
+		assert.Equal(t, zfs.PoolMode, fsm.Pool().Mode)
+		assert.Equal(t, "dblab_pool", fsm.Pool().Name)
+	})
+
+	for _, mode := range []string{"lvm", "LVM", " lvm "} {
+		t.Run("rejects LVM mode "+mode, func(t *testing.T) {
+			p := &resources.Pool{Name: "dblab_vg-dblab_lv", Mode: mode}
+
+			fsm, err := NewManager(nil, ManagerConfig{Pool: p})
+			assert.Nil(t, fsm)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrLVMRemoved)
+			assert.Equal(t, "LVM thin cloning was removed in DBLab 5; migrate to ZFS (see docs/v5-agent-quickstart.md)", err.Error())
+		})
+	}
+
+	t.Run("rejects unsupported filesystem mode", func(t *testing.T) {
+		p := &resources.Pool{Name: "p1", Mode: "btrfs"}
+
+		fsm, err := NewManager(nil, ManagerConfig{Pool: p})
+		assert.Nil(t, fsm)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrLVMRemoved)
+		assert.Contains(t, err.Error(), `unsupported thin-clone manager specified: "btrfs"`)
+	})
+
+	t.Run("rejects nil pool config", func(t *testing.T) {
+		fsm, err := NewManager(nil, ManagerConfig{})
+		assert.Nil(t, fsm)
+		require.Error(t, err)
+	})
 }
 
-func (r *recordingRunner) Run(cmd string, _ ...bool) (string, error) {
-	r.mu.Lock()
-	r.commands = append(r.commands, cmd)
-	r.mu.Unlock()
+func TestValidateFSType(t *testing.T) {
+	assert.NoError(t, ValidateFSType(zfs.PoolMode))
+	assert.NoError(t, ValidateFSType(" ZFS "))
+	assert.ErrorIs(t, ValidateFSType("lvm"), ErrLVMRemoved)
+	assert.ErrorIs(t, ValidateFSType("LVM"), ErrLVMRemoved)
 
-	return "", nil
+	err := ValidateFSType("ext4")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrLVMRemoved)
 }
 
 func TestBuildFromExistingManager_ServesReloadedPool(t *testing.T) {
 	reloadedDSA := time.Date(2026, 10, 8, 11, 55, 58, 0, time.UTC)
 
-	testCases := []struct {
-		name  string
-		mode  string
-		build func(t *testing.T, pool *resources.Pool) FSManager
-	}{
-		{
-			name: "zfs", mode: zfs.PoolMode,
-			build: func(_ *testing.T, pool *resources.Pool) FSManager {
-				return zfs.NewFSManager(nil, zfs.Config{Pool: pool})
-			},
-		},
-		{
-			name: "lvm", mode: lvm.PoolMode,
-			build: func(t *testing.T, pool *resources.Pool) FSManager {
-				fsm, err := lvm.NewFSManager(nil, pool)
-				require.NoError(t, err)
+	t.Run("zfs", func(t *testing.T) {
+		startupPool := &resources.Pool{Name: "dblab_pool", Mode: zfs.PoolMode, MountDir: "/var/lib/dblab", DataSubDir: "data"}
+		startupPool.SetStatus(resources.ActivePool)
 
-				return fsm
-			},
-		},
-	}
+		reloadedPool := &resources.Pool{
+			Name: "dblab_pool", Mode: zfs.PoolMode, MountDir: "/var/lib/dblab", DataSubDir: "pgdata", DSA: reloadedDSA,
+		}
+		reloadedPool.SetStatus(resources.EmptyPool)
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			startupPool := &resources.Pool{Name: "dblab_vg-dblab_lv", Mode: tc.mode, MountDir: "/var/lib/dblab", DataSubDir: "data"}
-			startupPool.SetStatus(resources.ActivePool)
+		fsm := zfs.NewFSManager(nil, zfs.Config{Pool: startupPool})
 
-			reloadedPool := &resources.Pool{
-				Name: "dblab_vg-dblab_lv", Mode: tc.mode, MountDir: "/var/lib/dblab", DataSubDir: "pgdata", DSA: reloadedDSA,
-			}
-			reloadedPool.SetStatus(resources.EmptyPool)
+		reloaded, err := BuildFromExistingManager(fsm, ManagerConfig{Pool: reloadedPool})
+		require.NoError(t, err)
 
-			fsm := tc.build(t, startupPool)
+		assert.Same(t, fsm, reloaded)
+		assert.Same(t, reloadedPool, reloaded.Pool())
+		assert.Equal(t, "pgdata", reloaded.Pool().DataSubDir)
+		assert.Equal(t, reloadedDSA, reloaded.Pool().DSA)
+		assert.Equal(t, resources.EmptyPool, reloaded.Pool().Status())
+		assert.Equal(t, "data", startupPool.DataSubDir)
+		assert.Equal(t, resources.ActivePool, startupPool.Status())
+	})
 
-			reloaded, err := BuildFromExistingManager(fsm, ManagerConfig{Pool: reloadedPool})
-			require.NoError(t, err)
+	t.Run("rejects LVM mode on reload", func(t *testing.T) {
+		startupPool := &resources.Pool{Name: "dblab_pool", Mode: zfs.PoolMode}
+		fsm := zfs.NewFSManager(nil, zfs.Config{Pool: startupPool})
 
-			assert.Same(t, fsm, reloaded)
-			assert.Same(t, reloadedPool, reloaded.Pool())
-			assert.Equal(t, "pgdata", reloaded.Pool().DataSubDir)
-			assert.Equal(t, reloadedDSA, reloaded.Pool().DSA)
-			assert.Equal(t, resources.EmptyPool, reloaded.Pool().Status())
-			assert.Equal(t, "data", startupPool.DataSubDir)
-			assert.Equal(t, resources.ActivePool, startupPool.Status())
-		})
-	}
-}
-
-func TestBuildFromExistingManager_LVMClonesUseReloadedPool(t *testing.T) {
-	runner := &recordingRunner{}
-	startupPool := &resources.Pool{Name: "dblab_vg-dblab_lv", MountDir: "/var/lib/dblab", PoolDirName: "startup"}
-
-	fsm, err := lvm.NewFSManager(runner, startupPool)
-	require.NoError(t, err)
-
-	reloadedPool := &resources.Pool{Name: "dblab_vg-dblab_lv", MountDir: "/var/lib/dblab", PoolDirName: "reloaded"}
-
-	_, err = BuildFromExistingManager(fsm, ManagerConfig{Pool: reloadedPool})
-	require.NoError(t, err)
-
-	require.NoError(t, fsm.CreateClone(branching.DefaultBranch, "clone_1", "", 0))
-	require.NoError(t, fsm.DestroyClone(branching.DefaultBranch, "clone_1", 0))
-
-	commands := strings.Join(runner.commands, "\n")
-	assert.Contains(t, commands, "mkdir -p "+reloadedPool.ClonesDir(branching.DefaultBranch))
-	assert.Contains(t, commands, "umount "+reloadedPool.ClonesDir(branching.DefaultBranch))
-	assert.NotContains(t, commands, "/startup/")
+		_, err := BuildFromExistingManager(fsm, ManagerConfig{Pool: &resources.Pool{Name: "dblab_pool", Mode: "lvm"}})
+		require.ErrorIs(t, err, ErrLVMRemoved)
+	})
 }
 
 func TestBuildFromExistingManager_ReloadRacesWithPoolReaders(t *testing.T) {
-	testCases := []struct {
-		name       string
-		mode       string
-		withClones bool
-		build      func(t *testing.T, pool *resources.Pool) FSManager
-	}{
-		{
-			name: "zfs", mode: zfs.PoolMode,
-			build: func(_ *testing.T, pool *resources.Pool) FSManager {
-				return zfs.NewFSManager(nil, zfs.Config{Pool: pool})
-			},
-		},
-		{
-			name: "lvm", mode: lvm.PoolMode, withClones: true,
-			build: func(t *testing.T, pool *resources.Pool) FSManager {
-				fsm, err := lvm.NewFSManager(&recordingRunner{}, pool)
-				require.NoError(t, err)
+	t.Run("zfs", func(t *testing.T) {
+		t.Parallel()
 
-				return fsm
-			},
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			fsm := tc.build(t, &resources.Pool{Name: "dblab_vg-dblab_lv", Mode: tc.mode, DataSubDir: "data"})
-
-			const iterations = 200
-
-			var wg sync.WaitGroup
-
-			wg.Add(3)
-
-			go func() {
-				defer wg.Done()
-
-				for i := 0; i < iterations; i++ {
-					reloadedPool := &resources.Pool{Name: "dblab_vg-dblab_lv", Mode: tc.mode, DataSubDir: fmt.Sprintf("data_%d", i)}
-
-					_, err := BuildFromExistingManager(fsm, ManagerConfig{Pool: reloadedPool})
-					assert.NoError(t, err)
-				}
-			}()
-
-			go func() {
-				defer wg.Done()
-
-				for i := 0; i < iterations; i++ {
-					fsm.Pool().SetDSA(time.Now())
-				}
-			}()
-
-			go func() {
-				defer wg.Done()
-
-				for i := 0; i < iterations; i++ {
-					pool := fsm.Pool()
-					_ = pool.Name
-					_ = pool.DataDir()
-					_ = pool.DataStateAt()
-					_ = fsm.SnapshotList()
-
-					if tc.withClones {
-						assert.NoError(t, fsm.CreateClone(branching.DefaultBranch, "clone_1", "", 0))
-						assert.NoError(t, fsm.DestroyClone(branching.DefaultBranch, "clone_1", 0))
-					}
-				}
-			}()
-
-			wg.Wait()
+		fsm := zfs.NewFSManager(nil, zfs.Config{
+			Pool: &resources.Pool{Name: "dblab_pool", Mode: zfs.PoolMode, DataSubDir: "data"},
 		})
-	}
+
+		const iterations = 200
+
+		var wg sync.WaitGroup
+
+		wg.Add(3)
+
+		go func() {
+			defer wg.Done()
+
+			for i := 0; i < iterations; i++ {
+				reloadedPool := &resources.Pool{Name: "dblab_pool", Mode: zfs.PoolMode, DataSubDir: fmt.Sprintf("data_%d", i)}
+
+				_, err := BuildFromExistingManager(fsm, ManagerConfig{Pool: reloadedPool})
+				assert.NoError(t, err)
+			}
+		}()
+
+		go func() {
+			defer wg.Done()
+
+			for i := 0; i < iterations; i++ {
+				fsm.Pool().SetDSA(time.Now())
+			}
+		}()
+
+		go func() {
+			defer wg.Done()
+
+			for i := 0; i < iterations; i++ {
+				pool := fsm.Pool()
+				_ = pool.Name
+				_ = pool.DataDir()
+				_ = pool.DataStateAt()
+				_ = fsm.SnapshotList()
+			}
+		}()
+
+		wg.Wait()
+	})
 }

@@ -51,6 +51,42 @@ func ParseSupabaseProfile(raw string) (SupabaseProfile, error) {
 	return p, nil
 }
 
+// NetworkIsolationMode controls outbound network isolation for preview stacks.
+type NetworkIsolationMode string
+
+const (
+	// NetworkIsolationNone uses the standard shared bridge network (default).
+	NetworkIsolationNone NetworkIsolationMode = "none"
+
+	// NetworkIsolationPII enforces zero-egress per-branch internal networking for PII previews.
+	NetworkIsolationPII NetworkIsolationMode = "pii_isolated"
+)
+
+// IsValid reports whether m is a supported network isolation mode.
+func (m NetworkIsolationMode) IsValid() bool {
+	switch m {
+	case "", NetworkIsolationNone, NetworkIsolationPII:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseNetworkIsolationMode parses and validates a network isolation mode string.
+// An empty value defaults to "none".
+func ParseNetworkIsolationMode(raw string) (NetworkIsolationMode, error) {
+	trimmed := strings.TrimSpace(strings.ToLower(raw))
+	if trimmed == "" || trimmed == string(NetworkIsolationNone) {
+		return NetworkIsolationNone, nil
+	}
+
+	if trimmed == string(NetworkIsolationPII) {
+		return NetworkIsolationPII, nil
+	}
+
+	return "", fmt.Errorf("invalid network isolation mode %q: expected one of none, pii_isolated", raw)
+}
+
 // StorageProxyConfig configures the per-branch Copy-on-Write S3 read-through storage proxy.
 type StorageProxyConfig struct {
 	OverlayDir         string   `json:"overlayDir"`
@@ -63,17 +99,46 @@ type StorageProxyConfig struct {
 
 // SupabaseBranchRequest starts or updates a tiered Supabase companion stack for a branch.
 type SupabaseBranchRequest struct {
-	Profile               SupabaseProfile     `json:"profile"`
-	DBConnStr             string              `json:"dbConnStr,omitempty"`
-	JWTSecret             string              `json:"jwtSecret,omitempty"`
-	BlockExternalWebhooks *bool               `json:"blockExternalWebhooks,omitempty"`
-	BlockExternalEmail    *bool               `json:"blockExternalEmail,omitempty"`
-	StorageProxy          *StorageProxyConfig `json:"storageProxy,omitempty"`
-	KongBaseURL           string              `json:"kongBaseUrl,omitempty"`
-	SharedNetwork         string              `json:"sharedNetwork,omitempty"`
-	SiteURL               string              `json:"siteUrl,omitempty"`
-	IssueRef              string              `json:"issueRef,omitempty"`
-	SnapshotID            string              `json:"snapshotId,omitempty"`
+	Profile               SupabaseProfile      `json:"profile"`
+	DBConnStr             string               `json:"dbConnStr,omitempty"`
+	JWTSecret             string               `json:"jwtSecret,omitempty"`
+	BlockExternalWebhooks *bool                `json:"blockExternalWebhooks,omitempty"`
+	BlockExternalEmail    *bool                `json:"blockExternalEmail,omitempty"`
+	StorageProxy          *StorageProxyConfig  `json:"storageProxy,omitempty"`
+	KongBaseURL           string               `json:"kongBaseUrl,omitempty"`
+	SharedNetwork         string               `json:"sharedNetwork,omitempty"`
+	SiteURL               string               `json:"siteUrl,omitempty"`
+	IssueRef              string               `json:"issueRef,omitempty"`
+	SnapshotID            string               `json:"snapshotId,omitempty"`
+	NetworkIsolation      NetworkIsolationMode `json:"networkIsolation,omitempty"`
+	PIIIsolated           bool                 `json:"piiIsolated,omitempty"`
+	AppContainerImage     string               `json:"appContainerImage,omitempty"`
+	AppContainerEnv       map[string]string    `json:"appContainerEnv,omitempty"`
+	AppContainerPort      int                  `json:"appContainerPort,omitempty"`
+	AppContainerMemoryMB  int64                `json:"appContainerMemoryMB,omitempty"`
+}
+
+// IsPIIIsolated reports whether the request enables zero-egress PII network isolation.
+// It returns an error when networkIsolation is invalid or contradicts piiIsolated.
+func (r SupabaseBranchRequest) IsPIIIsolated() (bool, error) {
+	raw := strings.TrimSpace(string(r.NetworkIsolation))
+	if raw == "" {
+		return r.PIIIsolated, nil
+	}
+
+	mode, err := ParseNetworkIsolationMode(raw)
+	if err != nil {
+		return false, err
+	}
+
+	if r.PIIIsolated && mode == NetworkIsolationNone {
+		return false, fmt.Errorf(
+			"conflicting isolation settings: piiIsolated=true cannot be combined with networkIsolation=%q",
+			mode,
+		)
+	}
+
+	return mode == NetworkIsolationPII || r.PIIIsolated, nil
 }
 
 // SupabaseServiceStatus reports the runtime status and memory budget of one companion service.
@@ -101,6 +166,7 @@ type SupabaseURLs struct {
 	StorageProxy  string `json:"storageProxy,omitempty"`
 	EdgeFunctions string `json:"edgeFunctions,omitempty"`
 	Studio        string `json:"studio,omitempty"`
+	App           string `json:"app,omitempty"`
 }
 
 // SupabaseStackStatus describes the active Supabase companion stack attached to a branch.
@@ -116,6 +182,8 @@ type SupabaseStackStatus struct {
 	ServiceRoleKey    string                  `json:"serviceRoleKey,omitempty"`
 	SafeSinksEnabled  bool                    `json:"safeSinksEnabled"`
 	SinksApplied      bool                    `json:"sinksApplied"`
+	NetworkIsolated   bool                    `json:"networkIsolated"`
+	InternalNetwork   string                  `json:"internalNetwork,omitempty"`
 	IssueRef          string                  `json:"issueRef,omitempty"`
 	UpdatedAt         time.Time               `json:"updatedAt"`
 }

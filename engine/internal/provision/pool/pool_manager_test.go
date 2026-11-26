@@ -8,7 +8,9 @@ import (
 	"container/list"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,7 +20,7 @@ import (
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones"
-	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/lvm"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/zfs"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/dbmarker"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/telemetry"
@@ -105,8 +107,26 @@ func newTestManager(pools map[string]FSManager, poolList *list.List) *Manager {
 	}
 }
 
-// newReloadTestManager serves LVM pools from a temporary mount directory. The pool mode is fixed
-// because the test directory is on tmpfs or overlayfs, which the manager does not support.
+type zfsStubRunner struct {
+	mountDir  string
+	poolNames []string
+}
+
+func (r *zfsStubRunner) Run(cmd string, _ ...bool) (string, error) {
+	if strings.HasPrefix(cmd, "zfs list -Ho name,mountpoint -t filesystem") {
+		var b strings.Builder
+		for _, name := range r.poolNames {
+			fmt.Fprintf(&b, "%s\t%s\n", name, path.Join(r.mountDir, name))
+		}
+
+		return b.String(), nil
+	}
+
+	return "", nil
+}
+
+// newReloadTestManager serves ZFS pools from a temporary mount directory. The pool mode is fixed
+// because the test directory is on tmpfs/apfs/overlayfs, which the manager does not support.
 func newReloadTestManager(t *testing.T, poolNames ...string) *Manager {
 	t.Helper()
 
@@ -116,8 +136,10 @@ func newReloadTestManager(t *testing.T, poolNames ...string) *Manager {
 		require.NoError(t, os.MkdirAll(filepath.Join(mountDir, name, "data"), 0700))
 	}
 
-	return NewPoolManager(&Config{MountDir: mountDir, DataSubDir: "data"}, nil,
-		WithFSInfo(func(string) (string, error) { return lvm.PoolMode, nil }))
+	runner := &zfsStubRunner{mountDir: mountDir, poolNames: poolNames}
+
+	return NewPoolManager(&Config{MountDir: mountDir, DataSubDir: "data", PreSnapshotSuffix: "_pre"}, runner,
+		WithFSInfo(func(string) (string, error) { return zfs.PoolMode, nil }))
 }
 
 func writeDataStateAt(t *testing.T, dataDir string, dsa time.Time) {
@@ -634,12 +656,59 @@ func TestManager_CollectPoolStat(t *testing.T) {
 		mock1 := &mockFSManager{pool: &resources.Pool{Name: "pool1"}, fsErr: fmt.Errorf("error")}
 		mock2 := &mockFSManager{
 			pool:       &resources.Pool{Name: "pool2"},
-			filesystem: models.FileSystem{Mode: "lvm", Size: 50, Used: 10},
+			filesystem: models.FileSystem{Mode: zfs.PoolMode, Size: 50, Used: 10},
 		}
 		pools := map[string]FSManager{"pool1": mock1, "pool2": mock2}
 		pm := newTestManager(pools, buildPoolList("pool1", "pool2"))
 		stat := pm.CollectPoolStat()
-		assert.Equal(t, "lvm", stat.FSType)
+		assert.Equal(t, zfs.PoolMode, stat.FSType)
+	})
+}
+
+func TestManager_ReloadPools_RejectsLVMAndAcceptsZFS(t *testing.T) {
+	t.Run("rejects LVM filesystem with actionable migration error", func(t *testing.T) {
+		mountDir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(mountDir, "vg-lv1", "data"), 0700))
+
+		pm := NewPoolManager(&Config{MountDir: mountDir, DataSubDir: "data"}, nil,
+			WithFSInfo(func(string) (string, error) { return "lvm", nil }))
+
+		err := pm.ReloadPools()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrLVMRemoved)
+		assert.Equal(t, "LVM thin cloning was removed in DBLab 5; migrate to ZFS (see docs/v5-agent-quickstart.md)", err.Error())
+		assert.Empty(t, pm.GetFSManagerList())
+	})
+
+	t.Run("rejects explicitly selected LVM pool even if ZFS pool also exists", func(t *testing.T) {
+		mountDir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(mountDir, "lvm_pool", "data"), 0700))
+		require.NoError(t, os.MkdirAll(filepath.Join(mountDir, "zfs_pool", "data"), 0700))
+
+		runner := &zfsStubRunner{mountDir: mountDir, poolNames: []string{"zfs_pool"}}
+		pm := NewPoolManager(
+			&Config{MountDir: mountDir, DataSubDir: "data", SelectedPool: "lvm_pool", PreSnapshotSuffix: "_pre"},
+			runner,
+			WithFSInfo(func(p string) (string, error) {
+				if strings.HasSuffix(p, "lvm_pool") {
+					return "lvm", nil
+				}
+
+				return zfs.PoolMode, nil
+			}),
+		)
+
+		err := pm.ReloadPools()
+		require.ErrorIs(t, err, ErrLVMRemoved)
+	})
+
+	t.Run("loads ZFS pools cleanly", func(t *testing.T) {
+		pm := newReloadTestManager(t, "dblab_pool")
+		require.NoError(t, pm.ReloadPools())
+
+		fsm, err := pm.GetFSManager("dblab_pool")
+		require.NoError(t, err)
+		assert.Equal(t, zfs.PoolMode, fsm.Pool().Mode)
 	})
 }
 
@@ -675,7 +744,6 @@ func TestNewPoolManager(t *testing.T) {
 		assert.NotNil(t, pm.fsManagerPool)
 		assert.NotNil(t, pm.fsManagerList)
 		assert.NotNil(t, pm.mu)
-		assert.NotNil(t, pm.blockDeviceTypes)
 		assert.Equal(t, "/mnt/data", pm.cfg.MountDir)
 	})
 }

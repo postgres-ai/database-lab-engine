@@ -6,19 +6,37 @@
 package pool
 
 import (
+	"errors"
 	"fmt"
 	"os/user"
-
-	"github.com/pkg/errors"
+	"strings"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones"
-	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/lvm"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/zfs"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
+
+const removedLVMMode = "lvm"
+
+// ErrLVMRemoved is returned when LVM thin cloning is requested in DBLab 5.
+var ErrLVMRemoved = errors.New("LVM thin cloning was removed in DBLab 5; migrate to ZFS (see docs/v5-agent-quickstart.md)")
+
+// ValidateFSType validates that the requested pool filesystem mode is supported in DBLab 5.
+func ValidateFSType(fsType string) error {
+	switch strings.ToLower(strings.TrimSpace(fsType)) {
+	case zfs.PoolMode:
+		return nil
+
+	case removedLVMMode:
+		return ErrLVMRemoved
+
+	default:
+		return fmt.Errorf(`unsupported thin-clone manager specified: "%s"`, fsType)
+	}
+}
 
 // FSManager defines an interface to work different thin-clone managers.
 type FSManager interface {
@@ -103,36 +121,32 @@ type ManagerConfig struct {
 
 // NewManager defines constructor for thin-clone managers.
 func NewManager(runner runners.Runner, config ManagerConfig) (FSManager, error) {
-	var (
-		manager FSManager
-		err     error
-	)
-
-	switch config.Pool.Mode {
-	case zfs.PoolMode:
-		zfsConfig, err := buildZFSConfig(config)
-		if err != nil {
-			return nil, err
-		}
-
-		manager = zfs.NewFSManager(runner, zfsConfig)
-
-	case lvm.PoolMode:
-		if manager, err = lvm.NewFSManager(runner, config.Pool); err != nil {
-			return nil, errors.Wrap(err, "failed to initialize LVM thin-clone manager")
-		}
-
-	default:
-		return nil, fmt.Errorf(`unsupported thin-clone manager specified: "%s"`, config.Pool.Mode)
+	if config.Pool == nil {
+		return nil, errors.New("storage pool configuration is required")
 	}
 
-	log.Dbg(fmt.Sprintf(`Using "%s" thin-clone manager.`, config.Pool.Mode))
+	if err := ValidateFSType(config.Pool.Mode); err != nil {
+		return nil, err
+	}
+
+	zfsConfig, err := buildZFSConfig(config)
+	if err != nil {
+		return nil, err
+	}
+
+	manager := zfs.NewFSManager(runner, zfsConfig)
+
+	log.Dbg(fmt.Sprintf(`Using "%s" thin-clone manager.`, zfs.PoolMode))
 
 	return manager, nil
 }
 
 // BuildFromExistingManager prepares FSManager from an existing one.
 func BuildFromExistingManager(fsm FSManager, config ManagerConfig) (FSManager, error) {
+	if config.Pool != nil && strings.EqualFold(strings.TrimSpace(config.Pool.Mode), removedLVMMode) {
+		return nil, ErrLVMRemoved
+	}
+
 	switch manager := fsm.(type) {
 	case *zfs.Manager:
 		zfsConfig, err := buildZFSConfig(config)
@@ -141,11 +155,6 @@ func BuildFromExistingManager(fsm FSManager, config ManagerConfig) (FSManager, e
 		}
 
 		manager.UpdateConfig(zfsConfig)
-
-		fsm = manager
-
-	case *lvm.LVManager:
-		manager.UpdateConfig(config.Pool)
 
 		fsm = manager
 

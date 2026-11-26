@@ -39,28 +39,41 @@ const (
 	MemLimitPostgRESTMB        int64 = 96
 	MemLimitGoTrueMB           int64 = 96
 	MemLimitMailpitMB          int64 = 58
-	MemLimitRealtimeMB         int64 = 192
-	MemLimitStorageMB          int64 = 128
-	MemLimitEdgeFunctionsMB    int64 = 128
-	MemLimitStudioSharedMB     int64 = 256
+	MemLimitRealtimeMB          int64 = 192
+	MemLimitStorageMB           int64 = 128
+	MemLimitEdgeFunctionsMB     int64 = 128
+	MemLimitStudioSharedMB      int64 = 256
+	MemLimitPreviewAppDefaultMB int64 = 256
+	MemLimitPreviewAppMaxMB     int64 = 2048
 
 	// Default ports for companion services.
-	PortKong          = 8000
-	PortPostgREST     = 3000
-	PortGoTrue        = 9999
-	PortMailpitSMTP   = 1025
-	PortMailpitHTTP   = 8025
-	PortRealtime      = 4000
-	PortStorage       = 5000
-	PortEdgeFunctions = 9000
-	PortStudio        = 3000
-	PortStudioHost    = 3001
+	PortKong              = 8000
+	PortPostgREST         = 3000
+	PortGoTrue            = 9999
+	PortMailpitSMTP       = 1025
+	PortMailpitHTTP       = 8025
+	PortRealtime          = 4000
+	PortStorage           = 5000
+	PortEdgeFunctions     = 9000
+	PortStudio            = 3000
+	PortStudioHost        = 3001
+	PortPreviewAppDefault = 3000
 
 	// DefaultEnginePort is the default Database Lab Engine HTTP port reachable from containers.
 	DefaultEnginePort = 2345
 
 	// DefaultNetwork is the shared Docker bridge network connecting Kong and per-branch companions.
 	DefaultNetwork = "dblab-supabase-net"
+
+	// InternalNetworkPrefix and InternalNetworkSuffix bracket per-branch zero-egress PII networks.
+	InternalNetworkPrefix = "dblab-pii-"
+	InternalNetworkSuffix = "-internal"
+
+	// LoopbackHostIP binds exposed gateway ports strictly to the local loopback interface.
+	LoopbackHostIP = "127.0.0.1"
+
+	// ServicePreviewApp is the service name of the optional preview application container.
+	ServicePreviewApp = "app"
 
 	// DefaultKongBaseURL is the base URL of the shared Kong gateway.
 	DefaultKongBaseURL = "http://localhost:8000"
@@ -81,6 +94,9 @@ const (
 	bytesPerMiB      int64 = 1024 * 1024
 	maxBranchSlugLen       = 40
 	slugHashLen            = 8
+	maxImageRefLen         = 256
+	maxEnvKeyLen           = 128
+	maxPortNumber          = 65535
 	strTrue                = "true"
 	strFalse               = "false"
 	serviceKong            = "kong"
@@ -89,7 +105,74 @@ const (
 var (
 	nonDNSChars             = regexp.MustCompile(`[^a-z0-9-]+`)
 	managedDockerHostRegexp = regexp.MustCompile(`^(?:dblab-sb-|dblab-supa-|mailpit-)[a-z0-9-]+$`)
+	validAppImageRefRegexp  = regexp.MustCompile(
+		`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*(?::[0-9]{1,5})?/)?` +
+			`[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*` +
+			`(?::[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127})?(?:@sha256:[a-fA-F0-9]{64})?$`,
+	)
+	validEnvKeyRegexp = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
+
+// InternalNetworkName returns the dedicated zero-egress Docker network name for a PII-isolated branch.
+func InternalNetworkName(slug string) string {
+	return InternalNetworkPrefix + slug + InternalNetworkSuffix
+}
+
+// ValidateAppContainerImage ensures a preview application container image reference is a safe OCI ref
+// without shell metacharacters, flag injection, or privileged directives.
+func ValidateAppContainerImage(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+
+	if len(trimmed) > maxImageRefLen {
+		return fmt.Errorf("appContainerImage exceeds maximum length of %d characters", maxImageRefLen)
+	}
+
+	if strings.HasPrefix(trimmed, "-") {
+		return fmt.Errorf("appContainerImage %q must not start with '-'", raw)
+	}
+
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "privileged") || strings.Contains(lower, "--cap-add") || strings.Contains(lower, "--net") {
+		return fmt.Errorf("appContainerImage %q contains disallowed container flags", raw)
+	}
+
+	if strings.ContainsAny(trimmed, " \t\r\n\x00;|&$`()<>\\'\"*?!{}[]") {
+		return fmt.Errorf("appContainerImage %q contains disallowed shell metacharacters", raw)
+	}
+
+	if strings.Contains(trimmed, "..") || strings.Contains(trimmed, "//") {
+		return fmt.Errorf("appContainerImage %q contains invalid path sequence", raw)
+	}
+
+	if !validAppImageRefRegexp.MatchString(trimmed) {
+		return fmt.Errorf("appContainerImage %q is not a valid container image reference", raw)
+	}
+
+	return nil
+}
+
+// ValidateAppContainerEnv validates user-provided environment variables for the preview app container.
+func ValidateAppContainerEnv(env map[string]string) error {
+	for k, v := range env {
+		if len(k) == 0 || len(k) > maxEnvKeyLen || !validEnvKeyRegexp.MatchString(k) {
+			return fmt.Errorf("invalid appContainerEnv variable name %q", k)
+		}
+
+		switch strings.ToUpper(k) {
+		case "DOCKER_HOST", "LD_PRELOAD", "LD_LIBRARY_PATH":
+			return fmt.Errorf("appContainerEnv variable %q is not allowed", k)
+		}
+
+		if strings.ContainsAny(v, "\x00\r\n") {
+			return fmt.Errorf("appContainerEnv variable %q contains disallowed control characters", k)
+		}
+	}
+
+	return nil
+}
 
 // MountSpec describes a bind mount attached to a companion container.
 type MountSpec struct {
@@ -110,9 +193,11 @@ type ContainerSpec struct {
 	Cmd              []string          `json:"cmd,omitempty"`
 	ExposedPort      int               `json:"exposedPort,omitempty"`
 	HostPort         int               `json:"hostPort,omitempty"`
+	HostIP           string            `json:"hostIp,omitempty"`
 	Labels           map[string]string `json:"labels,omitempty"`
 	Network          string            `json:"network"`
 	NetworkAliases   []string          `json:"networkAliases,omitempty"`
+	Internal         bool              `json:"internal,omitempty"`
 	Mounts           []MountSpec       `json:"mounts,omitempty"`
 	ExtraHosts       []string          `json:"extraHosts,omitempty"`
 }
@@ -132,6 +217,8 @@ type StackSpec struct {
 	SanitizedBranch       string                 `json:"sanitizedBranch"`
 	Profile               models.SupabaseProfile `json:"profile"`
 	Network               string                 `json:"network"`
+	NetworkIsolated       bool                   `json:"networkIsolated"`
+	InternalNetwork       string                 `json:"internalNetwork,omitempty"`
 	KongBaseURL           string                 `json:"kongBaseUrl"`
 	PerBranchMemoryMB     int64                  `json:"perBranchMemoryMB"`
 	SharedMemoryMB        int64                  `json:"sharedMemoryMB"`
@@ -278,9 +365,41 @@ func BuildStackSpecWithOptions(
 		return nil, err
 	}
 
+	piiIsolated, err := req.IsPIIIsolated()
+	if err != nil {
+		return nil, err
+	}
+
+	appImage := strings.TrimSpace(req.AppContainerImage)
+	if err := ValidateAppContainerImage(appImage); err != nil {
+		return nil, err
+	}
+
+	if err := ValidateAppContainerEnv(req.AppContainerEnv); err != nil {
+		return nil, err
+	}
+
+	if req.AppContainerPort < 0 || req.AppContainerPort > maxPortNumber {
+		return nil, fmt.Errorf("invalid appContainerPort %d: expected 1..%d", req.AppContainerPort, maxPortNumber)
+	}
+
+	if req.AppContainerMemoryMB < 0 || req.AppContainerMemoryMB > MemLimitPreviewAppMaxMB {
+		return nil, fmt.Errorf(
+			"invalid appContainerMemoryMB %d: expected 1..%d",
+			req.AppContainerMemoryMB,
+			MemLimitPreviewAppMaxMB,
+		)
+	}
+
 	network := strings.TrimSpace(req.SharedNetwork)
 	if network == "" {
 		network = DefaultNetwork
+	}
+
+	internalNet := ""
+	if piiIsolated {
+		internalNet = InternalNetworkName(slug)
+		network = internalNet
 	}
 
 	kongBase := strings.TrimRight(strings.TrimSpace(req.KongBaseURL), "/")
@@ -322,12 +441,25 @@ func BuildStackSpecWithOptions(
 
 	blockWebhooks := true
 	if req.BlockExternalWebhooks != nil {
+		if piiIsolated && !*req.BlockExternalWebhooks {
+			return nil, fmt.Errorf("blockExternalWebhooks cannot be disabled when piiIsolated is enabled")
+		}
+
 		blockWebhooks = *req.BlockExternalWebhooks
 	}
 
 	blockEmail := true
 	if req.BlockExternalEmail != nil {
+		if piiIsolated && !*req.BlockExternalEmail {
+			return nil, fmt.Errorf("blockExternalEmail cannot be disabled when piiIsolated is enabled")
+		}
+
 		blockEmail = *req.BlockExternalEmail
+	}
+
+	if piiIsolated {
+		blockWebhooks = true
+		blockEmail = true
 	}
 
 	spec := &StackSpec{
@@ -335,20 +467,14 @@ func BuildStackSpecWithOptions(
 		SanitizedBranch:       slug,
 		Profile:               profile,
 		Network:               network,
+		NetworkIsolated:       piiIsolated,
+		InternalNetwork:       internalNet,
 		KongBaseURL:           kongBase,
 		BlockExternalWebhooks: blockWebhooks,
 		BlockExternalEmail:    blockEmail,
 		URLs: models.SupabaseURLs{
 			Postgres: dbConnStr,
 		},
-	}
-
-	// Profile "db": Postgres clone only (~150 MB), zero companion containers.
-	if profile == models.SupabaseProfileDB {
-		spec.PerBranchMemoryMB = MemLimitPostgresBaselineMB
-		spec.SharedMemoryMB = 0
-
-		return spec, nil
 	}
 
 	branchPrefix := fmt.Sprintf("dblab-sb-%s", slug)
@@ -366,22 +492,65 @@ func BuildStackSpecWithOptions(
 			labels["dblab.supabase.branch"] = branchID
 		}
 
+		if piiIsolated {
+			labels["dblab.pii.isolated"] = strTrue
+		}
+
 		return labels
 	}
 
-	// Shared Kong gateway (amortized across all branches).
+	// Profile "db": Postgres clone only (~150 MB), plus optional preview app container.
+	if profile == models.SupabaseProfileDB {
+		spec.PerBranchMemoryMB = MemLimitPostgresBaselineMB
+		spec.SharedMemoryMB = 0
+
+		if appImage != "" {
+			appSpec := buildPreviewAppContainerSpec(
+				branchID, branchPrefix, network, dbConnStr, "", appImage,
+				req.AppContainerEnv, req.AppContainerPort, req.AppContainerMemoryMB,
+				piiIsolated, blockWebhooks, baseLabels,
+			)
+			spec.Containers = append(spec.Containers, appSpec)
+			spec.PerBranchMemoryMB += appSpec.MemoryLimitMB
+			spec.URLs.App = fmt.Sprintf("http://%s:%d", appSpec.Name, appSpec.ExposedPort)
+		}
+
+		if piiIsolated || len(spec.Containers) > 0 {
+			composeYAML, err := RenderComposeYAML(spec)
+			if err != nil {
+				return nil, fmt.Errorf("render compose config: %w", err)
+			}
+
+			spec.ComposeYAML = composeYAML
+		}
+
+		return spec, nil
+	}
+
+	// Shared Kong gateway in normal mode; dedicated per-branch loopback-only Kong in PII-isolated mode.
+	kongName := SharedKongContainerName
+	kongShared := true
+	kongHostIP := ""
+	if piiIsolated {
+		kongName = branchPrefix + "-kong"
+		kongShared = false
+		kongHostIP = LoopbackHostIP
+	}
+
 	kongSpec := ContainerSpec{
 		Service:          serviceKong,
-		Name:             SharedKongContainerName,
+		Name:             kongName,
 		Image:            ImageKong,
-		Shared:           true,
+		Shared:           kongShared,
 		MemoryLimitMB:    MemLimitKongSharedMB,
 		MemoryLimitBytes: MemLimitKongSharedMB * bytesPerMiB,
 		ExposedPort:      PortKong,
 		HostPort:         PortKong,
+		HostIP:           kongHostIP,
 		Network:          network,
 		NetworkAliases:   []string{serviceKong},
-		Labels:           baseLabels(serviceKong, true),
+		Internal:         piiIsolated,
+		Labels:           baseLabels(serviceKong, kongShared),
 		Env: map[string]string{
 			"KONG_DATABASE":               "off",
 			"KONG_DECLARATIVE_CONFIG":     KongDeclarativeConfigPath,
@@ -416,6 +585,7 @@ func BuildStackSpecWithOptions(
 		ExposedPort:      PortMailpitHTTP,
 		Network:          network,
 		NetworkAliases:   []string{mailpitName, fmt.Sprintf("mailpit-%s", slug)},
+		Internal:         piiIsolated,
 		Labels:           baseLabels("mailpit", false),
 		Env: map[string]string{
 			"MP_SMTP_BIND_ADDR":           fmt.Sprintf("0.0.0.0:%d", PortMailpitSMTP),
@@ -436,6 +606,7 @@ func BuildStackSpecWithOptions(
 		ExposedPort:      PortPostgREST,
 		Network:          network,
 		NetworkAliases:   []string{postgrestName},
+		Internal:         piiIsolated,
 		Labels:           baseLabels("postgrest", false),
 		Env: map[string]string{
 			"PGRST_DB_URI":                      dbConnStr,
@@ -448,7 +619,7 @@ func BuildStackSpecWithOptions(
 		},
 	}
 
-	// Always point GoTrue SMTP at this branch's actual Mailpit container on the shared Docker network.
+	// Always point GoTrue SMTP at this branch's actual Mailpit container on the Docker network.
 	authEnv := map[string]string{
 		"GOTRUE_API_HOST":               "0.0.0.0",
 		"GOTRUE_API_PORT":               strconv.Itoa(PortGoTrue),
@@ -470,6 +641,11 @@ func BuildStackSpecWithOptions(
 		"DBLAB_MAILPIT_CONTAINER":       mailpitName,
 		"DBLAB_BLOCK_EXTERNAL_EMAIL":    strconv.FormatBool(blockEmail),
 		"DBLAB_BLOCK_EXTERNAL_WEBHOOKS": strconv.FormatBool(blockWebhooks),
+	}
+
+	if piiIsolated {
+		authEnv["DBLAB_NETWORK_ISOLATED"] = strTrue
+		authEnv["DBLAB_OUTBOUND_EGRESS"] = "blocked"
 	}
 
 	if blockEmail {
@@ -494,6 +670,7 @@ func BuildStackSpecWithOptions(
 		ExposedPort:      PortGoTrue,
 		Network:          network,
 		NetworkAliases:   []string{authName},
+		Internal:         piiIsolated,
 		Labels:           baseLabels("auth", false),
 		Env:              authEnv,
 	}
@@ -543,8 +720,37 @@ func BuildStackSpecWithOptions(
 			postgrestName,
 			enginePort,
 			blockWebhooks,
+			piiIsolated,
 			baseLabels,
 		)
+	}
+
+	if appImage != "" {
+		appSpec := buildPreviewAppContainerSpec(
+			branchID, branchPrefix, network, dbConnStr, kongBase+routePrefix, appImage,
+			req.AppContainerEnv, req.AppContainerPort, req.AppContainerMemoryMB,
+			piiIsolated, blockWebhooks, baseLabels,
+		)
+		spec.Containers = append(spec.Containers, appSpec)
+		spec.KongRoutes = append(spec.KongRoutes, KongRoute{
+			Name:        fmt.Sprintf("%s-app", slug),
+			ServiceName: appSpec.Name,
+			UpstreamURL: fmt.Sprintf("http://%s:%d", appSpec.Name, appSpec.ExposedPort),
+			Paths:       []string{routePrefix + "/app"},
+			StripPath:   true,
+		})
+		spec.URLs.App = kongBase + routePrefix + "/app"
+	}
+
+	if piiIsolated {
+		// Defense-in-depth: strip host-gateway extra hosts and disallow 0.0.0.0 host bindings.
+		for i := range spec.Containers {
+			spec.Containers[i].ExtraHosts = nil
+			spec.Containers[i].Internal = true
+			if spec.Containers[i].HostPort > 0 {
+				spec.Containers[i].HostIP = LoopbackHostIP
+			}
+		}
 	}
 
 	var perBranchMB, sharedMB int64
@@ -577,23 +783,89 @@ func BuildStackSpecWithOptions(
 	return spec, nil
 }
 
+func buildPreviewAppContainerSpec(
+	branchID, branchPrefix, network, dbConnStr, supabaseURL, image string,
+	userEnv map[string]string,
+	appPort int,
+	memMB int64,
+	piiIsolated, blockWebhooks bool,
+	baseLabels func(service string, shared bool) map[string]string,
+) ContainerSpec {
+	if appPort <= 0 {
+		appPort = PortPreviewAppDefault
+	}
+
+	if memMB <= 0 {
+		memMB = MemLimitPreviewAppDefaultMB
+	}
+
+	appName := branchPrefix + "-" + ServicePreviewApp
+
+	env := make(map[string]string, len(userEnv)+5)
+	for k, v := range userEnv {
+		env[k] = v
+	}
+
+	// Always point the preview app at this branch's Postgres container and stamp isolation flags.
+	env["DATABASE_URL"] = dbConnStr
+	env["DBLAB_BRANCH_ID"] = branchID
+	env["DBLAB_NETWORK_ISOLATED"] = strconv.FormatBool(piiIsolated)
+
+	if supabaseURL != "" {
+		if _, exists := env["SUPABASE_URL"]; !exists {
+			env["SUPABASE_URL"] = supabaseURL
+		}
+	}
+
+	if piiIsolated || blockWebhooks {
+		env["DBLAB_OUTBOUND_EGRESS"] = "blocked"
+	} else {
+		env["DBLAB_OUTBOUND_EGRESS"] = "allowed"
+	}
+
+	return ContainerSpec{
+		Service:          ServicePreviewApp,
+		Name:             appName,
+		Image:            image,
+		Shared:           false,
+		MemoryLimitMB:    memMB,
+		MemoryLimitBytes: memMB * bytesPerMiB,
+		ExposedPort:      appPort,
+		HostPort:         0, // Internal-only; never expose public host ports on preview app containers.
+		Network:          network,
+		NetworkAliases:   []string{appName, ServicePreviewApp},
+		Internal:         piiIsolated,
+		Labels:           baseLabels(ServicePreviewApp, false),
+		Env:              env,
+	}
+}
+
 func appendFullProfileServices(
 	spec *StackSpec,
 	branchID, slug, branchPrefix, routePrefix, network, kongBase, dbConnStr, jwtSecret, postgrestName string,
 	enginePort int,
 	blockWebhooks bool,
+	piiIsolated bool,
 	baseLabels func(service string, shared bool) map[string]string,
 ) {
 	realtimeName := branchPrefix + "-realtime"
 	storageName := branchPrefix + "-storage"
 	functionsName := branchPrefix + "-functions"
 
-	storageProxyEndpoint := fmt.Sprintf(
-		"http://host.docker.internal:%d/supabase/branch/%s/storage",
-		enginePort,
-		url.PathEscape(branchID),
-	)
-	spec.URLs.StorageProxy = storageProxyEndpoint
+	realtimeEnv := map[string]string{
+		"PORT":                          strconv.Itoa(PortRealtime),
+		"DB_URL":                        dbConnStr,
+		"API_JWT_SECRET":                jwtSecret,
+		"SECRET_KEY_BASE":               jwtSecret,
+		"RLIMIT_NOFILE":                 "10000",
+		"APP_NAME":                      "realtime",
+		"SEED_SELF_HOST":                strTrue,
+		"DBLAB_BLOCK_EXTERNAL_WEBHOOKS": strconv.FormatBool(blockWebhooks),
+	}
+	if piiIsolated {
+		realtimeEnv["DBLAB_NETWORK_ISOLATED"] = strTrue
+		realtimeEnv["DBLAB_OUTBOUND_EGRESS"] = "blocked"
+	}
 
 	realtimeSpec := ContainerSpec{
 		Service:          "realtime",
@@ -605,17 +877,40 @@ func appendFullProfileServices(
 		ExposedPort:      PortRealtime,
 		Network:          network,
 		NetworkAliases:   []string{realtimeName},
+		Internal:         piiIsolated,
 		Labels:           baseLabels("realtime", false),
-		Env: map[string]string{
-			"PORT":                          strconv.Itoa(PortRealtime),
-			"DB_URL":                        dbConnStr,
-			"API_JWT_SECRET":                jwtSecret,
-			"SECRET_KEY_BASE":               jwtSecret,
-			"RLIMIT_NOFILE":                 "10000",
-			"APP_NAME":                      "realtime",
-			"SEED_SELF_HOST":                strTrue,
-			"DBLAB_BLOCK_EXTERNAL_WEBHOOKS": strconv.FormatBool(blockWebhooks),
-		},
+		Env:              realtimeEnv,
+	}
+
+	storageEnv := map[string]string{
+		"POSTGREST_URL":               fmt.Sprintf("http://%s:%d", postgrestName, PortPostgREST),
+		"PGRST_JWT_SECRET":            jwtSecret,
+		"DATABASE_URL":                dbConnStr,
+		"GLOBAL_S3_BUCKET":            fmt.Sprintf("dblab-branch-%s", slug),
+		"REGION":                      "local",
+		"TENANT_ID":                   slug,
+		"ENABLE_IMAGE_TRANSFORMATION": strFalse,
+	}
+
+	var storageExtraHosts []string
+
+	if piiIsolated {
+		// In zero-egress PII isolation mode, never attach host.docker.internal or external proxy endpoints.
+		storageEnv["STORAGE_BACKEND"] = "file"
+		storageEnv["FILE_STORAGE_BACKEND_PATH"] = "/var/lib/storage"
+		storageEnv["DBLAB_NETWORK_ISOLATED"] = strTrue
+		storageEnv["DBLAB_OUTBOUND_EGRESS"] = "blocked"
+	} else {
+		storageProxyEndpoint := fmt.Sprintf(
+			"http://host.docker.internal:%d/supabase/branch/%s/storage",
+			enginePort,
+			url.PathEscape(branchID),
+		)
+		spec.URLs.StorageProxy = storageProxyEndpoint
+		storageEnv["STORAGE_BACKEND"] = "s3"
+		storageEnv["GLOBAL_S3_ENDPOINT"] = storageProxyEndpoint
+		storageEnv["GLOBAL_S3_FORCE_PATH_STYLE"] = strTrue
+		storageExtraHosts = []string{HostGatewayExtraHost}
 	}
 
 	storageSpec := ContainerSpec{
@@ -628,20 +923,10 @@ func appendFullProfileServices(
 		ExposedPort:      PortStorage,
 		Network:          network,
 		NetworkAliases:   []string{storageName},
-		ExtraHosts:       []string{HostGatewayExtraHost},
+		Internal:         piiIsolated,
+		ExtraHosts:       storageExtraHosts,
 		Labels:           baseLabels("storage", false),
-		Env: map[string]string{
-			"POSTGREST_URL":               fmt.Sprintf("http://%s:%d", postgrestName, PortPostgREST),
-			"PGRST_JWT_SECRET":            jwtSecret,
-			"DATABASE_URL":                dbConnStr,
-			"STORAGE_BACKEND":             "s3",
-			"GLOBAL_S3_ENDPOINT":          storageProxyEndpoint,
-			"GLOBAL_S3_FORCE_PATH_STYLE":  strTrue,
-			"GLOBAL_S3_BUCKET":            fmt.Sprintf("dblab-branch-%s", slug),
-			"REGION":                      "local",
-			"TENANT_ID":                   slug,
-			"ENABLE_IMAGE_TRANSFORMATION": strFalse,
-		},
+		Env:              storageEnv,
 	}
 
 	functionsEnv := map[string]string{
@@ -652,8 +937,12 @@ func appendFullProfileServices(
 		"DBLAB_BLOCK_EXTERNAL_WEBHOOKS": strconv.FormatBool(blockWebhooks),
 		"DBLAB_OUTBOUND_EGRESS":         "blocked",
 	}
-	if !blockWebhooks {
+	if !blockWebhooks && !piiIsolated {
 		functionsEnv["DBLAB_OUTBOUND_EGRESS"] = "allowed"
+	}
+
+	if piiIsolated {
+		functionsEnv["DBLAB_NETWORK_ISOLATED"] = strTrue
 	}
 
 	functionsSpec := ContainerSpec{
@@ -666,23 +955,35 @@ func appendFullProfileServices(
 		ExposedPort:      PortEdgeFunctions,
 		Network:          network,
 		NetworkAliases:   []string{functionsName},
+		Internal:         piiIsolated,
 		Labels:           baseLabels("functions", false),
 		Cmd:              []string{"start", "--main-service", "/home/deno/functions/main"},
 		Env:              functionsEnv,
 	}
 
+	studioName := SharedStudioContainerName
+	studioShared := true
+	studioHostIP := ""
+	if piiIsolated {
+		studioName = branchPrefix + "-studio"
+		studioShared = false
+		studioHostIP = LoopbackHostIP
+	}
+
 	studioSpec := ContainerSpec{
 		Service:          "studio",
-		Name:             SharedStudioContainerName,
+		Name:             studioName,
 		Image:            ImageStudio,
-		Shared:           true,
+		Shared:           studioShared,
 		MemoryLimitMB:    MemLimitStudioSharedMB,
 		MemoryLimitBytes: MemLimitStudioSharedMB * bytesPerMiB,
 		ExposedPort:      PortStudio,
 		HostPort:         PortStudioHost,
+		HostIP:           studioHostIP,
 		Network:          network,
 		NetworkAliases:   []string{"studio"},
-		Labels:           baseLabels("studio", true),
+		Internal:         piiIsolated,
+		Labels:           baseLabels("studio", studioShared),
 		Env: map[string]string{
 			"STUDIO_PG_META_URL":             kongBase + routePrefix + "/pg",
 			"SUPABASE_URL":                   kongBase + routePrefix,
@@ -826,19 +1127,33 @@ func RenderComposeYAML(spec *StackSpec) (string, error) {
 	services := make(map[string]composeService, len(spec.Containers))
 
 	for _, c := range spec.Containers {
+		extraHosts := c.ExtraHosts
+		if spec.NetworkIsolated {
+			extraHosts = nil
+		}
+
 		svc := composeService{
 			Image:         c.Image,
 			ContainerName: c.Name,
 			MemLimit:      fmt.Sprintf("%dm", c.MemoryLimitMB),
 			Environment:   c.Env,
 			Command:       c.Cmd,
-			ExtraHosts:    c.ExtraHosts,
+			ExtraHosts:    extraHosts,
 			Labels:        c.Labels,
 			Networks:      []string{spec.Network},
 		}
 
 		if c.HostPort > 0 && c.ExposedPort > 0 {
-			svc.Ports = []string{fmt.Sprintf("%d:%d", c.HostPort, c.ExposedPort)}
+			if spec.NetworkIsolated || c.HostIP != "" {
+				hostIP := strings.TrimSpace(c.HostIP)
+				if hostIP == "" {
+					hostIP = LoopbackHostIP
+				}
+
+				svc.Ports = []string{fmt.Sprintf("%s:%d:%d", hostIP, c.HostPort, c.ExposedPort)}
+			} else {
+				svc.Ports = []string{fmt.Sprintf("%d:%d", c.HostPort, c.ExposedPort)}
+			}
 		}
 
 		for _, m := range c.Mounts {
@@ -853,10 +1168,18 @@ func RenderComposeYAML(spec *StackSpec) (string, error) {
 		services[c.Service] = svc
 	}
 
+	netDef := map[string]any{"external": false}
+	if spec.NetworkIsolated {
+		netDef = map[string]any{
+			"driver":   "bridge",
+			"internal": true,
+		}
+	}
+
 	doc := composeDoc{
 		Services: services,
 		Networks: map[string]map[string]any{
-			spec.Network: {"external": false},
+			spec.Network: netDef,
 		},
 	}
 
