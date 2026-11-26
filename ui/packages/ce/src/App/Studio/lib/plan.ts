@@ -63,6 +63,21 @@ export type PlanSummary = {
 
 export const BLOCK_SIZE_BYTES = 8192
 
+export const PGPRISM_URL = 'https://pgprism.dev'
+
+export type PgprismPayload = {
+  query: string
+  planJson: string
+  url: string
+}
+
+// buildPgprismPayload prepares EXPLAIN JSON and SQL text for handoff to pgprism.dev.
+export const buildPgprismPayload = (plan: RawExplain | RawExplain[], query = ''): PgprismPayload => ({
+  query: query.trim(),
+  planJson: JSON.stringify(plan, null, 2),
+  url: PGPRISM_URL,
+})
+
 const CRITICAL_SHARE = 0.5
 const WARM_SHARE = 0.2
 

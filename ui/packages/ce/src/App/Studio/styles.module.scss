@@ -530,8 +530,12 @@
 .copyGroup {
   display: inline-flex;
   gap: 6px;
+  flex-wrap: wrap;
 
-  button {
+  button,
+  a {
+    display: inline-flex;
+    align-items: center;
     height: 26px;
     padding: 0 8px;
     border-radius: 6px;
@@ -541,6 +545,7 @@
     font: inherit;
     font-size: 12px;
     font-weight: 550;
+    text-decoration: none;
     cursor: pointer;
 
     &:hover {

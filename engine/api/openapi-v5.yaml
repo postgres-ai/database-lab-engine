@@ -2,63 +2,100 @@
 #
 # The feature catalog in engine/internal/srv/v5/capabilities.go names the same endpoints. A test
 # (TestCatalog_MatchesOpenAPISpec) fails when the two differ, so change both together.
-# Schemas of the 4.x routes are referenced from swagger-spec/dblab_openapi.yaml.
+# All schemas are self-contained in OpenAPI 3.1.0 form.
 openapi: 3.1.0
 info:
   title: DBLab API
   version: 5.0.0
   summary: Database branching, thin clones, checkpoints and change verification for Postgres.
-  description: |
-    The HTTP API of DBLab 5 for clients that work without a human: AI agents, CI jobs and the `pgai` CLI.
+  description: 'The HTTP API of DBLab 5 for clients that work without a human: AI agents, CI jobs and the `pgai` CLI.
+
 
     ## Start
 
+
     ```bash
-    curl -s -H 'Verification-Token: <token>' http://localhost:2345/api/v5/capabilities
+
+    curl -s -H ''Verification-Token: <token>'' http://localhost:2345/api/v5/capabilities
+
     ```
 
+
     The report lists every feature of this description and says whether this engine serves it. A feature can be in this
+
     description and not on your engine yet. Trust the report.
+
 
     ## One envelope
 
+
     Every JSON response has the same shape:
 
-    ```json
-    {"ok": true, "requestId": "5f0c…", "exitCode": 0, "data": {}, "meta": {"apiVersion": "v5", "engineVersion": "…", "durationMs": 12}}
-    ```
 
     ```json
-    {"ok": false, "requestId": "5f0c…", "exitCode": 2, "error": {"code": "NOT_FOUND", "message": "…"}, "meta": {}}
+
+    {"ok": true, "requestId": "5f0c…", "exitCode": 0, "data": {}, "meta": {"apiVersion": "v5", "engineVersion": "…", "durationMs":
+    12}}
+
     ```
+
+
+    ```json
+
+    {"ok": false, "requestId": "5f0c…", "exitCode": 2, "error": {"code": "NOT_FOUND", "message": "…"}, "meta": {}}
+
+    ```
+
 
     Branch on `exitCode`, then on `error.code`. Do not parse `error.message`.
 
+
     | exit code | meaning | what to do |
+
     |---|---|---|
+
     | 0 | success | continue |
+
     | 1 | the engine failed | retry later; report `requestId` |
+
     | 2 | validation or compatibility error | change the request |
+
     | 3 | a human has to act | stop and show `error.message` and `error.actionRequiredUrl` |
+
     | 4 | a policy or a check said no | stop; do not retry the same request |
+
 
     A failed check (a migration verdict, an upgrade verification) returns its full result in `data` next to `error`.
 
+
     ## Rules
 
+
     - Send `Verification-Token` with the shared token of the engine or with a personal token.
+
     - Send a request body as `Content-Type: application/json`. The limit is 1 MiB.
+
     - Endpoints that exist only in v5 refuse unknown fields in the body. A misspelled option is an error.
+
     - Send `X-Request-Id` to tie a request to your own trace. The engine returns it and writes it to its log.
+
     - Two responses have no envelope: `/metrics` and `/admin/config.yaml`.
+
 
     ## Root paths
 
-    The engine also serves the 4.x routes at the root path, without the envelope: `GET /status` and `GET /api/v5/status` run the
+
+    The engine also serves the 4.x routes at the root path, without the envelope: `GET /status` and `GET /api/v5/status` run
+    the
+
     same code. `data` of such a route is the 4.x response body. New clients use `/api/v5`.
 
+
     Use the API port (2345 by default). The UI port (2346) puts every engine path under `/api`, so there this API is at
+
     `/api/api/v5`.
+
+    '
   license:
     name: Apache 2.0
     identifier: Apache-2.0
@@ -118,6 +155,10 @@ tags:
   description: Major upgrade of a clone.
 - name: admin
   description: Engine configuration. Shared verification token only.
+- name: cloud
+  description: Cloud deployment planning across providers and NVMe modes.
+- name: plan-history
+  description: Linked query execution plan history.
 paths:
   /capabilities:
     get:
@@ -126,12 +167,18 @@ paths:
       tags:
       - capabilities
       x-dblab-feature: capabilities
-      description: |
-        Call this first. The report holds the contract (envelope fields, exit codes, error codes, limits), the runtime facts
+      description: 'Call this first. The report holds the contract (envelope fields, exit codes, error codes, limits), the
+        runtime facts
+
         (PostgreSQL major, supported majors, pool modes) and every feature with its endpoints.
 
-        `features[].status` is computed from the routes this engine really serves. Do not call an endpoint whose `available` is false.
+
+        `features[].status` is computed from the routes this engine really serves. Do not call an endpoint whose `available`
+        is false.
+
         `GET /api/v5` returns the same report.
+
+        '
       parameters:
       - $ref: '#/components/parameters/RequestId'
       responses:
@@ -266,7 +313,7 @@ paths:
                   description: 'Pool to snapshot. Default: the first available pool.'
       responses:
         '200':
-          $ref: '#/components/responses/CreatedSnapshot'
+          $ref: '#/components/responses/Snapshot'
         default:
           $ref: '#/components/responses/Error'
   /snapshot/{id}:
@@ -298,7 +345,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/UpdateSnapshot
+              $ref: '#/components/schemas/UpdateSnapshot'
       responses:
         '200':
           $ref: '#/components/responses/Snapshot'
@@ -371,11 +418,15 @@ paths:
       tags:
       - clones
       x-dblab-feature: clones
-      description: |
-        Creates a thin clone of a snapshot. The clone is a full, writable Postgres with its own port. The time does not depend on the
+      description: 'Creates a thin clone of a snapshot. The clone is a full, writable Postgres with its own port. The time
+        does not depend on the
+
         database size.
 
+
         The request returns while the clone is in `CREATING`. Read GET /clone/{id} until `status.code` is `OK`.
+
+        '
       parameters:
       - $ref: '#/components/parameters/RequestId'
       requestBody:
@@ -383,7 +434,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/CreateClone
+              $ref: '#/components/schemas/CreateClone'
       responses:
         '201':
           $ref: '#/components/responses/Clone'
@@ -397,8 +448,7 @@ paths:
       - clones
       x-dblab-feature: clones
       parameters:
-      - &id001
-        $ref: '#/components/parameters/CloneId'
+      - $ref: '#/components/parameters/CloneId'
       - $ref: '#/components/parameters/RequestId'
       responses:
         '200':
@@ -412,14 +462,14 @@ paths:
       - clones
       x-dblab-feature: clones
       parameters:
-      - *id001
+      - $ref: '#/components/parameters/CloneId'
       - $ref: '#/components/parameters/RequestId'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/UpdateClone
+              $ref: '#/components/schemas/UpdateClone'
       responses:
         '200':
           $ref: '#/components/responses/Clone'
@@ -432,7 +482,7 @@ paths:
       - clones
       x-dblab-feature: clones
       parameters:
-      - *id001
+      - $ref: '#/components/parameters/CloneId'
       - $ref: '#/components/parameters/RequestId'
       responses:
         '200':
@@ -449,14 +499,14 @@ paths:
       description: Throws away every change in the clone and starts it again from its snapshot, the latest snapshot or the
         given one. For a faster undo that keeps the same connection, use a checkpoint and rewind.
       parameters:
-      - *id001
+      - $ref: '#/components/parameters/CloneId'
       - $ref: '#/components/parameters/RequestId'
       requestBody:
         required: false
         content:
           application/json:
             schema:
-              $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/ResetClone
+              $ref: '#/components/schemas/ResetClone'
       responses:
         '200':
           $ref: '#/components/responses/Empty'
@@ -620,7 +670,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/UpdateBranch
+              $ref: '#/components/schemas/UpdateBranch'
       responses:
         '200':
           $ref: '#/components/responses/UpdateBranchResponse'
@@ -648,7 +698,7 @@ paths:
       - checkpoints
       x-dblab-feature: checkpoints
       parameters:
-      - *id001
+      - $ref: '#/components/parameters/CloneId'
       - $ref: '#/components/parameters/RequestId'
       responses:
         '200':
@@ -661,11 +711,14 @@ paths:
       tags:
       - checkpoints
       x-dblab-feature: checkpoints
-      description: |
-        Takes a crash-consistent snapshot of the clone dataset. Postgres keeps running and no connection drops. The WAL lives on the same
+      description: 'Takes a crash-consistent snapshot of the clone dataset. Postgres keeps running and no connection drops.
+        The WAL lives on the same
+
         dataset as the data directory, so the checkpoint is a state Postgres can recover from.
+
+        '
       parameters:
-      - *id001
+      - $ref: '#/components/parameters/CloneId'
       - $ref: '#/components/parameters/RequestId'
       requestBody:
         required: false
@@ -686,7 +739,7 @@ paths:
       - checkpoints
       x-dblab-feature: checkpoints
       parameters:
-      - *id001
+      - $ref: '#/components/parameters/CloneId'
       - $ref: '#/components/parameters/CheckpointName'
       - $ref: '#/components/parameters/RequestId'
       responses:
@@ -701,11 +754,14 @@ paths:
       tags:
       - checkpoints
       x-dblab-feature: checkpoints
-      description: |
-        Puts the clone back to the state of the checkpoint. Postgres restarts on the same host and port, so the connection string stays
+      description: 'Puts the clone back to the state of the checkpoint. Postgres restarts on the same host and port, so the
+        connection string stays
+
         valid; open connections drop and a client reconnects. Checkpoints taken after the target are removed.
+
+        '
       parameters:
-      - *id001
+      - $ref: '#/components/parameters/CloneId'
       - $ref: '#/components/parameters/CheckpointName'
       - $ref: '#/components/parameters/RequestId'
       responses:
@@ -720,15 +776,22 @@ paths:
       tags:
       - migration-verdicts
       x-dblab-feature: migration-verdicts
-      description: |
-        Runs the SQL on the clone under the observer and reports what a deploy on production would do: how long each statement holds
-        `AccessExclusiveLock` and on what, which tables it rewrites, which indexes it builds without `concurrently`, which statements
+      description: 'Runs the SQL on the clone under the observer and reports what a deploy on production would do: how long
+        each statement holds
+
+        `AccessExclusiveLock` and on what, which tables it rewrites, which indexes it builds without `concurrently`, which
+        statements
+
         lose data, and which constraints stay invalid.
 
+
         `pass` and `warn` return 200. `fail` returns 422 `CHECK_FAILED` with exit code 4 and the full verdict in `data`.
+
         By default the clone is rewound after the run.
+
+        '
       parameters:
-      - *id001
+      - $ref: '#/components/parameters/CloneId'
       - $ref: '#/components/parameters/RequestId'
       requestBody:
         required: true
@@ -847,6 +910,20 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Empty'
+        default:
+          $ref: '#/components/responses/Error'
+    get:
+      operationId: getJoeSession
+      summary: Get a Joe session
+      tags:
+      - joe
+      x-dblab-feature: joe
+      parameters:
+      - $ref: '#/components/parameters/JoeSessionId'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/JoeSession'
         default:
           $ref: '#/components/responses/Error'
   /joe/explain:
@@ -975,7 +1052,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/StartObservationRequest
+              $ref: '#/components/schemas/StartObservationRequest'
       responses:
         '200':
           $ref: '#/components/responses/ObservationSession'
@@ -995,7 +1072,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/StopObservationRequest
+              $ref: '#/components/schemas/StopObservationRequest'
       responses:
         '200':
           $ref: '#/components/responses/ObservationSession'
@@ -1020,7 +1097,7 @@ paths:
         required: true
         description: Observation session ID.
         schema:
-          type: string
+          type: integer
       - $ref: '#/components/parameters/RequestId'
       responses:
         '200':
@@ -1070,154 +1147,23 @@ paths:
                   - data
                   properties:
                     data:
-                      type: object
-                      additionalProperties: true
+                      type: array
+                      items:
+                        type: object
+                        additionalProperties: true
         default:
           $ref: '#/components/responses/Error'
-  /parity:
-    get:
-      operationId: getParity
-      summary: Compare the engine with the source
-      tags:
-      - parity
-      x-dblab-feature: parity
-      description: |
-        Reports the PostgreSQL minor version, the glibc version and the collation version on both sides. A different minor version can
-        break a logical restore. A different glibc version changes the sort order of text, so plans and index behaviour differ from
-        production.
-      parameters:
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/Parity'
-        default:
-          $ref: '#/components/responses/Error'
-  /clone/{id}/supabase/stack:
-    get:
-      operationId: getSupabaseStack
-      summary: Get the Supabase stack of a clone
-      tags:
-      - supabase
-      x-dblab-feature: supabase
-      parameters:
-      - *id001
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/SupabaseStack'
-        default:
-          $ref: '#/components/responses/Error'
-    post:
-      operationId: startSupabaseStack
-      summary: Start the Supabase stack of a clone
-      tags:
-      - supabase
-      x-dblab-feature: supabase
-      description: |
-        Starts the companion services of the chosen profile next to the clone. Mail goes to the inbox of the stack. `pg_net` and database
-        webhooks are blocked or captured, so a clone never mails a real user and never calls a live payment API.
-      parameters:
-      - *id001
-      - $ref: '#/components/parameters/RequestId'
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/StartSupabaseStack'
-      responses:
-        '202':
-          $ref: '#/components/responses/SupabaseStack'
-        default:
-          $ref: '#/components/responses/Error'
-    delete:
-      operationId: stopSupabaseStack
-      summary: Stop the Supabase stack of a clone
-      tags:
-      - supabase
-      x-dblab-feature: supabase
-      parameters:
-      - *id001
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/Empty'
-        default:
-          $ref: '#/components/responses/Error'
-  /clone/{id}/supabase/auth-as:
-    post:
-      operationId: supabaseAuthAs
-      summary: Get a token that acts as a user or a role
-      tags:
-      - supabase
-      x-dblab-feature: supabase
-      description: |
-        Mints a JWT for a row of `auth.users`, or for `anon` or `authenticated`. Use it to test RLS policies with real access paths, and
-        to run `explain (analyze, buffers)` on an RLS-filtered query against full-size tables.
-      parameters:
-      - *id001
-      - $ref: '#/components/parameters/RequestId'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/AuthAs'
-      responses:
-        '200':
-          $ref: '#/components/responses/AuthAsResult'
-        default:
-          $ref: '#/components/responses/Error'
-  /clone/{id}/supabase/inbox:
-    get:
-      operationId: getSupabaseInbox
-      summary: Read the mail the stack captured
-      tags:
-      - supabase
-      x-dblab-feature: supabase
-      parameters:
-      - *id001
-      - name: to
-        in: query
-        required: false
-        description: Return only mail to this address.
-        schema:
-          type: string
-      - name: latest
-        in: query
-        required: false
-        description: Return only the newest message.
-        schema:
-          type: boolean
-      - name: limit
-        in: query
-        required: false
-        description: Largest number of messages to return.
-        schema:
-          type: integer
-          minimum: 1
-          maximum: 100
-          default: 20
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/Inbox'
-        default:
-          $ref: '#/components/responses/Error'
-  /masking/policy:
-    get:
-      operationId: getMaskingPolicy
-      summary: Get the masking policy in use
-      tags:
-      - masking
-      x-dblab-feature: masking
-      parameters:
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/MaskingPolicy'
-        default:
-          $ref: '#/components/responses/Error'
+        '206':
+          description: Partial artifact content when the client sends a `Range` header (raw response, no envelope).
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: string
+      description: Downloads an observation artifact JSON array wrapped in the v5 envelope. Requests with a `Range` header
+        return a raw `206 Partial Content` response without an envelope.
   /masking/validate:
     post:
       operationId: validateMasking
@@ -1225,9 +1171,12 @@ paths:
       tags:
       - masking
       x-dblab-feature: masking
-      description: |
-        Checks a config against the schema without touching data. A config the engine cannot parse is a 400. A config that parses and
+      description: 'Checks a config against the schema without touching data. A config the engine cannot parse is a 400. A
+        config that parses and
+
         leaves sensitive columns without a rule is a 422 `CHECK_FAILED` with exit code 4 and the result in `data`.
+
+        '
       parameters:
       - $ref: '#/components/parameters/RequestId'
       requestBody:
@@ -1271,106 +1220,6 @@ paths:
           $ref: '#/components/responses/CdcStatus'
         default:
           $ref: '#/components/responses/Error'
-  /cdc/pause:
-    post:
-      operationId: pauseCdc
-      summary: Pause continuous logical sync
-      tags:
-      - cdc
-      x-dblab-feature: cdc
-      description: The replication slot stays and the source keeps WAL for it. Watch `slot.retainedWalBytes`.
-      parameters:
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/CdcStatus'
-        default:
-          $ref: '#/components/responses/Error'
-  /cdc/resume:
-    post:
-      operationId: resumeCdc
-      summary: Resume continuous logical sync
-      tags:
-      - cdc
-      x-dblab-feature: cdc
-      parameters:
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/CdcStatus'
-        default:
-          $ref: '#/components/responses/Error'
-  /clone/{id}/subclone:
-    get:
-      operationId: listSubclones
-      summary: List the subclones of a clone
-      tags:
-      - subclones
-      x-dblab-feature: subclones
-      parameters:
-      - *id001
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/SubcloneList'
-        default:
-          $ref: '#/components/responses/Error'
-    post:
-      operationId: createSubclones
-      summary: Create subclones inside a clone
-      tags:
-      - subclones
-      x-dblab-feature: subclones
-      description: |
-        Copies the template database with `create database ... strategy = file_copy` and `file_copy_method = clone`. The copy shares
-        blocks with the template, so it is fast and takes almost no space. All subclones share one Postgres and one `shared_buffers`.
-        Needs PostgreSQL 18 or newer on ZFS with block cloning.
-      parameters:
-      - *id001
-      - $ref: '#/components/parameters/RequestId'
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/CreateSubclones'
-      responses:
-        '201':
-          $ref: '#/components/responses/SubcloneList'
-        default:
-          $ref: '#/components/responses/Error'
-  /clone/{id}/subclone/{name}:
-    delete:
-      operationId: deleteSubclone
-      summary: Delete a subclone
-      tags:
-      - subclones
-      x-dblab-feature: subclones
-      parameters:
-      - *id001
-      - $ref: '#/components/parameters/SubcloneName'
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/Empty'
-        default:
-          $ref: '#/components/responses/Error'
-  /clone/{id}/subclone/{name}/reset:
-    post:
-      operationId: resetSubclone
-      summary: Recreate a subclone from the template database
-      tags:
-      - subclones
-      x-dblab-feature: subclones
-      parameters:
-      - *id001
-      - $ref: '#/components/parameters/SubcloneName'
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/Subclone'
-        default:
-          $ref: '#/components/responses/Error'
   /governance/policy:
     get:
       operationId: getGovernancePolicy
@@ -1385,71 +1234,12 @@ paths:
           $ref: '#/components/responses/GovernancePolicy'
         default:
           $ref: '#/components/responses/Error'
-  /governance/usage:
-    get:
-      operationId: getGovernanceUsage
-      summary: Get usage per user and per agent
+    put:
+      operationId: setGovernancePolicy
+      summary: Update the governance and quota policy (admin token only)
       tags:
       - governance
       x-dblab-feature: governance
-      parameters:
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/GovernanceUsage'
-        default:
-          $ref: '#/components/responses/Error'
-  /provenance/clone/{id}:
-    get:
-      operationId: getCloneProvenance
-      summary: Get the provenance of a clone
-      tags:
-      - governance
-      x-dblab-feature: governance
-      parameters:
-      - *id001
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/Provenance'
-        default:
-          $ref: '#/components/responses/Error'
-  /provenance/snapshot/{id}:
-    get:
-      operationId: getSnapshotProvenance
-      summary: Get the provenance of a snapshot
-      tags:
-      - governance
-      x-dblab-feature: governance
-      parameters:
-      - $ref: '#/components/parameters/SnapshotId'
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/Provenance'
-        default:
-          $ref: '#/components/responses/Error'
-  /remotes:
-    get:
-      operationId: listRemotes
-      summary: List remotes
-      tags:
-      - pull
-      x-dblab-feature: pull
-      parameters:
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/RemoteList'
-        default:
-          $ref: '#/components/responses/Error'
-  /remote:
-    post:
-      operationId: addRemote
-      summary: Add a remote
-      tags:
-      - pull
-      x-dblab-feature: pull
       parameters:
       - $ref: '#/components/parameters/RequestId'
       requestBody:
@@ -1457,64 +1247,10 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/AddRemote'
-      responses:
-        '201':
-          $ref: '#/components/responses/Remote'
-        default:
-          $ref: '#/components/responses/Error'
-  /remote/{name}:
-    delete:
-      operationId: deleteRemote
-      summary: Delete a remote
-      tags:
-      - pull
-      x-dblab-feature: pull
-      parameters:
-      - $ref: '#/components/parameters/RemoteName'
-      - $ref: '#/components/parameters/RequestId'
+              $ref: '#/components/schemas/GovernancePolicy'
       responses:
         '200':
-          $ref: '#/components/responses/Empty'
-        default:
-          $ref: '#/components/responses/Error'
-  /pull:
-    post:
-      operationId: startPull
-      summary: Pull a branch from a remote
-      tags:
-      - pull
-      x-dblab-feature: pull
-      description: |
-        Receives the snapshots of a branch from another engine. The pull is incremental when both sides have a common snapshot, and it
-        can resume after an interruption. Both sides check architecture, PostgreSQL major, glibc, ZFS features and masking provenance
-        before any data moves. There is no push: an engine never receives a ZFS stream from a machine it does not trust.
-      parameters:
-      - $ref: '#/components/parameters/RequestId'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/StartPull'
-      responses:
-        '202':
-          $ref: '#/components/responses/PullJob'
-        default:
-          $ref: '#/components/responses/Error'
-  /pull/{id}:
-    get:
-      operationId: getPull
-      summary: Get the state of a pull
-      tags:
-      - pull
-      x-dblab-feature: pull
-      parameters:
-      - $ref: '#/components/parameters/PullId'
-      - $ref: '#/components/parameters/RequestId'
-      responses:
-        '200':
-          $ref: '#/components/responses/PullJob'
+          $ref: '#/components/responses/GovernancePolicy'
         default:
           $ref: '#/components/responses/Error'
   /clone/{id}/upgrade:
@@ -1524,21 +1260,27 @@ paths:
       tags:
       - clone-upgrade
       x-dblab-feature: clone-upgrade
-      description: |
-        Runs `pg_upgrade --link` on the data directory of the clone. The target major is not a parameter: it is the major of the upgrade
-        image this engine is configured with, reported as `runtime.postgres.cloneUpgradeTarget` in the capabilities. The target can be
+      description: 'Runs `pg_upgrade --link` on the data directory of the clone. The target major is not a parameter: it is
+        the major of the upgrade
+
+        image this engine is configured with, reported as `runtime.postgres.cloneUpgradeTarget` in the capabilities. The target
+        can be
+
         up to four majors ahead of the clone.
 
+
         The request returns when the clone enters `UPGRADING`. Read GET /clone/{id} for the result.
+
+        '
       parameters:
-      - *id001
+      - $ref: '#/components/parameters/CloneId'
       - $ref: '#/components/parameters/RequestId'
       requestBody:
         required: false
         content:
           application/json:
             schema:
-              $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/UpgradeClone
+              $ref: '#/components/schemas/UpgradeClone'
       responses:
         '200':
           $ref: '#/components/responses/CloneUpgradePlan'
@@ -1551,11 +1293,14 @@ paths:
       tags:
       - clone-upgrade
       x-dblab-feature: clone-upgrade
-      description: |
-        Checks the version jump and the extensions without stopping the clone. An upgrade that cannot work is a 422 `INCOMPATIBLE` with
+      description: 'Checks the version jump and the extensions without stopping the clone. An upgrade that cannot work is
+        a 422 `INCOMPATIBLE` with
+
         exit code 2 and the result in `data`.
+
+        '
       parameters:
-      - *id001
+      - $ref: '#/components/parameters/CloneId'
       - $ref: '#/components/parameters/RequestId'
       responses:
         '200':
@@ -1585,11 +1330,14 @@ paths:
       tags:
       - clone-upgrade
       x-dblab-feature: clone-upgrade
-      description: |
-        Runs `amcheck` on the upgraded clone and compares query plans with a clone that was not upgraded. A `fail` verdict is a 422
+      description: 'Runs `amcheck` on the upgraded clone and compares query plans with a clone that was not upgraded. A `fail`
+        verdict is a 422
+
         `CHECK_FAILED` with exit code 4 and the result in `data`.
+
+        '
       parameters:
-      - *id001
+      - $ref: '#/components/parameters/CloneId'
       - $ref: '#/components/parameters/RequestId'
       requestBody:
         required: true
@@ -1647,7 +1395,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/Config
+              $ref: '#/components/schemas/Config'
       responses:
         '200':
           $ref: '#/components/responses/Config'
@@ -1688,7 +1436,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/Connection
+              $ref: '#/components/schemas/SourceTestConnection'
       responses:
         '200':
           $ref: '#/components/responses/TestConnectionResponse'
@@ -1711,7 +1459,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/ProbeSourceRequest
+              $ref: '#/components/schemas/ProbeSourceRequest'
       responses:
         '200':
           $ref: '#/components/responses/ProposedConfig'
@@ -1761,6 +1509,725 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/WSToken'
+        default:
+          $ref: '#/components/responses/Error'
+  /clone/{id}/checkpoints:
+    get:
+      operationId: listCheckpointsAlias
+      summary: List the checkpoints of a clone
+      tags:
+      - checkpoints
+      x-dblab-feature: checkpoints
+      parameters:
+      - $ref: '#/components/parameters/CloneId'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/CheckpointList'
+        default:
+          $ref: '#/components/responses/Error'
+  /verify-migration/analyze:
+    post:
+      operationId: analyzeMigration
+      summary: Statically analyze a migration without touching a clone
+      tags:
+      - migration-verdicts
+      x-dblab-feature: migration-verdicts
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyMigration'
+      responses:
+        '200':
+          $ref: '#/components/responses/MigrationVerdict'
+        default:
+          $ref: '#/components/responses/Error'
+  /joe/format:
+    post:
+      operationId: joeFormat
+      summary: Format a Postgres EXPLAIN JSON plan
+      tags:
+      - joe
+      x-dblab-feature: joe
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type:
+              - object
+              - array
+      responses:
+        '200':
+          $ref: '#/components/responses/JoeFormat'
+        default:
+          $ref: '#/components/responses/Error'
+  /parity/matrix:
+    get:
+      operationId: getParityMatrix
+      summary: Get supported PostgreSQL majors, architectures, PG19 extensions and glibc matrix
+      tags:
+      - parity
+      x-dblab-feature: parity
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/ParityMatrix'
+        default:
+          $ref: '#/components/responses/Error'
+  /parity/check:
+    post:
+      operationId: checkParity
+      summary: Check PostgreSQL minor, glibc, collation and extension parity against a source
+      tags:
+      - parity
+      x-dblab-feature: parity
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ParityCheckRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/ParityCheck'
+        default:
+          $ref: '#/components/responses/Error'
+  /sync/health:
+    get:
+      operationId: getSyncHealth
+      summary: Get physical sync lag health, samples and tuning recommendations
+      tags:
+      - parity
+      x-dblab-feature: parity
+      parameters:
+      - name: host_ram_gb
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: pg_major
+        in: query
+        required: false
+        schema:
+          type: integer
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/SyncHealth'
+        default:
+          $ref: '#/components/responses/Error'
+  /sync/health/sample:
+    post:
+      operationId: postSyncHealthSample
+      summary: Record a sync lag health sample and evaluate alert state
+      tags:
+      - parity
+      x-dblab-feature: parity
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncHealthSampleRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/SyncHealth'
+        default:
+          $ref: '#/components/responses/Error'
+  /supabase/branch/{id}/stack:
+    get:
+      operationId: getSupabaseStack
+      summary: Get the Supabase companion stack of a branch
+      tags:
+      - supabase
+      x-dblab-feature: supabase
+      parameters:
+      - $ref: '#/components/parameters/SupabaseBranchId'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/SupabaseStack'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: upsertSupabaseStack
+      summary: Start or update the Supabase companion stack of a branch
+      tags:
+      - supabase
+      x-dblab-feature: supabase
+      parameters:
+      - $ref: '#/components/parameters/SupabaseBranchId'
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartSupabaseStack'
+      responses:
+        '200':
+          $ref: '#/components/responses/SupabaseStack'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteSupabaseStack
+      summary: Stop and remove the Supabase companion stack of a branch
+      tags:
+      - supabase
+      x-dblab-feature: supabase
+      parameters:
+      - $ref: '#/components/parameters/SupabaseBranchId'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/Empty'
+        default:
+          $ref: '#/components/responses/Error'
+  /supabase/branch/{id}/auth-as:
+    post:
+      operationId: supabaseAuthAs
+      summary: Mint an impersonation JWT for a Supabase branch user or role
+      tags:
+      - supabase
+      x-dblab-feature: supabase
+      parameters:
+      - $ref: '#/components/parameters/SupabaseBranchId'
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthAs'
+      responses:
+        '200':
+          $ref: '#/components/responses/AuthAsResult'
+        default:
+          $ref: '#/components/responses/Error'
+  /supabase/branch/{id}/inbox:
+    get:
+      operationId: getSupabaseInbox
+      summary: Read mail captured by the branch Mailpit inbox
+      tags:
+      - supabase
+      x-dblab-feature: supabase
+      parameters:
+      - $ref: '#/components/parameters/SupabaseBranchId'
+      - name: latest
+        in: query
+        required: false
+        schema:
+          type: boolean
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/Inbox'
+        default:
+          $ref: '#/components/responses/Error'
+  /supabase/branch/{id}/sinks/apply:
+    post:
+      operationId: applySupabaseSinks
+      summary: Apply safe side-effect sinks (mail, webhooks, pg_net) on a Supabase branch
+      tags:
+      - supabase
+      x-dblab-feature: supabase
+      parameters:
+      - $ref: '#/components/parameters/SupabaseBranchId'
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SupabaseSinksApplyRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/SupabaseSinksApply'
+        default:
+          $ref: '#/components/responses/Error'
+  /supabase/branch/{id}/storage/{bucket}/{key}:
+    get:
+      operationId: getSupabaseStorageObject
+      summary: Read an object through the branch Supabase Storage copy-on-write proxy
+      tags:
+      - supabase
+      x-dblab-feature: supabase
+      parameters:
+      - $ref: '#/components/parameters/SupabaseBranchId'
+      - $ref: '#/components/parameters/StorageBucket'
+      - $ref: '#/components/parameters/StorageKey'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Proxied storage object response.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        default:
+          $ref: '#/components/responses/Error'
+    head:
+      operationId: headSupabaseStorageObject
+      summary: Check object metadata through the branch Supabase Storage overlay proxy
+      tags:
+      - supabase
+      x-dblab-feature: supabase
+      parameters:
+      - $ref: '#/components/parameters/SupabaseBranchId'
+      - $ref: '#/components/parameters/StorageBucket'
+      - $ref: '#/components/parameters/StorageKey'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: OK
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+        default:
+          $ref: '#/components/responses/Error'
+    put:
+      operationId: putSupabaseStorageObject
+      summary: Write an object into the branch Supabase Storage overlay
+      tags:
+      - supabase
+      x-dblab-feature: supabase
+      parameters:
+      - $ref: '#/components/parameters/SupabaseBranchId'
+      - $ref: '#/components/parameters/StorageBucket'
+      - $ref: '#/components/parameters/StorageKey'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Proxied storage object response.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: postSupabaseStorageObject
+      summary: Upload an object into the branch Supabase Storage overlay
+      tags:
+      - supabase
+      x-dblab-feature: supabase
+      parameters:
+      - $ref: '#/components/parameters/SupabaseBranchId'
+      - $ref: '#/components/parameters/StorageBucket'
+      - $ref: '#/components/parameters/StorageKey'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Proxied storage object response.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: deleteSupabaseStorageObject
+      summary: Delete an object in the branch Supabase Storage overlay
+      tags:
+      - supabase
+      x-dblab-feature: supabase
+      parameters:
+      - $ref: '#/components/parameters/SupabaseBranchId'
+      - $ref: '#/components/parameters/StorageBucket'
+      - $ref: '#/components/parameters/StorageKey'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/Empty'
+        default:
+          $ref: '#/components/responses/Error'
+  /masking/discover:
+    post:
+      operationId: discoverMaskingPii
+      summary: Discover likely PII columns in a database schema
+      tags:
+      - masking
+      x-dblab-feature: masking
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MaskingDiscoverRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/MaskingDiscover'
+        default:
+          $ref: '#/components/responses/Error'
+  /masking/subset-plan:
+    post:
+      operationId: planMaskingSubset
+      summary: Build a referentially intact subsetting plan for a schema
+      tags:
+      - masking
+      x-dblab-feature: masking
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MaskingSubsetPlanRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/MaskingSubsetPlan'
+        default:
+          $ref: '#/components/responses/Error'
+  /clone/{id}/subclones:
+    get:
+      operationId: listSubclones
+      summary: List the subclones of a clone
+      tags:
+      - subclones
+      x-dblab-feature: subclones
+      parameters:
+      - $ref: '#/components/parameters/CloneId'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/SubcloneList'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createSubclones
+      summary: Create subclones inside a clone
+      tags:
+      - subclones
+      x-dblab-feature: subclones
+      parameters:
+      - $ref: '#/components/parameters/CloneId'
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSubclones'
+      responses:
+        '201':
+          $ref: '#/components/responses/SubcloneList'
+        default:
+          $ref: '#/components/responses/Error'
+  /clone/{id}/subclones/{db}:
+    delete:
+      operationId: deleteSubclone
+      summary: Delete a subclone
+      tags:
+      - subclones
+      x-dblab-feature: subclones
+      parameters:
+      - $ref: '#/components/parameters/CloneId'
+      - $ref: '#/components/parameters/SubcloneDb'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/Empty'
+        default:
+          $ref: '#/components/responses/Error'
+  /clone/{id}/subclones/{db}/reset:
+    post:
+      operationId: resetSubclone
+      summary: Recreate a subclone from its template database
+      tags:
+      - subclones
+      x-dblab-feature: subclones
+      parameters:
+      - $ref: '#/components/parameters/CloneId'
+      - $ref: '#/components/parameters/SubcloneDb'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/Subclone'
+        default:
+          $ref: '#/components/responses/Error'
+  /governance/provenance/{id}:
+    get:
+      operationId: getProvenance
+      summary: Get provenance metadata for a clone, branch or snapshot
+      tags:
+      - governance
+      x-dblab-feature: governance
+      parameters:
+      - $ref: '#/components/parameters/ProvenanceEntityId'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/Provenance'
+        default:
+          $ref: '#/components/responses/Error'
+  /governance/evaluate:
+    post:
+      operationId: evaluateGovernancePolicy
+      summary: Evaluate governance quotas and masked-only policy for a clone or pull action
+      tags:
+      - governance
+      x-dblab-feature: governance
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GovernanceEvaluateRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/GovernanceDecision'
+        default:
+          $ref: '#/components/responses/Error'
+  /pull/manifest/{branch}:
+    get:
+      operationId: getPullManifest
+      summary: Get the ZFS snapshot pull manifest for a branch
+      tags:
+      - pull
+      x-dblab-feature: pull
+      parameters:
+      - $ref: '#/components/parameters/PullBranch'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/PullManifest'
+        default:
+          $ref: '#/components/responses/Error'
+  /pull/stream:
+    get:
+      operationId: getPullStream
+      summary: Stream a full, incremental or resumed ZFS send payload
+      tags:
+      - pull
+      x-dblab-feature: pull
+      parameters:
+      - name: branch
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: target_guid
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: base_guid
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: resume_token
+        in: query
+        required: false
+        schema:
+          type: string
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Raw ZFS send stream (no envelope).
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        default:
+          $ref: '#/components/responses/Error'
+  /pull/remotes:
+    get:
+      operationId: listPullRemotes
+      summary: List configured pull remotes
+      tags:
+      - pull
+      x-dblab-feature: pull
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/RemoteList'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: addPullRemote
+      summary: Add a pull remote
+      tags:
+      - pull
+      x-dblab-feature: pull
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddRemote'
+      responses:
+        '201':
+          $ref: '#/components/responses/Remote'
+        default:
+          $ref: '#/components/responses/Error'
+  /pull/remotes/{name}:
+    delete:
+      operationId: deletePullRemote
+      summary: Delete a pull remote
+      tags:
+      - pull
+      x-dblab-feature: pull
+      parameters:
+      - $ref: '#/components/parameters/RemoteName'
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/Empty'
+        default:
+          $ref: '#/components/responses/Error'
+  /pull/sync:
+    post:
+      operationId: syncPull
+      summary: Pull a branch incrementally from a configured remote
+      tags:
+      - pull
+      x-dblab-feature: pull
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PullSyncRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/PullSync'
+        default:
+          $ref: '#/components/responses/Error'
+  /clone/{id}/upgrade/skip-release:
+    post:
+      operationId: skipReleaseUpgradeClone
+      summary: Plan or start a skip-release PostgreSQL major upgrade on a clone
+      tags:
+      - clone-upgrade
+      x-dblab-feature: clone-upgrade
+      parameters:
+      - $ref: '#/components/parameters/CloneId'
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SkipReleaseUpgradeRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/SkipReleaseUpgrade'
+        '202':
+          $ref: '#/components/responses/SkipReleaseUpgrade'
+        default:
+          $ref: '#/components/responses/Error'
+  /cloud/plan-config:
+    post:
+      operationId: planCloudConfig
+      summary: Plan a multi-cloud DBLab deployment configuration and NVMe layout
+      tags:
+      - cloud
+      x-dblab-feature: cloud
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CloudPlanConfigRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/CloudPlanConfig'
+        default:
+          $ref: '#/components/responses/Error'
+  /plans/history:
+    get:
+      operationId: listPlanHistory
+      summary: List recorded query execution plans
+      tags:
+      - plan-history
+      x-dblab-feature: plan-history
+      parameters:
+      - name: fingerprint
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: query
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+      - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          $ref: '#/components/responses/PlanHistoryList'
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: recordPlanHistory
+      summary: Record a query execution plan in linked plan history
+      tags:
+      - plan-history
+      x-dblab-feature: plan-history
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlanHistoryRecordRequest'
+      responses:
+        '201':
+          $ref: '#/components/responses/PlanHistoryEntry'
         default:
           $ref: '#/components/responses/Error'
 components:
@@ -1843,6 +2310,51 @@ components:
       schema:
         type: string
         pattern: ^[A-Za-z0-9._-]{1,64}$
+    SubcloneDb:
+      name: db
+      in: path
+      required: true
+      description: Subclone database name.
+      schema:
+        type: string
+        pattern: ^[a-z_][a-z0-9_]{0,62}$
+    SupabaseBranchId:
+      name: id
+      in: path
+      required: true
+      description: Branch or clone ID for the Supabase companion stack.
+      schema:
+        type: string
+        pattern: ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$
+    StorageBucket:
+      name: bucket
+      in: path
+      required: true
+      description: Supabase Storage bucket name.
+      schema:
+        type: string
+    StorageKey:
+      name: key
+      in: path
+      required: true
+      description: Object key within the storage bucket.
+      schema:
+        type: string
+    PullBranch:
+      name: branch
+      in: path
+      required: true
+      description: Branch name to fetch a ZFS pull manifest for.
+      schema:
+        type: string
+        pattern: ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$
+    ProvenanceEntityId:
+      name: id
+      in: path
+      required: true
+      description: Clone, branch, or snapshot ID.
+      schema:
+        type: string
   headers:
     RequestId:
       description: Id of the request, the same as `requestId` in the body.
@@ -1889,7 +2401,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/BillingStatus
+                  $ref: '#/components/schemas/BillingStatus'
     BranchList:
       description: OK
       headers:
@@ -1907,7 +2419,7 @@ components:
                 data:
                   type: array
                   items:
-                    $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/Branch
+                    $ref: '#/components/schemas/Branch'
     Capabilities:
       description: OK
       headers:
@@ -1989,7 +2501,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/Clone
+                  $ref: '#/components/schemas/Clone'
     CloneList:
       description: OK
       headers:
@@ -2007,7 +2519,7 @@ components:
                 data:
                   type: array
                   items:
-                    $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/Clone
+                    $ref: '#/components/schemas/Clone'
     CloneUpgradePlan:
       description: The upgrade started.
       headers:
@@ -2023,7 +2535,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/CloneUpgradePlan
+                  $ref: '#/components/schemas/CloneUpgradePlan'
     Config:
       description: OK
       headers:
@@ -2039,23 +2551,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/Config
-    CreatedSnapshot:
-      description: OK
-      headers:
-        X-Request-Id:
-          $ref: '#/components/headers/RequestId'
-      content:
-        application/json:
-          schema:
-            allOf:
-            - $ref: '#/components/schemas/Success'
-            - type: object
-              required:
-              - data
-              properties:
-                data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/CreatedSnapshot
+                  $ref: '#/components/schemas/Config'
     Diff:
       description: OK
       headers:
@@ -2073,7 +2569,7 @@ components:
                 data:
                   $ref: '#/components/schemas/Diff'
     Empty:
-      description: The clone is being deleted.
+      description: OK
       headers:
         X-Request-Id:
           $ref: '#/components/headers/RequestId'
@@ -2096,7 +2592,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/Engine
+                  $ref: '#/components/schemas/Engine'
     FullRefresh:
       description: OK
       headers:
@@ -2112,7 +2608,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/FullRefresh
+                  $ref: '#/components/schemas/FullRefresh'
     GovernancePolicy:
       description: OK
       headers:
@@ -2176,7 +2672,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/Instance
+                  $ref: '#/components/schemas/Instance'
     JoeResult:
       description: OK
       headers:
@@ -2308,7 +2804,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/ObservationSession
+                  $ref: '#/components/schemas/ObservationSession'
     ObservationSummaryArtifact:
       description: OK
       headers:
@@ -2324,7 +2820,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/ObservationSummaryArtifact
+                  $ref: '#/components/schemas/ObservationSummaryArtifact'
     Parity:
       description: OK
       headers:
@@ -2356,7 +2852,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/ProposedConfig
+                  $ref: '#/components/schemas/ProposedConfig'
     Provenance:
       description: OK
       headers:
@@ -2438,7 +2934,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/ResponseStatus
+                  $ref: '#/components/schemas/ResponseStatus'
     Retrieving:
       description: OK
       headers:
@@ -2454,7 +2950,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/Retrieving
+                  $ref: '#/components/schemas/Retrieving'
     RewindResult:
       description: OK
       headers:
@@ -2486,7 +2982,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/Snapshot
+                  $ref: '#/components/schemas/Snapshot'
     SnapshotDetails:
       description: OK
       headers:
@@ -2502,7 +2998,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/SnapshotDetails
+                  $ref: '#/components/schemas/SnapshotDetails'
     SnapshotDetailsList:
       description: OK
       headers:
@@ -2520,7 +3016,7 @@ components:
                 data:
                   type: array
                   items:
-                    $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/SnapshotDetails
+                    $ref: '#/components/schemas/SnapshotDetails'
     SnapshotList:
       description: OK
       headers:
@@ -2538,7 +3034,7 @@ components:
                 data:
                   type: array
                   items:
-                    $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/Snapshot
+                    $ref: '#/components/schemas/Snapshot'
     Subclone:
       description: OK
       headers:
@@ -2604,7 +3100,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/TestConnectionResponse
+                  $ref: '#/components/schemas/TestConnectionResponse'
     UpdateBranchResponse:
       description: OK
       headers:
@@ -2620,7 +3116,7 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/UpdateBranchResponse
+                  $ref: '#/components/schemas/UpdateBranchResponse'
     UpgradePreflight:
       description: The clone can be upgraded.
       headers:
@@ -2668,7 +3164,233 @@ components:
               - data
               properties:
                 data:
-                  $ref: ./swagger-spec/dblab_openapi.yaml#/components/schemas/WSToken
+                  $ref: '#/components/schemas/WSToken'
+    SkipReleaseUpgrade:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/SkipReleaseUpgradeResponse'
+    JoeFormat:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/JoeFormatResponse'
+    ParityMatrix:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/ParityMatrix'
+    ParityCheck:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/ParityCheckResponse'
+    SyncHealth:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/SyncHealthResponse'
+    SupabaseSinksApply:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/SupabaseSinksApplyResponse'
+    MaskingDiscover:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/MaskingDiscoverResponse'
+    MaskingSubsetPlan:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/MaskingSubsetPlanResponse'
+    GovernanceDecision:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/GovernanceDecision'
+    PullManifest:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/PullManifest'
+    PullSync:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/PullSyncResult'
+    CloudPlanConfig:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/CloudPlanConfigResponse'
+    PlanHistoryEntry:
+      description: Created
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/PlanHistoryEntry'
+    PlanHistoryList:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/PlanHistoryEntry'
   schemas:
     Envelope:
       type: object
@@ -2727,34 +3449,56 @@ components:
       - 2
       - 3
       - 4
-      description: |
-        The exit code a command-line client returns for this response.
+      description: 'The exit code a command-line client returns for this response.
+
 
         - `0`: success.
+
         - `1`: the engine failed. The same request may succeed later.
+
         - `2`: validation or compatibility error. Change the request.
+
         - `3`: a human has to act first. `error.actionRequiredUrl` holds the page when the engine knows it.
+
         - `4`: a policy check refused the request or a check did not pass. Do not retry the same request.
+
+        '
     ErrorCode:
       type: string
-      description: |
-        Stable error code. Each code has one HTTP status and one exit code.
+      description: 'Stable error code. Each code has one HTTP status and one exit code.
+
 
         | code | HTTP | exit |
+
         |---|---|---|
+
         | `BAD_REQUEST` | 400 | 2 |
+
         | `UNAUTHORIZED` | 401 | 3 |
+
         | `ACTION_REQUIRED` | 403 | 3 |
+
         | `POLICY_DENIED` | 403 | 4 |
+
         | `NOT_FOUND` | 404 | 2 |
+
         | `METHOD_NOT_ALLOWED` | 405 | 2 |
+
         | `CONFLICT` | 409 | 2 |
+
         | `PAYLOAD_TOO_LARGE` | 413 | 2 |
+
         | `UNSUPPORTED_MEDIA_TYPE` | 415 | 2 |
+
         | `INCOMPATIBLE` | 422 | 2 |
+
         | `CHECK_FAILED` | 422 | 4 |
+
         | `INTERNAL_ERROR` | 500 | 1 |
+
         | `UNAVAILABLE` | 503 | 1 |
+
+        '
       enum:
       - BAD_REQUEST
       - UNAUTHORIZED
@@ -2950,10 +3694,13 @@ components:
           type: string
         status:
           type: string
-          description: |
-            `available`: the engine serves every endpoint and meets every requirement.
+          description: '`available`: the engine serves every endpoint and meets every requirement.
+
             `partial`: the engine serves some endpoints; check `endpoints[].available`.
+
             `unavailable`: the engine serves no endpoint of the feature, or a requirement is not met.
+
+            '
           enum:
           - available
           - partial
@@ -3558,10 +4305,13 @@ components:
       properties:
         profile:
           type: string
-          description: |
-            `db`: the Postgres clone only.
+          description: '`db`: the Postgres clone only.
+
             `api`: adds PostgREST, GoTrue Auth and a mail catcher for this clone.
+
             `full`: adds Realtime, Storage and Edge Functions.
+
+            '
           enum:
           - db
           - api
@@ -4168,3 +4918,1170 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Check'
+    SourceTestConnection:
+      type: object
+      properties:
+        host:
+          type: string
+        port:
+          type: string
+        dbname:
+          type: string
+        username:
+          type: string
+        password:
+          type: string
+        db_list:
+          type: array
+          items:
+            type: string
+    StopObservationRequest:
+      type: object
+      properties:
+        clone_id:
+          type: string
+        overall_error:
+          type: boolean
+    Instance:
+      type: object
+      properties:
+        status:
+          anyOf:
+          - $ref: '#/components/schemas/Status'
+          - type: 'null'
+        engine:
+          $ref: '#/components/schemas/Engine'
+        pools:
+          type:
+          - array
+          - 'null'
+          items:
+            $ref: '#/components/schemas/PoolEntry'
+        cloning:
+          $ref: '#/components/schemas/Cloning'
+        retrieving:
+          $ref: '#/components/schemas/Retrieving'
+        provisioner:
+          $ref: '#/components/schemas/Provisioner'
+        synchronization:
+          anyOf:
+          - $ref: '#/components/schemas/Synchronization'
+          - type: 'null'
+        cloneUpgrade:
+          $ref: '#/components/schemas/CloneUpgrade'
+    SnapshotDetails:
+      type: object
+      properties:
+        id:
+          type: string
+        parent:
+          type: string
+        child:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        branch:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        root:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        dataStateAt:
+          type: string
+          description: Data state time in UTC, formatted as YYYYMMDDHHMMSS
+          example: '20230509212711'
+        message:
+          type: string
+        dataset:
+          type: string
+        clones:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        protected:
+          type: boolean
+          description: Whether the snapshot is protected from deletion (manual, retention, and auto-deletion).
+        protectedTill:
+          type: string
+          format: date-time
+          description: Time until which the snapshot is protected; omitted means indefinite when protected, or none.
+        deleteAt:
+          type: string
+          format: date-time
+          description: Scheduled auto-deletion time; omitted means none. Mutually exclusive with protection.
+    Branch:
+      type: object
+      properties:
+        name:
+          type: string
+        baseDataset:
+          type: string
+        parent:
+          type: string
+        dataStateAt:
+          type: string
+          description: Data state time in UTC, formatted as YYYYMMDDHHMMSS
+          example: '20230509212711'
+        snapshotID:
+          type: string
+        dataset:
+          type: string
+        numSnapshots:
+          type: integer
+        protected:
+          type: boolean
+          description: Whether the branch is protected from deletion (manual and auto-deletion).
+        protectedTill:
+          type: string
+          format: date-time
+          description: Time until which the branch is protected; omitted means indefinite when protected, or none.
+        deleteAt:
+          type: string
+          format: date-time
+          description: Scheduled auto-deletion time; omitted means none. Mutually exclusive with protection.
+    StartObservationRequest:
+      type: object
+      properties:
+        clone_id:
+          type: string
+        config:
+          $ref: '#/components/schemas/ObservationConfig'
+        tags:
+          type: object
+          additionalProperties:
+            type: string
+        db_name:
+          type: string
+    UpgradeClone:
+      type: object
+      description: 'Object defining how a clone is upgraded. The target version is not part of it: it follows from provision.pgUpgradeImage
+        and is reported by GET /status as cloneUpgrade.targetVersion'
+      properties:
+        dockerImage:
+          type: string
+          description: Image the upgraded clone runs. When omitted, the engine substitutes the major in the clone's current
+            image tag and keeps every other tag component. When its tag names a major, that major has to be the one the instance
+            upgrades to
+          example: postgresai/extended-postgres:17-0.8.0
+    UpdateSnapshot:
+      type: object
+      description: Protection update for a snapshot. Set 'protected' to toggle protection (optionally timed via 'protectionDurationMinutes'),
+        or 'deleteAt' to schedule deletion. The two are mutually exclusive.
+      properties:
+        protected:
+          type: boolean
+          description: Enable or disable deletion protection. Omit to leave unchanged.
+        protectionDurationMinutes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Protection duration in minutes. 0 or omitted means indefinite, unless the server's protectionMaxDurationMinutes
+            cap is set, in which case it is limited to that many minutes.
+        deleteAt:
+          type: string
+          format: date-time
+          description: Schedule deletion at this time. Clears protection. Mutually exclusive with 'protected'.
+    BillingStatus:
+      type: object
+      properties:
+        result:
+          type: string
+        billing_active:
+          type: boolean
+        recognized_org:
+          $ref: '#/components/schemas/RecognizedOrg'
+    ProbeSourceRequest:
+      type: object
+      required:
+      - url
+      properties:
+        url:
+          type: string
+          description: 'Source connection string: a postgresql:// URI or a keyword/value DSN with a single host. It must not
+            contain the password.'
+          example: postgresql://john@db.example.com:5432/app?sslmode=require
+        password:
+          type: string
+    TestConnectionResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          enum:
+          - ok
+          - notice
+          - warning
+          - error
+        result:
+          type: string
+          description: Result code, for example 'ok', 'connection_error', 'query_error', 'missing_extension'
+        message:
+          type: string
+        dbVersion:
+          type: integer
+          description: Major version of the source database, when it could be detected
+        tuningParams:
+          type: object
+          additionalProperties:
+            type: string
+    CloneUpgradePlan:
+      type: object
+      description: What an accepted upgrade request will do
+      properties:
+        targetVersion:
+          type: integer
+          description: PostgreSQL major version the clone is being upgraded to
+          example: 17
+        dockerImage:
+          type: string
+          description: Image the upgraded clone runs
+          example: postgresai/extended-postgres:17-0.8.0
+    Engine:
+      type: object
+      properties:
+        version:
+          type: string
+        edition:
+          type: string
+        billingActive:
+          type: boolean
+        instanceID:
+          type: string
+        startedAt:
+          type: string
+          format: date-time
+        telemetry:
+          type: boolean
+        disableConfigModification:
+          type: boolean
+    ResponseStatus:
+      type: object
+      properties:
+        status:
+          type: string
+        message:
+          type: string
+    ProposedConfig:
+      type: object
+      properties:
+        source:
+          $ref: '#/components/schemas/SourceConnection'
+        detectedProvider:
+          type: string
+        dockerImage:
+          type: string
+        dockerTag:
+          type: string
+        resolvedImage:
+          type: string
+        pgMajorVersion:
+          type: integer
+        collationVersion:
+          type: string
+        databases:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        sharedBuffers:
+          type: string
+        memoryProbed:
+          type: boolean
+        sharedPreloadLibraries:
+          type: string
+        queryTuning:
+          type:
+          - object
+          - 'null'
+          additionalProperties:
+            type: string
+    Retrieving:
+      type: object
+      properties:
+        mode:
+          type: string
+        status:
+          type: string
+        lastRefresh:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        nextRefresh:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        alerts:
+          type:
+          - object
+          - 'null'
+          description: Active alerts keyed by alert type, for example 'refresh_failed' or 'refresh_skipped'
+          additionalProperties:
+            $ref: '#/components/schemas/Alert'
+        activity:
+          anyOf:
+          - $ref: '#/components/schemas/Activity'
+          - type: 'null'
+    ObservationSummaryArtifact:
+      type: object
+      properties:
+        session_id:
+          type: integer
+          format: int64
+        clone_id:
+          type: string
+        duration:
+          type: object
+          properties: {}
+        db_size:
+          type: object
+          properties: {}
+        locks:
+          type: object
+          properties: {}
+        log_errors:
+          type: object
+          properties: {}
+        artifact_types:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+    Snapshot:
+      type: object
+      properties:
+        id:
+          type: string
+        createdAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        dataStateAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        physicalSize:
+          type: integer
+          format: int64
+        logicalSize:
+          type: integer
+          format: int64
+        pool:
+          type: string
+        numClones:
+          type: integer
+          format: int
+        clones:
+          type:
+          - array
+          - 'null'
+          description: IDs of the clones created from the snapshot
+          items:
+            type: string
+        branch:
+          type: string
+        message:
+          type: string
+        protected:
+          type: boolean
+          description: Whether the snapshot is protected from deletion (manual, retention, and auto-deletion).
+        protectedTill:
+          type: string
+          format: date-time
+          description: Time until which the snapshot is protected; omitted means indefinite when protected, or none.
+        deleteAt:
+          type: string
+          format: date-time
+          description: Scheduled auto-deletion time; omitted means none. Mutually exclusive with protection.
+    UpdateBranch:
+      type: object
+      description: Protection update for a branch. Set 'protected' to toggle protection (optionally timed via 'protectionDurationMinutes'),
+        or 'deleteAt' to schedule deletion. The two are mutually exclusive.
+      properties:
+        protected:
+          type: boolean
+          description: Enable or disable deletion protection. Omit to leave unchanged.
+        protectionDurationMinutes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Protection duration in minutes. 0 or omitted means indefinite, unless the server's protectionMaxDurationMinutes
+            cap is set, in which case it is limited to that many minutes.
+        deleteAt:
+          type: string
+          format: date-time
+          description: Schedule deletion at this time. Clears protection. Mutually exclusive with 'protected'.
+    CreateClone:
+      type: object
+      required:
+      - db
+      properties:
+        id:
+          type: string
+        snapshot:
+          type: object
+          properties:
+            id:
+              type: string
+        branch:
+          type: string
+        protected:
+          type: boolean
+        protectionDurationMinutes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Protection duration in minutes. 0 means forever, omit for default duration.
+        db:
+          type: object
+          required:
+          - username
+          - password
+          properties:
+            username:
+              type: string
+            password:
+              type: string
+            restricted:
+              type: boolean
+            db_name:
+              type: string
+        extra_conf:
+          type: object
+          description: Extra PostgreSQL configuration parameters for the clone
+          additionalProperties:
+            type: string
+    ResetClone:
+      type: object
+      properties:
+        snapshotID:
+          type: string
+        latest:
+          type: boolean
+          default: false
+      description: Define what snapshot needs to be used when resetting the clone. 'snapshotID' allows specifying the exact
+        snapshot, while 'latest' allows using the latest snapshot among all available snapshots. The latter method can be
+        helpful when the exact snapshot ID is not known.
+    Config:
+      type: object
+      description: Configuration parameters that can be changed via API, nested as in the configuration file.
+      properties:
+        retrievalMode:
+          type: string
+          enum:
+          - logical
+          - physical
+          - unknown
+          description: Retrieval mode of the instance. GET returns the current mode. POST uses it to decide which retrieval
+            fields are accepted; when omitted, the running mode is used, and fields of the other mode are rejected.
+      additionalProperties: true
+    Clone:
+      type: object
+      properties:
+        id:
+          type: string
+        snapshot:
+          anyOf:
+          - $ref: '#/components/schemas/Snapshot'
+          - type: 'null'
+        branch:
+          type: string
+        revision:
+          type: integer
+        protected:
+          type: boolean
+          default: false
+        protectedTill:
+          type: string
+          format: date-time
+          description: Time when the protection lease expires
+        deleteAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        createdAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        status:
+          $ref: '#/components/schemas/Status'
+        dockerImage:
+          type: string
+          description: Per-clone image override, set by a major upgrade and cleared by a reset. Empty means the clone runs
+            the engine-wide image
+        dbVersion:
+          type: string
+          description: PostgreSQL major version the clone is currently running
+        db:
+          $ref: '#/components/schemas/Database'
+        metadata:
+          $ref: '#/components/schemas/CloneMetadata'
+    FullRefresh:
+      type: object
+      properties:
+        status:
+          type: string
+          example: OK
+        message:
+          type: string
+          example: Full refresh started
+    ObservationSession:
+      type: object
+      properties:
+        session_id:
+          type: integer
+          format: int64
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+        config:
+          $ref: '#/components/schemas/ObservationConfig'
+        tags:
+          type:
+          - object
+          - 'null'
+          additionalProperties:
+            type: string
+        artifacts:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        result:
+          $ref: '#/components/schemas/ObservationResult'
+    WSToken:
+      type: object
+      properties:
+        token:
+          type: string
+          description: WebSocket token
+    UpdateClone:
+      type: object
+      properties:
+        protected:
+          type: boolean
+          default: false
+        protectionDurationMinutes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Protection duration in minutes. 0 means forever, omit for default duration.
+    UpdateBranchResponse:
+      type: object
+      description: Result of a branch protection update. Only the branch name and the protection fields are populated; the
+        other branch attributes are returned empty.
+      properties:
+        name:
+          type: string
+        protected:
+          type: boolean
+          description: Whether the branch is protected from deletion (manual and auto-deletion).
+        protectedTill:
+          type: string
+          format: date-time
+          description: Time until which the branch is protected; omitted means indefinite when protected, or none.
+        deleteAt:
+          type: string
+          format: date-time
+          description: Scheduled auto-deletion time; omitted means none. Mutually exclusive with protection.
+    Cloning:
+      type: object
+      properties:
+        expectedCloningTime:
+          type: number
+          format: double
+        numClones:
+          type: integer
+          format: int64
+        clones:
+          type:
+          - array
+          - 'null'
+          items:
+            $ref: '#/components/schemas/Clone'
+        protectionLeaseDurationMinutes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Default protection lease duration in minutes
+        protectionMaxDurationMinutes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Maximum allowed protection duration in minutes
+    Status:
+      required:
+      - code
+      - message
+      type: object
+      properties:
+        code:
+          type: string
+          description: Status code
+        message:
+          type: string
+          description: Status description
+    PoolEntry:
+      type: object
+      properties:
+        name:
+          type: string
+        mode:
+          type: string
+        dataStateAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        status:
+          type: string
+        cloneList:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        fileSystem:
+          $ref: '#/components/schemas/FileSystem'
+    Synchronization:
+      type: object
+      properties:
+        status:
+          $ref: '#/components/schemas/Status'
+        startedAt:
+          type: string
+          format: date-time
+        lastReplayedLsn:
+          type: string
+        lastReplayedLsnAt:
+          type: string
+          format: date-time
+        replicationLag:
+          type: integer
+        replicationUptime:
+          type: integer
+    CloneUpgrade:
+      type: object
+      description: The clone major upgrade action on this instance. Available folds in everything the upgrade endpoint checks
+        before accepting a request, so a client that hides the action when it is false never offers one that would fail
+      properties:
+        available:
+          type: boolean
+          description: Whether a clone upgrade can be requested on this instance
+          example: true
+        targetVersion:
+          type: integer
+          description: PostgreSQL major version clones are upgraded to. Derived from provision.pgUpgradeImage; absent when
+            the upgrade is unavailable
+          example: 17
+        reason:
+          type: string
+          description: Why the upgrade is unavailable. Always an instance configuration matter, never a property of a particular
+            clone
+          example: clone upgrade is not configured on this instance; set provision.pgUpgradeImage
+    Provisioner:
+      type: object
+      properties:
+        dockerImage:
+          type: string
+        containerConfig:
+          type:
+          - object
+          - 'null'
+          additionalProperties: true
+    ObservationConfig:
+      type: object
+      properties:
+        observation_interval:
+          type: integer
+          format: int64
+        max_lock_duration:
+          type: integer
+          format: int64
+        max_duration:
+          type: integer
+          format: int64
+    RecognizedOrg:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        alias:
+          type: string
+        billing_page:
+          type: string
+        priveleged_until:
+          type: string
+          format: date-time
+    SourceConnection:
+      type: object
+      properties:
+        host:
+          type: string
+        port:
+          type: integer
+        username:
+          type: string
+        dbname:
+          type: string
+    Alert:
+      type: object
+      properties:
+        level:
+          type: string
+          enum:
+          - error
+          - warning
+          - unknown
+        message:
+          type: string
+        lastSeen:
+          type: string
+          format: date-time
+        count:
+          type: integer
+    Activity:
+      type: object
+      properties:
+        source:
+          type: array
+          items:
+            $ref: '#/components/schemas/PGActivityEvent'
+        target:
+          type: array
+          items:
+            $ref: '#/components/schemas/PGActivityEvent'
+    CloneMetadata:
+      type: object
+      properties:
+        cloneDiffSize:
+          type: integer
+          format: int64
+        logicalSize:
+          type: integer
+          format: int64
+        cloningTime:
+          type: number
+          format: double
+        maxIdleMinutes:
+          type: integer
+          format: int64
+        protectionLeaseDurationMinutes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Protection lease duration in minutes
+        protectionMaxDurationMinutes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Maximum allowed protection duration in minutes
+    Database:
+      type: object
+      properties:
+        connStr:
+          type: string
+        host:
+          type: string
+        port:
+          type: string
+        username:
+          type: string
+        password:
+          type: string
+        dbName:
+          type: string
+        ownerUser:
+          type: string
+          description: Authenticated user the clone is bound to, when clone-to-user binding is enabled
+    ObservationResult:
+      type: object
+      properties:
+        status:
+          type: string
+        intervals:
+          type: array
+          items:
+            $ref: '#/components/schemas/ObservationInterval'
+        summary:
+          $ref: '#/components/schemas/ObservationSummary'
+    FileSystem:
+      type: object
+      properties:
+        mode:
+          type: string
+        free:
+          type: integer
+          format: int64
+        size:
+          type: integer
+          format: int64
+        used:
+          type: integer
+          format: int64
+        dataSize:
+          type: integer
+          format: int64
+        usedBySnapshots:
+          type: integer
+          format: int64
+        usedByClones:
+          type: integer
+          format: int64
+        compressRatio:
+          type: number
+          format: double
+    PGActivityEvent:
+      type: object
+      properties:
+        user:
+          type: string
+        query:
+          type: string
+        duration:
+          type: number
+        waitEventType:
+          type: string
+        waitEvent:
+          type: string
+    ObservationInterval:
+      type: object
+      properties:
+        started_at:
+          type: string
+          format: date-time
+        duration:
+          type: number
+          format: double
+        warning:
+          type: string
+    ObservationSummary:
+      type: object
+      properties:
+        total_duration:
+          type: number
+          format: double
+        total_intervals:
+          type: integer
+          format: int
+        warning_intervals:
+          type: integer
+          format: int
+        checklist:
+          $ref: '#/components/schemas/ObservationChecklist'
+    ObservationChecklist:
+      type: object
+      properties:
+        overall_success:
+          type: boolean
+        session_duration_acceptable:
+          type: boolean
+        no_long_dangerous_locks:
+          type: boolean
+    SkipReleaseUpgradeRequest:
+      type: object
+      description: Request to plan or run a skip-release PostgreSQL major upgrade on a clone.
+      properties:
+        sourcePgMajor:
+          type: integer
+        targetPgMajor:
+          type: integer
+        strategy:
+          type: string
+        transferMode:
+          type: string
+        dryRun:
+          type: boolean
+        runVerification:
+          type: boolean
+      additionalProperties: true
+    SkipReleaseUpgradeResponse:
+      type: object
+      properties:
+        plan:
+          type: object
+          additionalProperties: true
+        started:
+          type: boolean
+        upgrade:
+          anyOf:
+          - $ref: '#/components/schemas/CloneUpgradePlan'
+          - type: 'null'
+        notes:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+    JoeFormatResponse:
+      type: object
+      description: Formatted buffers-first query plan visualization output.
+      additionalProperties: true
+    ParityMatrix:
+      type: object
+      properties:
+        supported_pg_majors:
+          type: array
+          items:
+            type: integer
+        supported_arches:
+          type: array
+          items:
+            type: string
+        pg19_extensions:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        glibc_matrix:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+    ParityCheckRequest:
+      type: object
+      properties:
+        source_version:
+          type: string
+        source_version_num:
+          type: integer
+        target_version:
+          type: string
+        target_image:
+          type: string
+        minor_policy:
+          type: string
+        collation_provider:
+          type: string
+        source_locale:
+          type: string
+        source_collation_version:
+          type: string
+        target_collation_version:
+          type: string
+        glibc_version:
+          type: string
+        target_glibc_version:
+          type: string
+        extensions:
+          type: array
+          items:
+            type: string
+        database_size_bytes:
+          type: integer
+        provider:
+          type: string
+        arch:
+          type: string
+        pinned_digest:
+          type: string
+      additionalProperties: true
+    ParityCheckResponse:
+      type: object
+      properties:
+        enriched:
+          type: object
+          additionalProperties: true
+        minor_check:
+          type:
+          - object
+          - 'null'
+          additionalProperties: true
+        collation_check:
+          type: object
+          additionalProperties: true
+        pg19_extensions:
+          type:
+          - object
+          - 'null'
+          additionalProperties: true
+    SyncHealthSampleRequest:
+      type: object
+      properties:
+        replay_lag_seconds:
+          type: number
+        wal_backlog_bytes:
+          type: integer
+        last_replayed_lsn:
+          type: string
+        postgres_up:
+          type:
+          - boolean
+          - 'null'
+        record_restart:
+          type: boolean
+        timestamp:
+          type: string
+          format: date-time
+    SyncHealthResponse:
+      type: object
+      properties:
+        mode:
+          type: string
+        sync:
+          anyOf:
+          - $ref: '#/components/schemas/Synchronization'
+          - type: 'null'
+        health:
+          type: object
+          additionalProperties: true
+        samples:
+          type:
+          - array
+          - 'null'
+          items:
+            type: object
+            additionalProperties: true
+        tuning_recommendation:
+          type: object
+          additionalProperties: true
+    SupabaseSinksApplyRequest:
+      type: object
+      properties:
+        dryRun:
+          type: boolean
+      additionalProperties: true
+    SupabaseSinksApplyResponse:
+      type: object
+      additionalProperties: true
+    MaskingDiscoverRequest:
+      type: object
+      properties:
+        schema:
+          type:
+          - object
+          - 'null'
+          additionalProperties: true
+        base_config_yaml:
+          type: string
+        base_config:
+          type:
+          - object
+          - 'null'
+          additionalProperties: true
+    MaskingDiscoverResponse:
+      type: object
+      additionalProperties: true
+    MaskingSubsetPlanRequest:
+      type: object
+      properties:
+        config_yaml:
+          type: string
+        config:
+          type:
+          - object
+          - 'null'
+          additionalProperties: true
+        subsetting:
+          type:
+          - object
+          - 'null'
+          additionalProperties: true
+        schema:
+          type:
+          - object
+          - 'null'
+          additionalProperties: true
+    MaskingSubsetPlanResponse:
+      type: object
+      additionalProperties: true
+    GovernanceEvaluateRequest:
+      type: object
+      required:
+      - action
+      properties:
+        action:
+          type: string
+          enum:
+          - clone
+          - pull
+        snapshotId:
+          type: string
+        user:
+          type: string
+        agent:
+          type: string
+        requestedStorageBytes:
+          type: integer
+    GovernanceDecision:
+      type: object
+      additionalProperties: true
+    PullManifest:
+      type: object
+      description: Snapshot manifest advertised for incremental ZFS pull.
+      additionalProperties: true
+    PullSyncRequest:
+      type: object
+      description: Request to pull a branch from a configured remote over ZFS send/receive.
+      properties:
+        remote:
+          type: string
+        branch:
+          type: string
+        requireMasked:
+          type: boolean
+      additionalProperties: true
+    PullSyncResult:
+      type: object
+      additionalProperties: true
+    CloudPlanConfigRequest:
+      type: object
+      description: Cloud profile parameters for multi-cloud and NVMe deployment planning.
+      properties:
+        provider:
+          type: string
+        arch:
+          type: string
+        nvmeMode:
+          type: string
+        privateNetwork:
+          type: string
+      additionalProperties: true
+    CloudPlanConfigResponse:
+      type: object
+      additionalProperties: true
+    PlanHistoryRecordRequest:
+      type: object
+      description: Query execution plan entry to store in linked plan history.
+      properties:
+        query:
+          type: string
+        label:
+          type: string
+        plan: {}
+      additionalProperties: true
+    PlanHistoryEntry:
+      type: object
+      properties:
+        id:
+          type: string
+        fingerprint:
+          type: string
+        query:
+          type: string
+        label:
+          type: string
+      additionalProperties: true

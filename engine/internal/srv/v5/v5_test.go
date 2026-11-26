@@ -994,7 +994,8 @@ func TestCapabilities_Report(t *testing.T) {
 	}
 
 	assert.Equal(t, []string{"capabilities", "instance", "snapshots", "clones", "branches", "observation", "admin", "clone-upgrade",
-		"checkpoints", "migration-verdicts", "diff", "joe", "parity", "supabase", "masking", "cdc", "subclones", "governance", "pull"}, ids)
+		"checkpoints", "migration-verdicts", "diff", "joe", "parity", "supabase", "masking", "cdc", "subclones", "governance",
+		"pull", "cloud", "plan-history"}, ids)
 }
 
 func TestCapabilities_StatusFollowsTheRouter(t *testing.T) {
@@ -1006,13 +1007,14 @@ func TestCapabilities_StatusFollowsTheRouter(t *testing.T) {
 
 	checkpoints := func(root *mux.Router) {
 		root.HandleFunc("/clone/{id}/checkpoint", ok).Methods(http.MethodGet, http.MethodPost)
+		root.HandleFunc("/clone/{id}/checkpoints", ok).Methods(http.MethodGet)
 		root.HandleFunc("/clone/{id}/checkpoint/{name}", ok).Methods(http.MethodDelete)
 		root.HandleFunc("/clone/{id}/checkpoint/{name}/rewind", ok).Methods(http.MethodPost)
 	}
 	subclones := func(root *mux.Router) {
-		root.HandleFunc("/clone/{id}/subclone", ok).Methods(http.MethodGet, http.MethodPost)
-		root.HandleFunc("/clone/{id}/subclone/{name}", ok).Methods(http.MethodDelete)
-		root.HandleFunc("/clone/{id}/subclone/{name}/reset", ok).Methods(http.MethodPost)
+		root.HandleFunc("/clone/{id}/subclones", ok).Methods(http.MethodGet, http.MethodPost)
+		root.HandleFunc("/clone/{id}/subclones/{db}", ok).Methods(http.MethodDelete)
+		root.HandleFunc("/clone/{id}/subclones/{db}/reset", ok).Methods(http.MethodPost)
 	}
 	onlyList := func(root *mux.Router) { root.HandleFunc("/clone/{id}/checkpoint", ok).Methods(http.MethodGet) }
 
@@ -1031,11 +1033,11 @@ func TestCapabilities_StatusFollowsTheRouter(t *testing.T) {
 		available int
 	}{
 		{name: "no routes", feature: "checkpoints", runtime: zfs, status: StatusUnavailable},
-		{name: "all routes on zfs", feature: "checkpoints", runtime: zfs, routes: checkpoints, status: StatusAvailable, available: 4},
+		{name: "all routes on zfs", feature: "checkpoints", runtime: zfs, routes: checkpoints, status: StatusAvailable, available: 5},
 		{name: "all routes on lvm", feature: "checkpoints", runtime: lvm, routes: checkpoints, status: StatusUnavailable,
-			unmet: []Requirement{RequireZFS}, available: 4},
+			unmet: []Requirement{RequireZFS}, available: 5},
 		{name: "all routes without a pool", feature: "checkpoints", runtime: Runtime{}, routes: checkpoints, status: StatusUnavailable,
-			unmet: []Requirement{RequireZFS}, available: 4},
+			unmet: []Requirement{RequireZFS}, available: 5},
 		{name: "some routes", feature: "checkpoints", runtime: zfs, routes: onlyList, status: StatusPartial, available: 1},
 		{name: "subclones on postgres 17", feature: "subclones", runtime: withMajor(zfs, 17), routes: subclones, status: StatusUnavailable,
 			unmet: []Requirement{RequirePG18}, available: 4},
@@ -1145,7 +1147,7 @@ func TestCatalog_MatchesOpenAPISpec(t *testing.T) {
 	require.NotEmpty(t, spec.Servers)
 	assert.True(t, strings.HasSuffix(spec.Servers[0].URL, DefaultPrefix))
 
-	methods := map[string]bool{"get": true, "post": true, "put": true, "patch": true, "delete": true}
+	methods := map[string]bool{"get": true, "head": true, "post": true, "put": true, "patch": true, "delete": true}
 	inSpec := map[string]string{}
 
 	for path, item := range spec.Paths {
@@ -1173,4 +1175,48 @@ func TestCatalog_MatchesOpenAPISpec(t *testing.T) {
 	}
 
 	assert.Equal(t, inCatalog, inSpec, "the catalog in capabilities.go and %s describe the same endpoints", specFile)
+
+	// OpenAPI 3.1 strictness: no OpenAPI 3.0 `nullable` keyword and no external refs to the 3.0 spec.
+	var doc any
+	require.NoError(t, yaml.Unmarshal(raw, &doc))
+
+	var check31 func(node any, path string)
+	check31 = func(node any, path string) {
+		switch v := node.(type) {
+		case map[string]any:
+			for k, child := range v {
+				assert.NotEqual(t, "nullable", k, "OpenAPI 3.1 forbids nullable keyword at %s", path)
+
+				if k == "$ref" {
+					ref, _ := child.(string)
+					assert.False(t, strings.Contains(ref, "dblab_openapi.yaml"),
+						"openapi-v5.yaml must not $ref OpenAPI 3.0 spec at %s (%s)", path, ref)
+				}
+
+				check31(child, path+"."+k)
+			}
+		case []any:
+			for i, child := range v {
+				check31(child, fmt.Sprintf("%s[%d]", path, i))
+			}
+		}
+	}
+	check31(doc, "$")
+
+	// Verify REV contract fixes: createSnapshot returns Snapshot and downloadObservationArtifact returns an array.
+	rootMap, ok := doc.(map[string]any)
+	require.True(t, ok)
+
+	pathsMap, ok := rootMap["paths"].(map[string]any)
+	require.True(t, ok)
+
+	snapPost := pathsMap["/snapshot"].(map[string]any)["post"].(map[string]any)
+	snap200 := snapPost["responses"].(map[string]any)["200"].(map[string]any)
+	assert.Equal(t, "#/components/responses/Snapshot", snap200["$ref"])
+
+	dlGet := pathsMap["/observation/download"].(map[string]any)["get"].(map[string]any)
+	dl200 := dlGet["responses"].(map[string]any)["200"].(map[string]any)
+	dlAllOf := dl200["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any)["allOf"].([]any)
+	dlData := dlAllOf[1].(map[string]any)["properties"].(map[string]any)["data"].(map[string]any)
+	assert.Equal(t, "array", dlData["type"])
 }

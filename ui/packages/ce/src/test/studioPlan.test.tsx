@@ -1,18 +1,27 @@
-import { describe, it, expect } from 'vitest'
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+
+const { copyMock, request } = vi.hoisted(() => ({ copyMock: vi.fn(), request: vi.fn() }))
+
+vi.mock('copy-to-clipboard', () => ({ default: copyMock }))
+vi.mock('helpers/request', () => ({ request }))
 
 import {
   buildFlamegraph,
+  buildPgprismPayload,
   classifyHotspot,
   exclusiveBreakdown,
   formatBlocks,
   ioBlocks,
   parsePlan,
+  PGPRISM_URL,
   planToText,
   RawExplain,
   touchedBlocks,
 } from 'App/Studio/lib/plan'
 import { Breakdown, Flamegraph, PlanTotals, PlanTree } from 'App/Studio/panels/Plan/PlanViews'
+import { Studio } from 'App/Studio'
 import { explain } from 'api/v5/demo'
 
 const PLAN: RawExplain = {
@@ -180,5 +189,56 @@ describe('plan views', () => {
     expect(cold.totalBuffers.sharedRead).toBeGreaterThan(0)
     expect(warm.totalBuffers.sharedRead).toBe(0)
     expect(warm.executionTimeMs).toBeLessThan(cold.executionTimeMs)
+  })
+})
+
+describe('pgprism.dev handoff', () => {
+  beforeEach(() => {
+    copyMock.mockReset()
+    request.mockReset()
+  })
+
+  it('builds a pgprism.dev payload with formatted EXPLAIN JSON', () => {
+    const payload = buildPgprismPayload([PLAN], '  select 1;  ')
+    expect(payload.url).toBe(PGPRISM_URL)
+    expect(payload.url).toBe('https://pgprism.dev')
+    expect(payload.query).toBe('select 1;')
+    expect(JSON.parse(payload.planJson)).toEqual([PLAN])
+  })
+
+  it('renders an Open in pgprism.dev link with Console subtitle and copies EXPLAIN JSON on click', async () => {
+    request.mockImplementation((path: string) => {
+      if (path === '/status') return Promise.resolve(new Response(null, { status: 404 }))
+      return Promise.resolve(new Response(null, { status: 404 }))
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/studio/plan']}>
+        <Studio />
+      </MemoryRouter>,
+    )
+
+    // Switch to Demo Mode so Explain runs locally against the demo buffers-first plan.
+    fireEvent.click(await screen.findByRole('button', { name: /demo mode/i }))
+    fireEvent.click(screen.getByRole('button', { name: /^explain$/i }))
+
+    const planCard = await screen.findByRole('region', { name: 'Plan' })
+    const link = within(planCard).getByTestId('open-pgprism-link')
+    expect(link).toHaveAttribute('href', 'https://pgprism.dev')
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    expect(link).toHaveTextContent(/Open in pgprism\.dev/i)
+    expect(within(planCard).getByText(/Console \/ pgprism\.dev/i)).toBeInTheDocument()
+
+    // Local offline plan tree + flamegraph remain rendered alongside the pgprism.dev handoff.
+    expect(screen.getByRole('table', { name: 'plan tree' })).toBeInTheDocument()
+    expect(screen.getByRole('img', { name: 'flamegraph by buffers' })).toBeInTheDocument()
+
+    fireEvent.click(link)
+    await waitFor(() => expect(copyMock).toHaveBeenCalledTimes(1))
+    const copied = JSON.parse(copyMock.mock.calls[0][0] as string)
+    expect(Array.isArray(copied)).toBe(true)
+    expect(copied[0]).toHaveProperty('Plan')
+    expect(link).toHaveTextContent(/Copied · pgprism\.dev/i)
   })
 })
