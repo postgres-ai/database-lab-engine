@@ -14,7 +14,7 @@ import (
 
 // probedMethods are the methods tried to tell an unknown path from a known path asked with the
 // wrong method.
-var probedMethods = []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}
+var probedMethods = []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}
 
 // Config is what the API needs from the engine.
 type Config struct {
@@ -92,6 +92,11 @@ func Mount(root *mux.Router, cfg Config) *API {
 // gorilla/mux template syntax.
 func (a *API) Handle(method, path string, fn HandlerFunc) {
 	a.native.Handle(path, a.cfg.Authorize(Handle(fn))).Methods(method)
+}
+
+// WalkNative walks every endpoint registered directly on this API with Handle.
+func (a *API) WalkNative(fn mux.WalkFunc) error {
+	return a.native.Walk(fn)
 }
 
 // ServeHTTP serves a request whose path starts with the prefix.

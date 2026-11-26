@@ -30,10 +30,16 @@ type v5Reply struct {
 	Error     *v5.Error       `json:"error"`
 }
 
-func newV5TestRouter(token string) *mux.Router {
+func newV5TestServer(token string) (*Server, *mux.Router) {
 	server := &Server{Config: &srvCfg.Config{VerificationToken: token}, engProps: &global.EngineProps{}, Platform: &platform.Service{}}
 
-	return server.newRouter()
+	return server, server.newRouter()
+}
+
+func newV5TestRouter(token string) *mux.Router {
+	_, router := newV5TestServer(token)
+
+	return router
 }
 
 func v5Get(t *testing.T, router http.Handler, target, token string) (int, v5Reply) {
@@ -105,7 +111,7 @@ func TestV5API_CapabilitiesCoverEveryRootRoute(t *testing.T) {
 	// path only, and the health check answers POST only for old monitoring setups.
 	outsideContract := map[string]bool{"GET /instance/logs": true, "POST /healthz": true}
 	templateVar := regexp.MustCompile(`\{[^}]+\}`)
-	router := newV5TestRouter("secret")
+	server, router := newV5TestServer("secret")
 
 	status, reply := v5Get(t, router, "/api/v5/capabilities", "secret")
 	require.Equal(t, http.StatusOK, status)
@@ -126,14 +132,30 @@ func TestV5API_CapabilitiesCoverEveryRootRoute(t *testing.T) {
 		}
 	}
 
-	for _, id := range []string{"capabilities", "instance", "snapshots", "clones", "branches", "observation", "admin"} {
+	// Every feature without a storage-pool or PG-major requirement must report available.
+	for _, id := range []string{
+		"capabilities", "instance", "snapshots", "clones", "branches", "observation", "admin",
+		"clone-upgrade", "migration-verdicts", "diff", "joe", "parity", "supabase",
+		"masking", "cdc", "governance", "cloud", "plan-history",
+	} {
 		assert.Equal(t, v5.StatusAvailable, statuses[id], id)
 	}
 
-	require.NoError(t, router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+	// Storage- and PG18-gated features still have every endpoint mounted on the router.
+	for _, feature := range caps.Features {
+		for _, e := range feature.Routes {
+			assert.True(t, e.Available, "feature %s endpoint %s %s should be mounted", feature.ID, e.Method, e.Path)
+		}
+	}
+
+	checkWalkedRoute := func(route *mux.Route, skipRootAlias bool) error {
 		template, err := route.GetPathTemplate()
-		if err != nil || route.GetHandler() == nil || template == "/" || template == "/api/" || template == v5.DefaultPrefix ||
+		if err != nil || route.GetHandler() == nil || template == "/api/" || template == v5.DefaultPrefix ||
 			template == v5.DefaultPrefix+"/" {
+			return nil
+		}
+
+		if template == "/" && skipRootAlias {
 			return nil
 		}
 
@@ -154,5 +176,47 @@ func TestV5API_CapabilitiesCoverEveryRootRoute(t *testing.T) {
 		}
 
 		return nil
+	}
+
+	// Inspect every root route (registered via HandleFunc, Handle, or subrouters).
+	require.NoError(t, router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+		return checkWalkedRoute(route, true)
 	}))
+
+	// Inspect every native v5 endpoint registered via v5.API.Handle.
+	require.NotNil(t, server.v5API, "v5 API must be mounted")
+	require.NoError(t, server.v5API.WalkNative(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+		return checkWalkedRoute(route, true)
+	}))
+}
+
+func TestV5API_WalkNativeDetectsHandleRoutes(t *testing.T) {
+	server, _ := newV5TestServer("secret")
+	require.NotNil(t, server.v5API)
+
+	server.v5API.Handle(http.MethodPost, "/native-probe", func(*http.Request) (any, error) {
+		return map[string]bool{"ok": true}, nil
+	})
+
+	found := map[string]bool{}
+	require.NoError(t, server.v5API.WalkNative(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+		template, err := route.GetPathTemplate()
+		if err != nil || route.GetHandler() == nil {
+			return nil
+		}
+
+		methods, err := route.GetMethods()
+		if err != nil {
+			methods = []string{http.MethodGet}
+		}
+
+		for _, m := range methods {
+			found[m+" "+template] = true
+		}
+
+		return nil
+	}))
+
+	assert.True(t, found["GET /capabilities"], "built-in native route must be visible")
+	assert.True(t, found["POST /native-probe"], "route added via API.Handle must be visible")
 }

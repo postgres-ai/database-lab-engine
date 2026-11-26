@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import copyToClipboard from 'copy-to-clipboard'
 
 import { ExplainPass, explainQuery, PassMode, Source } from 'api/v5/client'
 import { useStudio } from 'App/Studio/context'
-import { parsePlan, planToText, PlanSummary } from 'App/Studio/lib/plan'
+import { buildPgprismPayload, parsePlan, PGPRISM_URL, planToText, PlanSummary } from 'App/Studio/lib/plan'
 import { btn, Card, CopyButton, ErrorNotice, isSubmitShortcut, Segmented, SourceBadge } from 'App/Studio/components'
 import { CloneSelect } from 'App/Studio/components/CloneSelect'
 
@@ -54,12 +55,21 @@ export const PlanVisualizer = () => {
   const [error, setError] = useState<string | null>(null)
   const [running, setRunning] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [pgprismCopied, setPgprismCopied] = useState(false)
   const generationRef = useRef(0)
+  const pgprismTimerRef = useRef<number | null>(null)
 
   const claims = parseClaims(claimsInput)
   const pass = result.find((p) => p.name === active) ?? result[0]
   const parsed = useMemo(() => safeParse(pass), [pass])
   const canRun = Boolean(clone && sql.trim() && !claims.error && !running)
+
+  useEffect(
+    () => () => {
+      if (pgprismTimerRef.current !== null) window.clearTimeout(pgprismTimerRef.current)
+    },
+    [],
+  )
 
   useEffect(() => {
     generationRef.current += 1
@@ -68,7 +78,17 @@ export const PlanVisualizer = () => {
     setResult([])
     setSource(null)
     setSelectedId(null)
+    setPgprismCopied(false)
   }, [clone?.id, demoMode])
+
+  const openInPgprism = () => {
+    if (!pass) return
+    const payload = buildPgprismPayload(pass.plan, sql)
+    copyToClipboard(payload.planJson)
+    setPgprismCopied(true)
+    if (pgprismTimerRef.current !== null) window.clearTimeout(pgprismTimerRef.current)
+    pgprismTimerRef.current = window.setTimeout(() => setPgprismCopied(false), 1800)
+  }
 
   const run = async () => {
     if (!clone || !canRun) return
@@ -90,7 +110,7 @@ export const PlanVisualizer = () => {
       <Card
         eyebrow="E1 · E4 · E6"
         title="Buffers-first plan"
-        description="EXPLAIN (ANALYZE, BUFFERS) on a thin clone. Read pages first, then time."
+        description="EXPLAIN (ANALYZE, BUFFERS) on a thin clone. Read pages first, then time — or open in Console / pgprism.dev."
         actions={source && <SourceBadge source={source} />}
       >
         <div className={styles.row}>
@@ -134,6 +154,7 @@ export const PlanVisualizer = () => {
       {parsed.summary && pass && (
         <Card
           title="Plan"
+          description="Local offline buffers-first view. For hosted visualization and sharing, open this plan in Console / pgprism.dev."
           actions={
             <div className={styles.row}>
               {result.length > 1 && (
@@ -147,6 +168,16 @@ export const PlanVisualizer = () => {
               <span className={styles.copyGroup}>
                 <CopyButton text={planToText(parsed.summary)} label="Copy text" />
                 <CopyButton text={JSON.stringify(pass.plan, null, 2)} label="Copy JSON" />
+                <a
+                  href={PGPRISM_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={openInPgprism}
+                  title="Copies EXPLAIN JSON to clipboard and opens pgprism.dev"
+                  data-testid="open-pgprism-link"
+                >
+                  {pgprismCopied ? 'Copied · pgprism.dev ↗' : 'Open in pgprism.dev ↗'}
+                </a>
               </span>
             </div>
           }

@@ -37,6 +37,7 @@ import (
 	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/metrics"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
+	v5 "gitlab.com/postgres-ai/database-lab/v3/internal/srv/v5"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/ws"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/telemetry"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/validator"
@@ -87,6 +88,7 @@ type Server struct {
 	joeService       *joe.Service
 	cdcTrackerMu     sync.Mutex
 	cdcTracker       *logicalcdc.StatusTracker
+	v5API            *v5.API
 }
 
 // WSService defines a service to manage web-sockets.

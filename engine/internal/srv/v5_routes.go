@@ -24,7 +24,7 @@ import (
 // before the static file routes. An endpoint that exists only in the v5 contract is registered
 // here, on the value Mount returns.
 func (s *Server) registerV5API(r *mux.Router, authMW *mw.Auth) {
-	v5.Mount(r, v5.Config{
+	s.v5API = v5.Mount(r, v5.Config{
 		Authorize: authMW.Authorized,
 		Engine:    s.v5EngineInfo,
 		Runtime:   s.v5Runtime,
