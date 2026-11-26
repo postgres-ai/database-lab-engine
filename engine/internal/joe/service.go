@@ -27,16 +27,18 @@ const (
 // Service implements embedded Joe multi-session management, explain/plan/exec/reset execution,
 // JSON-to-text formatting, and normalized plan history tracking.
 type Service struct {
-	mu           sync.RWMutex
-	sessions     map[string]*Session
-	historyBuf   []HistoryEntry
-	historyHead  int
-	historyCount int
-	cloning      CloneProvider
-	executor     QueryExecutor
-	nowFn        func() time.Time
-	maxHistory   int
-	maxSessions  int
+	mu              sync.RWMutex
+	sessions        map[string]*Session
+	historyBuf      []HistoryEntry
+	historyHead     int
+	historyCount    int
+	historyBytes    int
+	cloning         CloneProvider
+	executor        QueryExecutor
+	nowFn           func() time.Time
+	maxHistory      int
+	maxHistoryBytes int
+	maxSessions     int
 }
 
 // NewService creates a new embedded Joe service. If executor is nil, a pgx/v5 executor backed
@@ -51,13 +53,14 @@ func NewService(cloning CloneProvider, executor QueryExecutor) *Service {
 	}
 
 	return &Service{
-		sessions:    make(map[string]*Session),
-		historyBuf:  make([]HistoryEntry, 0),
-		cloning:     cloning,
-		executor:    executor,
-		nowFn:       func() time.Time { return time.Now().UTC() },
-		maxHistory:  defaultMaxHistory,
-		maxSessions: defaultMaxSessions,
+		sessions:        make(map[string]*Session),
+		historyBuf:      make([]HistoryEntry, 0),
+		cloning:         cloning,
+		executor:        executor,
+		nowFn:           func() time.Time { return time.Now().UTC() },
+		maxHistory:      defaultMaxHistory,
+		maxHistoryBytes: defaultMaxHistoryBytes,
+		maxSessions:     defaultMaxSessions,
 	}
 }
 

@@ -146,6 +146,11 @@ func (s *Server) verifyMigration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := s.authorizeCloneAccess(r, clone); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
 	if req.DBName != "" {
 		clone.DB.DBName = req.DBName
 	}

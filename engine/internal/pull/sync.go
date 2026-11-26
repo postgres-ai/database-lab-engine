@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
@@ -23,6 +25,9 @@ const (
 	verificationTokenHeader = "Verification-Token"
 	maxManifestBytes        = 4 << 20
 	maxErrorBodyBytes       = 16 * 1024
+	pullDialTimeout         = 30 * time.Second
+	pullKeepAlive           = 30 * time.Second
+	maxPullRedirects        = 5
 )
 
 // ErrNonFastForward is returned when a pull would move a local branch head to a snapshot
@@ -43,20 +48,92 @@ type Syncer struct {
 	ProgressInterval int64
 }
 
-// NewSyncer creates a Syncer with sensible defaults.
+// NewSyncer creates a Syncer with sensible defaults and an SSRF-hardened HTTP client.
 func NewSyncer(
 	remotes *RemoteStore,
 	streamRunner runners.StreamRunner,
 	localEnv LocalEnv,
 	defaultDataset string,
 ) *Syncer {
-	return &Syncer{
+	s := &Syncer{
 		Remotes:        remotes,
 		StreamRunner:   streamRunner,
-		HTTPClient:     &http.Client{},
 		LocalEnv:       localEnv,
 		DefaultDataset: DefaultReceiveDataset(defaultDataset),
 		HoldTTL:        DefaultHoldTTL,
+	}
+	s.HTTPClient = newPullHTTPClient(s.allowLoopback)
+
+	return s
+}
+
+// newPullHTTPClient builds an HTTP client that enforces dial-time IP checks via net.Dialer.Control
+// so DNS rebinding or redirects cannot reach loopback, RFC 1918 private, link-local, or CGNAT IPs.
+func newPullHTTPClient(allowLoopback func() bool) *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   pullDialTimeout,
+		KeepAlive: pullKeepAlive,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return fmt.Errorf("blocked dial to invalid address %q: %w", address, err)
+			}
+
+			ip := net.ParseIP(host)
+			if ip == nil {
+				return fmt.Errorf("blocked dial to non-IP address %q", address)
+			}
+
+			allow := allowLoopback != nil && allowLoopback()
+
+			return validateRemoteIP(ip, allow)
+		},
+	}
+
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+
+	transport.DialContext = dialer.DialContext
+
+	return &http.Client{
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxPullRedirects {
+				return errors.New("too many redirects")
+			}
+
+			allow := allowLoopback != nil && allowLoopback()
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("blocked redirect to disallowed scheme %q", req.URL.Scheme)
+			}
+
+			if req.URL.User != nil {
+				return errors.New("blocked redirect with embedded credentials")
+			}
+
+			host := strings.ToLower(strings.TrimSpace(req.URL.Hostname()))
+			if host == "" {
+				return errors.New("blocked redirect to empty host")
+			}
+
+			if host == "metadata.google.internal" || host == "metadata.goog" || strings.HasSuffix(host, ".internal.metadata") {
+				return errors.New("blocked redirect to cloud metadata host")
+			}
+
+			if (host == "localhost" || strings.HasSuffix(host, ".localhost")) && !allow {
+				return errors.New("blocked redirect to loopback host")
+			}
+
+			if ip := net.ParseIP(host); ip != nil {
+				return validateRemoteIP(ip, allow)
+			}
+
+			return nil
+		},
 	}
 }
 
@@ -279,7 +356,7 @@ func (s *Syncer) httpClient() *http.Client {
 		return s.HTTPClient
 	}
 
-	return http.DefaultClient
+	return newPullHTTPClient(s.allowLoopback)
 }
 
 func (s *Syncer) fetchManifest(
@@ -306,17 +383,19 @@ func (s *Syncer) fetchManifest(
 
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
+
+		return models.SnapshotManifest{}, fmt.Errorf(
+			"remote manifest request failed with HTTP %d (%s)",
+			resp.StatusCode,
+			http.StatusText(resp.StatusCode),
+		)
+	}
+
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes))
 	if err != nil {
 		return models.SnapshotManifest{}, fmt.Errorf("failed to read manifest response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return models.SnapshotManifest{}, fmt.Errorf(
-			"remote manifest request failed (%d): %s",
-			resp.StatusCode,
-			strings.TrimSpace(string(body)),
-		)
 	}
 
 	return UnmarshalManifest(body)
@@ -374,9 +453,13 @@ func (s *Syncer) streamToLocalReceive(
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 
-		return 0, fmt.Errorf("remote stream rejected (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+		return 0, fmt.Errorf(
+			"remote stream request rejected with HTTP %d (%s)",
+			resp.StatusCode,
+			http.StatusText(resp.StatusCode),
+		)
 	}
 
 	res, err := s.StreamRunner.RunStream(ctx, "zfs", recvArgs, runners.StreamOptions{

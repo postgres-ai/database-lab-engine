@@ -38,13 +38,53 @@ type cloneLister func() []*models.Clone
 type diffHandler struct {
 	inspect    cloneInspector
 	listClones cloneLister
+	getClone   func(cloneID string) (*models.Clone, error)
+	authorize  func(r *http.Request, clone *models.Clone) error
 	now        func() time.Time
 }
 
 func (s *Server) registerDiffRoutes(r *mux.Router, authMW *mw.Auth) {
-	h := &diffHandler{inspect: s.inspectClone, listClones: s.listClones, now: time.Now}
+	h := &diffHandler{
+		inspect:    s.inspectClone,
+		listClones: s.listClones,
+		getClone:   s.getCloneByID,
+		authorize:  s.authorizeCloneAccess,
+		now:        time.Now,
+	}
 
 	r.HandleFunc("/diff", authMW.Authorized(h.diffClones)).Methods(http.MethodPost)
+}
+
+func (h *diffHandler) lookupClone(cloneID string) *models.Clone {
+	if h.getClone != nil {
+		if clone, err := h.getClone(cloneID); err == nil && clone != nil {
+			return clone
+		}
+	}
+
+	if h.listClones != nil {
+		for _, c := range h.listClones() {
+			if c != nil && c.ID == cloneID {
+				return c
+			}
+		}
+	}
+
+	return nil
+}
+
+func (h *diffHandler) authorizeCloneByID(r *http.Request, cloneID string) error {
+	clone := h.lookupClone(cloneID)
+	if clone == nil {
+		return nil
+	}
+
+	authFn := h.authorize
+	if authFn == nil {
+		authFn = authorizeCloneAccess
+	}
+
+	return authFn(r, clone)
 }
 
 func (s *Server) listClones() []*models.Clone {
@@ -70,6 +110,16 @@ func (h *diffHandler) diffClones(w http.ResponseWriter, r *http.Request) {
 
 	resolved, err := h.resolveTargets(req)
 	if err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
+	if err := h.authorizeCloneByID(r, resolved.SourceCloneID); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
+	if err := h.authorizeCloneByID(r, resolved.TargetCloneID); err != nil {
 		api.SendError(w, r, err)
 		return
 	}

@@ -118,7 +118,7 @@ func runGenConfig(args []string, stdout, stderr io.Writer) error {
 	mountDir := fs.String("mount-dir", defaultMountDir, "Base mount directory")
 	serverPort := fs.Uint("port", defaultServerPort, "DBLab API port")
 	uiPort := fs.Int("ui-port", defaultUIPort, "Embedded UI port")
-	token := fs.String("token", "", "API verification token (auto-generated if omitted)")
+	token := fs.String("token", os.Getenv("DBLAB_VERIFICATION_TOKEN"), "API verification token (defaults to DBLAB_VERIFICATION_TOKEN; auto-generated if omitted)")
 	platformStr := fs.String("platform", "", "Target platform override: macos-colima | ubuntu")
 	archStr := fs.String("arch", "", "Target arch override: arm64 | amd64")
 	dbImage := fs.String("db-image", "", "Database container image override")
@@ -298,6 +298,7 @@ func runTTLSweep(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	maxParallel := fs.Int("max-parallel", defaultMaxParallel, "Max parallel agent clones policy")
 	prefix := fs.String("prefix", defaultClonePrefix, "Clone ID prefix to sweep")
 	allClones := fs.Bool("all-clones", false, "Sweep all non-protected idle clones regardless of prefix")
+	forceAge := fs.Bool("force-age", false, "Allow destroying clones without deleteAt based solely on creation age when activity is unknown")
 	timeout := fs.Duration("timeout", defaultAPITimeout, "HTTP request timeout")
 	jsonOut := fs.Bool("json", false, "Output sweep report as JSON")
 
@@ -320,10 +321,21 @@ func runTTLSweep(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		return err
 	}
 
+	maxIdleTTL := *idleTTL
+	for _, c := range clones {
+		if c == nil || c.Metadata.MaxIdleMinutes == 0 {
+			continue
+		}
+
+		if cloneMaxIdle := time.Duration(c.Metadata.MaxIdleMinutes) * time.Minute; cloneMaxIdle > maxIdleTTL {
+			maxIdleTTL = cloneMaxIdle
+		}
+	}
+
 	mgr := local.NewAgentCloneManager(local.AgentClonePolicy{
 		MaxParallelClones: *maxParallel,
 		DefaultIdleTTL:    *idleTTL,
-		MaxIdleTTL:        *idleTTL,
+		MaxIdleTTL:        maxIdleTTL,
 		ClonePrefix:       *prefix,
 	}, backend, nil)
 
@@ -345,7 +357,26 @@ func runTTLSweep(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			createdAt = c.CreatedAt.Time
 		}
 
-		if c.DeleteAt != nil && c.DeleteAt.After(now) {
+		cloneTTL := *idleTTL
+		if c.Metadata.MaxIdleMinutes > 0 {
+			if perCloneTTL := time.Duration(c.Metadata.MaxIdleMinutes) * time.Minute; perCloneTTL > cloneTTL {
+				cloneTTL = perCloneTTL
+			}
+		}
+
+		lastActivityAt := createdAt
+
+		switch {
+		case c.DeleteAt != nil && !c.DeleteAt.IsZero():
+			if c.DeleteAt.After(now) {
+				backend.active[c.ID] = true
+			} else if now.Sub(lastActivityAt) < cloneTTL {
+				// Explicit scheduled deletion timestamp has already passed.
+				lastActivityAt = now.Add(-cloneTTL - time.Second)
+			}
+		case !*forceAge:
+			// /status does not report live Postgres session activity; when deleteAt is unset,
+			// fail safe and skip destroying the clone unless --force-age is explicitly requested.
 			backend.active[c.ID] = true
 		}
 
@@ -353,8 +384,8 @@ func runTTLSweep(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			CloneID:        c.ID,
 			AgentID:        c.ID,
 			CreatedAt:      createdAt,
-			LastActivityAt: createdAt,
-			IdleTTL:        *idleTTL,
+			LastActivityAt: lastActivityAt,
+			IdleTTL:        cloneTTL,
 			Protected:      c.IsProtected(),
 		})
 	}

@@ -10,6 +10,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +25,7 @@ import (
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/cloning"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/governance"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
@@ -188,9 +191,11 @@ func newGovFixture(t *testing.T) *govFixture {
 			}, nil
 		},
 		policy:      governance.NewPolicyStore(models.QuotaPolicy{}),
+		policyPath:  filepath.Join(t.TempDir(), "governance_policy.json"),
 		stamper:     governance.NewStamper(nil),
 		subclones:   cloning.NewSubcloneRegistry(),
 		cloneAgents: make(map[string]string),
+		cloneOwners: make(map[string]string),
 		now:         func() time.Time { return now },
 	}
 
@@ -622,4 +627,138 @@ func TestGovernance_RoutesRegisteredOnServer(t *testing.T) {
 		var match mux.RouteMatch
 		assert.True(t, router.Match(httptest.NewRequest(rt.method, rt.path, nil), &match), rt.method+" "+rt.path)
 	}
+}
+
+func TestGovernance_PolicyPersistsAcrossRestartAndFailsClosedOnCorruption(t *testing.T) {
+	policyPath := filepath.Join(t.TempDir(), "governance_policy.json")
+	sha := strings.Repeat("a", 64)
+
+	srv1 := &Server{
+		Config:               &config.Config{VerificationToken: govToken},
+		governancePolicyPath: policyPath,
+	}
+	router1 := srv1.newRouter()
+
+	body := `{"requireMaskedForAgents":true,"requireMaskedForPull":true,"maxClonesPerUser":3,"allowedMaskingShas":["` + sha + `"]}`
+	req := httptest.NewRequest(http.MethodPut, "/governance/policy", strings.NewReader(body))
+	req.Header.Set(mw.VerificationTokenHeader, govToken)
+	rec := httptest.NewRecorder()
+	router1.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// Verify file exists with 0600 permissions.
+	info, err := os.Stat(policyPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+
+	// Simulate engine restart with a brand new Server pointing to the same policy file.
+	srv2 := &Server{
+		Config:               &config.Config{VerificationToken: govToken},
+		governancePolicyPath: policyPath,
+	}
+	router2 := srv2.newRouter()
+
+	getReq := httptest.NewRequest(http.MethodGet, "/governance/policy", nil)
+	getReq.Header.Set(mw.VerificationTokenHeader, govToken)
+	getRec := httptest.NewRecorder()
+	router2.ServeHTTP(getRec, getReq)
+	require.Equal(t, http.StatusOK, getRec.Code)
+
+	var reloaded models.QuotaPolicy
+	require.NoError(t, json.Unmarshal(getRec.Body.Bytes(), &reloaded))
+	assert.True(t, reloaded.RequireMaskedForAgents)
+	assert.True(t, reloaded.RequireMaskedForPull)
+	assert.Equal(t, 3, reloaded.MaxClonesPerUser)
+	assert.Equal(t, []string{sha}, reloaded.AllowedMaskingSHAs)
+
+	// Corrupt policy file on disk must fail closed on restart instead of resetting to permissive defaults.
+	require.NoError(t, os.WriteFile(policyPath, []byte("{corrupt-json"), 0o600))
+
+	srv3 := &Server{
+		Config:               &config.Config{VerificationToken: govToken},
+		governancePolicyPath: policyPath,
+	}
+	pol3 := srv3.getGovernance().policy.Get()
+	assert.True(t, pol3.RequireMaskedForAgents)
+	assert.True(t, pol3.RequireMaskedForPull)
+}
+
+func TestGovernance_ResetCloneEnforcesMaskingPolicy(t *testing.T) {
+	policyPath := filepath.Join(t.TempDir(), "governance_policy.json")
+	s := &Server{
+		Config:               &config.Config{VerificationToken: govToken},
+		governancePolicyPath: policyPath,
+	}
+
+	gov := s.getGovernance()
+	_, err := gov.policy.Set(models.QuotaPolicy{RequireMaskedForAgents: true})
+	require.NoError(t, err)
+
+	// Stamp a masked snapshot while leaving pool@unmasked unstamped.
+	_, err = gov.stamper.Stamp(
+		governance.KindSnapshot, "pool@masked", "",
+		models.Provenance{SnapshotID: "pool@masked", Masked: true},
+	)
+	require.NoError(t, err)
+
+	router := s.newRouter()
+
+	// Agent attempting to reset clone to an unmasked snapshot is rejected with 403 before touching Cloning.
+	req := httptest.NewRequest(http.MethodPost, "/clone/c1/reset", strings.NewReader(`{"snapshotID":"pool@unmasked"}`))
+	req.Header.Set(mw.VerificationTokenHeader, govToken)
+	req.Header.Set(AgentHeader, "agent-1")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+
+	var decision governance.Decision
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &decision))
+	assert.False(t, decision.Allowed)
+	assert.Equal(t, governance.RuleMaskedForAgents, decision.Rule)
+
+	// Clone previously created by an agent is still blocked even if reset omits X-DBLab-Agent.
+	gov.setCloneAgent("c-agent", "agent-1")
+	reqNoHdr := httptest.NewRequest(http.MethodPost, "/clone/c-agent/reset", strings.NewReader(`{"snapshotID":"pool@unmasked"}`))
+	reqNoHdr.Header.Set(mw.VerificationTokenHeader, govToken)
+	recNoHdr := httptest.NewRecorder()
+	router.ServeHTTP(recNoHdr, reqNoHdr)
+	assert.Equal(t, http.StatusForbidden, recNoHdr.Code)
+
+	// Masked target snapshot is allowed by evaluateCloneReset even when user is at clone quota limit.
+	_, err = gov.policy.Set(models.QuotaPolicy{RequireMaskedForAgents: true, MaxClonesPerUser: 1})
+	require.NoError(t, err)
+	d := gov.evaluateCloneReset(req, "c1", "pool@masked", "ann@acme.io")
+	assert.True(t, d.Allowed, d.Reason)
+}
+
+func TestGovernance_PerUserQuotaCountsWithoutCloneUserBinding(t *testing.T) {
+	f := newGovFixture(t)
+	// Simulate clone-user binding OFF: clone.DB.OwnerUser is empty.
+	f.source.clones["c1"].DB.OwnerUser = ""
+
+	_, err := f.api.policy.Set(models.QuotaPolicy{MaxClonesPerUser: 1})
+	require.NoError(t, err)
+
+	aliceCtx := mw.WithUserIdentity(context.Background(), platform.UserIdentity{Email: "alice@example.com"})
+	aliceReq := httptest.NewRequest(http.MethodPost, "/clone", nil).WithContext(aliceCtx)
+	bobCtx := mw.WithUserIdentity(context.Background(), platform.UserIdentity{Email: "bob@example.com"})
+	bobReq := httptest.NewRequest(http.MethodPost, "/clone", nil).WithContext(bobCtx)
+
+	// Record c1 creation under Alice's authenticated request context (with OwnerUser still empty).
+	f.api.recordCloneCreated(aliceReq, f.source.clones["c1"])
+
+	// Alice's second clone request must be denied by maxClonesPerUser despite empty OwnerUser.
+	aliceDecision := f.api.evaluateCloneCreate(aliceReq, "pool@snap1", "")
+	assert.False(t, aliceDecision.Allowed)
+	assert.Equal(t, governance.RuleClonesPerUser, aliceDecision.Rule)
+
+	// Bob is still allowed his first clone.
+	bobDecision := f.api.evaluateCloneCreate(bobReq, "pool@snap1", "")
+	assert.True(t, bobDecision.Allowed, bobDecision.Reason)
+
+	// Destroying c1 clears Alice's tracked owner count.
+	f.api.onCloneDestroyed("c1")
+	delete(f.source.clones, "c1")
+	assert.True(t, f.api.evaluateCloneCreate(aliceReq, "pool@snap1", "").Allowed)
 }

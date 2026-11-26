@@ -51,10 +51,11 @@ type upgradeV5API struct {
 	// startUpgrade starts the in-place pg_upgrade the engine owns for the instance target.
 	startUpgrade func(clone *models.Clone) (models.CloneUpgradePlan, error)
 	// connect opens a connection to a clone; the returned func closes it.
-	connect  func(ctx context.Context, clone *models.Clone) (upgrade.PGExecutor, func(), error)
-	history  *cloud.PlanHistoryStore
-	verifier *upgrade.Verifier
-	maxJump  int
+	connect   func(ctx context.Context, clone *models.Clone) (upgrade.PGExecutor, func(), error)
+	authorize func(r *http.Request, clone *models.Clone) error
+	history   *cloud.PlanHistoryStore
+	verifier  *upgrade.Verifier
+	maxJump   int
 }
 
 // registerUpgradeV5Routes registers the DBLab 5 upgrade, verification, cloud and plan history routes.
@@ -63,7 +64,12 @@ func (s *Server) registerUpgradeV5Routes(r *mux.Router, authMW *mw.Auth) {
 }
 
 func (s *Server) newUpgradeV5API() *upgradeV5API {
-	a := &upgradeV5API{history: cloud.NewPlanHistoryStore(0, 0, nil), verifier: &upgrade.Verifier{}, maxJump: maxUpgradeMajorJump}
+	a := &upgradeV5API{
+		authorize: s.authorizeCloneAccess,
+		history:   cloud.NewPlanHistoryStore(0, 0, nil),
+		verifier:  &upgrade.Verifier{},
+		maxJump:   maxUpgradeMajorJump,
+	}
 
 	if s.Cloning != nil {
 		a.clones = s.Cloning
@@ -120,6 +126,15 @@ type upgradeContext struct {
 	blockers  []string
 }
 
+func (a *upgradeV5API) authorizeClone(r *http.Request, clone *models.Clone) error {
+	authFn := a.authorize
+	if authFn == nil {
+		authFn = authorizeCloneAccess
+	}
+
+	return authFn(r, clone)
+}
+
 func (a *upgradeV5API) resolve(w http.ResponseWriter, r *http.Request) (upgradeContext, bool) {
 	var uc upgradeContext
 
@@ -138,6 +153,11 @@ func (a *upgradeV5API) resolve(w http.ResponseWriter, r *http.Request) (upgradeC
 	clone, err := a.clones.GetClone(uc.req.CloneID)
 	if err != nil {
 		api.SendNotFoundError(w, r)
+		return uc, false
+	}
+
+	if err := a.authorizeClone(r, clone); err != nil {
+		api.SendError(w, r, err)
 		return uc, false
 	}
 
@@ -339,11 +359,21 @@ func (a *upgradeV5API) verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := a.authorizeClone(r, clone); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
 	var baseline *models.Clone
 
 	if req.BaselineCloneID != "" {
 		if baseline, err = a.clones.GetClone(req.BaselineCloneID); err != nil {
 			api.SendBadRequestError(w, r, fmt.Sprintf("baseline clone %q does not exist", req.BaselineCloneID))
+			return
+		}
+
+		if err := a.authorizeClone(r, baseline); err != nil {
+			api.SendError(w, r, err)
 			return
 		}
 	}

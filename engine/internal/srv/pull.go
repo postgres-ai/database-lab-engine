@@ -401,16 +401,19 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 		Compatibility:      compat,
 	}
 
+	streamedSnapshot := targetSnap
+
 	switch {
 	case resumeToken != "":
 		branchDataset, _, _ := strings.Cut(manifest.SnapshotName, "@")
 
-		if _, err := pull.ValidateResumeTokenForBranch(
+		decoded, err := pull.ValidateResumeTokenForBranch(
 			resumeToken,
 			branchDataset,
 			manifest.AvailableSnapshots,
 			manifest.SnapshotName,
-		); err != nil {
+		)
+		if err != nil {
 			if errors.Is(err, pull.ErrResumeTokenUnauthorized) {
 				_ = api.WriteJSON(w, http.StatusForbidden, models.New(models.ErrCodeBadRequest, err.Error()))
 				return
@@ -421,6 +424,7 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		streamedSnapshot = decoded.ToName
 		plan.Mode = models.PullModeResume
 		plan.ResumeToken = resumeToken
 
@@ -437,6 +441,14 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 
 	default:
 		plan.Mode = models.PullModeFull
+	}
+
+	if decision := s.getGovernance().evaluatePull(r, streamedSnapshot); !decision.Allowed {
+		if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
+			api.SendError(w, r, err)
+		}
+
+		return
 	}
 
 	sendArgs, err := pull.BuildSendArgs(plan)
@@ -531,6 +543,13 @@ func (s *Server) syncPull(w http.ResponseWriter, r *http.Request) {
 		req.RequireMasked = true
 	}
 
+	if target := strings.TrimSpace(req.TargetDataset); target != "" {
+		if err := s.validatePullTargetDataset(svc, target); err != nil {
+			api.SendBadRequestError(w, r, err.Error())
+			return
+		}
+	}
+
 	result, err := svc.Syncer.Pull(r.Context(), req, nil)
 	if err != nil {
 		if errors.Is(err, pull.ErrRemoteNotFound) {
@@ -556,6 +575,68 @@ func (s *Server) syncPull(w http.ResponseWriter, r *http.Request) {
 	if err := api.WriteJSON(w, http.StatusOK, result); err != nil {
 		api.SendError(w, r, err)
 	}
+}
+
+func (s *Server) validatePullTargetDataset(svc *PullService, targetDataset string) error {
+	if !pull.IsChildDatasetName(targetDataset) {
+		return fmt.Errorf(
+			"invalid target_dataset %q: must be a child dataset under a configured DBLab storage pool",
+			targetDataset,
+		)
+	}
+
+	targetRoot, _, _ := strings.Cut(targetDataset, "/")
+	allowedRoots := s.configuredPullPoolRoots(svc)
+
+	if len(allowedRoots) == 0 {
+		return fmt.Errorf("cannot accept target_dataset %q: no configured DBLab storage pools", targetDataset)
+	}
+
+	if _, ok := allowedRoots[targetRoot]; !ok {
+		return fmt.Errorf(
+			"target_dataset %q must be a child dataset under a configured DBLab storage pool",
+			targetDataset,
+		)
+	}
+
+	return nil
+}
+
+func (s *Server) configuredPullPoolRoots(svc *PullService) map[string]struct{} {
+	roots := make(map[string]struct{})
+	addRoot := func(datasetOrPool string) {
+		trimmed := strings.TrimSpace(datasetOrPool)
+		if trimmed == "" {
+			return
+		}
+
+		root, _, _ := strings.Cut(trimmed, "/")
+		if root != "" {
+			roots[root] = struct{}{}
+		}
+	}
+
+	if s.pm != nil {
+		for _, fsm := range s.pm.GetFSManagerList() {
+			if fsm != nil && fsm.Pool() != nil {
+				addRoot(fsm.Pool().Name)
+			}
+		}
+	}
+
+	if svc != nil {
+		if svc.FSManager != nil && svc.FSManager.Pool() != nil {
+			addRoot(svc.FSManager.Pool().Name)
+		}
+
+		addRoot(svc.PoolName)
+
+		if svc.Syncer != nil {
+			addRoot(svc.Syncer.DefaultDataset)
+		}
+	}
+
+	return roots
 }
 
 var errPullBranchNotFound = errors.New("branch not found")

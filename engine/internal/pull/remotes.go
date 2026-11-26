@@ -49,8 +49,9 @@ func IsValidTokenEnv(envName string) bool {
 }
 
 // ValidateRemoteURL verifies that rawURL is a safe http/https remote endpoint, rejecting
-// userinfo, link-local/cloud metadata endpoints (e.g. 169.254.169.254), unspecified addresses,
-// and loopback addresses unless allowLoopback is explicitly enabled (tests only).
+// userinfo, query parameters, URL fragments, private/CGNAT/link-local/cloud metadata endpoints
+// (e.g. 169.254.169.254, 10/8, 172.16/12, 192.168/16, 100.64/10, fe80::/10), unspecified
+// addresses, and loopback addresses unless allowLoopback is explicitly enabled (tests only).
 func ValidateRemoteURL(rawURL string, allowLoopback bool) error {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
@@ -59,6 +60,14 @@ func ValidateRemoteURL(rawURL string, allowLoopback bool) error {
 
 	if parsed.User != nil {
 		return fmt.Errorf("invalid remote url %q: embedded user credentials are not allowed", rawURL)
+	}
+
+	if parsed.RawQuery != "" || parsed.ForceQuery {
+		return fmt.Errorf("invalid remote url %q: query parameters are not allowed", rawURL)
+	}
+
+	if parsed.Fragment != "" {
+		return fmt.Errorf("invalid remote url %q: URL fragments are not allowed", rawURL)
 	}
 
 	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
@@ -80,20 +89,65 @@ func ValidateRemoteURL(rawURL string, allowLoopback bool) error {
 	}
 
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-			return fmt.Errorf("invalid remote url %q: link-local / metadata IP is not allowed", rawURL)
-		}
-
-		if ip.IsUnspecified() {
-			return fmt.Errorf("invalid remote url %q: unspecified IP is not allowed", rawURL)
-		}
-
-		if ip.IsLoopback() && !allowLoopback {
-			return fmt.Errorf("invalid remote url %q: loopback IP is not allowed", rawURL)
+		if err := validateRemoteIP(ip, allowLoopback); err != nil {
+			return fmt.Errorf("invalid remote url %q: %w", rawURL, err)
 		}
 	}
 
 	return nil
+}
+
+// validateRemoteIP rejects loopback (unless allowLoopback), RFC 1918 / IPv6 ULA private,
+// link-local (169.254.0.0/16, fe80::/10), CGNAT (100.64.0.0/10), multicast, and unspecified IPs.
+func validateRemoteIP(ip net.IP, allowLoopback bool) error {
+	if ip == nil {
+		return errors.New("empty IP address")
+	}
+
+	// Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1 or ::ffff:169.254.169.254).
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+
+	if ip.IsUnspecified() {
+		return fmt.Errorf("unspecified IP %s is not allowed", ip)
+	}
+
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return fmt.Errorf("link-local / metadata IP %s is not allowed", ip)
+	}
+
+	if ip.IsMulticast() {
+		return fmt.Errorf("multicast IP %s is not allowed", ip)
+	}
+
+	if ip.IsLoopback() {
+		if !allowLoopback {
+			return fmt.Errorf("loopback IP %s is not allowed", ip)
+		}
+
+		return nil
+	}
+
+	if ip.IsPrivate() {
+		return fmt.Errorf("private IP %s is not allowed", ip)
+	}
+
+	if isCGNATIP(ip) {
+		return fmt.Errorf("CGNAT IP %s is not allowed", ip)
+	}
+
+	return nil
+}
+
+// isCGNATIP reports whether ip falls within RFC 6598 Shared Address Space (100.64.0.0/10).
+func isCGNATIP(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+
+	return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
 }
 
 type remotesFile struct {

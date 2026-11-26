@@ -32,6 +32,10 @@ func TestErrorCodeStatuses(t *testing.T) {
 			code:  401,
 		},
 		{
+			error: "FORBIDDEN",
+			code:  403,
+		},
+		{
 			error: "NOT_FOUND",
 			code:  404,
 		},
