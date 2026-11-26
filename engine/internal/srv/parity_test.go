@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -264,6 +265,53 @@ func TestParityEndpoints(t *testing.T) {
 		badRec := httptest.NewRecorder()
 		router.ServeHTTP(badRec, badReq)
 		assert.Equal(t, http.StatusBadRequest, badRec.Code)
+	})
+}
+
+func TestSyncHealthSample_RequiresAdminToken(t *testing.T) {
+	s := &Server{
+		Config:   &srvCfg.Config{VerificationToken: "admin-secret"},
+		Platform: &platform.Service{},
+	}
+
+	// Verify route wiring with a real personal-token verifier accepting "personal-user-token".
+	r := mux.NewRouter().StrictSlash(true)
+	authMW := mw.NewAuth(s.verificationToken, fakePersonalTokenVerifier{"personal-user-token": "dev@example.com"})
+	s.registerParityRoutes(r, authMW)
+
+	// Also verify Server.newRouter() enforces AdminMW on /sync/health/sample.
+	fullRouter := s.newRouter()
+
+	payload := `{"replay_lag_seconds":0,"wal_backlog_bytes":0,"last_replayed_lsn":"0/100"}`
+
+	t.Run("rejects personal token with 401", func(t *testing.T) {
+		for _, router := range []*mux.Router{r, fullRouter} {
+			req := httptest.NewRequest(http.MethodPost, "/sync/health/sample", bytes.NewReader([]byte(payload)))
+			req.Header.Set(mw.VerificationTokenHeader, "personal-user-token")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusUnauthorized, rec.Code)
+			assert.Contains(t, rec.Body.String(), "personal tokens are not accepted")
+		}
+	})
+
+	t.Run("accepts admin shared verification token with 200", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/sync/health/sample", bytes.NewReader([]byte(payload)))
+		req.Header.Set(mw.VerificationTokenHeader, "admin-secret")
+		rec := httptest.NewRecorder()
+		fullRouter.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	})
+
+	t.Run("GET /sync/health still allows personal token", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/sync/health", nil)
+		req.Header.Set(mw.VerificationTokenHeader, "personal-user-token")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	})
 }
 

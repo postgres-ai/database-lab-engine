@@ -1044,6 +1044,57 @@ func (s *Server) getClone(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) getCloneByID(cloneID string) (*models.Clone, error) {
+	if s.Cloning == nil {
+		return nil, nil
+	}
+
+	return s.Cloning.GetClone(cloneID)
+}
+
+func (s *Server) resolveResetTargetSnapshot(clone *models.Clone, resetOptions types.ResetCloneRequest) string {
+	if resetOptions.SnapshotID != "" {
+		return resetOptions.SnapshotID
+	}
+
+	if !resetOptions.Latest {
+		if clone != nil && clone.Snapshot != nil {
+			return clone.Snapshot.ID
+		}
+
+		return ""
+	}
+
+	branch := branching.DefaultBranch
+	if clone != nil && clone.Branch != "" {
+		branch = clone.Branch
+	}
+
+	if s.pm != nil {
+		if fsm, err := s.getFSManagerForBranch(branch); err == nil && fsm != nil {
+			if branches, err := fsm.ListBranches(); err == nil {
+				if snapID, ok := branches[branch]; ok && snapID != "" {
+					return snapID
+				}
+			}
+		}
+	}
+
+	if s.Cloning != nil {
+		if snapshots, err := s.Cloning.GetSnapshots(); err == nil && len(snapshots) > 0 {
+			for _, snap := range snapshots {
+				if snap.Branch == branch {
+					return snap.ID
+				}
+			}
+
+			return snapshots[0].ID
+		}
+	}
+
+	return ""
+}
+
 func (s *Server) resetClone(w http.ResponseWriter, r *http.Request) {
 	cloneID := mux.Vars(r)["id"]
 
@@ -1063,6 +1114,27 @@ func (s *Server) resetClone(w http.ResponseWriter, r *http.Request) {
 
 	if resetOptions.Latest && resetOptions.SnapshotID != "" {
 		api.SendBadRequestError(w, r, "parameters `latest` and `snapshot ID` must not be specified together")
+		return
+	}
+
+	var (
+		clone     *models.Clone
+		ownerUser string
+	)
+
+	if s.Cloning != nil {
+		if existing, err := s.Cloning.GetClone(cloneID); err == nil && existing != nil {
+			clone = existing
+			ownerUser = existing.DB.OwnerUser
+		}
+	}
+
+	targetSnapshotID := s.resolveResetTargetSnapshot(clone, resetOptions)
+	if decision := s.getGovernance().evaluateCloneReset(r, cloneID, targetSnapshotID, ownerUser); !decision.Allowed {
+		if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
+			api.SendError(w, r, err)
+		}
+
 		return
 	}
 

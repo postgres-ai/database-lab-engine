@@ -93,6 +93,9 @@ func toStatusCode(err models.Error) int {
 	case models.ErrCodeUnauthorized:
 		return http.StatusUnauthorized
 
+	case models.ErrCodeForbidden:
+		return http.StatusForbidden
+
 	case models.ErrCodeNotFound:
 		return http.StatusNotFound
 

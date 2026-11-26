@@ -83,9 +83,10 @@ type Server struct {
 	imageRegistry    *probe.Registry
 	syncMonitor      *physical.SyncLagMonitor
 	syncMonitorOnce  sync.Once
-	governanceOnce   sync.Once
-	governance       *governanceAPI
-	joeService       *joe.Service
+	governanceOnce       sync.Once
+	governance           *governanceAPI
+	governancePolicyPath string
+	joeService           *joe.Service
 	cdcTrackerMu     sync.Mutex
 	cdcTracker       *logicalcdc.StatusTracker
 	v5API            *v5.API

@@ -106,9 +106,11 @@ if [[ -n "${BLOCK_DEVICE}" ]]; then
 else
   if [[ ! -f "${DISK_FILE}" ]]; then
     echo "==> Creating auto-expanding sparse ZFS disk (${POOL_SIZE}) at ${DISK_FILE}"
+    ${SUDO} install -m 600 /dev/null "${DISK_FILE}"
     ${SUDO} truncate -s "${POOL_SIZE}" "${DISK_FILE}"
   else
     echo "==> Reusing existing sparse ZFS disk at ${DISK_FILE}"
+    ${SUDO} chmod 600 "${DISK_FILE}"
   fi
 
   LOOP_DEV="$(${SUDO} losetup -j "${DISK_FILE}" | cut -d: -f1 | head -n 1 || true)"

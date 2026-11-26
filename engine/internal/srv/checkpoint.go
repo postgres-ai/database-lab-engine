@@ -24,14 +24,44 @@ type checkpointService interface {
 }
 
 type checkpointHandlers struct {
-	svc checkpointService
+	svc      checkpointService
+	getClone func(cloneID string) (*models.Clone, error)
+	authorize func(r *http.Request, clone *models.Clone) error
 	// isObserved reports whether an observation session watches the clone.
 	isObserved func(cloneID string) bool
 }
 
 func (s *Server) registerCheckpointRoutes(r *mux.Router, authMW *mw.Auth) {
-	h := checkpointHandlers{svc: s.Cloning, isObserved: s.isCloneObserved}
+	h := checkpointHandlers{
+		svc:        s.Cloning,
+		getClone:   s.getCloneByID,
+		authorize:  s.authorizeCloneAccess,
+		isObserved: s.isCloneObserved,
+	}
 	h.register(r, authMW)
+}
+
+func (h checkpointHandlers) authorizeClone(w http.ResponseWriter, r *http.Request, cloneID string) bool {
+	if h.getClone == nil {
+		return true
+	}
+
+	clone, err := h.getClone(cloneID)
+	if err != nil || clone == nil {
+		return true
+	}
+
+	authFn := h.authorize
+	if authFn == nil {
+		authFn = authorizeCloneAccess
+	}
+
+	if err := authFn(r, clone); err != nil {
+		api.SendError(w, r, err)
+		return false
+	}
+
+	return true
 }
 
 func (s *Server) isCloneObserved(cloneID string) bool {
@@ -54,6 +84,9 @@ func (h checkpointHandlers) register(r *mux.Router, authMW *mw.Auth) {
 
 func (h checkpointHandlers) create(w http.ResponseWriter, r *http.Request) {
 	cloneID := mux.Vars(r)["id"]
+	if !h.authorizeClone(w, r, cloneID) {
+		return
+	}
 
 	var req models.CheckpointCreateRequest
 	if err := api.ReadJSON(r, &req); err != nil {
@@ -73,7 +106,12 @@ func (h checkpointHandlers) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h checkpointHandlers) list(w http.ResponseWriter, r *http.Request) {
-	checkpoints, err := h.svc.ListCheckpoints(r.Context(), mux.Vars(r)["id"])
+	cloneID := mux.Vars(r)["id"]
+	if !h.authorizeClone(w, r, cloneID) {
+		return
+	}
+
+	checkpoints, err := h.svc.ListCheckpoints(r.Context(), cloneID)
 	if err != nil {
 		api.SendError(w, r, err)
 		return
@@ -87,6 +125,9 @@ func (h checkpointHandlers) list(w http.ResponseWriter, r *http.Request) {
 func (h checkpointHandlers) rewind(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	cloneID, name := vars["id"], vars["name"]
+	if !h.authorizeClone(w, r, cloneID) {
+		return
+	}
 
 	// an observation session reads the clone logs and expects a live server, both of which a rewind interrupts.
 	if h.isObserved != nil && h.isObserved(cloneID) {
@@ -108,8 +149,12 @@ func (h checkpointHandlers) rewind(w http.ResponseWriter, r *http.Request) {
 
 func (h checkpointHandlers) delete(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
+	cloneID := vars["id"]
+	if !h.authorizeClone(w, r, cloneID) {
+		return
+	}
 
-	if err := h.svc.DeleteCheckpoint(r.Context(), vars["id"], vars["name"]); err != nil {
+	if err := h.svc.DeleteCheckpoint(r.Context(), cloneID, vars["name"]); err != nil {
 		api.SendError(w, r, err)
 		return
 	}

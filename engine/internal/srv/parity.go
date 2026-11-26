@@ -95,7 +95,7 @@ func (s *Server) registerParityRoutes(r *mux.Router, authMW *mw.Auth) {
 	r.HandleFunc("/parity/matrix", authMW.Authorized(s.getParityMatrix)).Methods(http.MethodGet)
 	r.HandleFunc("/parity/check", authMW.Authorized(s.checkParity)).Methods(http.MethodPost)
 	r.HandleFunc("/sync/health", authMW.Authorized(s.getSyncHealth)).Methods(http.MethodGet)
-	r.HandleFunc("/sync/health/sample", authMW.Authorized(s.postSyncHealthSample)).Methods(http.MethodPost)
+	r.Handle("/sync/health/sample", authMW.AdminMW(http.HandlerFunc(s.postSyncHealthSample))).Methods(http.MethodPost)
 }
 
 func buildSyncAlertConfig(cfg *srvCfg.Config) physical.SyncLagAlertConfig {

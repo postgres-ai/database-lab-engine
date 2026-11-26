@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/governance"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
@@ -552,16 +553,121 @@ func TestPullRoutes_DefaultServiceAndSyncErrors(t *testing.T) {
 	require.NotNil(t, svc.Remotes)
 	require.NotNil(t, svc.Syncer)
 
-	// Sync against unknown remote returns 404.
 	router := s.newRouter()
-	body, err := json.Marshal(models.PullRequest{Remote: "missing-remote", Branch: "main", TargetDataset: "pool/dataset_1"})
+
+	// Without any configured storage pools, target_dataset fails closed with 400.
+	bodyUnconfigured, err := json.Marshal(models.PullRequest{Remote: "missing-remote", Branch: "main", TargetDataset: "rpool/ROOT/ubuntu"})
+	require.NoError(t, err)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/pull/sync", bytes.NewReader(bodyUnconfigured))
+	req.Header.Set("Verification-Token", "secret")
+	router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Configure a DBLab pool root.
+	svc.PoolName = "pool/dataset_1"
+
+	// Arbitrary host pool dataset (e.g. rpool/ROOT/ubuntu) or prefix-spoofed pool is rejected with 400.
+	for _, badTarget := range []string{"rpool/ROOT/ubuntu", "pool_evil/dataset_1", "pool"} {
+		badBody, err := json.Marshal(models.PullRequest{Remote: "missing-remote", Branch: "main", TargetDataset: badTarget})
+		require.NoError(t, err)
+		rec = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPost, "/pull/sync", bytes.NewReader(badBody))
+		req.Header.Set("Verification-Token", "secret")
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "expected 400 for target_dataset=%s", badTarget)
+	}
+
+	// Sync against unknown remote with a valid child dataset under configured pool reaches remote lookup and returns 404.
+	body, err := json.Marshal(models.PullRequest{Remote: "missing-remote", Branch: "main", TargetDataset: "pool/dataset_2"})
 	require.NoError(t, err)
 
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/pull/sync", bytes.NewReader(body))
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/pull/sync", bytes.NewReader(body))
 	req.Header.Set("Verification-Token", "secret")
 	router.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+func TestPullStream_EnforcesGovernanceRequireMaskedForPullOnStreamedSnapshot(t *testing.T) {
+	s := newTestPullServer(t, "secret")
+	s.governancePolicyPath = filepath.Join(t.TempDir(), "governance_policy.json")
+
+	manifest := testPullManifest()
+	stub := &stubStreamRunner{
+		handler: func(_ context.Context, _ string, _ []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			n, err := io.WriteString(opts.Stdout, "ZFS-STREAM")
+			return &runners.StreamResult{BytesOut: int64(n)}, err
+		},
+	}
+
+	s.SetPullService(&PullService{
+		StreamRunner: stub,
+		ManifestProvider: func(_ context.Context, _ string) (models.SnapshotManifest, error) {
+			return manifest, nil
+		},
+	})
+
+	// Enable requireMaskedForPull via live governance policy (even when PullService.RequireMasked is false).
+	gov := s.getGovernance()
+	_, err := gov.policy.Set(models.QuotaPolicy{RequireMaskedForPull: true})
+	require.NoError(t, err)
+
+	// Stamp snap_02 (GUID 9002) as masked, but leave snap_01 (GUID 9001) UNSTAMPED/unmasked.
+	_, err = gov.stamper.Stamp(
+		governance.KindSnapshot, "cloud_pool/dataset_1@snap_02", "",
+		models.Provenance{SnapshotID: "cloud_pool/dataset_1@snap_02", Masked: true},
+	)
+	require.NoError(t, err)
+
+	router := s.newRouter()
+
+	compatibleEnv := pull.LocalEnv{
+		Arch:             "arm64",
+		PGMajor:          18,
+		GlibcVersion:     "2.39",
+		CollationVersion: "2.39",
+		ZFSFeatures:      []string{"lz4_compress"},
+	}
+
+	// Pulling the stamped masked head snapshot (9002) succeeds.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/pull/stream?branch=main&target_guid=9002", nil)
+	req.Header.Set("Verification-Token", "secret")
+	pull.ApplyEnvHeaders(req.Header, compatibleEnv)
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Len(t, stub.calls, 1)
+
+	// Requesting an older unmasked snapshot (target_guid=9001) on the same branch is rejected with 403!
+	stub.calls = nil
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/pull/stream?branch=main&target_guid=9001", nil)
+	req.Header.Set("Verification-Token", "secret")
+	pull.ApplyEnvHeaders(req.Header, compatibleEnv)
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Empty(t, stub.calls)
+
+	var decision governance.Decision
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &decision))
+	assert.False(t, decision.Allowed)
+	assert.Equal(t, governance.RuleMaskedForPull, decision.Rule)
+
+	// Resume token targeting the unmasked snapshot (snap_01) is also rejected with 403!
+	unmaskedTok, err := pull.EncodeResumeToken(pull.ResumeTokenInfo{
+		ToName: "cloud_pool/dataset_1@snap_01",
+		ToGUID: "9001",
+	})
+	require.NoError(t, err)
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/pull/stream?branch=main&resume_token="+unmaskedTok, nil)
+	req.Header.Set("Verification-Token", "secret")
+	pull.ApplyEnvHeaders(req.Header, compatibleEnv)
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Empty(t, stub.calls)
 }
 
 func TestPullRoutes_SyncEndpoint(t *testing.T) {

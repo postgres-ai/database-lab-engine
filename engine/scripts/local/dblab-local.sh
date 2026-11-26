@@ -147,6 +147,30 @@ find_dblab_local_bin() {
   return 1
 }
 
+generate_random_hex() {
+  local num_bytes="$1"
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex "${num_bytes}"
+    return
+  fi
+
+  if [[ -r /dev/urandom ]]; then
+    if command -v od >/dev/null 2>&1; then
+      od -An -tx1 -N "${num_bytes}" /dev/urandom | tr -d ' \t\r\n'
+      printf '\n'
+      return
+    fi
+
+    if command -v xxd >/dev/null 2>&1; then
+      head -c "${num_bytes}" /dev/urandom | xxd -p -c "${num_bytes}"
+      return
+    fi
+  fi
+
+  echo "Error: cannot generate cryptographically random secret (neither openssl nor /dev/urandom reader available)" >&2
+  exit 1
+}
+
 ensure_token() {
   install -d -m 700 "${CONFIG_DIR}"
   local token_file="${CONFIG_DIR}/token"
@@ -158,14 +182,19 @@ ensure_token() {
 
   if [[ -f "${token_file}" ]]; then
     chmod 600 "${token_file}"
-    VERIFICATION_TOKEN="$(cat "${token_file}")"
+    VERIFICATION_TOKEN="$(tr -d '\r\n' < "${token_file}")"
+    if [[ -z "${VERIFICATION_TOKEN}" ]]; then
+      echo "Error: token file ${token_file} is empty; refusing to proceed with authentication disabled." >&2
+      echo "Remove ${token_file} or supply a non-empty token via --token or DBLAB_VERIFICATION_TOKEN." >&2
+      exit 1
+    fi
     return
   fi
 
-  if command -v openssl >/dev/null 2>&1; then
-    VERIFICATION_TOKEN="$(openssl rand -hex 16)"
-  else
-    VERIFICATION_TOKEN="dblab-local-$(date +%s)"
+  VERIFICATION_TOKEN="$(generate_random_hex 16)"
+  if [[ -z "${VERIFICATION_TOKEN}" ]]; then
+    echo "Error: generated verification token was empty" >&2
+    exit 1
   fi
   install -m 600 /dev/null "${token_file}"
   printf '%s' "${VERIFICATION_TOKEN}" > "${token_file}"
@@ -443,7 +472,6 @@ generate_config() {
       --mount-dir "${MOUNT_DIR}"
       --port "${SERVER_PORT}"
       --ui-port "${UI_PORT}"
-      --token "${VERIFICATION_TOKEN}"
       --ui-image "${UI_IMAGE}"
       --output "${CONFIG_DIR}/server.yml"
     )
@@ -458,7 +486,7 @@ generate_config() {
       gen_args+=(--pgpassword-file "${tmp_pwd}")
     fi
 
-    "${local_bin}" "${gen_args[@]}"
+    DBLAB_VERIFICATION_TOKEN="${VERIFICATION_TOKEN}" "${local_bin}" "${gen_args[@]}"
 
     if [[ -n "${tmp_pwd}" ]]; then
       if [[ -s "${tmp_pwd}" ]]; then
@@ -647,10 +675,12 @@ seed_initial_data() {
   fi
 
   echo "==> Initializing local PostgreSQL cluster (${db_image}) in ${pgdata_dir}"
+  local init_pg_password
+  init_pg_password="$(generate_random_hex 24)"
   docker rm -f dblab-local-init >/dev/null 2>&1 || true
-  docker run -d --name dblab-local-init \
+  POSTGRES_PASSWORD="${init_pg_password}" docker run -d --name dblab-local-init \
     --platform "${DOCKER_PLATFORM}" \
-    -e POSTGRES_PASSWORD=postgres \
+    -e POSTGRES_PASSWORD \
     -e POSTGRES_USER="${db_user}" \
     -v "${pgdata_dir}:/var/lib/postgresql/data" \
     "${db_image}" >/dev/null
@@ -839,9 +869,8 @@ cmd_ttl_sweep() {
   fi
 
   ensure_token
-  "${local_bin}" ttl-sweep \
+  DBLAB_VERIFICATION_TOKEN="${VERIFICATION_TOKEN}" "${local_bin}" ttl-sweep \
     --api-url "http://127.0.0.1:${SERVER_PORT}" \
-    --token "${VERIFICATION_TOKEN}" \
     --idle-ttl "${MAX_IDLE_MINUTES}m"
 }
 

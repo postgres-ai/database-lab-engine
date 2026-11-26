@@ -131,59 +131,116 @@ func TestRunWatchdogCheck(t *testing.T) {
 	assert.True(t, status.RSharedValid)
 }
 
-func TestRunTTLSweep(t *testing.T) {
-	var mu sync.Mutex
-	var deleted []string
-
-	now := time.Now()
-	oldTime := models.NewLocalTime(now.Add(-2 * time.Hour))
-	freshTime := models.NewLocalTime(now.Add(-2 * time.Minute))
-	futureDelete := models.NewLocalTime(now.Add(20 * time.Minute))
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "secret-token", r.Header.Get("Verification-Token"))
-
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/status":
-			resp := models.InstanceStatus{
-				Cloning: models.Cloning{
-					Clones: []*models.Clone{
-						{ID: "agent-old-1", CreatedAt: oldTime, Protected: false},
-						{ID: "agent-protected-2", CreatedAt: oldTime, Protected: true},
-						{ID: "agent-active-3", CreatedAt: oldTime, DeleteAt: futureDelete},
-						{ID: "agent-fresh-4", CreatedAt: freshTime},
-						{ID: "manual-clone-5", CreatedAt: oldTime},
-					},
-				},
-			}
-			_ = json.NewEncoder(w).Encode(resp)
-		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/clone/"):
-			mu.Lock()
-			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/clone/"))
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
+func TestRunGenConfigReadsTokenFromEnv(t *testing.T) {
+	t.Setenv("DBLAB_VERIFICATION_TOKEN", "env-secret-tok")
 
 	var stdout, stderr bytes.Buffer
 
 	code := run(context.Background(), []string{
-		"ttl-sweep",
-		"--api-url", srv.URL,
-		"--token", "secret-token",
-		"--idle-ttl", "30m",
-		"--json",
+		"gen-config",
+		"--from", "empty",
 	}, &stdout, &stderr, nil)
 
 	require.Equal(t, exitCodeOK, code, "stderr: %s", stderr.String())
 
-	var report local.SweepReport
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &report))
-	assert.Equal(t, []string{"agent-old-1"}, report.Destroyed)
-	assert.Equal(t, []string{"agent-active-3"}, report.ActiveSkipped)
-	assert.Equal(t, []string{"agent-protected-2"}, report.ProtectedSkipped)
-	assert.Equal(t, []string{"agent-old-1"}, deleted)
+	var parsed config.Config
+	require.NoError(t, yamlv2.UnmarshalStrict(stdout.Bytes(), &parsed))
+	assert.Equal(t, "env-secret-tok", parsed.Server.VerificationToken)
+}
+
+func TestRunTTLSweep(t *testing.T) {
+	now := time.Now()
+	oldTime := models.NewLocalTime(now.Add(-2 * time.Hour))
+	freshTime := models.NewLocalTime(now.Add(-2 * time.Minute))
+	futureDelete := models.NewLocalTime(now.Add(20 * time.Minute))
+	pastDelete := models.NewLocalTime(now.Add(-5 * time.Minute))
+
+	newTestServer := func(clones []*models.Clone) (*httptest.Server, *[]string, *sync.Mutex) {
+		var (
+			mu      sync.Mutex
+			deleted []string
+		)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "secret-token", r.Header.Get("Verification-Token"))
+
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/status":
+				resp := models.InstanceStatus{
+					Cloning: models.Cloning{Clones: clones},
+				}
+				_ = json.NewEncoder(w).Encode(resp)
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/clone/"):
+				mu.Lock()
+				deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/clone/"))
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+
+		return srv, &deleted, &mu
+	}
+
+	t.Run("default sweep never blindly destroys unprotected clones without DeleteAt", func(t *testing.T) {
+		srv, deleted, _ := newTestServer([]*models.Clone{
+			{ID: "agent-active-no-deleteat-1", CreatedAt: oldTime, Protected: false},
+			{ID: "agent-expired-deleteat-2", CreatedAt: oldTime, Protected: false, DeleteAt: pastDelete},
+			{ID: "agent-protected-3", CreatedAt: oldTime, Protected: true},
+			{ID: "agent-future-deleteat-4", CreatedAt: oldTime, DeleteAt: futureDelete},
+			{ID: "agent-fresh-5", CreatedAt: freshTime},
+			{ID: "manual-clone-6", CreatedAt: oldTime},
+		})
+		defer srv.Close()
+
+		var stdout, stderr bytes.Buffer
+
+		code := run(context.Background(), []string{
+			"ttl-sweep",
+			"--api-url", srv.URL,
+			"--token", "secret-token",
+			"--idle-ttl", "30m",
+			"--json",
+		}, &stdout, &stderr, nil)
+
+		require.Equal(t, exitCodeOK, code, "stderr: %s", stderr.String())
+
+		var report local.SweepReport
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &report))
+		assert.Equal(t, []string{"agent-expired-deleteat-2"}, report.Destroyed)
+		assert.Equal(t, []string{"agent-active-no-deleteat-1", "agent-future-deleteat-4"}, report.ActiveSkipped)
+		assert.Equal(t, []string{"agent-protected-3"}, report.ProtectedSkipped)
+		assert.Equal(t, []string{"agent-expired-deleteat-2"}, *deleted)
+	})
+
+	t.Run("force-age sweeps old clones without DeleteAt while respecting per-clone maxIdleMinutes", func(t *testing.T) {
+		srv, deleted, _ := newTestServer([]*models.Clone{
+			{ID: "agent-old-1", CreatedAt: oldTime, Protected: false},
+			{ID: "agent-long-ttl-2", CreatedAt: oldTime, Protected: false, Metadata: models.CloneMetadata{MaxIdleMinutes: 240}},
+			{ID: "agent-protected-3", CreatedAt: oldTime, Protected: true},
+			{ID: "agent-future-deleteat-4", CreatedAt: oldTime, DeleteAt: futureDelete},
+		})
+		defer srv.Close()
+
+		var stdout, stderr bytes.Buffer
+
+		code := run(context.Background(), []string{
+			"ttl-sweep",
+			"--api-url", srv.URL,
+			"--token", "secret-token",
+			"--idle-ttl", "30m",
+			"--force-age",
+			"--json",
+		}, &stdout, &stderr, nil)
+
+		require.Equal(t, exitCodeOK, code, "stderr: %s", stderr.String())
+
+		var report local.SweepReport
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &report))
+		assert.Equal(t, []string{"agent-old-1"}, report.Destroyed)
+		assert.Equal(t, []string{"agent-future-deleteat-4"}, report.ActiveSkipped)
+		assert.Equal(t, []string{"agent-protected-3"}, report.ProtectedSkipped)
+		assert.Equal(t, []string{"agent-old-1"}, *deleted)
+	})
 }

@@ -702,20 +702,37 @@ func TestRemoteStore_CRUDAndSecurityGuards(t *testing.T) {
 		assert.Equal(t, "", ResolveToken(models.RemoteConfig{TokenEnv: badEnv}))
 	}
 
-	// SSRF / metadata / loopback / userinfo URL guards.
+	// SSRF / metadata / loopback / private / CGNAT / userinfo / query / fragment URL guards.
 	for _, badURL := range []string{
 		"ftp://bad.example.com",
 		"http://169.254.169.254/latest/meta-data",
+		"http://[fe80::1]:2345",
 		"http://metadata.google.internal/computeMetadata/v1/",
 		"http://127.0.0.1:2345",
 		"http://localhost:2345",
 		"http://[::1]:2345",
+		"http://[::ffff:127.0.0.1]:2345",
+		"http://[::ffff:169.254.169.254]:80",
+		"http://[::ffff:10.0.0.1]:2345",
 		"http://0.0.0.0:2345",
+		"http://10.0.0.1:2345",
+		"http://172.16.5.4:2345",
+		"http://192.168.1.10:2345",
+		"http://[fd00::1]:2345",
+		"http://100.64.0.1:2345",
+		"http://100.127.255.254:2345",
 		"https://user:pass@dblab.example.com:2345",
+		"https://dblab.example.com:2345?foo=bar",
+		"https://dblab.example.com:2345?",
+		"https://dblab.example.com:2345#frag",
 	} {
 		_, err = store.AddRemote(models.RemoteConfig{Name: "bad-url", URL: badURL})
 		require.Error(t, err, "expected rejection for url=%s", badURL)
 	}
+
+	// Non-CGNAT public IPs adjacent to 100.64.0.0/10 remain valid.
+	require.NoError(t, ValidateRemoteURL("https://100.63.255.254:2345", false))
+	require.NoError(t, ValidateRemoteURL("https://100.128.0.1:2345", false))
 
 	// Even when AllowLoopback is enabled for tests, link-local metadata IP is STILL blocked.
 	testStore := NewRemoteStore(filepath.Join(t.TempDir(), "test-remotes.json"))
@@ -1020,5 +1037,70 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 		mu.Lock()
 		assert.Contains(t, streamQueries[len(streamQueries)-1], "resume_token="+resumeToken)
 		mu.Unlock()
+	})
+}
+
+func TestPull_DialTimeIPGuardAndSanitizedHTTPErrors(t *testing.T) {
+	t.Run("dialer Control blocks loopback when allowLoopback is false", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		client := newPullHTTPClient(func() bool { return false })
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+		require.NoError(t, err)
+
+		_, err = client.Do(req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "loopback IP")
+	})
+
+	t.Run("non-200 manifest and stream errors never echo raw response body", func(t *testing.T) {
+		const secretBody = "INTERNAL_DB_PASSWORD=super-secret-stack-trace"
+
+		manifestErrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/pull/manifest/fail" {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, secretBody)
+				return
+			}
+
+			if r.URL.Path == "/pull/manifest/ok" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(baseCompatibleManifest())
+				return
+			}
+
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, secretBody)
+		}))
+		defer manifestErrSrv.Close()
+
+		store := NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
+		store.AllowLoopback = true
+		_, err := store.AddRemote(models.RemoteConfig{Name: "srv", URL: manifestErrSrv.URL})
+		require.NoError(t, err)
+
+		fake := &fakeStreamRunner{}
+		fake.handler = func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
+				_, _ = io.WriteString(opts.Stdout, "-\n")
+			}
+
+			return &runners.StreamResult{}, nil
+		}
+
+		syncer := NewSyncer(store, fake, baseCompatibleEnv(), "local_pool/dataset_1")
+
+		_, err = syncer.Pull(context.Background(), models.PullRequest{Remote: "srv", Branch: "fail"}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "500")
+		assert.NotContains(t, err.Error(), secretBody)
+
+		_, err = syncer.Pull(context.Background(), models.PullRequest{Remote: "srv", Branch: "ok"}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "403")
+		assert.NotContains(t, err.Error(), secretBody)
 	})
 }

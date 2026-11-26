@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
@@ -616,4 +618,73 @@ func TestEmbeddedJoePlanExecResetHistoryAndPGErrorClassification(t *testing.T) {
 	fmtResp, err := svc.Format([]byte(sampleAnalyzeJSON))
 	require.NoError(t, err)
 	assert.Contains(t, fmtResp.PlanText, "Limit")
+}
+
+func TestEmbeddedJoeHistoryFieldTruncationAndByteCap(t *testing.T) {
+	cloning := newFakeCloneProvider(&models.Clone{ID: "clone-1", Branch: "main"})
+	svc := NewService(cloning, &fakeExecutor{})
+	assert.Equal(t, 16*1024*1024, svc.maxHistoryBytes, "default history ring cap must be 16 MiB")
+
+	ctx := context.Background()
+
+	// Oversized Query and PlanText (including multibyte UTF-8 characters) must be truncated to 16 KiB with marker.
+	hugeQuery := "SELECT '" + strings.Repeat("é", 20*1024) + "'"
+	hugePlan := strings.Repeat("Index Scan on big_table\n", 2000)
+
+	svc.recordHistory(HistoryEntry{
+		CloneID:  "clone-1",
+		Command:  CommandExplain,
+		Query:    hugeQuery,
+		PlanText: hugePlan,
+	})
+
+	hist, err := svc.History(ctx, HistoryFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, hist.Entries, 1)
+
+	got := hist.Entries[0]
+	assert.LessOrEqual(t, len(got.Query), maxHistoryFieldBytes)
+	assert.True(t, strings.HasSuffix(got.Query, historyTruncatedMarker))
+	assert.True(t, utf8.ValidString(got.Query), "truncated query must remain valid UTF-8")
+
+	assert.LessOrEqual(t, len(got.PlanText), maxHistoryFieldBytes)
+	assert.True(t, strings.HasSuffix(got.PlanText, historyTruncatedMarker))
+	assert.True(t, utf8.ValidString(got.PlanText), "truncated plan text must remain valid UTF-8")
+
+	// Byte cap evicts oldest entries well before maxHistory count cap is reached.
+	bounded := NewService(cloning, &fakeExecutor{})
+	bounded.maxHistory = 2000
+	bounded.maxHistoryBytes = 64 * 1024 // 64 KiB budget
+
+	for i := 0; i < 20; i++ {
+		bounded.recordHistory(HistoryEntry{
+			CloneID:  "clone-1",
+			Command:  CommandExplain,
+			Query:    fmt.Sprintf("query-%02d-%s", i, strings.Repeat("a", 8*1024)),
+			PlanText: strings.Repeat("p", 8*1024),
+		})
+		assert.LessOrEqual(t, bounded.historyBytes, bounded.maxHistoryBytes)
+	}
+
+	bHist, err := bounded.History(ctx, HistoryFilter{Limit: 100})
+	require.NoError(t, err)
+	assert.Less(t, bHist.Total, 20, "byte cap must have evicted older large entries")
+	require.NotEmpty(t, bHist.Entries)
+	assert.True(t, strings.HasPrefix(bHist.Entries[0].Query, "query-19-"), "newest entry must be retained first")
+
+	// Adding small entries after byte-cap eviction preserves exact newest-first ordering across ring wrap.
+	for i := 0; i < 5; i++ {
+		bounded.recordHistory(HistoryEntry{
+			CloneID: "clone-1",
+			Command: CommandExec,
+			Query:   fmt.Sprintf("small-%d", i),
+		})
+	}
+
+	afterSmall, err := bounded.History(ctx, HistoryFilter{Limit: 10})
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(afterSmall.Entries), 6)
+	assert.Equal(t, "small-4", afterSmall.Entries[0].Query)
+	assert.Equal(t, "small-0", afterSmall.Entries[4].Query)
+	assert.True(t, strings.HasPrefix(afterSmall.Entries[5].Query, "query-19-"))
 }

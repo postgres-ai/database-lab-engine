@@ -6,9 +6,12 @@ package srv
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -22,12 +25,18 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/util"
 )
 
 // AgentHeader names the AI agent acting for the authenticated user.
 const AgentHeader = "X-DBLab-Agent"
 
-const subcloneOpTimeout = 10 * time.Minute
+const (
+	subcloneOpTimeout        = 10 * time.Minute
+	governancePolicyFileName = "governance_policy.json"
+	governancePolicyDirMode  = 0o750
+	governancePolicyFileMode = 0o600
+)
 
 // governanceClones is the part of the clone manager the governance routes read.
 type governanceClones interface {
@@ -46,12 +55,124 @@ type governanceAPI struct {
 	clones      func() governanceClones
 	connect     func(ctx context.Context, cloneID, dbName string) (subcloneConn, error)
 	probe       func(pool string) (cloning.BlockCloningProbe, error)
+	authorize   func(r *http.Request, clone *models.Clone) error
 	policy      *governance.PolicyStore
+	policyPath  string
 	stamper     *governance.Stamper
 	subclones   *cloning.SubcloneRegistry
 	agentMu     sync.RWMutex
 	cloneAgents map[string]string
+	cloneOwners map[string]string
 	now         func() time.Time
+}
+
+func defaultGovernancePolicyPath() string {
+	if metaPath, err := util.GetMetaPath(governancePolicyFileName); err == nil && metaPath != "" {
+		return metaPath
+	}
+
+	return filepath.Join(defaultFallbackMetaDir, governancePolicyFileName)
+}
+
+func failClosedGovernancePolicy() models.QuotaPolicy {
+	return models.QuotaPolicy{
+		RequireMaskedForAgents: true,
+		RequireMaskedForPull:   true,
+	}
+}
+
+func loadGovernancePolicy(path string) models.QuotaPolicy {
+	if path == "" {
+		return models.QuotaPolicy{}
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return models.QuotaPolicy{}
+		}
+
+		log.Err(fmt.Sprintf("failed to read governance policy %s (failing closed): %v", path, err))
+
+		return failClosedGovernancePolicy()
+	}
+
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return models.QuotaPolicy{}
+	}
+
+	var policy models.QuotaPolicy
+	if err := json.Unmarshal(data, &policy); err != nil {
+		log.Err(fmt.Sprintf("failed to parse governance policy %s (failing closed): %v", path, err))
+
+		return failClosedGovernancePolicy()
+	}
+
+	validated, err := governance.ValidatePolicy(policy)
+	if err != nil {
+		log.Err(fmt.Sprintf("invalid persisted governance policy %s (failing closed): %v", path, err))
+
+		return failClosedGovernancePolicy()
+	}
+
+	return validated
+}
+
+func saveGovernancePolicy(path string, policy models.QuotaPolicy) error {
+	if path == "" {
+		return nil
+	}
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, governancePolicyDirMode); err != nil {
+		return fmt.Errorf("failed to create governance policy directory %s: %w", dir, err)
+	}
+
+	data, err := json.MarshalIndent(policy, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal governance policy: %w", err)
+	}
+
+	tmp, err := os.CreateTemp(dir, ".governance_policy-*.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to create temp governance policy file: %w", err)
+	}
+
+	tmpName := tmp.Name()
+	cleanup := true
+
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(governancePolicyFileMode); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("failed to set permissions on temp governance policy file: %w", err)
+	}
+
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("failed to write temp governance policy file: %w", err)
+	}
+
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("failed to sync temp governance policy file: %w", err)
+	}
+
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("failed to close temp governance policy file: %w", err)
+	}
+
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("failed to replace governance policy file %s: %w", path, err)
+	}
+
+	cleanup = false
+
+	return nil
 }
 
 func (s *Server) newGovernanceAPI() *governanceAPI {
@@ -62,6 +183,9 @@ func (s *Server) newGovernanceAPI() *governanceAPI {
 	if s.provisioner != nil {
 		propStore = governance.NewZFSProperties(useSudo)
 	}
+
+	policyPath := firstNonEmpty(s.governancePolicyPath, defaultGovernancePolicyPath())
+	initialPolicy := loadGovernancePolicy(policyPath)
 
 	g := &governanceAPI{
 		clones: func() governanceClones {
@@ -77,10 +201,13 @@ func (s *Server) newGovernanceAPI() *governanceAPI {
 		probe: func(pool string) (cloning.BlockCloningProbe, error) {
 			return cloning.ProbeBlockCloning(runner, pool)
 		},
-		policy:      governance.NewPolicyStore(models.QuotaPolicy{}),
+		authorize:   s.authorizeCloneAccess,
+		policy:      governance.NewPolicyStore(initialPolicy),
+		policyPath:  policyPath,
 		stamper:     governance.NewStamper(propStore),
 		subclones:   cloning.NewSubcloneRegistry(),
 		cloneAgents: make(map[string]string),
+		cloneOwners: make(map[string]string),
 		now:         time.Now,
 	}
 
@@ -121,6 +248,7 @@ func (g *governanceAPI) onCloneDestroyed(cloneID string) {
 
 	g.agentMu.Lock()
 	delete(g.cloneAgents, cloneID)
+	delete(g.cloneOwners, cloneID)
 	g.agentMu.Unlock()
 }
 
@@ -145,15 +273,91 @@ func (g *governanceAPI) setCloneAgent(cloneID, agent string) {
 	g.agentMu.Unlock()
 }
 
+func (g *governanceAPI) cloneOwner(cloneID string) string {
+	g.agentMu.RLock()
+	defer g.agentMu.RUnlock()
+
+	return g.cloneOwners[cloneID]
+}
+
+func (g *governanceAPI) setCloneOwner(cloneID, owner string) {
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return
+	}
+
+	g.agentMu.Lock()
+	if g.cloneOwners == nil {
+		g.cloneOwners = make(map[string]string)
+	}
+
+	g.cloneOwners[cloneID] = owner
+	g.agentMu.Unlock()
+}
+
+func authenticatedUserFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+
+	if owner := ownerFromContext(r.Context()); owner != "" {
+		return owner
+	}
+
+	if identity, ok := mw.UserIdentityFromContext(r.Context()); ok {
+		return strings.TrimSpace(identity.Email)
+	}
+
+	return ""
+}
+
 func (g *governanceAPI) evaluateCloneCreate(
 	r *http.Request, snapshotID, ownerUser string,
 ) governance.Decision {
 	actor := governance.Actor{
-		User:  firstNonEmpty(ownerFromContext(r.Context()), ownerUser),
+		User:  firstNonEmpty(authenticatedUserFromRequest(r), ownerUser),
 		Agent: r.Header.Get(AgentHeader),
 	}
 
 	policyReq := governance.Request{Actor: actor, Action: governance.ActionClone}
+
+	if snapshotID != "" {
+		if resp, ok := g.resolveProvenance(snapshotID); ok {
+			policyReq.Provenance = &resp.Provenance
+		}
+	}
+
+	return governance.Evaluate(g.policy.Get(), policyReq, g.usage())
+}
+
+func (g *governanceAPI) evaluateCloneReset(
+	r *http.Request, cloneID, snapshotID, ownerUser string,
+) governance.Decision {
+	actor := governance.Actor{
+		User:  firstNonEmpty(authenticatedUserFromRequest(r), ownerUser, g.cloneOwner(cloneID)),
+		Agent: firstNonEmpty(r.Header.Get(AgentHeader), g.cloneAgent(cloneID)),
+	}
+
+	policyReq := governance.Request{Actor: actor, Action: governance.ActionClone}
+
+	if snapshotID != "" {
+		if resp, ok := g.resolveProvenance(snapshotID); ok {
+			policyReq.Provenance = &resp.Provenance
+		}
+	}
+
+	return governance.Evaluate(g.policy.Get(), policyReq, g.usageExcluding(cloneID))
+}
+
+func (g *governanceAPI) evaluatePull(
+	r *http.Request, snapshotID string,
+) governance.Decision {
+	actor := governance.Actor{
+		User:  authenticatedUserFromRequest(r),
+		Agent: r.Header.Get(AgentHeader),
+	}
+
+	policyReq := governance.Request{Actor: actor, Action: governance.ActionPull}
 
 	if snapshotID != "" {
 		if resp, ok := g.resolveProvenance(snapshotID); ok {
@@ -170,6 +374,7 @@ func (g *governanceAPI) recordCloneCreated(r *http.Request, clone *models.Clone)
 	}
 
 	g.setCloneAgent(clone.ID, r.Header.Get(AgentHeader))
+	g.setCloneOwner(clone.ID, firstNonEmpty(clone.DB.OwnerUser, authenticatedUserFromRequest(r)))
 	g.stampClone(clone)
 }
 
@@ -235,6 +440,16 @@ func (g *governanceAPI) cloneOrNotFound(w http.ResponseWriter, r *http.Request) 
 	clone, err := clones.GetClone(mux.Vars(r)["id"])
 	if err != nil {
 		api.SendNotFoundError(w, r)
+		return nil, false
+	}
+
+	authFn := g.authorize
+	if authFn == nil {
+		authFn = authorizeCloneAccess
+	}
+
+	if err := authFn(r, clone); err != nil {
+		api.SendError(w, r, err)
 		return nil, false
 	}
 
@@ -574,7 +789,18 @@ func (g *governanceAPI) setPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated, err := g.policy.Set(policy)
+	validated, err := governance.ValidatePolicy(policy)
+	if err != nil {
+		api.SendBadRequestError(w, r, err.Error())
+		return
+	}
+
+	if err := saveGovernancePolicy(g.policyPath, validated); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
+	updated, err := g.policy.Set(validated)
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
 		return
@@ -679,6 +905,10 @@ func actorFor(r *http.Request, req evaluateRequest) governance.Actor {
 }
 
 func (g *governanceAPI) usage() []governance.CloneUsage {
+	return g.usageExcluding("")
+}
+
+func (g *governanceAPI) usageExcluding(excludeCloneID string) []governance.CloneUsage {
 	clones := g.clones()
 	if clones == nil {
 		return nil
@@ -688,9 +918,13 @@ func (g *governanceAPI) usage() []governance.CloneUsage {
 	usage := make([]governance.CloneUsage, 0, len(list))
 
 	for _, c := range list {
+		if c == nil || (excludeCloneID != "" && c.ID == excludeCloneID) {
+			continue
+		}
+
 		usage = append(usage, governance.CloneUsage{
 			CloneID:        c.ID,
-			Owner:          c.DB.OwnerUser,
+			Owner:          firstNonEmpty(c.DB.OwnerUser, g.cloneOwner(c.ID)),
 			Agent:          g.cloneAgent(c.ID),
 			StorageBytes:   c.Metadata.CloneDiffSize,
 			MaxIdleMinutes: c.Metadata.MaxIdleMinutes,
