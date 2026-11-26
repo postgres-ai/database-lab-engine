@@ -32,10 +32,18 @@ const (
 	defaultContainerStopTimeoutSec = 10
 	kongConfigFilePerm             = 0o640
 	kongConfigFileName             = "kong.yml"
+	defaultVarLibDBLabDir          = "/var/lib/dblab"
+
+	// DefaultMaxActiveStacks caps the number of concurrent active Supabase companion stacks.
+	DefaultMaxActiveStacks = 32
 )
 
-// ErrStackNotFound indicates no Supabase companion stack is registered for the requested branch.
-var ErrStackNotFound = errors.New("supabase stack not found for branch")
+var (
+	// ErrStackNotFound indicates no Supabase companion stack is registered for the requested branch.
+	ErrStackNotFound = errors.New("supabase stack not found for branch")
+	// ErrMaxActiveStacksReached indicates the server-side cap on concurrent active Supabase stacks was reached.
+	ErrMaxActiveStacksReached = errors.New("maximum concurrent active supabase stacks reached")
+)
 
 // ContainerInfo reports minimal runtime inspection state for a managed companion container.
 type ContainerInfo struct {
@@ -460,15 +468,42 @@ func WithEnginePort(port int) OrchestratorOption {
 	}
 }
 
+// WithMaxActiveStacks configures the maximum number of concurrent active Supabase stacks.
+func WithMaxActiveStacks(limit int) OrchestratorOption {
+	return func(o *Orchestrator) {
+		if limit > 0 {
+			o.maxActiveStacks = limit
+		}
+	}
+}
+
+// WithStorageProxyConfig configures server-side CoW storage proxy settings (upstream URL, auth, limits).
+// Client requests can never supply upstream storage proxy settings.
+func WithStorageProxyConfig(cfg models.StorageProxyConfig) OrchestratorOption {
+	return func(o *Orchestrator) {
+		o.storageProxyConfig = cfg
+	}
+}
+
+// WithStorageProxyOptions configures optional server-side StorageProxyOption values (such as quotas or test options).
+func WithStorageProxyOptions(opts ...StorageProxyOption) OrchestratorOption {
+	return func(o *Orchestrator) {
+		o.storageProxyOpts = append(o.storageProxyOpts, opts...)
+	}
+}
+
 // Orchestrator manages per-branch Supabase companion stacks across profiles (db, api, full).
 type Orchestrator struct {
-	runtime        ContainerRuntime
-	sqlExecutor    SQLExecutor
-	defaultKongURL string
-	storageBaseDir string
-	kongConfigDir  string
-	apiKeyTTL      time.Duration
-	enginePort     int
+	runtime            ContainerRuntime
+	sqlExecutor        SQLExecutor
+	defaultKongURL     string
+	storageBaseDir     string
+	kongConfigDir      string
+	apiKeyTTL          time.Duration
+	enginePort         int
+	maxActiveStacks    int
+	storageProxyConfig models.StorageProxyConfig
+	storageProxyOpts   []StorageProxyOption
 
 	mu             sync.RWMutex
 	stacks         map[string]*managedStack
@@ -479,21 +514,50 @@ type Orchestrator struct {
 // NewOrchestrator creates a new Supabase stack orchestrator.
 func NewOrchestrator(runtime ContainerRuntime, opts ...OrchestratorOption) *Orchestrator {
 	o := &Orchestrator{
-		runtime:        runtime,
-		sqlExecutor:    PGXExecutor{},
-		defaultKongURL: DefaultKongBaseURL,
-		storageBaseDir: filepath.Join(os.TempDir(), "dblab-supabase-storage"),
-		kongConfigDir:  filepath.Join(os.TempDir(), "dblab-supabase-kong"),
-		apiKeyTTL:      DefaultAPIKeyTTL,
-		enginePort:     DefaultEnginePort,
-		stacks:         make(map[string]*managedStack),
+		runtime:         runtime,
+		sqlExecutor:     PGXExecutor{},
+		defaultKongURL:  DefaultKongBaseURL,
+		apiKeyTTL:       DefaultAPIKeyTTL,
+		enginePort:      DefaultEnginePort,
+		maxActiveStacks: DefaultMaxActiveStacks,
+		stacks:          make(map[string]*managedStack),
 	}
 
 	for _, opt := range opts {
 		opt(o)
 	}
 
+	if strings.TrimSpace(o.storageBaseDir) == "" {
+		o.storageBaseDir = defaultSupabaseStateDir("supabase-storage")
+	}
+
+	if strings.TrimSpace(o.kongConfigDir) == "" {
+		o.kongConfigDir = defaultSupabaseStateDir("supabase-kong")
+	}
+
 	return o
+}
+
+func defaultSupabaseStateDir(subdir string) string {
+	if info, err := os.Stat(defaultVarLibDBLabDir); err == nil && info.IsDir() {
+		candidate := filepath.Join(defaultVarLibDBLabDir, subdir)
+		if err := os.MkdirAll(candidate, overlayDirPerm); err == nil {
+			return candidate
+		}
+	}
+
+	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
+		candidate := filepath.Join(cacheDir, "dblab", subdir)
+		if err := os.MkdirAll(candidate, overlayDirPerm); err == nil {
+			return candidate
+		}
+	}
+
+	if tmpDir, err := os.MkdirTemp("", "dblab-"+subdir+"-"); err == nil {
+		return tmpDir
+	}
+
+	return filepath.Join(os.TempDir(), fmt.Sprintf("dblab-%s-%d", subdir, os.Getuid()))
 }
 
 // Up starts or reconciles a per-branch Supabase companion stack for the requested profile.
@@ -510,8 +574,26 @@ func (o *Orchestrator) Up(
 		return nil, fmt.Errorf("client-supplied kongBaseUrl is not allowed")
 	}
 
-	if req.StorageProxy != nil && strings.TrimSpace(req.StorageProxy.OverlayDir) != "" {
-		return nil, fmt.Errorf("client-supplied storage overlayDir is not allowed")
+	if strings.TrimSpace(req.SharedNetwork) != "" {
+		return nil, fmt.Errorf("client-supplied sharedNetwork is not allowed")
+	}
+
+	if req.StorageProxy != nil {
+		if strings.TrimSpace(req.StorageProxy.OverlayDir) != "" {
+			return nil, fmt.Errorf("client-supplied storage overlayDir is not allowed")
+		}
+
+		if strings.TrimSpace(req.StorageProxy.UpstreamURL) != "" {
+			return nil, fmt.Errorf("client-supplied storage upstreamUrl is not allowed")
+		}
+
+		if strings.TrimSpace(req.StorageProxy.UpstreamAuthHeader) != "" {
+			return nil, fmt.Errorf("client-supplied storage upstreamAuthHeader is not allowed")
+		}
+
+		if req.StorageProxy.MaxObjectBytes != 0 {
+			return nil, fmt.Errorf("client-supplied storage maxObjectBytes is not allowed")
+		}
 	}
 
 	kongBase := o.defaultKongURL
@@ -523,9 +605,27 @@ func (o *Orchestrator) Up(
 		return nil, fmt.Errorf("invalid server kong url: %w", err)
 	}
 
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	existing, exists := o.stacks[branchID]
+	if !exists && o.maxActiveStacks > 0 && len(o.stacks) >= o.maxActiveStacks {
+		return nil, fmt.Errorf("%w (%d)", ErrMaxActiveStacksReached, o.maxActiveStacks)
+	}
+
 	jwtSecret := strings.TrimSpace(req.JWTSecret)
 	if jwtSecret == "" {
-		jwtSecret = DefaultJWTSecret
+		if exists && existing.jwtSecret != "" {
+			jwtSecret = existing.jwtSecret
+		} else {
+			generated, genErr := GenerateJWTSecret()
+			if genErr != nil {
+				return nil, fmt.Errorf("generate branch jwt secret: %w", genErr)
+			}
+
+			jwtSecret = generated
+		}
+
 		req.JWTSecret = jwtSecret
 	}
 
@@ -549,9 +649,6 @@ func (o *Orchestrator) Up(
 	if err != nil {
 		return nil, fmt.Errorf("mint service role key: %w", err)
 	}
-
-	o.mu.Lock()
-	defer o.mu.Unlock()
 
 	slug := o.resolveBranchSlugLocked(branchID)
 
@@ -584,7 +681,7 @@ func (o *Orchestrator) Up(
 	// Reconcile previously running containers when switching or updating a branch stack.
 	var prevSinksApplied bool
 
-	if existing, ok := o.stacks[branchID]; ok {
+	if exists {
 		prevSinksApplied = existing.sinksApplied
 
 		desired := make(map[string]struct{}, len(spec.Containers))
@@ -627,14 +724,16 @@ func (o *Orchestrator) Up(
 	var proxy *StorageProxy
 
 	if spec.Profile == models.SupabaseProfileFull {
-		var proxyCfg models.StorageProxyConfig
-		if req.StorageProxy != nil {
-			proxyCfg = *req.StorageProxy
+		proxyCfg := o.storageProxyConfig
+		proxyCfg.SensitiveBuckets = append([]string(nil), o.storageProxyConfig.SensitiveBuckets...)
+
+		if req.StorageProxy != nil && len(req.StorageProxy.SensitiveBuckets) > 0 {
+			proxyCfg.SensitiveBuckets = append(proxyCfg.SensitiveBuckets, req.StorageProxy.SensitiveBuckets...)
 		}
 
 		proxyCfg.OverlayDir = filepath.Join(o.storageBaseDir, spec.SanitizedBranch)
 
-		sp, err := NewStorageProxy(proxyCfg, nil)
+		sp, err := NewStorageProxy(proxyCfg, nil, o.storageProxyOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("initialize storage proxy: %w", err)
 		}
@@ -806,7 +905,7 @@ func (o *Orchestrator) ApplySinksWithDSN(
 	}, nil
 }
 
-// JWTSecretForBranch returns the configured JWT secret for a branch stack, or DefaultJWTSecret.
+// JWTSecretForBranch returns the configured JWT secret for an active branch stack, or "".
 func (o *Orchestrator) JWTSecretForBranch(branchID string) string {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
@@ -815,7 +914,7 @@ func (o *Orchestrator) JWTSecretForBranch(branchID string) string {
 		return m.jwtSecret
 	}
 
-	return DefaultJWTSecret
+	return ""
 }
 
 // MailpitURLForBranch returns the validated server-derived Mailpit API URL for a running branch stack.
@@ -938,7 +1037,7 @@ func (o *Orchestrator) writeMergedKongConfigLocked(pendingBranchID string, pendi
 
 	dir := strings.TrimSpace(o.kongConfigDir)
 	if dir == "" {
-		dir = filepath.Join(os.TempDir(), "dblab-supabase-kong")
+		dir = defaultSupabaseStateDir("supabase-kong")
 	}
 
 	if err := os.MkdirAll(dir, overlayDirPerm); err != nil {

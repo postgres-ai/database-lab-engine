@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -796,4 +797,214 @@ func TestClassifier_DiscoverPIIAndNewColumnDrift(t *testing.T) {
 	assert.True(t, failRes.HoldSnapshotPromotion)
 	assert.Contains(t, failRes.YAMLDiff, "column: recovery_email")
 	assert.Contains(t, failRes.Warning, "fail_closed")
+}
+
+func TestSecurity_H2_TransformStringLengthCaps(t *testing.T) {
+	// Huge min_length (64 GiB) must be rejected by config structure validation.
+	badYAML := `
+version: "1"
+salt_env: DBLAB_MASKING_SALT
+rules:
+  - table: public.users
+    column: bio
+    transform: check_preserving
+    min_length: 68719476736
+`
+	_, err := ParseConfigYAML([]byte(badYAML))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "min_length")
+
+	// Huge max_length must also be rejected.
+	err = ValidateConfigStructure(&models.MaskingConfig{
+		Version: "1",
+		SaltEnv: "DBLAB_MASKING_SALT",
+		Rules: []models.MaskingRule{
+			{Table: "public.users", Column: "bio", Transform: models.TransformCheckPreserving, MaxLength: 68719476736},
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "max_length")
+
+	// Defense-in-depth: direct TransformValue call with huge MinLength clamps to MaxTransformStringLength (no OOM).
+	eng, err := NewEngine(&models.MaskingConfig{
+		Version: "1",
+		SaltEnv: "DBLAB_MASKING_SALT",
+	}, "h2-clamp-salt")
+	require.NoError(t, err)
+
+	val, err := eng.TransformValue(models.MaskingRule{
+		Table:     "public.users",
+		Column:    "bio",
+		Transform: models.TransformCheckPreserving,
+		MinLength: 68719476736,
+	}, "hello")
+	require.NoError(t, err)
+	s, ok := val.(string)
+	require.True(t, ok)
+	assert.Len(t, s, MaxTransformStringLength)
+}
+
+func TestSecurity_H3_DenseCyclicFKGraphCompletesFast(t *testing.T) {
+	const numTables = 14
+	tables := make([]models.TableSchema, 0, numTables)
+
+	for i := 0; i < numTables; i++ {
+		cols := []models.ColumnSchema{
+			{Name: "id", DataType: "bigint", Nullable: false},
+			{Name: "created_at", DataType: "timestamptz", Nullable: false},
+		}
+		var fks []models.ForeignKey
+		for j := 0; j < numTables; j++ {
+			if i == j {
+				continue
+			}
+			fkCol := fmt.Sprintf("ref_%d_id", j)
+			cols = append(cols, models.ColumnSchema{Name: fkCol, DataType: "bigint", Nullable: true})
+			fks = append(fks, models.ForeignKey{
+				Name:              fmt.Sprintf("fk_t%d_t%d", i, j),
+				Columns:           []string{fkCol},
+				ReferencedSchema:  "public",
+				ReferencedTable:   fmt.Sprintf("t%d", j),
+				ReferencedColumns: []string{"id"},
+			})
+		}
+
+		tables = append(tables, models.TableSchema{
+			Schema:      "public",
+			Name:        fmt.Sprintf("t%d", i),
+			PrimaryKey:  []string{"id"},
+			Columns:     cols,
+			ForeignKeys: fks,
+		})
+	}
+
+	schema := &models.DatabaseSchema{Tables: tables}
+	subCfg := &models.SubsettingConfig{
+		Mode:       models.SubsettingModeTimeWindow,
+		Days:       7,
+		RootTables: []string{"public.t0"},
+		FKClosure:  true,
+	}
+
+	start := time.Now()
+	plan, err := BuildSubsetPlan(subCfg, schema, nil)
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	assert.True(t, plan.HasCycle)
+	assert.Len(t, plan.ExtractQueries, numTables)
+	assert.Less(t, elapsed, 50*time.Millisecond, "dense 14-table cyclic FK graph must complete in <50ms, took %v", elapsed)
+
+	totalSQL := 0
+	for _, q := range plan.ExtractQueries {
+		totalSQL += len(q.SQL)
+	}
+	assert.LessOrEqual(t, totalSQL, MaxSubsetSQLBytes)
+}
+
+func TestSecurity_M6_TruncatesHugeCheckAndIndexExpressions(t *testing.T) {
+	hugeExpr := "bio <> '" + strings.Repeat("A", 50000) + "'"
+	hugeIdxExpr := "lower(bio || '" + strings.Repeat("B", 50000) + "')"
+
+	schema := &models.DatabaseSchema{
+		Tables: []models.TableSchema{
+			{
+				Schema: "public",
+				Name:   "users",
+				Columns: []models.ColumnSchema{
+					{Name: "bio", DataType: "text", Nullable: true},
+				},
+				CheckConstraints: []models.CheckConstraint{
+					{Name: "users_bio_huge_chk", Expression: hugeExpr, Columns: []string{"bio"}},
+				},
+				FunctionalIndexes: []models.FunctionalIndex{
+					{Name: "users_bio_huge_idx", Expression: hugeIdxExpr, Columns: []string{"bio"}, Unique: false},
+				},
+			},
+		},
+	}
+
+	cfg := &models.MaskingConfig{
+		Version: "1",
+		SaltEnv: "DBLAB_MASKING_SALT",
+		Rules: []models.MaskingRule{
+			{Table: "public.users", Column: "bio", Transform: models.TransformRedact},
+		},
+	}
+
+	report, err := ValidateAndDryRun(cfg, schema, "m6-salt")
+	require.NoError(t, err)
+	require.Len(t, report.Warnings, 2)
+
+	for _, w := range report.Warnings {
+		assert.LessOrEqual(t, len(w.Message), 400, "warning message must be bounded, got len=%d", len(w.Message))
+		assert.Contains(t, w.Message, "...")
+	}
+}
+
+func TestSecurity_M7_FailClosedRejectsUncoveredColumns(t *testing.T) {
+	schema := &models.DatabaseSchema{
+		Tables: []models.TableSchema{
+			{
+				Schema:     "public",
+				Name:       "users",
+				PrimaryKey: []string{"id"},
+				Columns: []models.ColumnSchema{
+					{Name: "id", DataType: "bigint", Nullable: false},
+					{Name: "email", DataType: "varchar(255)", Nullable: false},
+					{Name: "ssn", DataType: "varchar(16)", Nullable: true},
+				},
+			},
+			{
+				Schema:     "public",
+				Name:       "audit_secrets",
+				PrimaryKey: []string{"id"},
+				Columns: []models.ColumnSchema{
+					{Name: "id", DataType: "bigint", Nullable: false},
+					{Name: "token", DataType: "text", Nullable: false},
+				},
+			},
+		},
+	}
+
+	// Uncovered ssn column must fail validation under fail_closed.
+	uncoveredCfg := &models.MaskingConfig{
+		Version:         "1",
+		SaltEnv:         "DBLAB_MASKING_SALT",
+		NewColumnPolicy: models.NewColumnPolicyFailClosed,
+		Rules: []models.MaskingRule{
+			{Table: "public.users", Column: "id", Transform: models.TransformDeterministicFKHash, FKGroup: "uid"},
+			{Table: "public.users", Column: "email", Transform: models.TransformFormatPreservingEmail},
+			{Table: "public.audit_secrets", Transform: models.TransformExcludeTable},
+		},
+	}
+
+	report, err := ValidateAndDryRun(uncoveredCfg, schema, "m7-salt")
+	require.NoError(t, err)
+	assert.False(t, report.Valid, "uncovered ssn column must fail validation under fail_closed")
+
+	foundSSN := false
+	for _, iss := range report.Errors {
+		if iss.Code == "UNCOVERED_COLUMN_FAIL_CLOSED" && iss.Table == "public.users" && iss.Column == "ssn" {
+			foundSSN = true
+		}
+	}
+	assert.True(t, foundSSN, "expected UNCOVERED_COLUMN_FAIL_CLOSED error for public.users.ssn, got %+v", report.Errors)
+
+	// Once ssn is also covered (and audit_secrets is excluded), fail_closed validation passes.
+	coveredCfg := &models.MaskingConfig{
+		Version:         "1",
+		SaltEnv:         "DBLAB_MASKING_SALT",
+		NewColumnPolicy: models.NewColumnPolicyFailClosed,
+		Rules: []models.MaskingRule{
+			{Table: "public.users", Column: "id", Transform: models.TransformDeterministicFKHash, FKGroup: "uid"},
+			{Table: "public.users", Column: "email", Transform: models.TransformFormatPreservingEmail},
+			{Table: "public.users", Column: "ssn", Transform: models.TransformFormatPreservingSSN},
+			{Table: "public.audit_secrets", Transform: models.TransformExcludeTable},
+		},
+	}
+
+	reportOK, err := ValidateAndDryRun(coveredCfg, schema, "m7-salt")
+	require.NoError(t, err)
+	assert.True(t, reportOK.Valid, "expected valid report when all columns are covered or excluded: %+v", reportOK.Errors)
 }

@@ -14,6 +14,11 @@ import (
 )
 
 const (
+	// MaxSubsetVisitSteps caps FK graph traversal steps across a single subset plan build.
+	MaxSubsetVisitSteps = 10000
+	// MaxSubsetSQLBytes caps total generated SQL size (2 MiB) across a single subset plan build.
+	MaxSubsetSQLBytes = 2 << 20
+
 	roleFull           = "full"
 	roleRoot           = "root"
 	roleChild          = "child"
@@ -119,6 +124,8 @@ func BuildSubsetPlan(
 	}
 
 	populated := make(map[string]bool, len(loadOrder))
+	visitSteps := 0
+	totalSQLBytes := 0
 
 	for i, qn := range loadOrder {
 		tbl := tableMap[qn]
@@ -132,11 +139,18 @@ func BuildSubsetPlan(
 			tableMap:   tableMap,
 			included:   included,
 			populated:  populated,
+			visitSteps: &visitSteps,
+			sqlBytes:   &totalSQLBytes,
 		}
 
 		sqlText, deps, buildErr := builder.buildTableSQL(tbl, role)
 		if buildErr != nil {
 			return nil, buildErr
+		}
+
+		totalSQLBytes += len(sqlText)
+		if totalSQLBytes > MaxSubsetSQLBytes {
+			return nil, fmt.Errorf("subset plan exceeded maximum SQL size (%d bytes)", MaxSubsetSQLBytes)
 		}
 
 		populated[qn] = true
@@ -420,8 +434,36 @@ type subsetQueryBuilder struct {
 	tableMap   map[string]models.TableSchema
 	included   map[string]bool
 	populated  map[string]bool
+	visitSteps *int
+	sqlBytes   *int
 	deps       []string
 	aliasSeq   int
+}
+
+func (b *subsetQueryBuilder) consumeVisitStep() error {
+	if b.visitSteps == nil {
+		return nil
+	}
+
+	*b.visitSteps++
+	if *b.visitSteps > MaxSubsetVisitSteps {
+		return fmt.Errorf("subset plan exceeded maximum FK traversal steps (%d)", MaxSubsetVisitSteps)
+	}
+
+	return nil
+}
+
+func (b *subsetQueryBuilder) checkSQLBudget(pendingBytes int) error {
+	base := 0
+	if b.sqlBytes != nil {
+		base = *b.sqlBytes
+	}
+
+	if base+pendingBytes > MaxSubsetSQLBytes {
+		return fmt.Errorf("subset plan exceeded maximum SQL size (%d bytes)", MaxSubsetSQLBytes)
+	}
+
+	return nil
 }
 
 func (b *subsetQueryBuilder) nextAlias(prefix string) string {
@@ -494,6 +536,7 @@ func (b *subsetQueryBuilder) buildRootSQL(
 
 func (b *subsetQueryBuilder) buildChildSQL(qn, quotedTbl string) (string, []string, error) {
 	var predicates []string
+	pendingBytes := 0
 
 	visited := map[string]bool{qn: true}
 
@@ -508,18 +551,30 @@ func (b *subsetQueryBuilder) buildChildSQL(qn, quotedTbl string) (string, []stri
 			pAlias := b.nextAlias("p")
 			joinConds := buildFKJoinConds(pAlias, fk.ReferencedColumns, "c", fk.Columns)
 			stageTbl := stagingTableIdent(parentQN)
-			predicates = append(predicates,
-				fmt.Sprintf(sqlExistsFmt, stageTbl, pAlias, strings.Join(joinConds, sqlAndSep)),
-			)
+			pred := fmt.Sprintf(sqlExistsFmt, stageTbl, pAlias, strings.Join(joinConds, sqlAndSep))
+			pendingBytes += len(pred) + len(sqlAndSep)
+			if err := b.checkSQLBudget(pendingBytes); err != nil {
+				return "", nil, err
+			}
+
+			predicates = append(predicates, pred)
 
 			continue
 		}
 
 		// Cyclic FK fallback: parent is not populated yet; constrain via source table if anchored.
-		pAlias := b.nextAlias("p")
-		nextVisited := cloneVisited(visited, parentQN)
+		// Share visited across the table traversal (no exponential per-branch cloning).
+		if b.roleOf[parentQN] != roleRoot {
+			if visited[parentQN] {
+				continue
+			}
 
-		parentPred, anchored, err := b.buildInclusionPredicate(parentQN, pAlias, nextVisited)
+			visited[parentQN] = true
+		}
+
+		pAlias := b.nextAlias("p")
+
+		parentPred, anchored, err := b.buildInclusionPredicate(parentQN, pAlias, visited)
 		if err != nil {
 			return "", nil, err
 		}
@@ -535,9 +590,13 @@ func (b *subsetQueryBuilder) buildChildSQL(qn, quotedTbl string) (string, []stri
 			whereClause += sqlAndSep + parentPred
 		}
 
-		predicates = append(predicates,
-			fmt.Sprintf(sqlExistsFmt, quoteQualifiedTable(parentQN), pAlias, whereClause),
-		)
+		pred := fmt.Sprintf(sqlExistsFmt, quoteQualifiedTable(parentQN), pAlias, whereClause)
+		pendingBytes += len(pred) + len(sqlAndSep)
+		if err := b.checkSQLBudget(pendingBytes); err != nil {
+			return "", nil, err
+		}
+
+		predicates = append(predicates, pred)
 	}
 
 	if len(predicates) == 0 {
@@ -574,6 +633,10 @@ func (b *subsetQueryBuilder) buildInclusionPredicate(
 	qn, alias string,
 	visited map[string]bool,
 ) (string, bool, error) {
+	if err := b.consumeVisitStep(); err != nil {
+		return "", false, err
+	}
+
 	switch b.roleOf[qn] {
 	case roleRoot:
 		pred, err := buildRootPredicate(b.cfg, b.tableMap[qn], alias)
@@ -599,10 +662,11 @@ func (b *subsetQueryBuilder) buildChildInclusionPredicate(
 	visited map[string]bool,
 ) (string, bool, error) {
 	var preds []string
+	pendingBytes := 0
 
 	for _, fk := range b.parentsOf[qn] {
 		parentQN := fk.ReferencedQualifiedName()
-		if !b.included[parentQN] || parentQN == qn || visited[parentQN] {
+		if !b.included[parentQN] || parentQN == qn {
 			continue
 		}
 
@@ -612,16 +676,26 @@ func (b *subsetQueryBuilder) buildChildInclusionPredicate(
 		if b.populated[parentQN] {
 			b.deps = appendUnique(b.deps, parentQN)
 			stageTbl := stagingTableIdent(parentQN)
-			preds = append(preds,
-				fmt.Sprintf(sqlExistsFmt, stageTbl, pAlias, strings.Join(joinConds, sqlAndSep)),
-			)
+			pred := fmt.Sprintf(sqlExistsFmt, stageTbl, pAlias, strings.Join(joinConds, sqlAndSep))
+			pendingBytes += len(pred) + len(sqlAndSep)
+			if err := b.checkSQLBudget(pendingBytes); err != nil {
+				return "", false, err
+			}
+
+			preds = append(preds, pred)
 
 			continue
 		}
 
-		nextVisited := cloneVisited(visited, parentQN)
+		if b.roleOf[parentQN] != roleRoot {
+			if visited[parentQN] {
+				continue
+			}
 
-		subPred, anchored, err := b.buildInclusionPredicate(parentQN, pAlias, nextVisited)
+			visited[parentQN] = true
+		}
+
+		subPred, anchored, err := b.buildInclusionPredicate(parentQN, pAlias, visited)
 		if err != nil {
 			return "", false, err
 		}
@@ -635,9 +709,13 @@ func (b *subsetQueryBuilder) buildChildInclusionPredicate(
 			whereClause += sqlAndSep + subPred
 		}
 
-		preds = append(preds,
-			fmt.Sprintf(sqlExistsFmt, quoteQualifiedTable(parentQN), pAlias, whereClause),
-		)
+		pred := fmt.Sprintf(sqlExistsFmt, quoteQualifiedTable(parentQN), pAlias, whereClause)
+		pendingBytes += len(pred) + len(sqlAndSep)
+		if err := b.checkSQLBudget(pendingBytes); err != nil {
+			return "", false, err
+		}
+
+		preds = append(preds, pred)
 	}
 
 	if len(preds) == 0 {
@@ -652,9 +730,10 @@ func (b *subsetQueryBuilder) buildParentInclusionPredicate(
 	visited map[string]bool,
 ) (string, bool, error) {
 	var preds []string
+	pendingBytes := 0
 
 	for _, childQN := range b.childrenOf[qn] {
-		if !b.included[childQN] || visited[childQN] {
+		if !b.included[childQN] {
 			continue
 		}
 
@@ -670,16 +749,26 @@ func (b *subsetQueryBuilder) buildParentInclusionPredicate(
 			if b.populated[childQN] {
 				b.deps = appendUnique(b.deps, childQN)
 				stageTbl := stagingTableIdent(childQN)
-				preds = append(preds,
-					fmt.Sprintf(sqlExistsFmt, stageTbl, cAlias, strings.Join(joinConds, sqlAndSep)),
-				)
+				pred := fmt.Sprintf(sqlExistsFmt, stageTbl, cAlias, strings.Join(joinConds, sqlAndSep))
+				pendingBytes += len(pred) + len(" or ")
+				if err := b.checkSQLBudget(pendingBytes); err != nil {
+					return "", false, err
+				}
+
+				preds = append(preds, pred)
 
 				continue
 			}
 
-			nextVisited := cloneVisited(visited, childQN)
+			if b.roleOf[childQN] != roleRoot {
+				if visited[childQN] {
+					continue
+				}
 
-			subPred, anchored, err := b.buildInclusionPredicate(childQN, cAlias, nextVisited)
+				visited[childQN] = true
+			}
+
+			subPred, anchored, err := b.buildInclusionPredicate(childQN, cAlias, visited)
 			if err != nil {
 				return "", false, err
 			}
@@ -693,9 +782,13 @@ func (b *subsetQueryBuilder) buildParentInclusionPredicate(
 				whereClause += sqlAndSep + subPred
 			}
 
-			preds = append(preds,
-				fmt.Sprintf(sqlExistsFmt, quoteQualifiedTable(childQN), cAlias, whereClause),
-			)
+			pred := fmt.Sprintf(sqlExistsFmt, quoteQualifiedTable(childQN), cAlias, whereClause)
+			pendingBytes += len(pred) + len(" or ")
+			if err := b.checkSQLBudget(pendingBytes); err != nil {
+				return "", false, err
+			}
+
+			preds = append(preds, pred)
 		}
 	}
 
@@ -758,17 +851,6 @@ func buildRootPredicate(cfg *models.SubsettingConfig, tbl models.TableSchema, al
 	default:
 		return "", fmt.Errorf("unsupported subsetting root mode %q", cfg.Mode)
 	}
-}
-
-func cloneVisited(visited map[string]bool, add string) map[string]bool {
-	cp := make(map[string]bool, len(visited)+1)
-	for k, v := range visited {
-		cp[k] = v
-	}
-
-	cp[add] = true
-
-	return cp
 }
 
 func resolveTimeColumn(cfg *models.SubsettingConfig, tbl models.TableSchema) (string, error) {

@@ -76,6 +76,10 @@ func ValidateAndDryRun(
 		report.Warnings = append(report.Warnings, iss)
 	}
 
+	if cfg.EffectiveNewColumnPolicy() == models.NewColumnPolicyFailClosed && schema != nil {
+		validateFailClosedCoverage(cfg, schema, report)
+	}
+
 	if shouldValidateSubsetting(cfg, schema) {
 		validateSubsettingForReport(cfg, schema, report)
 	}
@@ -87,6 +91,54 @@ func ValidateAndDryRun(
 	report.Valid = len(report.Errors) == 0
 
 	return report, nil
+}
+
+func validateFailClosedCoverage(
+	cfg *models.MaskingConfig,
+	schema *models.DatabaseSchema,
+	report *DryRunReport,
+) {
+	excludedTables := make(map[string]bool)
+	coveredCols := make(map[string]map[string]bool)
+
+	for _, r := range cfg.Rules {
+		qn := models.NormalizeTableName("", r.Table)
+		if r.Transform == models.TransformExcludeTable {
+			excludedTables[qn] = true
+			continue
+		}
+
+		if coveredCols[qn] == nil {
+			coveredCols[qn] = make(map[string]bool)
+		}
+
+		coveredCols[qn][strings.ToLower(strings.TrimSpace(r.Column))] = true
+	}
+
+	for _, tbl := range schema.Tables {
+		qn := tbl.QualifiedName()
+		if excludedTables[qn] {
+			continue
+		}
+
+		for _, col := range tbl.Columns {
+			colLower := strings.ToLower(strings.TrimSpace(col.Name))
+			if coveredCols[qn][colLower] {
+				continue
+			}
+
+			report.Errors = append(report.Errors, ValidationIssue{
+				Severity: SeverityError,
+				Code:     "UNCOVERED_COLUMN_FAIL_CLOSED",
+				Table:    qn,
+				Column:   col.Name,
+				Message: fmt.Sprintf(
+					"column %s.%s is not covered by any masking rule or table exclusion under fail_closed policy",
+					qn, col.Name,
+				),
+			})
+		}
+	}
 }
 
 func shouldValidateSubsetting(cfg *models.MaskingConfig, schema *models.DatabaseSchema) bool {

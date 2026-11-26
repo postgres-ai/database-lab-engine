@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -23,24 +25,34 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
 const (
-	defaultMaxObjectBytes  int64 = 64 << 20 // 64 MiB
-	defaultUpstreamTimeout       = 15 * time.Second
-	headerStorageSource          = "X-DBLab-Storage-Source"
-	storageSourceOverlay         = "overlay"
-	storageSourceUpstream        = "upstream"
-	storageSourceTombstone       = "tombstone"
-	storageSourceSynthetic       = "synthetic-placeholder"
-	overlayDirPerm               = 0o750
+	// DefaultMaxObjectBytes is the default per-object size limit (32 MiB) for overlay writes.
+	DefaultMaxObjectBytes int64 = 32 << 20
+	// HardMaxObjectBytes is the hard server-side ceiling (64 MiB) on per-object writes.
+	HardMaxObjectBytes int64 = 64 << 20
+	// DefaultMaxOverlayBytes is the default per-branch disk quota (256 MiB) for CoW overlay objects.
+	DefaultMaxOverlayBytes int64 = 256 << 20
+
+	defaultUpstreamTimeout = 15 * time.Second
+	headerStorageSource    = "X-DBLab-Storage-Source"
+	storageSourceOverlay   = "overlay"
+	storageSourceUpstream  = "upstream"
+	storageSourceTombstone = "tombstone"
+	storageSourceSynthetic = "synthetic-placeholder"
+	overlayDirPerm         = 0o700
+	mimeSniffBytes         = 512
 )
 
 var (
 	validBucketRegexp = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
+	cgnatPrefix       = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetPrefix     = netip.MustParsePrefix("0.0.0.0/8")
 
 	// Valid minimal 1x1 transparent PNG.
 	syntheticPNGBytes, _ = base64.StdEncoding.DecodeString(
@@ -72,21 +84,61 @@ type objectMetadata struct {
 	UpdatedAt   time.Time `json:"updatedAt"`
 }
 
+// StorageProxyOption configures optional server-side StorageProxy behavior.
+type StorageProxyOption func(*storageProxyOptions)
+
+type storageProxyOptions struct {
+	allowLoopbackForTest bool
+	maxOverlayBytes      int64
+}
+
+// AllowLoopbackForTest permits loopback upstream addresses (127.0.0.0/8, ::1, localhost)
+// strictly for unit tests backed by httptest.NewServer. Never enable in production.
+func AllowLoopbackForTest() StorageProxyOption {
+	return func(o *storageProxyOptions) {
+		o.allowLoopbackForTest = true
+	}
+}
+
+// WithMaxOverlayBytes overrides the per-branch overlay disk quota (default 256 MiB).
+func WithMaxOverlayBytes(limit int64) StorageProxyOption {
+	return func(o *storageProxyOptions) {
+		if limit > 0 {
+			o.maxOverlayBytes = limit
+		}
+	}
+}
+
 // StorageProxy is a Copy-on-Write read-through HTTP S3 proxy for a single branch.
 // Writes and deletes stay isolated inside OverlayDir (using tombstones for deletes)
 // while unmodified reads fall back to UpstreamURL or return MIME-matched synthetic
 // placeholders for sensitive buckets.
 type StorageProxy struct {
-	cfg        models.StorageProxyConfig
-	httpClient *http.Client
-	sensitive  map[string]struct{}
-	mu         sync.RWMutex
+	cfg             models.StorageProxyConfig
+	httpClient      *http.Client
+	sensitive       map[string]struct{}
+	maxOverlayBytes int64
+	overlayBytes    int64
+	mu              sync.RWMutex
 }
 
 // NewStorageProxy creates a branch-local CoW S3 storage proxy.
-func NewStorageProxy(cfg models.StorageProxyConfig, httpClient *http.Client) (*StorageProxy, error) {
+func NewStorageProxy(
+	cfg models.StorageProxyConfig,
+	httpClient *http.Client,
+	opts ...StorageProxyOption,
+) (*StorageProxy, error) {
 	if strings.TrimSpace(cfg.OverlayDir) == "" {
 		return nil, fmt.Errorf("storage proxy overlayDir must not be empty")
+	}
+
+	opt := storageProxyOptions{
+		maxOverlayBytes: DefaultMaxOverlayBytes,
+	}
+	for _, fn := range opts {
+		if fn != nil {
+			fn(&opt)
+		}
 	}
 
 	absOverlay, err := filepath.Abs(cfg.OverlayDir)
@@ -96,6 +148,10 @@ func NewStorageProxy(cfg models.StorageProxyConfig, httpClient *http.Client) (*S
 
 	cfg.OverlayDir = absOverlay
 
+	if err := os.MkdirAll(cfg.OverlayDir, overlayDirPerm); err != nil {
+		return nil, fmt.Errorf("create overlay dir: %w", err)
+	}
+
 	for _, sub := range []string{"objects", "meta", "tombstones"} {
 		if err := os.MkdirAll(filepath.Join(cfg.OverlayDir, sub), overlayDirPerm); err != nil {
 			return nil, fmt.Errorf("create overlay %s dir: %w", sub, err)
@@ -103,12 +159,16 @@ func NewStorageProxy(cfg models.StorageProxyConfig, httpClient *http.Client) (*S
 	}
 
 	if cfg.MaxObjectBytes <= 0 {
-		cfg.MaxObjectBytes = defaultMaxObjectBytes
+		cfg.MaxObjectBytes = DefaultMaxObjectBytes
+	}
+
+	if cfg.MaxObjectBytes > HardMaxObjectBytes {
+		cfg.MaxObjectBytes = HardMaxObjectBytes
 	}
 
 	cfg.UpstreamURL = strings.TrimRight(strings.TrimSpace(cfg.UpstreamURL), "/")
 	if cfg.UpstreamURL != "" {
-		if err := validateStorageUpstreamURL(cfg.UpstreamURL); err != nil {
+		if err := validateStorageUpstreamURL(cfg.UpstreamURL, opt.allowLoopbackForTest); err != nil {
 			return nil, fmt.Errorf("invalid storage upstreamUrl: %w", err)
 		}
 
@@ -118,25 +178,7 @@ func NewStorageProxy(cfg models.StorageProxyConfig, httpClient *http.Client) (*S
 		}
 	}
 
-	var clientCopy http.Client
-	if httpClient != nil {
-		clientCopy = *httpClient
-	} else {
-		clientCopy = http.Client{Timeout: defaultUpstreamTimeout}
-	}
-
-	origCheckRedirect := clientCopy.CheckRedirect
-	clientCopy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if err := validateStorageUpstreamURL(req.URL.String()); err != nil {
-			return fmt.Errorf("storage upstream redirect blocked: %w", err)
-		}
-
-		if origCheckRedirect != nil {
-			return origCheckRedirect(req, via)
-		}
-
-		return nil
-	}
+	clientCopy := buildSafeUpstreamHTTPClient(httpClient, opt.allowLoopbackForTest)
 
 	sensitive := make(map[string]struct{}, len(cfg.SensitiveBuckets))
 
@@ -147,11 +189,78 @@ func NewStorageProxy(cfg models.StorageProxyConfig, httpClient *http.Client) (*S
 		}
 	}
 
+	initialBytes := calculateDirBytes(filepath.Join(cfg.OverlayDir, "objects"))
+
 	return &StorageProxy{
-		cfg:        cfg,
-		httpClient: &clientCopy,
-		sensitive:  sensitive,
+		cfg:             cfg,
+		httpClient:      clientCopy,
+		sensitive:       sensitive,
+		maxOverlayBytes: opt.maxOverlayBytes,
+		overlayBytes:    initialBytes,
 	}, nil
+}
+
+func buildSafeUpstreamHTTPClient(base *http.Client, allowLoopback bool) *http.Client {
+	var clientCopy http.Client
+	if base != nil {
+		clientCopy = *base
+	} else {
+		clientCopy = http.Client{Timeout: defaultUpstreamTimeout}
+	}
+
+	dialer := &net.Dialer{
+		Timeout:   defaultUpstreamTimeout,
+		KeepAlive: 30 * time.Second,
+		Control:   makeUpstreamDialControl(allowLoopback),
+	}
+
+	switch tr := clientCopy.Transport.(type) {
+	case *http.Transport:
+		cloned := tr.Clone()
+		cloned.DialContext = dialer.DialContext
+		cloned.Dial = nil
+		clientCopy.Transport = cloned
+	case nil:
+		if defTr, ok := http.DefaultTransport.(*http.Transport); ok {
+			cloned := defTr.Clone()
+			cloned.DialContext = dialer.DialContext
+			cloned.Dial = nil
+			clientCopy.Transport = cloned
+		} else {
+			clientCopy.Transport = &http.Transport{DialContext: dialer.DialContext}
+		}
+	}
+
+	origCheckRedirect := clientCopy.CheckRedirect
+	clientCopy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := validateStorageRedirectURL(req.URL.String(), allowLoopback); err != nil {
+			return fmt.Errorf("storage upstream redirect blocked: %w", err)
+		}
+
+		if origCheckRedirect != nil {
+			return origCheckRedirect(req, via)
+		}
+
+		return nil
+	}
+
+	return &clientCopy
+}
+
+func makeUpstreamDialControl(allowLoopback bool) func(network, address string, c syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return fmt.Errorf("blocked invalid upstream dial address %q: %w", address, err)
+		}
+
+		addr, err := netip.ParseAddr(host)
+		if err != nil {
+			return fmt.Errorf("blocked non-ip upstream dial address %q: %w", host, err)
+		}
+
+		return validateUpstreamAddr(addr, allowLoopback)
+	}
 }
 
 // ServeHTTP handles S3-style object requests for /<bucket>/<key>.
@@ -201,30 +310,40 @@ func (p *StorageProxy) handleRead(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 
-	if data, err := os.ReadFile(objPath); err == nil {
-		meta := p.readMeta(bucket, key)
-		p.mu.RUnlock()
+	if f, err := os.Open(objPath); err == nil {
+		info, statErr := f.Stat()
+		if statErr == nil && !info.IsDir() {
+			meta := p.readMeta(bucket, key)
+			p.mu.RUnlock()
 
-		ct := meta.ContentType
-		if ct == "" {
-			ct = detectContentType(key, data)
+			defer func() { _ = f.Close() }()
+
+			ct := meta.ContentType
+			if ct == "" {
+				var sniff [mimeSniffBytes]byte
+				n, _ := f.Read(sniff[:])
+				_, _ = f.Seek(0, io.SeekStart)
+				ct = detectContentType(key, sniff[:n])
+			}
+
+			w.Header().Set("Content-Type", ct)
+			w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+
+			if meta.ETag != "" {
+				w.Header().Set("ETag", meta.ETag)
+			}
+
+			w.Header().Set(headerStorageSource, storageSourceOverlay)
+			w.WriteHeader(http.StatusOK)
+
+			if r.Method == http.MethodGet {
+				_, _ = io.Copy(w, f)
+			}
+
+			return
 		}
 
-		w.Header().Set("Content-Type", ct)
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-
-		if meta.ETag != "" {
-			w.Header().Set("ETag", meta.ETag)
-		}
-
-		w.Header().Set(headerStorageSource, storageSourceOverlay)
-		w.WriteHeader(http.StatusOK)
-
-		if r.Method == http.MethodGet {
-			_, _ = w.Write(data)
-		}
-
-		return
+		_ = f.Close()
 	}
 
 	p.mu.RUnlock()
@@ -276,9 +395,12 @@ func (p *StorageProxy) proxyUpstreamRead(w http.ResponseWriter, r *http.Request,
 
 	defer func() { _ = resp.Body.Close() }()
 
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
+	ct := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	if ct == "" {
+		ct = "application/octet-stream"
 	}
+
+	w.Header().Set("Content-Type", ct)
 
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
 		w.Header().Set("Content-Length", cl)
@@ -296,6 +418,23 @@ func (p *StorageProxy) proxyUpstreamRead(w http.ResponseWriter, r *http.Request,
 	}
 }
 
+type boundedSniffWriter struct {
+	buf []byte
+}
+
+func (b *boundedSniffWriter) Write(p []byte) (int, error) {
+	rem := mimeSniffBytes - len(b.buf)
+	if rem > 0 {
+		if len(p) < rem {
+			b.buf = append(b.buf, p...)
+		} else {
+			b.buf = append(b.buf, p[:rem]...)
+		}
+	}
+
+	return len(p), nil
+}
+
 func (p *StorageProxy) handleWrite(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	objPath, okObj := p.objectPath(bucket, key)
 	metaPath, okMeta := p.metaPath(bucket, key)
@@ -307,16 +446,48 @@ func (p *StorageProxy) handleWrite(w http.ResponseWriter, r *http.Request, bucke
 		return
 	}
 
+	objDir := filepath.Dir(objPath)
+	if err := os.MkdirAll(objDir, overlayDirPerm); err != nil {
+		http.Error(w, "failed to prepare overlay directory", http.StatusInternalServerError)
+
+		return
+	}
+
+	tmp, err := os.CreateTemp(objDir, ".dblab-cow-*")
+	if err != nil {
+		http.Error(w, "failed to create overlay temp file", http.StatusInternalServerError)
+
+		return
+	}
+
+	tmpName := tmp.Name()
+	renamed := false
+
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	hasher := sha256.New()
+	sniff := &boundedSniffWriter{}
 	limited := io.LimitReader(r.Body, p.cfg.MaxObjectBytes+1)
 
-	data, err := io.ReadAll(limited)
+	written, err := io.Copy(io.MultiWriter(tmp, hasher, sniff), limited)
 	if err != nil {
+		_ = tmp.Close()
 		http.Error(w, "failed to read object body", http.StatusBadRequest)
 
 		return
 	}
 
-	if int64(len(data)) > p.cfg.MaxObjectBytes {
+	if err := tmp.Close(); err != nil {
+		http.Error(w, "failed to finalize overlay temp file", http.StatusInternalServerError)
+
+		return
+	}
+
+	if written > p.cfg.MaxObjectBytes {
 		http.Error(w, "object exceeds maxObjectBytes", http.StatusRequestEntityTooLarge)
 
 		return
@@ -324,25 +495,42 @@ func (p *StorageProxy) handleWrite(w http.ResponseWriter, r *http.Request, bucke
 
 	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if ct == "" {
-		ct = detectContentType(key, data)
+		ct = detectContentType(key, sniff.buf)
 	}
 
-	sum := sha256.Sum256(data)
-	etag := `"` + hex.EncodeToString(sum[:]) + `"`
+	etag := `"` + hex.EncodeToString(hasher.Sum(nil)) + `"`
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if err := writeFileAtomic(objPath, data); err != nil {
-		http.Error(w, "failed to write overlay object", http.StatusInternalServerError)
+	var prevSize int64
+	if info, statErr := os.Stat(objPath); statErr == nil && !info.IsDir() {
+		prevSize = info.Size()
+	}
+
+	newTotal := p.overlayBytes - prevSize + written
+	if p.maxOverlayBytes > 0 && newTotal > p.maxOverlayBytes {
+		http.Error(w, "branch storage overlay quota exceeded", http.StatusInsufficientStorage)
 
 		return
+	}
+
+	if err := os.Rename(tmpName, objPath); err != nil {
+		http.Error(w, "failed to commit overlay object", http.StatusInternalServerError)
+
+		return
+	}
+
+	renamed = true
+	p.overlayBytes = newTotal
+	if p.overlayBytes < 0 {
+		p.overlayBytes = 0
 	}
 
 	metaBytes, err := json.Marshal(objectMetadata{
 		ContentType: ct,
 		ETag:        etag,
-		Size:        int64(len(data)),
+		Size:        written,
 		UpdatedAt:   time.Now().UTC(),
 	})
 	if err == nil {
@@ -371,6 +559,13 @@ func (p *StorageProxy) handleDelete(w http.ResponseWriter, _ *http.Request, buck
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	if info, statErr := os.Stat(objPath); statErr == nil && !info.IsDir() {
+		p.overlayBytes -= info.Size()
+		if p.overlayBytes < 0 {
+			p.overlayBytes = 0
+		}
+	}
 
 	_ = os.Remove(objPath)
 	_ = os.Remove(metaPath)
@@ -441,13 +636,39 @@ func isPathWithinBase(base, target string) bool {
 	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// validateStorageUpstreamURL blocks cloud metadata endpoints and non-HTTP schemes on upstream S3 URLs.
-func validateStorageUpstreamURL(rawURL string) error {
+// validateStorageUpstreamURL blocks non-HTTP schemes, userinfo, query/fragment injection,
+// cloud metadata hosts, and private/internal IP ranges on configured upstream S3 URLs.
+func validateStorageUpstreamURL(rawURL string, allowLoopback bool) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return fmt.Errorf("parse url: %w", err)
 	}
 
+	if u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("query string is not allowed in upstream url")
+	}
+
+	if u.Fragment != "" {
+		return fmt.Errorf("fragment is not allowed in upstream url")
+	}
+
+	return validateStorageParsedURL(u, allowLoopback)
+}
+
+func validateStorageRedirectURL(rawURL string, allowLoopback bool) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("parse url: %w", err)
+	}
+
+	if u.Fragment != "" {
+		return fmt.Errorf("fragment is not allowed in upstream redirect url")
+	}
+
+	return validateStorageParsedURL(u, allowLoopback)
+}
+
+func validateStorageParsedURL(u *url.URL, allowLoopback bool) error {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("unsupported scheme %q: must be http or https", u.Scheme)
 	}
@@ -456,7 +677,7 @@ func validateStorageUpstreamURL(rawURL string) error {
 		return fmt.Errorf("userinfo is not allowed in upstream url")
 	}
 
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if host == "" {
 		return fmt.Errorf("upstream url host must not be empty")
 	}
@@ -465,13 +686,57 @@ func validateStorageUpstreamURL(rawURL string) error {
 		return fmt.Errorf("upstream host %q is blocked", host)
 	}
 
+	if !allowLoopback && (host == "localhost" || strings.HasSuffix(host, ".localhost")) {
+		return fmt.Errorf("upstream host %q is blocked", host)
+	}
+
 	if addr, err := netip.ParseAddr(host); err == nil {
-		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() {
-			return fmt.Errorf("upstream address %q is blocked", host)
-		}
+		return validateUpstreamAddr(addr, allowLoopback)
 	}
 
 	return nil
+}
+
+func validateUpstreamAddr(addr netip.Addr, allowLoopback bool) error {
+	addr = addr.Unmap()
+
+	if addr.IsLoopback() {
+		if allowLoopback {
+			return nil
+		}
+
+		return fmt.Errorf("upstream address %q is blocked (loopback)", addr)
+	}
+
+	if addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		cgnatPrefix.Contains(addr) ||
+		thisNetPrefix.Contains(addr) {
+		return fmt.Errorf("upstream address %q is blocked", addr)
+	}
+
+	return nil
+}
+
+func calculateDirBytes(root string) int64 {
+	var total int64
+
+	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+
+		if info, infoErr := d.Info(); infoErr == nil {
+			total += info.Size()
+		}
+
+		return nil
+	})
+
+	return total
 }
 
 // parseBucketAndKey parses /<bucket>/<key> and blocks path traversal.

@@ -244,6 +244,11 @@ func TestSupabaseHTTPHandlers_CoWStorageProxyRoute(t *testing.T) {
 		supabase.NewMemoryRuntime(),
 		supabase.WithStorageBaseDir(t.TempDir()),
 		supabase.WithKongConfigDir(t.TempDir()),
+		supabase.WithStorageProxyConfig(models.StorageProxyConfig{
+			UpstreamURL:        upstream.URL,
+			ReadThroughEnabled: true,
+		}),
+		supabase.WithStorageProxyOptions(supabase.AllowLoopbackForTest()),
 	)
 	s, router := newTestSupabaseServer(t, orch, nil)
 
@@ -255,9 +260,8 @@ func TestSupabaseHTTPHandlers_CoWStorageProxyRoute(t *testing.T) {
 	rec = doSupabaseReq(router, http.MethodGet, "/supabase/branch/stor-1/storage/public-assets/logo.png", "", false)
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
 
-	// Start full profile stack with read-through upstream S3.
-	body := `{"profile":"full","storageProxy":{"upstreamUrl":"` + upstream.URL + `","readThroughEnabled":true}}`
-	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/stor-1/stack", body, true)
+	// Start full profile stack (upstream S3 is configured server-side, never by client).
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/stor-1/stack", `{"profile":"full"}`, true)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 	// 1. GET falls back to upstream.
@@ -364,6 +368,21 @@ func TestSupabaseHTTPHandlers_SSRFAndArbitraryDBRejection(t *testing.T) {
 	}`, true)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Contains(t, rec.Body.String(), "overlayDir")
+
+	// Reject client-supplied storageProxy.upstreamUrl, upstreamAuthHeader, maxObjectBytes, and sharedNetwork.
+	for _, tc := range []struct {
+		body    string
+		wantSub string
+	}{
+		{`{"profile":"full","storageProxy":{"upstreamUrl":"http://169.254.169.254"}}`, "upstreamUrl"},
+		{`{"profile":"full","storageProxy":{"upstreamAuthHeader":"Bearer secret"}}`, "upstreamAuthHeader"},
+		{`{"profile":"full","storageProxy":{"maxObjectBytes":999999999}}`, "maxObjectBytes"},
+		{`{"profile":"api","sharedNetwork":"host"}`, "sharedNetwork"},
+	} {
+		rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/sec-1/stack", tc.body, true)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, tc.body)
+		assert.Contains(t, rec.Body.String(), tc.wantSub, tc.body)
+	}
 
 	// Reject client-supplied dbConnStr on sinks/apply.
 	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/sec-1/sinks/apply", `{
@@ -499,6 +518,23 @@ func TestSupabaseHTTPHandlers_AllErrorPathsAndHelpers(t *testing.T) {
 	s.Cloning = cloning.NewBase(&cloning.Config{}, &global.Config{}, nil, nil, nil, nil)
 	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/sinks/apply", `{}`, true)
 	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	// - Stack creation when s.Cloning != nil and clone does not exist -> 404.
+	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/missing-clone/stack", `{"profile":"api"}`, true)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	// - Max concurrent active stacks cap -> 429 Too Many Requests.
+	cappedOrch := supabase.NewOrchestrator(
+		supabase.NewMemoryRuntime(),
+		supabase.WithStorageBaseDir(t.TempDir()),
+		supabase.WithKongConfigDir(t.TempDir()),
+		supabase.WithMaxActiveStacks(1),
+	)
+	_, cappedRouter := newTestSupabaseServer(t, cappedOrch, nil)
+	rec = doSupabaseReq(cappedRouter, http.MethodPost, "/supabase/branch/first-ok/stack", `{"profile":"db"}`, true)
+	require.Equal(t, http.StatusOK, rec.Code)
+	rec = doSupabaseReq(cappedRouter, http.MethodPost, "/supabase/branch/second-over-cap/stack", `{"profile":"db"}`, true)
+	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
 
 	// - Non-dryRun when SQL execution fails -> 500.
 	s.setSupabaseCloneGetter(func(id string) (*models.Clone, error) {

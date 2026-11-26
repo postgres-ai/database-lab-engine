@@ -246,19 +246,65 @@ func (s *Server) upsertSupabaseStack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.StorageProxy != nil && strings.TrimSpace(req.StorageProxy.OverlayDir) != "" {
-		api.SendBadRequestError(w, r, "client-supplied storage overlayDir is not allowed")
+	if strings.TrimSpace(req.SharedNetwork) != "" {
+		api.SendBadRequestError(w, r, "client-supplied sharedNetwork is not allowed")
 
 		return
 	}
 
-	// Resolve clone DSN exclusively from server cloning state when available.
-	if dsn, err := s.resolveCloneDSN(branchID); err == nil && dsn != "" {
+	if req.StorageProxy != nil {
+		if strings.TrimSpace(req.StorageProxy.OverlayDir) != "" {
+			api.SendBadRequestError(w, r, "client-supplied storage overlayDir is not allowed")
+
+			return
+		}
+
+		if strings.TrimSpace(req.StorageProxy.UpstreamURL) != "" {
+			api.SendBadRequestError(w, r, "client-supplied storage upstreamUrl is not allowed")
+
+			return
+		}
+
+		if strings.TrimSpace(req.StorageProxy.UpstreamAuthHeader) != "" {
+			api.SendBadRequestError(w, r, "client-supplied storage upstreamAuthHeader is not allowed")
+
+			return
+		}
+
+		if req.StorageProxy.MaxObjectBytes != 0 {
+			api.SendBadRequestError(w, r, "client-supplied storage maxObjectBytes is not allowed")
+
+			return
+		}
+	}
+
+	// Resolve clone DSN exclusively from server cloning state; require an existing clone when cloning is active.
+	dsn, err := s.resolveCloneDSN(branchID)
+	if err != nil {
+		if errors.Is(err, errCloneNotFound) {
+			api.SendNotFoundError(w, r)
+
+			return
+		}
+
+		if !errors.Is(err, errCloningUnavailable) {
+			log.Err("failed to resolve clone dsn for supabase stack:", err)
+			api.SendError(w, r, errors.New("failed to resolve branch clone database"))
+
+			return
+		}
+	} else if dsn != "" {
 		req.DBConnStr = dsn
 	}
 
 	status, err := s.supabaseCtrl().orchestrator.Up(r.Context(), branchID, req)
 	if err != nil {
+		if errors.Is(err, supabase.ErrMaxActiveStacksReached) {
+			_ = api.WriteJSON(w, http.StatusTooManyRequests, models.New(models.ErrCodeBadRequest, err.Error()))
+
+			return
+		}
+
 		api.SendBadRequestError(w, r, err.Error())
 
 		return

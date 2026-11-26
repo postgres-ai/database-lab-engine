@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -236,5 +237,103 @@ rules:
 		assert.True(t, st3.Paused)
 		assert.Equal(t, 3, st3.SamplesRecorded)
 		assert.GreaterOrEqual(t, len(st3.Alerts), 2)
+	})
+
+	t.Run("H2: POST /masking/validate rejects min_length=68719476736 with HTTP 400", func(t *testing.T) {
+		// Via YAML.
+		yamlBody, err := json.Marshal(maskingValidateRequest{
+			ConfigYAML: `
+version: "1"
+salt_env: DBLAB_MASKING_SALT
+rules:
+  - table: public.users
+    column: email
+    transform: check_preserving
+    min_length: 68719476736
+`,
+			Schema: testMaskingSchema(),
+		})
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodPost, "/masking/validate", bytes.NewReader(yamlBody))
+		req.Header.Set(mw.VerificationTokenHeader, "secret-token")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+		// Via JSON config struct.
+		jsonBody, err := json.Marshal(maskingValidateRequest{
+			Config: &models.MaskingConfig{
+				Version: "1",
+				SaltEnv: "DBLAB_MASKING_SALT",
+				Rules: []models.MaskingRule{
+					{
+						Table:     "public.users",
+						Column:    "email",
+						Transform: models.TransformCheckPreserving,
+						MinLength: 68719476736,
+					},
+				},
+			},
+			Schema: testMaskingSchema(),
+		})
+		require.NoError(t, err)
+
+		req = httptest.NewRequest(http.MethodPost, "/masking/validate", bytes.NewReader(jsonBody))
+		req.Header.Set(mw.VerificationTokenHeader, "secret-token")
+		rec = httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+	})
+
+	t.Run("H3 & M6: masking endpoints reject schemas/configs exceeding table, FK, rule, and constraint caps", func(t *testing.T) {
+		// >500 tables -> 400.
+		manyTables := make([]models.TableSchema, maxMaskingTables+1)
+		for i := range manyTables {
+			manyTables[i] = models.TableSchema{Schema: "public", Name: fmt.Sprintf("t_%d", i)}
+		}
+		err := validateMaskingRequestLimits(&models.DatabaseSchema{Tables: manyTables}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "tables")
+
+		// >2000 FKs -> 400.
+		manyFKs := make([]models.ForeignKey, maxMaskingFKs+1)
+		for i := range manyFKs {
+			manyFKs[i] = models.ForeignKey{Name: fmt.Sprintf("fk_%d", i)}
+		}
+		err = validateMaskingRequestLimits(&models.DatabaseSchema{
+			Tables: []models.TableSchema{{Schema: "public", Name: "t0", ForeignKeys: manyFKs}},
+		}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "foreign keys")
+
+		// >2000 constraints -> 400.
+		manyChecks := make([]models.CheckConstraint, maxMaskingConstraints+1)
+		for i := range manyChecks {
+			manyChecks[i] = models.CheckConstraint{Name: fmt.Sprintf("chk_%d", i)}
+		}
+		err = validateMaskingRequestLimits(&models.DatabaseSchema{
+			Tables: []models.TableSchema{{Schema: "public", Name: "t0", CheckConstraints: manyChecks}},
+		}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "constraints")
+
+		// >2000 rules -> 400.
+		manyRules := make([]models.MaskingRule, maxMaskingRules+1)
+		err = validateMaskingRequestLimits(nil, &models.MaskingConfig{Rules: manyRules})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "rules")
+
+		// HTTP check on /masking/subset-plan with >500 tables.
+		body, err := json.Marshal(maskingSubsetPlanRequest{
+			Subsetting: &models.SubsettingConfig{Mode: models.SubsettingModeNone},
+			Schema:     &models.DatabaseSchema{Tables: manyTables},
+		})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/masking/subset-plan", bytes.NewReader(body))
+		req.Header.Set(mw.VerificationTokenHeader, "secret-token")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
 	})
 }

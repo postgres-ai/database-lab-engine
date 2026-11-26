@@ -490,13 +490,23 @@ func (e *Engine) applyCheckPreserving(rule models.MaskingRule, raw string) (any,
 	}
 
 	// Length-clamped string preservation.
-	base := rule.Prefix + hex.EncodeToString(mac)
-	if rule.MinLength > 0 && len(base) < rule.MinLength {
-		base += strings.Repeat("0", rule.MinLength-len(base))
+	minLen := rule.MinLength
+	if minLen > MaxTransformStringLength {
+		minLen = MaxTransformStringLength
 	}
 
-	if rule.MaxLength > 0 && len(base) > rule.MaxLength {
-		base = base[:rule.MaxLength]
+	maxLen := rule.MaxLength
+	if maxLen > MaxTransformStringLength {
+		maxLen = MaxTransformStringLength
+	}
+
+	base := rule.Prefix + hex.EncodeToString(mac)
+	if minLen > 0 && len(base) < minLen {
+		base += strings.Repeat("0", minLen-len(base))
+	}
+
+	if maxLen > 0 && len(base) > maxLen {
+		base = base[:maxLen]
 	}
 
 	return base, nil

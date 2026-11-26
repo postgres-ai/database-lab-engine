@@ -225,13 +225,16 @@ func TestSupabaseOrchestrator_APIKeyTTLAndMultiBranchKongMerging(t *testing.T) {
 		WithStorageBaseDir(storageDir),
 	)
 
-	// Start branch-a (api profile) and verify 1-year API key TTLs.
+	// Start branch-a (api profile) and verify 1-year API key TTLs using per-branch generated secret.
 	stA, err := orch.Up(ctx, "branch-a", models.SupabaseBranchRequest{
 		Profile: models.SupabaseProfileAPI,
 	})
 	require.NoError(t, err)
 
-	anonClaims, err := VerifyJWT(DefaultJWTSecret, stA.AnonKey)
+	secretA := orch.JWTSecretForBranch("branch-a")
+	require.Len(t, secretA, 64, "generated per-branch JWT secret must be 32 random bytes (64 hex chars)")
+
+	anonClaims, err := VerifyJWT(secretA, stA.AnonKey)
 	require.NoError(t, err)
 	assert.Equal(t, RoleAnon, anonClaims["role"])
 	assert.InDelta(
@@ -242,7 +245,7 @@ func TestSupabaseOrchestrator_APIKeyTTLAndMultiBranchKongMerging(t *testing.T) {
 		"anon key must default to 1-year TTL",
 	)
 
-	svcClaims, err := VerifyJWT(DefaultJWTSecret, stA.ServiceRoleKey)
+	svcClaims, err := VerifyJWT(secretA, stA.ServiceRoleKey)
 	require.NoError(t, err)
 	assert.Equal(t, RoleServiceRole, svcClaims["role"])
 	assert.InDelta(
@@ -253,11 +256,16 @@ func TestSupabaseOrchestrator_APIKeyTTLAndMultiBranchKongMerging(t *testing.T) {
 		"service_role key must default to 1-year TTL",
 	)
 
-	// Start branch-b (full profile) and verify merged Kong config contains BOTH branches.
+	// Start branch-b (full profile) and verify merged Kong config contains BOTH branches
+	// and branch-b received its own independent random JWT secret.
 	_, err = orch.Up(ctx, "branch-b", models.SupabaseBranchRequest{
 		Profile: models.SupabaseProfileFull,
 	})
 	require.NoError(t, err)
+
+	secretB := orch.JWTSecretForBranch("branch-b")
+	require.Len(t, secretB, 64)
+	assert.NotEqual(t, secretA, secretB, "each branch must receive a unique random JWT secret")
 
 	kongPath := orch.KongConfigPath()
 	require.Equal(t, filepath.Join(kongDir, "kong.yml"), kongPath)
@@ -296,9 +304,12 @@ func TestSupabaseOrchestrator_APIKeyTTLAndMultiBranchKongMerging(t *testing.T) {
 	stCustom, err := customOrch.Up(ctx, "custom-ttl", models.SupabaseBranchRequest{Profile: models.SupabaseProfileDB})
 	require.NoError(t, err)
 
-	customClaims, err := VerifyJWT(DefaultJWTSecret, stCustom.AnonKey)
+	customClaims, err := VerifyJWT(customOrch.JWTSecretForBranch("custom-ttl"), stCustom.AnonKey)
 	require.NoError(t, err)
 	assert.InDelta(t, customTTL.Seconds(), customClaims["exp"].(float64)-customClaims["iat"].(float64), 1.0)
+	assert.Empty(t, customOrch.JWTSecretForBranch("unknown-branch"))
+	_, err = Impersonate("unknown-branch", "", models.AuthImpersonateRequest{Role: RoleAnon})
+	require.Error(t, err, "Impersonate must fail when no JWT secret is configured")
 }
 
 func TestSupabaseProfiles_CollisionFreeSlugs(t *testing.T) {
@@ -435,12 +446,24 @@ func TestSupabaseSecurity_SSRFAndArbitraryDBRejection(t *testing.T) {
 		assert.NotContains(t, err.Error(), "SENSITIVE-UPSTREAM-STACKTRACE-SECRET-42")
 	})
 
-	t.Run("StorageProxy rejects cloud metadata upstreams and external redirects to metadata", func(t *testing.T) {
+	t.Run("StorageProxy rejects private/loopback/metadata upstreams, query/fragment, and SSRF redirects", func(t *testing.T) {
 		for _, bad := range []string{
 			"http://169.254.169.254/latest",
 			"http://metadata.google.internal/computeMetadata",
+			"http://127.0.0.1:9000",
+			"http://[::1]:9000",
+			"http://localhost:9000",
+			"http://10.0.0.1:9000",
+			"http://172.16.0.1:9000",
+			"http://192.168.1.1:9000",
+			"http://100.64.0.1:9000",
+			"http://[fc00::1]:9000",
+			"http://[fe80::1]:9000",
+			"http://[::ffff:169.254.169.254]/latest",
+			"https://s3.example.com/bucket?foo=bar",
+			"https://s3.example.com/bucket#frag",
 			"file:///etc/passwd",
-			"http://user:pass@127.0.0.1:9000",
+			"http://user:pass@s3.example.com:9000",
 		} {
 			_, err := NewStorageProxy(models.StorageProxyConfig{
 				OverlayDir:  t.TempDir(),
@@ -448,6 +471,26 @@ func TestSupabaseSecurity_SSRFAndArbitraryDBRejection(t *testing.T) {
 			}, nil)
 			require.Error(t, err, "expected %q to be rejected", bad)
 		}
+
+		// Dial-time Control hook blocks private/loopback/CGNAT/link-local resolved IPs.
+		dialCtrl := makeUpstreamDialControl(false)
+		for _, blockedAddr := range []string{
+			"127.0.0.1:9000",
+			"[::1]:9000",
+			"10.1.2.3:80",
+			"172.16.0.5:443",
+			"192.168.10.20:80",
+			"169.254.169.254:80",
+			"[fe80::1]:80",
+			"[fc00::1]:80",
+			"100.64.0.10:443",
+			"0.0.0.0:80",
+		} {
+			assert.Error(t, dialCtrl("tcp", blockedAddr, nil), "dial control must reject %s", blockedAddr)
+		}
+		assert.NoError(t, dialCtrl("tcp", "93.184.216.34:443", nil))
+		assert.NoError(t, makeUpstreamDialControl(true)("tcp", "127.0.0.1:9000", nil))
+		assert.Error(t, makeUpstreamDialControl(true)("tcp", "169.254.169.254:80", nil))
 
 		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusFound)
@@ -458,13 +501,66 @@ func TestSupabaseSecurity_SSRFAndArbitraryDBRejection(t *testing.T) {
 			OverlayDir:         t.TempDir(),
 			UpstreamURL:        redirectSrv.URL,
 			ReadThroughEnabled: true,
-		}, redirectSrv.Client())
+		}, redirectSrv.Client(), AllowLoopbackForTest())
 		require.NoError(t, err)
 
 		rec := httptest.NewRecorder()
 		proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/test.txt", nil))
 		assert.Equal(t, http.StatusBadGateway, rec.Code)
 		assert.NotContains(t, rec.Body.String(), "169.254.169.254")
+	})
+
+	t.Run("Orchestrator enforces max active stacks cap and rejects client-supplied storage/network fields", func(t *testing.T) {
+		orch := NewOrchestrator(
+			NewMemoryRuntime(),
+			WithKongConfigDir(t.TempDir()),
+			WithStorageBaseDir(t.TempDir()),
+			WithMaxActiveStacks(2),
+		)
+
+		_, err := orch.Up(context.Background(), "b-net", models.SupabaseBranchRequest{
+			Profile:       models.SupabaseProfileAPI,
+			SharedNetwork: "evil-net",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "sharedNetwork")
+
+		_, err = orch.Up(context.Background(), "b-up", models.SupabaseBranchRequest{
+			Profile: models.SupabaseProfileFull,
+			StorageProxy: &models.StorageProxyConfig{
+				UpstreamURL: "https://evil.example.com",
+			},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "upstreamUrl")
+
+		_, err = orch.Up(context.Background(), "b-auth", models.SupabaseBranchRequest{
+			Profile: models.SupabaseProfileFull,
+			StorageProxy: &models.StorageProxyConfig{
+				UpstreamAuthHeader: "Bearer stolen",
+			},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "upstreamAuthHeader")
+
+		_, err = orch.Up(context.Background(), "b-max", models.SupabaseBranchRequest{
+			Profile: models.SupabaseProfileFull,
+			StorageProxy: &models.StorageProxyConfig{
+				MaxObjectBytes: 999999999999,
+			},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "maxObjectBytes")
+
+		// Stack cap: first 2 succeed, updating existing succeeds, 3rd distinct branch fails.
+		_, err = orch.Up(context.Background(), "cap-1", models.SupabaseBranchRequest{Profile: models.SupabaseProfileDB})
+		require.NoError(t, err)
+		_, err = orch.Up(context.Background(), "cap-2", models.SupabaseBranchRequest{Profile: models.SupabaseProfileDB})
+		require.NoError(t, err)
+		_, err = orch.Up(context.Background(), "cap-1", models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI})
+		require.NoError(t, err)
+		_, err = orch.Up(context.Background(), "cap-3", models.SupabaseBranchRequest{Profile: models.SupabaseProfileDB})
+		require.ErrorIs(t, err, ErrMaxActiveStacksReached)
 	})
 }
 
@@ -796,7 +892,7 @@ func TestStorageProxy_CoWOverlayTombstonesAndSensitiveBuckets(t *testing.T) {
 		SensitiveBuckets:   []string{"kyc-docs", "invoices"},
 		ReadThroughEnabled: true,
 		MaxObjectBytes:     1024,
-	}, upstream.Client())
+	}, upstream.Client(), AllowLoopbackForTest())
 	require.NoError(t, err)
 
 	// 1. GET falls back to upstream for non-sensitive bucket.
@@ -919,4 +1015,62 @@ func TestStorageProxy_CoWOverlayTombstonesAndSensitiveBuckets(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestStorageProxy_HardCapsOverlayQuotaAndDefaultContentType(t *testing.T) {
+	// Upstream omits Content-Type header; proxy must default to application/octet-stream.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header()["Content-Type"] = nil
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte{0x00, 0x01, 0x02, 0x03})
+	}))
+	defer upstream.Close()
+
+	// Hard ceiling clamps excessive MaxObjectBytes to HardMaxObjectBytes (64 MiB).
+	cappedProxy, err := NewStorageProxy(models.StorageProxyConfig{
+		OverlayDir:         t.TempDir(),
+		UpstreamURL:        upstream.URL,
+		ReadThroughEnabled: true,
+		MaxObjectBytes:     1 << 30,
+	}, upstream.Client(), AllowLoopbackForTest())
+	require.NoError(t, err)
+	assert.Equal(t, HardMaxObjectBytes, cappedProxy.cfg.MaxObjectBytes)
+
+	// Default MaxObjectBytes is 32 MiB.
+	defaultProxy, err := NewStorageProxy(models.StorageProxyConfig{
+		OverlayDir: t.TempDir(),
+	}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, DefaultMaxObjectBytes, defaultProxy.cfg.MaxObjectBytes)
+
+	// Upstream read with missing Content-Type gets application/octet-stream.
+	rec := httptest.NewRecorder()
+	cappedProxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/bin/raw.dat", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "application/octet-stream", rec.Header().Get("Content-Type"))
+
+	// Per-branch overlay disk quota (507 Insufficient Storage) and reclaim on DELETE.
+	quotaProxy, err := NewStorageProxy(models.StorageProxyConfig{
+		OverlayDir:     t.TempDir(),
+		MaxObjectBytes: 100,
+	}, nil, WithMaxOverlayBytes(150))
+	require.NoError(t, err)
+
+	rec = httptest.NewRecorder()
+	quotaProxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/b/file1.bin", strings.NewReader(strings.Repeat("a", 100))))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// Second 100-byte write exceeds 150-byte quota -> 507.
+	rec = httptest.NewRecorder()
+	quotaProxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/b/file2.bin", strings.NewReader(strings.Repeat("b", 100))))
+	assert.Equal(t, http.StatusInsufficientStorage, rec.Code)
+
+	// Deleting file1 reclaims quota so file2 succeeds.
+	rec = httptest.NewRecorder()
+	quotaProxy.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/b/file1.bin", nil))
+	require.Equal(t, http.StatusNoContent, rec.Code)
+
+	rec = httptest.NewRecorder()
+	quotaProxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/b/file2.bin", strings.NewReader(strings.Repeat("b", 100))))
+	assert.Equal(t, http.StatusOK, rec.Code)
 }

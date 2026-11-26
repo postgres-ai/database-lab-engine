@@ -5,6 +5,7 @@
 package srv
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -15,6 +16,13 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+)
+
+const (
+	maxMaskingTables      = 500
+	maxMaskingFKs         = 2000
+	maxMaskingRules       = 2000
+	maxMaskingConstraints = 2000
 )
 
 // CDCTracker returns the persistent server-owned CDC status and slot-guard tracker,
@@ -85,6 +93,12 @@ func (s *Server) validateMasking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := validateMaskingRequestLimits(req.Schema, cfg); err != nil {
+		api.SendBadRequestError(w, r, err.Error())
+
+		return
+	}
+
 	report, err := masking.ValidateAndDryRun(cfg, req.Schema, "")
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
@@ -118,6 +132,12 @@ func (s *Server) discoverMaskingPII(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if err := validateMaskingRequestLimits(req.Schema, baseCfg); err != nil {
+		api.SendBadRequestError(w, r, err.Error())
+
+		return
+	}
+
 	result, err := masking.DiscoverPII(req.Schema, baseCfg)
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
@@ -141,6 +161,8 @@ func (s *Server) planMaskingSubset(w http.ResponseWriter, r *http.Request) {
 	subCfg := req.Subsetting
 	excluded := make(map[string]bool)
 
+	var resolvedCfg *models.MaskingConfig
+
 	if strings.TrimSpace(req.ConfigYAML) != "" || req.Config != nil {
 		cfg, err := resolveMaskingConfig(req.ConfigYAML, req.Config)
 		if err != nil {
@@ -148,6 +170,8 @@ func (s *Server) planMaskingSubset(w http.ResponseWriter, r *http.Request) {
 
 			return
 		}
+
+		resolvedCfg = cfg
 
 		if subCfg == nil {
 			subCfg = cfg.Subsetting
@@ -158,6 +182,12 @@ func (s *Server) planMaskingSubset(w http.ResponseWriter, r *http.Request) {
 				excluded[models.NormalizeTableName("", rule.Table)] = true
 			}
 		}
+	}
+
+	if err := validateMaskingRequestLimits(req.Schema, resolvedCfg); err != nil {
+		api.SendBadRequestError(w, r, err.Error())
+
+		return
 	}
 
 	plan, err := masking.BuildSubsetPlan(subCfg, req.Schema, excluded)
@@ -188,8 +218,43 @@ func resolveMaskingConfig(configYAML string, cfg *models.MaskingConfig) (*models
 	if cfg != nil {
 		masking.ApplyConfigDefaults(cfg)
 
+		if err := masking.ValidateConfigStructure(cfg); err != nil {
+			return nil, err
+		}
+
 		return cfg, nil
 	}
 
 	return nil, models.New(models.ErrCodeBadRequest, "either config_yaml or config must be provided")
+}
+
+func validateMaskingRequestLimits(schema *models.DatabaseSchema, cfg *models.MaskingConfig) error {
+	if cfg != nil && len(cfg.Rules) > maxMaskingRules {
+		return fmt.Errorf("masking config exceeds maximum allowed rules (%d > %d)", len(cfg.Rules), maxMaskingRules)
+	}
+
+	if schema == nil {
+		return nil
+	}
+
+	if len(schema.Tables) > maxMaskingTables {
+		return fmt.Errorf("schema exceeds maximum allowed tables (%d > %d)", len(schema.Tables), maxMaskingTables)
+	}
+
+	totalFKs := 0
+	totalConstraints := 0
+
+	for _, tbl := range schema.Tables {
+		totalFKs += len(tbl.ForeignKeys)
+		if totalFKs > maxMaskingFKs {
+			return fmt.Errorf("schema exceeds maximum allowed foreign keys (%d)", maxMaskingFKs)
+		}
+
+		totalConstraints += len(tbl.CheckConstraints) + len(tbl.FunctionalIndexes) + len(tbl.UniqueConstraints)
+		if totalConstraints > maxMaskingConstraints {
+			return fmt.Errorf("schema exceeds maximum allowed constraints (%d)", maxMaskingConstraints)
+		}
+	}
+
+	return nil
 }

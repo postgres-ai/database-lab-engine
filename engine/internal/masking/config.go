@@ -31,6 +31,10 @@ const (
 )
 
 const (
+	// MaxTransformStringLength caps rule min_length and max_length so transforms
+	// cannot allocate unbounded memory.
+	MaxTransformStringLength = 4096
+
 	yamlIndentSpaces = 2
 	maxSamplePercent = 100
 )
@@ -182,6 +186,16 @@ func validateRuleStructure(idx int, rule models.MaskingRule, seen map[string]boo
 	if rule.MinLength < 0 || rule.MaxLength < 0 {
 		return fmt.Errorf("rule[%d] (%s.%s): min_length and max_length must be non-negative",
 			idx, rule.Table, rule.Column)
+	}
+
+	if rule.MinLength > MaxTransformStringLength {
+		return fmt.Errorf("rule[%d] (%s.%s): min_length (%d) exceeds maximum allowed length (%d)",
+			idx, rule.Table, rule.Column, rule.MinLength, MaxTransformStringLength)
+	}
+
+	if rule.MaxLength > MaxTransformStringLength {
+		return fmt.Errorf("rule[%d] (%s.%s): max_length (%d) exceeds maximum allowed length (%d)",
+			idx, rule.Table, rule.Column, rule.MaxLength, MaxTransformStringLength)
 	}
 
 	if rule.MaxLength > 0 && rule.MinLength > rule.MaxLength {

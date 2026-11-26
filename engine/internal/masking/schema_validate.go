@@ -22,10 +22,11 @@ const (
 	typeFamilyJSON     = "json"
 	typeFamilyText     = "text"
 
-	varcharSubmatchLen = 2
-	emailHexChars      = 12
-	sha256HexChars     = 64
-	uniqueMinSuffixLen = 17
+	varcharSubmatchLen      = 2
+	emailHexChars           = 12
+	sha256HexChars          = 64
+	uniqueMinSuffixLen      = 17
+	maxConstraintExprMsgLen = 200
 )
 
 var varcharLenRe = regexp.MustCompile(`(?i)(?:varchar|character\s+varying|char|character)\s*\(\s*(\d+)\s*\)`)
@@ -459,6 +460,8 @@ func validateCheckConstraints(tbl models.TableSchema, colName string, rule model
 		}
 
 		exprLower := strings.ToLower(chk.Expression)
+		chkNameMsg := truncateForMsg(chk.Name, maxConstraintExprMsgLen)
+		chkExprMsg := truncateForMsg(chk.Expression, maxConstraintExprMsgLen)
 
 		if strings.Contains(exprLower, "@") &&
 			rule.Transform != models.TransformFormatPreservingEmail &&
@@ -470,7 +473,7 @@ func validateCheckConstraints(tbl models.TableSchema, colName string, rule model
 				Column:   colName,
 				Message: fmt.Sprintf(
 					"CHECK constraint %q (%s) expects email format; transform %q will violate it",
-					chk.Name, chk.Expression, rule.Transform,
+					chkNameMsg, chkExprMsg, rule.Transform,
 				),
 			})
 
@@ -486,7 +489,7 @@ func validateCheckConstraints(tbl models.TableSchema, colName string, rule model
 				Column:   colName,
 				Message: fmt.Sprintf(
 					"CHECK constraint %q (%s) restricts allowed values; use check_preserving with allowed_values",
-					chk.Name, chk.Expression,
+					chkNameMsg, chkExprMsg,
 				),
 			})
 
@@ -500,7 +503,7 @@ func validateCheckConstraints(tbl models.TableSchema, colName string, rule model
 			Column:   colName,
 			Message: fmt.Sprintf(
 				"column %s.%s has CHECK constraint %q (%s); verify transform %q satisfies it",
-				qn, colName, chk.Name, chk.Expression, rule.Transform,
+				qn, colName, chkNameMsg, chkExprMsg, rule.Transform,
 			),
 		})
 	}
@@ -518,6 +521,9 @@ func validateFunctionalIndexes(tbl models.TableSchema, colName string, rule mode
 			continue
 		}
 
+		idxNameMsg := truncateForMsg(idx.Name, maxConstraintExprMsgLen)
+		idxExprMsg := truncateForMsg(idx.Expression, maxConstraintExprMsgLen)
+
 		if idx.Unique && (rule.Transform == models.TransformRedact || rule.Transform == models.TransformNullify) {
 			issues = append(issues, ValidationIssue{
 				Severity: SeverityError,
@@ -526,7 +532,7 @@ func validateFunctionalIndexes(tbl models.TableSchema, colName string, rule mode
 				Column:   colName,
 				Message: fmt.Sprintf(
 					"unique functional index %q (%s) will collide under transform %q",
-					idx.Name, idx.Expression, rule.Transform,
+					idxNameMsg, idxExprMsg, rule.Transform,
 				),
 			})
 
@@ -540,12 +546,36 @@ func validateFunctionalIndexes(tbl models.TableSchema, colName string, rule mode
 			Column:   colName,
 			Message: fmt.Sprintf(
 				"functional index %q (%s) depends on masked column %s.%s; verify index expression stays valid",
-				idx.Name, idx.Expression, qn, colName,
+				idxNameMsg, idxExprMsg, qn, colName,
 			),
 		})
 	}
 
 	return issues
+}
+
+func truncateForMsg(s string, maxLen int) string {
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
+	}
+
+	const ellipsis = "..."
+	if maxLen <= len(ellipsis) {
+		return s[:maxLen]
+	}
+
+	limit := maxLen - len(ellipsis)
+	cut := 0
+
+	for i := range s {
+		if i > limit {
+			break
+		}
+
+		cut = i
+	}
+
+	return s[:cut] + ellipsis
 }
 
 func constraintMentionsColumn(cols []string, expr, colName string) bool {

@@ -304,7 +304,12 @@ func BuildStackSpecWithOptions(
 
 	jwtSecret := strings.TrimSpace(req.JWTSecret)
 	if jwtSecret == "" {
-		jwtSecret = DefaultJWTSecret
+		generated, genErr := GenerateJWTSecret()
+		if genErr != nil {
+			return nil, fmt.Errorf("generate jwt secret: %w", genErr)
+		}
+
+		jwtSecret = generated
 	}
 
 	dbConnStr := strings.TrimSpace(req.DBConnStr)

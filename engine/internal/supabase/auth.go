@@ -5,6 +5,8 @@
 package supabase
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -17,8 +19,8 @@ import (
 )
 
 const (
-	// DefaultJWTSecret is the local development HS256 signing secret used when none is configured.
-	DefaultJWTSecret = "super-secret-jwt-token-with-at-least-32-characters-long"
+	// generatedJWTSecretBytes is the entropy size (256 bits) for per-branch generated JWT secrets.
+	generatedJWTSecretBytes = 32
 
 	// DefaultTokenTTL is the default lifetime for short-lived impersonated user JWTs.
 	DefaultTokenTTL = time.Hour
@@ -37,6 +39,17 @@ const (
 	defaultJWTIssuer   = "supabase"
 	defaultJWTAudience = "authenticated"
 )
+
+// GenerateJWTSecret generates a cryptographically random 32-byte HS256 signing secret
+// encoded as a 64-character hex string.
+func GenerateJWTSecret() (string, error) {
+	buf := make([]byte, generatedJWTSecretBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate random jwt secret: %w", err)
+	}
+
+	return hex.EncodeToString(buf), nil
+}
 
 var pgSafeRoleRegexp = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
@@ -248,7 +261,7 @@ func Impersonate(
 	}
 
 	if secret == "" {
-		secret = DefaultJWTSecret
+		return nil, fmt.Errorf("jwt secret is not configured for branch %q", branchID)
 	}
 
 	ttl := DefaultTokenTTL
