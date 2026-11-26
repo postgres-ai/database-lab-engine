@@ -10,6 +10,7 @@ package diff
 import (
 	"context"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -92,6 +93,8 @@ func applyMigration(t *testing.T, conn *pgx.Conn, migration string) {
 	}
 }
 
+var dollarTagRegexp = regexp.MustCompile(`\$(?:function|dblab(?:_\d+)?)\$`)
+
 // splitStatements cuts the migration at statement-ending lines; every statement the generator
 // emits ends a line with a semicolon outside of a function or do body.
 func splitStatements(migration string) []string {
@@ -99,7 +102,7 @@ func splitStatements(migration string) []string {
 
 	var current strings.Builder
 
-	inBody := false
+	activeTag := ""
 
 	for _, line := range strings.Split(migration, "\n") {
 		if strings.HasPrefix(line, "--") && current.Len() == 0 {
@@ -108,11 +111,16 @@ func splitStatements(migration string) []string {
 
 		current.WriteString(line + "\n")
 
-		if strings.Count(line, "$function$")%2 == 1 || strings.Count(line, "$dblab$")%2 == 1 {
-			inBody = !inBody
+		for _, tag := range dollarTagRegexp.FindAllString(line, -1) {
+			switch {
+			case activeTag == "":
+				activeTag = tag
+			case activeTag == tag:
+				activeTag = ""
+			}
 		}
 
-		if !inBody && strings.HasSuffix(strings.TrimSpace(line), ";") {
+		if activeTag == "" && strings.HasSuffix(strings.TrimSpace(line), ";") {
 			stmts = append(stmts, current.String())
 			current.Reset()
 		}

@@ -3211,6 +3211,14 @@ components:
           description: Baseline clone
         targetCloneId:
           description: Changed clone
+          description: Baseline clone ID (alternative to sourceBranch)
+          description: Changed clone ID (alternative to targetBranch or checkpointName)
+        sourceBranch:
+          description: Baseline branch name; resolves to a running clone on that branch
+        targetBranch:
+          description: Changed branch name; resolves to a running clone on that branch
+        checkpointName:
+          description: Target checkpoint/snapshot name, suffix, or message; resolves to a running clone
         schemas:
           type: array
           description: "Schemas to compare; empty compares every non-system schema. When
@@ -3224,6 +3232,14 @@ components:
         postgrestSchemas:
           description: Schemas exposed by PostgREST; defaults to ["public"]
     DiffResponse:
+      type: object
+      properties:
+        sourceCloneId:
+          type: string
+        targetCloneId:
+        sourceBranch:
+        targetBranch:
+        checkpointName:
         generatedAt:
         hasSchemaChanges:
         hasBreakingPostgREST:

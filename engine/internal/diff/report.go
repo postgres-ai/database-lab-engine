@@ -79,6 +79,9 @@ func BuildResponse(req models.DiffRequest, src, dst *Inspection) models.DiffResp
 	resp := models.DiffResponse{
 		SourceCloneID:    req.SourceCloneID,
 		TargetCloneID:    req.TargetCloneID,
+		SourceBranch:     req.SourceBranch,
+		TargetBranch:     req.TargetBranch,
+		CheckpointName:   req.CheckpointName,
 		HasSchemaChanges: !schemaDiff.IsEmpty(),
 		SchemaDiff:       schemaDiff,
 		MigrationSQL:     GenerateMigrationSQL(schemaDiff),

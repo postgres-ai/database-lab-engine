@@ -82,9 +82,13 @@ func TestDiffHandler_RejectsInvalidRequests(t *testing.T) {
 		want string
 	}{
 		{name: "malformed json", body: "{", want: "failed to unmarshal json"},
-		{name: "null body", body: "null", want: "sourceCloneId and targetCloneId are required"},
-		{name: "missing target", body: `{"sourceCloneId":"a"}`, want: "sourceCloneId and targetCloneId are required"},
+		{name: "null body", body: "null", want: "are required"},
+		{name: "missing target", body: `{"sourceCloneId":"a"}`, want: "are required"},
 		{name: "same clone", body: `{"sourceCloneId":"a","targetCloneId":"a"}`, want: "must differ"},
+		{name: "same branch", body: `{"sourceBranch":"main","targetBranch":"main"}`, want: "must differ"},
+		{name: "both source clone and branch", body: `{"sourceCloneId":"a","sourceBranch":"main","targetCloneId":"b"}`, want: "not both"},
+		{name: "both target clone and branch", body: `{"sourceCloneId":"a","targetCloneId":"b","targetBranch":"feat"}`, want: "not both"},
+		{name: "both target clone and checkpoint", body: `{"sourceCloneId":"a","targetCloneId":"b","checkpointName":"cp1"}`, want: "not both"},
 		{name: "empty schema", body: `{"sourceCloneId":"a","targetCloneId":"b","schemas":[""]}`, want: `invalid schema name ""`},
 		{name: "long exposed schema", body: `{"sourceCloneId":"a","targetCloneId":"b","postgrestSchemas":["` + strings.Repeat("s", 64) + `"]}`,
 			want: "invalid schema name"},
@@ -96,6 +100,115 @@ func TestDiffHandler_RejectsInvalidRequests(t *testing.T) {
 
 			rec := postDiff(&diffHandler{inspect: fakeInspector(nil, &calls), now: time.Now}, tc.body)
 
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+			assert.Contains(t, errorMessage(t, rec), tc.want)
+			assert.Empty(t, calls)
+		})
+	}
+}
+
+func TestDiffHandler_BranchAndCheckpointResolution(t *testing.T) {
+	clones := []*models.Clone{
+		{ID: "c-creating", Branch: "main", Status: models.Status{Code: models.StatusCreating}},
+		{ID: "c-main", Branch: "main", Status: models.Status{Code: models.StatusOK},
+			Snapshot: &models.Snapshot{ID: "pool/branch/main@snap_base", Branch: "main", Message: "base"}},
+		{ID: "c-feat", Branch: "feat", Status: models.Status{Code: models.StatusOK},
+			Snapshot: &models.Snapshot{ID: "pool/branch/feat@cp_after", Branch: "feat", Message: "after-mig"}},
+		{ID: "c-main-cp", Branch: "main", Status: models.Status{Code: models.StatusOK},
+			Snapshot: &models.Snapshot{ID: "pool/branch/main@cp_before", Branch: "main", Message: "before-mig"}},
+	}
+
+	inspections := map[string]*diff.Inspection{
+		"c-main":    diffInspection("users"),
+		"c-feat":    diffInspection("users", "orders"),
+		"c-main-cp": diffInspection("users", "audit"),
+	}
+
+	successCases := []struct {
+		name           string
+		body           string
+		wantSourceID   string
+		wantTargetID   string
+		wantSrcBranch  string
+		wantTgtBranch  string
+		wantCheckpoint string
+	}{
+		{
+			name: "camelCase branches", body: `{"sourceBranch":"main","targetBranch":"feat"}`,
+			wantSourceID: "c-main", wantTargetID: "c-feat", wantSrcBranch: "main", wantTgtBranch: "feat",
+		},
+		{
+			name: "snake_case branches", body: `{"source_branch":"main","target_branch":"feat"}`,
+			wantSourceID: "c-main", wantTargetID: "c-feat", wantSrcBranch: "main", wantTgtBranch: "feat",
+		},
+		{
+			name: "checkpoint by snapshot suffix", body: `{"source_branch":"main","checkpoint_name":"cp_after"}`,
+			wantSourceID: "c-main", wantTargetID: "c-feat", wantSrcBranch: "main", wantCheckpoint: "cp_after",
+		},
+		{
+			name: "checkpoint by message on same branch", body: `{"sourceBranch":"main","targetBranch":"main","checkpointName":"before-mig"}`,
+			wantSourceID: "c-main", wantTargetID: "c-main-cp", wantSrcBranch: "main", wantTgtBranch: "main", wantCheckpoint: "before-mig",
+		},
+		{
+			name: "clone id to checkpoint by full snapshot id", body: `{"sourceCloneId":"c-main","checkpointName":"pool/branch/feat@cp_after"}`,
+			wantSourceID: "c-main", wantTargetID: "c-feat", wantCheckpoint: "pool/branch/feat@cp_after",
+		},
+	}
+
+	for _, tc := range successCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []inspectCall
+
+			h := &diffHandler{
+				inspect:    fakeInspector(inspections, &calls),
+				listClones: func() []*models.Clone { return clones },
+				now:        time.Now,
+			}
+
+			rec := postDiff(h, tc.body)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+			var resp models.DiffResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.Equal(t, tc.wantSourceID, resp.SourceCloneID)
+			assert.Equal(t, tc.wantTargetID, resp.TargetCloneID)
+			assert.Equal(t, tc.wantSrcBranch, resp.SourceBranch)
+			assert.Equal(t, tc.wantTgtBranch, resp.TargetBranch)
+			assert.Equal(t, tc.wantCheckpoint, resp.CheckpointName)
+			require.Len(t, calls, 2)
+			assert.Equal(t, tc.wantSourceID, calls[0].cloneID)
+			assert.Equal(t, tc.wantTargetID, calls[1].cloneID)
+		})
+	}
+
+	errorCases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "no running clone for source branch", body: `{"source_branch":"missing","target_branch":"feat"}`,
+			want: `no running clone found for source branch "missing"`},
+		{name: "no running clone for target branch", body: `{"source_branch":"main","target_branch":"missing"}`,
+			want: `no running clone found for target branch "missing"`},
+		{name: "no running clone for checkpoint", body: `{"source_branch":"main","checkpoint_name":"no-such-cp"}`,
+			want: `no running clone found for checkpoint "no-such-cp"`},
+		{name: "checkpoint missing on target branch", body: `{"source_branch":"main","target_branch":"feat","checkpoint_name":"cp_before"}`,
+			want: `no running clone found for checkpoint "cp_before" on branch "feat"`},
+		{name: "resolved to same clone", body: `{"sourceCloneId":"c-main","targetBranch":"main"}`,
+			want: `resolved to the same clone "c-main"`},
+	}
+
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []inspectCall
+
+			h := &diffHandler{
+				inspect:    fakeInspector(inspections, &calls),
+				listClones: func() []*models.Clone { return clones },
+				now:        time.Now,
+			}
+
+			rec := postDiff(h, tc.body)
 			assert.Equal(t, http.StatusBadRequest, rec.Code)
 			assert.Contains(t, errorMessage(t, rec), tc.want)
 			assert.Empty(t, calls)

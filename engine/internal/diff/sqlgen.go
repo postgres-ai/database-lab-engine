@@ -5,6 +5,7 @@
 package diff
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
 	"slices"
@@ -51,7 +52,7 @@ func (g *sqlGen) String() string {
 	b.WriteString("\n")
 
 	for _, p := range g.phases {
-		b.WriteString("\n-- " + p.title + "\n")
+		b.WriteString("\n" + sqlComment("%s", p.title) + "\n")
 
 		for _, stmt := range p.statements {
 			b.WriteString(stmt + "\n")
@@ -83,10 +84,14 @@ func GenerateMigrationSQL(d models.SchemaDiff) string {
 
 	g.dropTableObjects(d.Tables)
 
-	for _, t := range d.Tables {
-		if t.Change == models.DiffAdded {
-			g.add("create tables", createTableStatements(t)...)
+	for _, f := range d.Functions {
+		if f.Change != models.DiffDropped {
+			g.add("functions", functionStatements(f)...)
 		}
+	}
+
+	for _, t := range orderTablesForCreate(d.Tables) {
+		g.add("create tables", createTableStatements(t)...)
 	}
 
 	for _, t := range d.Tables {
@@ -101,10 +106,6 @@ func GenerateMigrationSQL(d models.SchemaDiff) string {
 		g.add("create indexes", createIndexStatements(t)...)
 	}
 
-	for _, f := range d.Functions {
-		g.add("functions", functionStatements(f)...)
-	}
-
 	for _, t := range d.Tables {
 		g.add("row level security", rlsStatements(t)...)
 	}
@@ -116,6 +117,27 @@ func GenerateMigrationSQL(d models.SchemaDiff) string {
 	g.destructive(d)
 
 	return g.String()
+}
+
+var commentReplacer = strings.NewReplacer("\r", " ", "\n", " ", "\x00", " ")
+
+// sanitizeComment removes characters that could break out of a single-line SQL comment.
+func sanitizeComment(s string) string {
+	return commentReplacer.Replace(s)
+}
+
+func sqlComment(format string, args ...any) string {
+	return "-- " + sanitizeComment(fmt.Sprintf(format, args...))
+}
+
+// dollarQuote wraps body in a PostgreSQL dollar-quoted string using a tag not present in body.
+func dollarQuote(body string) string {
+	tag := "$dblab$"
+	for i := 1; strings.Contains(body, tag); i++ {
+		tag = fmt.Sprintf("$dblab_%d$", i)
+	}
+
+	return tag + body + tag
 }
 
 func quoteIdent(name string) string {
@@ -144,8 +166,9 @@ func enumStatements(e models.EnumDiff) []string {
 
 	switch e.Change {
 	case models.DiffAdded:
-		return []string{fmt.Sprintf("do $dblab$ begin create type %s as enum (%s); exception when duplicate_object then null; end $dblab$;",
-			name, quoteLiterals(e.TargetLabels))}
+		body := fmt.Sprintf(" begin create type %s as enum (%s); exception when duplicate_object then null; end ",
+			name, quoteLiterals(e.TargetLabels))
+		return []string{"do " + dollarQuote(body) + ";"}
 	case models.DiffModified:
 		stmts := []string{}
 
@@ -155,7 +178,7 @@ func enumStatements(e models.EnumDiff) []string {
 		}
 
 		if len(e.RemovedLabels) > 0 {
-			stmts = append(stmts, fmt.Sprintf("-- warning: labels %s were removed from %s; postgres cannot drop enum values, "+
+			stmts = append(stmts, sqlComment("warning: labels %s were removed from %s; postgres cannot drop enum values, "+
 				"recreate the type manually", quoteLiterals(e.RemovedLabels), name))
 		}
 
@@ -203,6 +226,47 @@ func dropViewStatements(v models.ViewDiff) []string {
 	return []string{fmt.Sprintf("drop %s if exists %s;", viewKind(v.Materialized), quoteName(v.Schema, v.Name))}
 }
 
+var (
+	simpleOptionName  = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	simpleOptionValue = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
+)
+
+func viewOptionsClause(opts []string) string {
+	if len(opts) == 0 {
+		return ""
+	}
+
+	formatted := make([]string, 0, len(opts))
+
+	for _, opt := range opts {
+		key, val, ok := strings.Cut(opt, "=")
+		if !ok {
+			formatted = append(formatted, formatOptionKey(opt))
+			continue
+		}
+
+		formatted = append(formatted, formatOptionKey(key)+" = "+formatOptionValue(val))
+	}
+
+	return " with (" + strings.Join(formatted, ", ") + ")"
+}
+
+func formatOptionKey(k string) string {
+	if simpleOptionName.MatchString(k) {
+		return k
+	}
+
+	return quoteIdent(k)
+}
+
+func formatOptionValue(v string) string {
+	if simpleOptionValue.MatchString(v) {
+		return v
+	}
+
+	return quoteLiteral(v)
+}
+
 func createViewStatements(v models.ViewDiff) []string {
 	if v.Change == models.DiffDropped {
 		return nil
@@ -210,12 +274,13 @@ func createViewStatements(v models.ViewDiff) []string {
 
 	def := strings.TrimSuffix(strings.TrimSpace(v.TargetDef), ";")
 	name := quoteName(v.Schema, v.Name)
+	opts := viewOptionsClause(v.TargetOptions)
 
 	if v.Materialized {
-		return []string{fmt.Sprintf("create materialized view if not exists %s as\n%s;", name, def)}
+		return []string{fmt.Sprintf("create materialized view if not exists %s%s as\n%s;", name, opts, def)}
 	}
 
-	return []string{fmt.Sprintf("create or replace view %s as\n%s;", name, def)}
+	return []string{fmt.Sprintf("create or replace view %s%s as\n%s;", name, opts, def)}
 }
 
 // dropTableObjects drops policies, constraints and indexes that are removed or redefined. Foreign
@@ -297,8 +362,119 @@ func sequenceOf(c models.ColumnSpec) string {
 	return strings.ReplaceAll(m[1], "''", "'")
 }
 
+var (
+	partitionStrategyPrefix = regexp.MustCompile(`^(RANGE|LIST|HASH)\b`)
+	partitionBoundPrefix    = regexp.MustCompile(`^(DEFAULT|FOR VALUES WITH|FOR VALUES IN|FOR VALUES FROM)\b`)
+)
+
+func formatPartitionBy(def string) string {
+	return partitionStrategyPrefix.ReplaceAllStringFunc(strings.TrimSpace(def), strings.ToLower)
+}
+
+func formatPartitionBound(bound string) string {
+	return partitionBoundPrefix.ReplaceAllStringFunc(strings.TrimSpace(bound), strings.ToLower)
+}
+
+func partitionParentKey(t models.TableDiff, target bool) (ObjectKey, bool) {
+	if t.Partition == nil {
+		return ObjectKey{}, false
+	}
+
+	spec := t.Partition.Source
+	if target {
+		spec = t.Partition.Target
+	}
+
+	if spec == nil || spec.PartitionOfName == "" {
+		return ObjectKey{}, false
+	}
+
+	return ObjectKey{Schema: spec.PartitionOfSchema, Name: spec.PartitionOfName}, true
+}
+
+func partitionDepth(key ObjectKey, parents map[ObjectKey]ObjectKey) int {
+	depth := 0
+	seen := map[ObjectKey]bool{key: true}
+
+	for cur := key; ; {
+		parent, ok := parents[cur]
+		if !ok || seen[parent] {
+			return depth
+		}
+
+		seen[parent] = true
+		depth++
+		cur = parent
+	}
+}
+
+// orderTablesForCreate returns added tables with parent partitioned tables before their child partitions.
+func orderTablesForCreate(tables []models.TableDiff) []models.TableDiff {
+	added := make([]models.TableDiff, 0, len(tables))
+	parents := map[ObjectKey]ObjectKey{}
+
+	for _, t := range tables {
+		if t.Change != models.DiffAdded {
+			continue
+		}
+
+		added = append(added, t)
+		if parent, ok := partitionParentKey(t, true); ok {
+			parents[ObjectKey{Schema: t.Schema, Name: t.Name}] = parent
+		}
+	}
+
+	slices.SortStableFunc(added, func(a, b models.TableDiff) int {
+		da := partitionDepth(ObjectKey{Schema: a.Schema, Name: a.Name}, parents)
+		db := partitionDepth(ObjectKey{Schema: b.Schema, Name: b.Name}, parents)
+
+		return cmp.Compare(da, db)
+	})
+
+	return added
+}
+
+// orderTablesForDrop returns dropped tables with child partitions before their parent partitioned tables.
+func orderTablesForDrop(tables []models.TableDiff) []models.TableDiff {
+	dropped := make([]models.TableDiff, 0, len(tables))
+	parents := map[ObjectKey]ObjectKey{}
+
+	for _, t := range tables {
+		if t.Change != models.DiffDropped {
+			continue
+		}
+
+		dropped = append(dropped, t)
+		if parent, ok := partitionParentKey(t, false); ok {
+			parents[ObjectKey{Schema: t.Schema, Name: t.Name}] = parent
+		}
+	}
+
+	slices.SortStableFunc(dropped, func(a, b models.TableDiff) int {
+		da := partitionDepth(ObjectKey{Schema: a.Schema, Name: a.Name}, parents)
+		db := partitionDepth(ObjectKey{Schema: b.Schema, Name: b.Name}, parents)
+
+		return cmp.Compare(db, da)
+	})
+
+	return dropped
+}
+
 func createTableStatements(t models.TableDiff) []string {
 	table := quoteName(t.Schema, t.Name)
+
+	if t.Partition != nil && t.Partition.Target != nil && t.Partition.Target.PartitionOfName != "" {
+		p := t.Partition.Target
+		parent := quoteName(p.PartitionOfSchema, p.PartitionOfName)
+		stmt := fmt.Sprintf("create table if not exists %s partition of %s %s", table, parent, formatPartitionBound(p.PartitionBound))
+
+		if p.PartitionBy != "" {
+			stmt += " partition by " + formatPartitionBy(p.PartitionBy)
+		}
+
+		return []string{stmt + ";"}
+	}
+
 	stmts := []string{}
 	owned := []string{}
 	defs := make([]string, 0, len(t.Columns))
@@ -312,9 +488,14 @@ func createTableStatements(t models.TableDiff) []string {
 		defs = append(defs, "  "+columnDefinition(c.Name, *c.Target))
 	}
 
-	create := fmt.Sprintf("create table if not exists %s (\n%s\n);", table, strings.Join(defs, ",\n"))
+	partClause := ""
+	if t.Partition != nil && t.Partition.Target != nil && t.Partition.Target.PartitionBy != "" {
+		partClause = " partition by " + formatPartitionBy(t.Partition.Target.PartitionBy)
+	}
+
+	create := fmt.Sprintf("create table if not exists %s (\n%s\n)%s;", table, strings.Join(defs, ",\n"), partClause)
 	if len(defs) == 0 {
-		create = fmt.Sprintf("create table if not exists %s ();", table)
+		create = fmt.Sprintf("create table if not exists %s ()%s;", table, partClause)
 	}
 
 	return append(append(stmts, create), owned...)
@@ -324,13 +505,17 @@ func alterColumnStatements(t models.TableDiff) []string {
 	table := quoteName(t.Schema, t.Name)
 	stmts := []string{}
 
+	if t.Partition != nil {
+		stmts = append(stmts, sqlComment("review: partitioning of %s changed; apply detach/attach or recreate manually", table))
+	}
+
 	for _, c := range t.Columns {
 		col := quoteIdent(c.Name)
 
 		switch c.Change {
 		case models.DiffAdded:
 			if c.Target.NotNull && c.Target.Default == "" && c.Target.Identity == "" && c.Target.Generated == "" {
-				stmts = append(stmts, fmt.Sprintf("-- warning: %s.%s is not null without a default; this fails on a non-empty table",
+				stmts = append(stmts, sqlComment("warning: %s.%s is not null without a default; this fails on a non-empty table",
 					table, col))
 			}
 
@@ -360,7 +545,7 @@ func modifyColumnStatements(table, col string, c models.ColumnDiff) []string {
 		case models.ColumnDefaultChanged:
 			stmts = append(stmts, columnDefaultStatement(alter, c.Target.Default))
 		default:
-			stmts = append(stmts, fmt.Sprintf("-- review: %s of %s.%s changed from %q to %q; apply it manually",
+			stmts = append(stmts, sqlComment("review: %s of %s.%s changed from %q to %q; apply it manually",
 				attr, table, col, columnAttr(*c.Source, attr), columnAttr(*c.Target, attr)))
 		}
 	}
@@ -410,11 +595,11 @@ func (g *sqlGen) addConstraints(tables []models.TableDiff) {
 }
 
 func addConstraintStatement(table string, c models.ConstraintDiff) string {
-	return fmt.Sprintf(`do $dblab$ begin
-  if not exists (select 1 from pg_constraint where conname = %s and conrelid = %s::regclass) then
-    alter table %s add constraint %s %s;
-  end if;
-end $dblab$;`, quoteLiteral(c.Name), quoteLiteral(table), table, quoteIdent(c.Name), constraintDefinition(c.Type, c.TargetDef))
+	body := fmt.Sprintf(" begin\n  if not exists (select 1 from pg_constraint where conname = %s and conrelid = %s::regclass) then\n"+
+		"    alter table %s add constraint %s %s;\n  end if;\nend ",
+		quoteLiteral(c.Name), quoteLiteral(table), table, quoteIdent(c.Name), constraintDefinition(c.Type, c.TargetDef))
+
+	return "do " + dollarQuote(body) + ";"
 }
 
 var (
@@ -480,13 +665,22 @@ func createIndexStatements(t models.TableDiff) []string {
 	return stmts
 }
 
+func functionDropArgs(f models.FunctionDiff) string {
+	if f.Kind == KindProcedure {
+		return cmp.Or(f.SourceArguments, f.Arguments, f.IdentityArguments)
+	}
+
+	return cmp.Or(f.IdentityArguments, f.SourceArguments, f.Arguments)
+}
+
 func functionStatements(f models.FunctionDiff) []string {
-	drop := fmt.Sprintf("drop %s if exists %s(%s);", dropKind(f.Kind), quoteName(f.Schema, f.Name), f.Arguments)
+	drop := fmt.Sprintf("drop %s if exists %s(%s);", dropKind(f.Kind), quoteName(f.Schema, f.Name), functionDropArgs(f))
+	needsDrop := f.SourceResult != f.TargetResult || (f.SourceArguments != "" && f.SourceArguments != f.Arguments)
 
 	switch {
 	case f.Change == models.DiffDropped:
 		return []string{drop}
-	case f.Change == models.DiffModified && f.SourceResult != f.TargetResult:
+	case f.Change == models.DiffModified && needsDrop:
 		return []string{drop, functionDefinition(f.TargetDef)}
 	default:
 		return []string{functionDefinition(f.TargetDef)}
@@ -581,31 +775,35 @@ func (g *sqlGen) destructive(d models.SchemaDiff) {
 
 		for _, c := range t.Columns {
 			if t.Change == models.DiffModified && c.Change == models.DiffDropped {
-				stmts = append(stmts, fmt.Sprintf("-- warning: destructive, drops column %s.%s and its data", table, quoteIdent(c.Name)),
+				stmts = append(stmts, sqlComment("warning: destructive, drops column %s.%s and its data", table, quoteIdent(c.Name)),
 					fmt.Sprintf("alter table %s drop column if exists %s;", table, quoteIdent(c.Name)))
 			}
 		}
 	}
 
-	for _, t := range d.Tables {
-		if t.Change == models.DiffDropped {
-			table := quoteName(t.Schema, t.Name)
-			stmts = append(stmts, fmt.Sprintf("-- warning: destructive, drops table %s and all its rows", table),
-				fmt.Sprintf("drop table if exists %s;", table))
+	for _, t := range orderTablesForDrop(d.Tables) {
+		table := quoteName(t.Schema, t.Name)
+		stmts = append(stmts, sqlComment("warning: destructive, drops table %s and all its rows", table),
+			fmt.Sprintf("drop table if exists %s;", table))
+	}
+
+	for _, f := range d.Functions {
+		if f.Change == models.DiffDropped {
+			stmts = append(stmts, functionStatements(f)...)
 		}
 	}
 
 	for _, e := range d.Enums {
 		if e.Change == models.DiffDropped {
 			name := quoteName(e.Schema, e.Name)
-			stmts = append(stmts, fmt.Sprintf("-- warning: destructive, drops type %s; fails while columns still use it", name),
+			stmts = append(stmts, sqlComment("warning: destructive, drops type %s; fails while columns still use it", name),
 				fmt.Sprintf("drop type if exists %s;", name))
 		}
 	}
 
 	for _, s := range d.Schemas {
 		if s.Change == models.DiffDropped {
-			stmts = append(stmts, fmt.Sprintf("-- warning: destructive, drops schema %s; fails while it still holds objects", quoteIdent(s.Name)),
+			stmts = append(stmts, sqlComment("warning: destructive, drops schema %s; fails while it still holds objects", quoteIdent(s.Name)),
 				fmt.Sprintf("drop schema if exists %s;", quoteIdent(s.Name)))
 		}
 	}
