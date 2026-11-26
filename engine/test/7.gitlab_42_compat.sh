@@ -265,7 +265,7 @@ OBS_SUMMARY_CODE=$(curl -s -o /dev/null -w '%{http_code}' \
 test "${OBS_SUMMARY_CODE}" -eq 404
 
 ### Step 9. Data branching lifecycle via legacy `dblab` CLI and HTTP /branches
-curl -fsS -H "Verification-Token: ${VERIFICATION_TOKEN}" "${BASE_URL}/branches" | jq -e 'length >= 1 and (has("ok") | not)' > /dev/null
+curl -fsS -H "Verification-Token: ${VERIFICATION_TOKEN}" "${BASE_URL}/branches" | jq -e 'type == "array" and length >= 1' > /dev/null
 dblab branch | grep -q "main"
 dblab branch create 001-gitlab-compat
 dblab branch | grep -q "001-gitlab-compat"
