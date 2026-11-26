@@ -234,12 +234,12 @@ PGPASSWORD="SuperSecretPassword123!" psql \
   -c 'alter table ci_pipelines add column compat_checked boolean default true;'
 
 # Toggle protection via CLI and confirm protected clone cannot be destroyed.
-dblab clone update "${CLONE_ID}" --protected=true | jq -e '.protected == true' > /dev/null
+dblab clone update --protected=true "${CLONE_ID}" | jq -e '.protected == true' > /dev/null
 if dblab clone destroy "${CLONE_ID}"; then
   echo "ERROR: protected clone should not be destroyed"
   exit 1
 fi
-dblab clone update "${CLONE_ID}" --protected=false | jq -e '.protected == false' > /dev/null
+dblab clone update --protected=false "${CLONE_ID}" | jq -e '.protected == false' > /dev/null
 
 # Reset clone and verify schema mutation rolled back.
 dblab clone reset "${CLONE_ID}"
