@@ -79,7 +79,7 @@ func Mount(root *mux.Router, cfg Config) *API {
 		withSecurityHeaders(
 			withTranslation(cfg.Prefix,
 				withRecover(
-					withBodyGuard(cfg.MaxBodyBytes,
+					withBodyGuard(cfg.Prefix, cfg.MaxBodyBytes,
 						stripPrefix(cfg.Prefix, a.native))))))
 
 	root.PathPrefix(cfg.Prefix + "/").Handler(a.handler)

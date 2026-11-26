@@ -33,6 +33,7 @@ const (
 	remotesFileName                = "remotes.json"
 	defaultFallbackMetaDir         = "/var/lib/dblab/meta"
 	defaultPullHoldCleanupInterval = time.Hour
+	pushExtraDLEPropSlots          = 3
 )
 
 // PullManifestProvider resolves a branch name to its SnapshotManifest.
@@ -197,6 +198,7 @@ func (s *Server) registerPullRoutes(r *mux.Router, authMW *mw.Auth) {
 	pullR.HandleFunc("/remotes", s.listPullRemotes).Methods(http.MethodGet)
 	pullR.HandleFunc("/remotes/{name}", s.deletePullRemote).Methods(http.MethodDelete)
 	pullR.HandleFunc("/sync", s.syncPull).Methods(http.MethodPost)
+	pullR.HandleFunc("/push", s.pushPull).Methods(http.MethodPost)
 	pullR.HandleFunc("/push-plan", s.planPullPush).Methods(http.MethodPost)
 	pullR.HandleFunc("/receive", s.receivePullStream).Methods(http.MethodPost)
 }
@@ -581,6 +583,124 @@ func (s *Server) syncPull(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) pushPull(w http.ResponseWriter, r *http.Request) {
+	var req models.PushRequest
+	if err := api.ReadJSON(r, &req); err != nil {
+		api.SendDecodeError(w, r, err)
+		return
+	}
+
+	if !pull.IsValidRemoteName(req.Remote) {
+		api.SendBadRequestError(w, r, fmt.Sprintf("invalid remote name %q", req.Remote))
+		return
+	}
+
+	if !pull.IsValidBranchName(req.Branch) {
+		api.SendBadRequestError(w, r, fmt.Sprintf("invalid branch name %q", req.Branch))
+		return
+	}
+
+	svc := s.getPullService()
+	if svc.StreamRunner == nil {
+		api.SendError(w, r, errors.New("stream runner is not configured"))
+		return
+	}
+
+	if svc.RequireMasked {
+		req.RequireMasked = true
+	}
+
+	manifest, err := s.resolvePullManifest(r.Context(), svc, req.Branch)
+	if err != nil {
+		if errors.Is(err, errPullBranchNotFound) {
+			api.SendNotFoundError(w, r)
+			return
+		}
+
+		api.SendBadRequestError(w, r, err.Error())
+
+		return
+	}
+
+	targetSnap := manifest.SnapshotName
+	if requested := strings.TrimSpace(req.Snapshot); requested != "" {
+		targetSnap = requested
+	}
+
+	if decision := s.getGovernance().evaluatePull(r, targetSnap); !decision.Allowed {
+		if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
+			api.SendError(w, r, err)
+		}
+
+		return
+	}
+
+	syncer := svc.Syncer
+	if syncer == nil {
+		syncer = pull.NewSyncer(svc.Remotes, svc.StreamRunner, svc.LocalEnv, svc.PoolName)
+	}
+
+	// Lift response deadlines so large multi-GB streaming pushes are not aborted by server timeouts.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
+	result, err := syncer.Push(r.Context(), req, manifest)
+	if err != nil {
+		if errors.Is(err, pull.ErrRemoteNotFound) {
+			api.SendNotFoundError(w, r)
+			return
+		}
+
+		var policyErr *pull.PushPolicyDeniedError
+		if errors.As(err, &policyErr) {
+			if len(policyErr.RawBody) > 0 {
+				w.Header().Set("Content-Type", api.JSONContentType)
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write(policyErr.RawBody)
+
+				return
+			}
+
+			_ = api.WriteJSON(w, http.StatusForbidden, models.New(models.ErrCodeBadRequest, policyErr.Error()))
+
+			return
+		}
+
+		if errors.Is(err, pull.ErrPushIncompatible) {
+			if result != nil {
+				_ = api.WriteJSON(w, http.StatusConflict, result)
+				return
+			}
+
+			_ = api.WriteJSON(w, http.StatusConflict, models.New(models.ErrCodeBadRequest, err.Error()))
+
+			return
+		}
+
+		if result != nil && result.ResumeToken != "" {
+			resp := models.PushReceiveError{
+				Code:          string(models.ErrCodeBadRequest),
+				Message:       err.Error(),
+				Branch:        result.Branch,
+				Dataset:       result.Dataset,
+				BytesReceived: result.BytesTransferred,
+				ResumeToken:   result.ResumeToken,
+			}
+			_ = api.WriteJSON(w, http.StatusBadGateway, resp)
+
+			return
+		}
+
+		api.SendBadRequestError(w, r, err.Error())
+
+		return
+	}
+
+	if err := api.WriteJSON(w, http.StatusOK, result); err != nil {
+		api.SendError(w, r, err)
+	}
+}
+
 func (s *Server) planPullPush(w http.ResponseWriter, r *http.Request) {
 	var req models.PushPlanRequest
 	if err := api.ReadJSON(r, &req); err != nil {
@@ -593,10 +713,16 @@ func (s *Server) planPullPush(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) receivePullStream(w http.ResponseWriter, r *http.Request) {
+	// Lift the server's 60s ReadTimeout/WriteTimeout deadlines so multi-GB ZFS streams are never killed mid-transfer.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	svc := s.getPullService()
 	q := r.URL.Query()
 
 	dryRun := false
+
 	if raw := strings.TrimSpace(q.Get("dry_run")); raw != "" {
 		parsed, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -608,6 +734,7 @@ func (s *Server) receivePullStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	force := false
+
 	if raw := strings.TrimSpace(q.Get("force")); raw != "" {
 		parsed, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -648,6 +775,7 @@ func (s *Server) receivePullStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	branch := strings.TrimSpace(q.Get("branch"))
+
 	manifest, err := pull.ManifestFromHeaders(r.Header, branch)
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
@@ -764,6 +892,20 @@ func (s *Server) executePushReceive(
 			return
 		}
 
+		if result != nil && result.ResumeToken != "" {
+			resp := models.PushReceiveError{
+				Code:          string(models.ErrCodeBadRequest),
+				Message:       err.Error(),
+				Branch:        result.Branch,
+				Dataset:       result.Dataset,
+				BytesReceived: result.BytesReceived,
+				ResumeToken:   result.ResumeToken,
+			}
+			_ = api.WriteJSON(w, http.StatusBadGateway, resp)
+
+			return
+		}
+
 		api.SendBadRequestError(w, r, err.Error())
 
 		return
@@ -864,7 +1006,63 @@ func (s *Server) evaluatePushGovernance(r *http.Request, manifest models.Snapsho
 }
 
 func pushRequestToManifest(branch string, req models.PushPlanRequest) models.SnapshotManifest {
-	props := make(map[string]string, len(req.DLEProperties)+3)
+	if req.Manifest != nil {
+		m := req.Manifest
+		if req.SnapshotGUID == "" {
+			req.SnapshotGUID = m.GUID
+		}
+
+		if req.SnapshotName == "" {
+			req.SnapshotName = m.SnapshotName
+		}
+
+		if req.DataStateAt == "" {
+			req.DataStateAt = m.DataStateAt
+		}
+
+		if req.Arch == "" {
+			req.Arch = m.Arch
+		}
+
+		if req.PGMajor == 0 {
+			req.PGMajor = m.PGMajor
+		}
+
+		if req.PGMinor == 0 {
+			req.PGMinor = m.PGMinor
+		}
+
+		if req.GlibcVersion == "" {
+			req.GlibcVersion = m.GlibcVersion
+		}
+
+		if req.CollationVersion == "" {
+			req.CollationVersion = m.CollationVersion
+		}
+
+		if len(req.ZFSFeatures) == 0 && len(m.ZFSFeatures) > 0 {
+			req.ZFSFeatures = m.ZFSFeatures
+		}
+
+		if req.MaskingPolicySHA == "" {
+			req.MaskingPolicySHA = m.MaskingPolicySHA
+		}
+
+		if !req.MaskedOnly && m.MaskedOnly {
+			req.MaskedOnly = true
+		}
+
+		if !req.HasBRTSubclones && m.HasBRTSubclones {
+			req.HasBRTSubclones = true
+		}
+
+		if len(req.DLEProperties) == 0 && len(m.DLEProperties) > 0 {
+			req.DLEProperties = m.DLEProperties
+		}
+	}
+
+	props := make(map[string]string, len(req.DLEProperties)+pushExtraDLEPropSlots)
+
 	for k, v := range req.DLEProperties {
 		if pull.IsAllowedUserPropertyKey(k) {
 			props[k] = strings.TrimSpace(v)

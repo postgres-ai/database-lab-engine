@@ -606,6 +606,61 @@ func TestBodyGuard_ContentType(t *testing.T) {
 	})
 }
 
+func TestBodyGuard_PullReceiveBinaryStreamExempt(t *testing.T) {
+	const limit = 64
+
+	var receivedBody string
+
+	root, _ := newTestRoot(t, Config{MaxBodyBytes: limit}, func(r *mux.Router) {
+		r.HandleFunc("/pull/receive", authorized(func(w http.ResponseWriter, req *http.Request) {
+			data, err := io.ReadAll(req.Body)
+			if err != nil {
+				api.SendError(w, req, err)
+				return
+			}
+
+			receivedBody = string(data)
+			_ = api.WriteJSON(w, http.StatusOK, map[string]any{"bytes_received": len(data)})
+		})).Methods(http.MethodPost)
+	})
+
+	largeBinary := strings.Repeat("ZFS-STREAM-BLOCK-", 16)
+	require.Greater(t, len(largeBinary), limit)
+
+	t.Run("POST /api/v5/pull/receive with application/octet-stream bypasses 415 and body cap", func(t *testing.T) {
+		receivedBody = ""
+		res := call(t, root, http.MethodPost, "/api/v5/pull/receive?branch=main",
+			strings.NewReader(largeBinary), "Content-Type", "application/octet-stream")
+
+		require.Equal(t, http.StatusOK, res.status, res.raw)
+		assert.True(t, res.env.OK)
+		assert.Equal(t, largeBinary, receivedBody)
+	})
+
+	t.Run("POST /api/v5/pull/receive with empty Content-Type passes streaming body", func(t *testing.T) {
+		receivedBody = ""
+		res := call(t, root, http.MethodPost, "/api/v5/pull/receive?branch=main",
+			strings.NewReader(largeBinary), "Content-Type", "")
+
+		require.Equal(t, http.StatusOK, res.status, res.raw)
+		assert.Equal(t, largeBinary, receivedBody)
+	})
+
+	t.Run("POST /api/v5/pull/receive still rejects form posts with 415", func(t *testing.T) {
+		res := call(t, root, http.MethodPost, "/api/v5/pull/receive?branch=main",
+			strings.NewReader("a=1"), "Content-Type", "application/x-www-form-urlencoded")
+
+		requireError(t, res, http.StatusUnsupportedMediaType, CodeUnsupportedMediaType, ExitValidation)
+	})
+
+	t.Run("other /api/v5 routes still reject application/octet-stream with 415", func(t *testing.T) {
+		res := call(t, root, http.MethodPost, "/api/v5/clone",
+			strings.NewReader(`{"id":"c1"}`), "Content-Type", "application/octet-stream")
+
+		requireError(t, res, http.StatusUnsupportedMediaType, CodeUnsupportedMediaType, ExitValidation)
+	})
+}
+
 func TestDecode_Strict(t *testing.T) {
 	_, a := newTestRoot(t, Config{})
 	a.Handle(http.MethodPost, "/echo", func(r *http.Request) (any, error) {

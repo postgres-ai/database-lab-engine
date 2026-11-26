@@ -375,17 +375,20 @@ func (g *governanceAPI) evaluatePreviewIsolation(branchID, snapshotID string, pi
 		return governance.CheckPreviewIsolation(policy, false, piiIsolated)
 	}
 
+	// Only evaluate server-verified provenance. When a clone or branch head snapshot ID is resolved
+	// from server state, check that exact snapshot ID so a stale branch stamp cannot mask an unmasked
+	// clone. When no snapshot ID is available, fall back to server-verified branch/clone provenance
+	// and fail closed (treat as unmasked) if none resolves to masked.
+	candidate := strings.TrimSpace(snapshotID)
+	if candidate == "" {
+		candidate = strings.TrimSpace(branchID)
+	}
+
 	isMasked := false
 
-	for _, candidate := range []string{snapshotID, branchID} {
-		candidate = strings.TrimSpace(candidate)
-		if candidate == "" {
-			continue
-		}
-
+	if candidate != "" {
 		if resp, ok := g.resolveProvenance(candidate); ok && governance.IsMaskedProvenance(policy, &resp.Provenance) {
 			isMasked = true
-			break
 		}
 	}
 
@@ -536,6 +539,7 @@ func (g *governanceAPI) createSubclones(w http.ResponseWriter, r *http.Request) 
 	templateDB, sourceDB, err := resolveTemplateTarget(clone, req)
 	if err != nil {
 		api.SendError(w, r, err)
+
 		return
 	}
 
@@ -559,6 +563,7 @@ func (g *governanceAPI) createSubclones(w http.ResponseWriter, r *http.Request) 
 	warnings, err := g.preflight(ctx, conn, clone, templateDB, sourceDB, req)
 	if err != nil {
 		api.SendError(w, r, err)
+
 		return
 	}
 
@@ -590,6 +595,7 @@ func (g *governanceAPI) createSubclones(w http.ResponseWriter, r *http.Request) 
 		}
 
 		api.SendError(w, r, err)
+
 		return
 	}
 
@@ -629,6 +635,7 @@ func (g *governanceAPI) preflight(
 	}
 
 	countDB := templateDB
+
 	if sourceDB != "" {
 		exists, err := cloning.DatabaseExists(ctx, conn, templateDB)
 		if err != nil {
@@ -821,6 +828,7 @@ func (g *governanceAPI) setPolicy(w http.ResponseWriter, r *http.Request) {
 
 	if err := saveGovernancePolicy(g.policyPath, validated); err != nil {
 		api.SendError(w, r, err)
+
 		return
 	}
 

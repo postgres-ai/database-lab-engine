@@ -34,11 +34,11 @@ const (
 	ImageStudio      = "supabase/studio:20241029-46e1e40"
 
 	// Per-branch and shared memory budgets (MiB).
-	MemLimitPostgresBaselineMB int64 = 150
-	MemLimitKongSharedMB       int64 = 128
-	MemLimitPostgRESTMB        int64 = 96
-	MemLimitGoTrueMB           int64 = 96
-	MemLimitMailpitMB          int64 = 58
+	MemLimitPostgresBaselineMB  int64 = 150
+	MemLimitKongSharedMB        int64 = 128
+	MemLimitPostgRESTMB         int64 = 96
+	MemLimitGoTrueMB            int64 = 96
+	MemLimitMailpitMB           int64 = 58
 	MemLimitRealtimeMB          int64 = 192
 	MemLimitStorageMB           int64 = 128
 	MemLimitEdgeFunctionsMB     int64 = 128
@@ -91,14 +91,20 @@ const (
 	SharedKongContainerName   = "dblab-sb-shared-kong"
 	SharedStudioContainerName = "dblab-sb-shared-studio"
 
+	// Container labels recording the effective network and PII-isolation state for drift detection.
+	LabelContainerNetwork     = "dblab.supabase.network"
+	LabelContainerPIIIsolated = "dblab.supabase.pii_isolated"
+
 	bytesPerMiB      int64 = 1024 * 1024
 	maxBranchSlugLen       = 40
 	slugHashLen            = 8
 	maxImageRefLen         = 256
 	maxEnvKeyLen           = 128
 	maxPortNumber          = 65535
+	extraAppEnvSlots       = 5
 	strTrue                = "true"
 	strFalse               = "false"
+	egressBlocked          = "blocked"
 	serviceKong            = "kong"
 )
 
@@ -440,6 +446,7 @@ func BuildStackSpecWithOptions(
 	}
 
 	blockWebhooks := true
+
 	if req.BlockExternalWebhooks != nil {
 		if piiIsolated && !*req.BlockExternalWebhooks {
 			return nil, fmt.Errorf("blockExternalWebhooks cannot be disabled when piiIsolated is enabled")
@@ -449,6 +456,7 @@ func BuildStackSpecWithOptions(
 	}
 
 	blockEmail := true
+
 	if req.BlockExternalEmail != nil {
 		if piiIsolated && !*req.BlockExternalEmail {
 			return nil, fmt.Errorf("blockExternalEmail cannot be disabled when piiIsolated is enabled")
@@ -482,9 +490,11 @@ func BuildStackSpecWithOptions(
 
 	baseLabels := func(service string, shared bool) map[string]string {
 		labels := map[string]string{
-			"dblab.supabase.managed": strTrue,
-			"dblab.supabase.service": service,
-			"dblab.supabase.profile": string(profile),
+			"dblab.supabase.managed":  strTrue,
+			"dblab.supabase.service":  service,
+			"dblab.supabase.profile":  string(profile),
+			LabelContainerNetwork:     network,
+			LabelContainerPIIIsolated: strconv.FormatBool(piiIsolated),
 		}
 		if shared {
 			labels["dblab.supabase.shared"] = strTrue
@@ -531,6 +541,7 @@ func BuildStackSpecWithOptions(
 	kongName := SharedKongContainerName
 	kongShared := true
 	kongHostIP := ""
+
 	if piiIsolated {
 		kongName = branchPrefix + "-kong"
 		kongShared = false
@@ -645,7 +656,7 @@ func BuildStackSpecWithOptions(
 
 	if piiIsolated {
 		authEnv["DBLAB_NETWORK_ISOLATED"] = strTrue
-		authEnv["DBLAB_OUTBOUND_EGRESS"] = "blocked"
+		authEnv["DBLAB_OUTBOUND_EGRESS"] = egressBlocked
 	}
 
 	if blockEmail {
@@ -747,6 +758,7 @@ func BuildStackSpecWithOptions(
 		for i := range spec.Containers {
 			spec.Containers[i].ExtraHosts = nil
 			spec.Containers[i].Internal = true
+
 			if spec.Containers[i].HostPort > 0 {
 				spec.Containers[i].HostIP = LoopbackHostIP
 			}
@@ -801,7 +813,7 @@ func buildPreviewAppContainerSpec(
 
 	appName := branchPrefix + "-" + ServicePreviewApp
 
-	env := make(map[string]string, len(userEnv)+5)
+	env := make(map[string]string, len(userEnv)+extraAppEnvSlots)
 	for k, v := range userEnv {
 		env[k] = v
 	}
@@ -818,7 +830,7 @@ func buildPreviewAppContainerSpec(
 	}
 
 	if piiIsolated || blockWebhooks {
-		env["DBLAB_OUTBOUND_EGRESS"] = "blocked"
+		env["DBLAB_OUTBOUND_EGRESS"] = egressBlocked
 	} else {
 		env["DBLAB_OUTBOUND_EGRESS"] = "allowed"
 	}
@@ -864,7 +876,7 @@ func appendFullProfileServices(
 	}
 	if piiIsolated {
 		realtimeEnv["DBLAB_NETWORK_ISOLATED"] = strTrue
-		realtimeEnv["DBLAB_OUTBOUND_EGRESS"] = "blocked"
+		realtimeEnv["DBLAB_OUTBOUND_EGRESS"] = egressBlocked
 	}
 
 	realtimeSpec := ContainerSpec{
@@ -899,7 +911,7 @@ func appendFullProfileServices(
 		storageEnv["STORAGE_BACKEND"] = "file"
 		storageEnv["FILE_STORAGE_BACKEND_PATH"] = "/var/lib/storage"
 		storageEnv["DBLAB_NETWORK_ISOLATED"] = strTrue
-		storageEnv["DBLAB_OUTBOUND_EGRESS"] = "blocked"
+		storageEnv["DBLAB_OUTBOUND_EGRESS"] = egressBlocked
 	} else {
 		storageProxyEndpoint := fmt.Sprintf(
 			"http://host.docker.internal:%d/supabase/branch/%s/storage",
@@ -935,7 +947,7 @@ func appendFullProfileServices(
 		"SUPABASE_DB_URL":               dbConnStr,
 		"VERIFY_JWT":                    strTrue,
 		"DBLAB_BLOCK_EXTERNAL_WEBHOOKS": strconv.FormatBool(blockWebhooks),
-		"DBLAB_OUTBOUND_EGRESS":         "blocked",
+		"DBLAB_OUTBOUND_EGRESS":         egressBlocked,
 	}
 	if !blockWebhooks && !piiIsolated {
 		functionsEnv["DBLAB_OUTBOUND_EGRESS"] = "allowed"
@@ -964,6 +976,7 @@ func appendFullProfileServices(
 	studioName := SharedStudioContainerName
 	studioShared := true
 	studioHostIP := ""
+
 	if piiIsolated {
 		studioName = branchPrefix + "-studio"
 		studioShared = false

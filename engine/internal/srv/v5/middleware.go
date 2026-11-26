@@ -10,8 +10,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
@@ -151,9 +153,15 @@ func withRecover(next http.Handler) http.Handler {
 // withBodyGuard bounds the request body and requires a JSON content type when there is one. A body
 // that declares a larger size is refused before any of it is read; one that lies about its size
 // fails at the limit while it is read. The content-type rule also keeps a browser from posting a
-// cross-site form to the API.
-func withBodyGuard(maxBytes int64, next http.Handler) http.Handler {
+// cross-site form to the API. Streaming ZFS receive uploads on POST /pull/receive with an
+// application/octet-stream (or empty) Content-Type are exempted so multi-GB streams pass through.
+func withBodyGuard(prefix string, maxBytes int64, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isBinaryPullReceive(prefix, r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		if r.ContentLength > maxBytes {
 			WriteError(w, r, Errorf(CodePayloadTooLarge, "request body is larger than %d bytes", maxBytes))
 			return
@@ -170,6 +178,28 @@ func withBodyGuard(maxBytes int64, next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isBinaryPullReceive(prefix string, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+
+	if relativePath(r.URL.Path, prefix) != "/pull/receive" {
+		return false
+	}
+
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return true
+	}
+
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+
+	return strings.EqualFold(mediaType, "application/octet-stream")
 }
 
 // hasBody reports whether the request carries a body of known or unknown non-zero length.

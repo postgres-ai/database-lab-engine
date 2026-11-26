@@ -1270,3 +1270,150 @@ func TestSupabasePIIIsolation_ZeroEgressAndPreviewApp(t *testing.T) {
 		require.Error(t, NewDockerRuntime(nil).EnsureInternalNetwork(ctx, "dblab-pii-test-internal"))
 	})
 }
+
+func TestSupabasePIIIsolation_RecreatesDriftedExistingContainers(t *testing.T) {
+	ctx := context.Background()
+	rt := NewMemoryRuntime()
+	orch := NewOrchestrator(rt, WithKongConfigDir(t.TempDir()), WithStorageBaseDir(t.TempDir()))
+
+	// 1. Start a non-isolated API stack attached to dblab-supabase-net.
+	initial, err := orch.Up(ctx, "upgrade-branch", models.SupabaseBranchRequest{
+		Profile: models.SupabaseProfileAPI,
+	})
+	require.NoError(t, err)
+	assert.False(t, initial.NetworkIsolated)
+
+	perBranchNames := []string{
+		"dblab-sb-upgrade-branch-postgrest",
+		"dblab-sb-upgrade-branch-auth",
+		"dblab-sb-upgrade-branch-mailpit",
+	}
+
+	initialIDs := make(map[string]string, len(perBranchNames))
+	for _, name := range perBranchNames {
+		info, ok, inspectErr := rt.Inspect(ctx, name)
+		require.NoError(t, inspectErr)
+		require.True(t, ok, "expected container %s to exist", name)
+		assert.Equal(t, []string{DefaultNetwork}, info.Networks)
+		assert.Equal(t, DefaultNetwork, info.Labels[LabelContainerNetwork])
+		assert.Equal(t, strFalse, info.Labels[LabelContainerPIIIsolated])
+		initialIDs[name] = info.ID
+	}
+
+	// 2. Upgrade the SAME existing branch stack to piiIsolated=true with a preview app container.
+	upgraded, err := orch.Up(ctx, "upgrade-branch", models.SupabaseBranchRequest{
+		Profile:           models.SupabaseProfileAPI,
+		PIIIsolated:       true,
+		AppContainerImage: "ghcr.io/acme/preview-app:v1",
+	})
+	require.NoError(t, err)
+	assert.True(t, upgraded.NetworkIsolated)
+
+	expectedInternalNet := "dblab-pii-upgrade-branch-internal"
+	assert.Equal(t, expectedInternalNet, upgraded.InternalNetwork)
+	assert.True(t, rt.IsInternalNetwork(expectedInternalNet))
+
+	// Shared Kong must be removed (no other non-isolated branch references it) and dedicated Kong created.
+	_, sharedKongExists, err := rt.Inspect(ctx, SharedKongContainerName)
+	require.NoError(t, err)
+	assert.False(t, sharedKongExists, "shared Kong should be stopped when no non-isolated branch remains")
+
+	// Existing per-branch containers MUST have been recreated onto the isolated internal network.
+	for _, name := range perBranchNames {
+		assert.Equal(t, 1, rt.RecreateCount(name), "container %s must be recreated on PII isolation upgrade", name)
+
+		info, ok, inspectErr := rt.Inspect(ctx, name)
+		require.NoError(t, inspectErr)
+		require.True(t, ok)
+		assert.NotEqual(t, initialIDs[name], info.ID, "container %s must have a new ID after recreation", name)
+		assert.Equal(t, []string{expectedInternalNet}, info.Networks, "container %s must be attached strictly to internal net", name)
+		assert.Equal(t, expectedInternalNet, info.Labels[LabelContainerNetwork])
+		assert.Equal(t, strTrue, info.Labels[LabelContainerPIIIsolated])
+		assert.Equal(t, strTrue, info.Labels["dblab.pii.isolated"])
+
+		spec, hasSpec := rt.SpecFor(name)
+		require.True(t, hasSpec)
+		assert.Equal(t, expectedInternalNet, spec.Network)
+		assert.NotEqual(t, DefaultNetwork, spec.Network)
+	}
+
+	// Dedicated Kong and preview app container must also be on the internal network with isolation labels.
+	for _, name := range []string{"dblab-sb-upgrade-branch-kong", "dblab-sb-upgrade-branch-app"} {
+		info, ok, inspectErr := rt.Inspect(ctx, name)
+		require.NoError(t, inspectErr)
+		require.True(t, ok)
+		assert.Equal(t, []string{expectedInternalNet}, info.Networks)
+		assert.Equal(t, expectedInternalNet, info.Labels[LabelContainerNetwork])
+		assert.Equal(t, strTrue, info.Labels[LabelContainerPIIIsolated])
+	}
+
+	// 3. Re-applying identical spec does NOT unnecessarily recreate containers.
+	_, err = orch.Up(ctx, "upgrade-branch", models.SupabaseBranchRequest{
+		Profile:           models.SupabaseProfileAPI,
+		PIIIsolated:       true,
+		AppContainerImage: "ghcr.io/acme/preview-app:v1",
+	})
+	require.NoError(t, err)
+	for _, name := range perBranchNames {
+		assert.Equal(t, 1, rt.RecreateCount(name), "unchanged spec must not recreate container %s", name)
+	}
+
+	// 4. Updating appContainerImage recreates only the drifted app container.
+	_, err = orch.Up(ctx, "upgrade-branch", models.SupabaseBranchRequest{
+		Profile:           models.SupabaseProfileAPI,
+		PIIIsolated:       true,
+		AppContainerImage: "ghcr.io/acme/preview-app:v2",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, rt.RecreateCount("dblab-sb-upgrade-branch-app"))
+	appInfo, ok, err := rt.Inspect(ctx, "dblab-sb-upgrade-branch-app")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "ghcr.io/acme/preview-app:v2", appInfo.Image)
+
+	// 5. Verify containerMatchesSpec detects every drift vector (network, multi-network, label, image).
+	baseSpec := ContainerSpec{
+		Name:     "dblab-sb-test-postgrest",
+		Image:    ImagePostgREST,
+		Network:  expectedInternalNet,
+		Internal: true,
+		Labels: map[string]string{
+			LabelContainerNetwork:     expectedInternalNet,
+			LabelContainerPIIIsolated: strTrue,
+		},
+	}
+	matchingInfo := ContainerInfo{
+		ID:       "cid-1",
+		Name:     baseSpec.Name,
+		Image:    ImagePostgREST,
+		Networks: []string{expectedInternalNet},
+		Labels: map[string]string{
+			LabelContainerNetwork:     expectedInternalNet,
+			LabelContainerPIIIsolated: strTrue,
+		},
+	}
+	assert.True(t, containerMatchesSpec(matchingInfo, baseSpec))
+
+	// Wrong network (attached to dblab-supabase-net) -> mismatch.
+	wrongNet := matchingInfo
+	wrongNet.Networks = []string{DefaultNetwork}
+	assert.False(t, containerMatchesSpec(wrongNet, baseSpec))
+
+	// Dual-homed container (attached to both internal and default egress network) -> mismatch.
+	dualNet := matchingInfo
+	dualNet.Networks = []string{expectedInternalNet, DefaultNetwork}
+	assert.False(t, containerMatchesSpec(dualNet, baseSpec))
+
+	// Missing or false pii_isolated label -> mismatch.
+	wrongLabel := matchingInfo
+	wrongLabel.Labels = map[string]string{
+		LabelContainerNetwork:     expectedInternalNet,
+		LabelContainerPIIIsolated: strFalse,
+	}
+	assert.False(t, containerMatchesSpec(wrongLabel, baseSpec))
+
+	// Image drift -> mismatch.
+	wrongImage := matchingInfo
+	wrongImage.Image = "postgrest/postgrest:v11.0.0"
+	assert.False(t, containerMatchesSpec(wrongImage, baseSpec))
+}

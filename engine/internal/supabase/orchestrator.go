@@ -33,6 +33,8 @@ const (
 	kongConfigFilePerm             = 0o640
 	kongConfigFileName             = "kong.yml"
 	defaultVarLibDBLabDir          = "/var/lib/dblab"
+	extraContainerLabelSlots       = 2
+	containerStateRunning          = "running"
 
 	// DefaultMaxActiveStacks caps the number of concurrent active Supabase companion stacks.
 	DefaultMaxActiveStacks = 32
@@ -47,10 +49,13 @@ var (
 
 // ContainerInfo reports minimal runtime inspection state for a managed companion container.
 type ContainerInfo struct {
-	ID      string
-	Name    string
-	State   string
-	Running bool
+	ID       string
+	Name     string
+	State    string
+	Running  bool
+	Image    string
+	Networks []string
+	Labels   map[string]string
 }
 
 // ContainerRuntime abstracts container and network operations so the orchestrator
@@ -149,6 +154,53 @@ func (d *DockerRuntime) ensureNetwork(ctx context.Context, name string, internal
 	return nil
 }
 
+func ensureContainerLabels(spec ContainerSpec) map[string]string {
+	labels := make(map[string]string, len(spec.Labels)+extraContainerLabelSlots)
+	for k, v := range spec.Labels {
+		labels[k] = v
+	}
+
+	if _, ok := labels[LabelContainerNetwork]; !ok && spec.Network != "" {
+		labels[LabelContainerNetwork] = spec.Network
+	}
+
+	if _, ok := labels[LabelContainerPIIIsolated]; !ok {
+		labels[LabelContainerPIIIsolated] = strconv.FormatBool(spec.Internal)
+	}
+
+	return labels
+}
+
+func desiredPIIIsolatedLabel(spec ContainerSpec) string {
+	if v, ok := spec.Labels[LabelContainerPIIIsolated]; ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+
+	return strconv.FormatBool(spec.Internal)
+}
+
+func containerMatchesSpec(info ContainerInfo, spec ContainerSpec) bool {
+	if desiredImg := strings.TrimSpace(spec.Image); desiredImg != "" && strings.TrimSpace(info.Image) != desiredImg {
+		return false
+	}
+
+	if info.Labels[LabelContainerPIIIsolated] != desiredPIIIsolatedLabel(spec) {
+		return false
+	}
+
+	if spec.Network != "" {
+		if info.Labels[LabelContainerNetwork] != spec.Network {
+			return false
+		}
+
+		if len(info.Networks) != 1 || info.Networks[0] != spec.Network {
+			return false
+		}
+	}
+
+	return true
+}
+
 // buildDockerContainerCreateOptions translates a ContainerSpec into Moby ContainerCreateOptions
 // with strict memory caps, bind mounts, extra hosts, loopback port bindings, and network aliases.
 func buildDockerContainerCreateOptions(spec ContainerSpec) client.ContainerCreateOptions {
@@ -183,7 +235,7 @@ func buildDockerContainerCreateOptions(spec ContainerSpec) client.ContainerCreat
 		Image:        spec.Image,
 		Env:          sortedEnvSlice(spec.Env),
 		Cmd:          spec.Cmd,
-		Labels:       spec.Labels,
+		Labels:       ensureContainerLabels(spec),
 		ExposedPorts: exposedPorts,
 	}
 
@@ -221,24 +273,33 @@ func buildDockerContainerCreateOptions(spec ContainerSpec) client.ContainerCreat
 }
 
 // EnsureRunning creates (if missing) and starts a container with the exact memory limits,
-// mounts, extra hosts, and environment configured in spec.
+// mounts, extra hosts, and environment configured in spec. When an existing container's
+// network, PII-isolation label, or image drifts from spec, it is stopped, removed, and recreated.
 func (d *DockerRuntime) EnsureRunning(ctx context.Context, spec ContainerSpec) (ContainerInfo, error) {
 	if d == nil || d.cli == nil {
 		return ContainerInfo{}, fmt.Errorf("docker client is not initialized")
 	}
 
 	if info, exists, err := d.Inspect(ctx, spec.Name); err == nil && exists {
-		if !info.Running {
-			if _, err := d.cli.ContainerStart(ctx, info.ID, client.ContainerStartOptions{}); err != nil {
-				return ContainerInfo{}, fmt.Errorf("start container %q: %w", spec.Name, err)
+		if containerMatchesSpec(info, spec) {
+			if !info.Running {
+				if _, err := d.cli.ContainerStart(ctx, info.ID, client.ContainerStartOptions{}); err != nil {
+					return ContainerInfo{}, fmt.Errorf("start container %q: %w", spec.Name, err)
+				}
+
+				info.Running = true
+				info.State = containerStateRunning
 			}
 
-			info.Running = true
-			info.State = "running"
+			return info, nil
 		}
 
-		return info, nil
+		if err := d.StopAndRemove(ctx, spec.Name); err != nil {
+			return ContainerInfo{}, fmt.Errorf("remove drifted container %q: %w", spec.Name, err)
+		}
 	}
+
+	labels := ensureContainerLabels(spec)
 
 	created, err := d.cli.ContainerCreate(ctx, buildDockerContainerCreateOptions(spec))
 	if err != nil {
@@ -249,11 +310,19 @@ func (d *DockerRuntime) EnsureRunning(ctx context.Context, spec ContainerSpec) (
 		return ContainerInfo{}, fmt.Errorf("start container %q: %w", spec.Name, err)
 	}
 
+	var nets []string
+	if spec.Network != "" {
+		nets = []string{spec.Network}
+	}
+
 	return ContainerInfo{
-		ID:      created.ID,
-		Name:    spec.Name,
-		State:   "running",
-		Running: true,
+		ID:       created.ID,
+		Name:     spec.Name,
+		State:    containerStateRunning,
+		Running:  true,
+		Image:    spec.Image,
+		Networks: nets,
+		Labels:   labels,
 	}, nil
 }
 
@@ -304,11 +373,41 @@ func (d *DockerRuntime) Inspect(ctx context.Context, name string) (ContainerInfo
 		running = res.Container.State.Running
 	}
 
+	img := res.Container.Image
+
+	var labels map[string]string
+
+	if res.Container.Config != nil {
+		if res.Container.Config.Image != "" {
+			img = res.Container.Config.Image
+		}
+
+		if len(res.Container.Config.Labels) > 0 {
+			labels = make(map[string]string, len(res.Container.Config.Labels))
+			for k, v := range res.Container.Config.Labels {
+				labels[k] = v
+			}
+		}
+	}
+
+	var nets []string
+	if res.Container.NetworkSettings != nil && len(res.Container.NetworkSettings.Networks) > 0 {
+		nets = make([]string, 0, len(res.Container.NetworkSettings.Networks))
+		for netName := range res.Container.NetworkSettings.Networks {
+			nets = append(nets, netName)
+		}
+
+		sort.Strings(nets)
+	}
+
 	return ContainerInfo{
-		ID:      res.Container.ID,
-		Name:    name,
-		State:   state,
-		Running: running,
+		ID:       res.Container.ID,
+		Name:     name,
+		State:    state,
+		Running:  running,
+		Image:    img,
+		Networks: nets,
+		Labels:   labels,
 	}, true, nil
 }
 
@@ -318,6 +417,8 @@ type MemoryRuntime struct {
 	networks         map[string]bool
 	internalNetworks map[string]bool
 	containers       map[string]memoryContainer
+	recreated        map[string]int
+	nextSeq          int
 	FailOnStart      map[string]error
 	FailOnRemove     map[string]error
 }
@@ -333,6 +434,7 @@ func NewMemoryRuntime() *MemoryRuntime {
 		networks:         make(map[string]bool),
 		internalNetworks: make(map[string]bool),
 		containers:       make(map[string]memoryContainer),
+		recreated:        make(map[string]int),
 		FailOnStart:      make(map[string]error),
 		FailOnRemove:     make(map[string]error),
 	}
@@ -367,24 +469,69 @@ func (m *MemoryRuntime) IsInternalNetwork(name string) bool {
 	return m.internalNetworks[name]
 }
 
-// EnsureRunning creates or starts the container in memory.
+// EnsureRunning creates or starts the container in memory, recreating it cleanly when an
+// existing container's network, PII-isolation label, or image does not match spec.
 func (m *MemoryRuntime) EnsureRunning(_ context.Context, spec ContainerSpec) (ContainerInfo, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if existing, exists := m.containers[spec.Name]; exists {
+		if containerMatchesSpec(existing.info, spec) {
+			if err := m.FailOnStart[spec.Service]; err != nil && !existing.info.Running {
+				return ContainerInfo{}, err
+			}
+
+			existing.info.Running = true
+			existing.info.State = containerStateRunning
+			m.containers[spec.Name] = existing
+
+			return existing.info, nil
+		}
+
+		if err := m.FailOnRemove[spec.Name]; err != nil {
+			return ContainerInfo{}, fmt.Errorf("remove drifted container %q: %w", spec.Name, err)
+		}
+
+		delete(m.containers, spec.Name)
+
+		m.recreated[spec.Name]++
+	}
 
 	if err := m.FailOnStart[spec.Service]; err != nil {
 		return ContainerInfo{}, err
 	}
 
-	info := ContainerInfo{
-		ID:      "mem-" + spec.Name,
-		Name:    spec.Name,
-		State:   "running",
-		Running: true,
+	m.nextSeq++
+	labels := ensureContainerLabels(spec)
+
+	var nets []string
+	if spec.Network != "" {
+		nets = []string{spec.Network}
 	}
-	m.containers[spec.Name] = memoryContainer{spec: spec, info: info}
+
+	specCopy := spec
+	specCopy.Labels = labels
+
+	info := ContainerInfo{
+		ID:       fmt.Sprintf("mem-%s-%d", spec.Name, m.nextSeq),
+		Name:     spec.Name,
+		State:    containerStateRunning,
+		Running:  true,
+		Image:    spec.Image,
+		Networks: nets,
+		Labels:   labels,
+	}
+	m.containers[spec.Name] = memoryContainer{spec: specCopy, info: info}
 
 	return info, nil
+}
+
+// RecreateCount reports how many times name was removed and recreated due to spec drift.
+func (m *MemoryRuntime) RecreateCount(name string) int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return m.recreated[name]
 }
 
 // StopAndRemove deletes the container from memory.
@@ -737,6 +884,11 @@ func (o *Orchestrator) Up(
 			kongFilePath, err = o.writeIsolatedKongConfigLocked(spec)
 			if err != nil {
 				return nil, fmt.Errorf("write isolated kong declarative config: %w", err)
+			}
+
+			if exists && existing.spec != nil && !existing.spec.NetworkIsolated &&
+				o.isSharedContainerReferencedLocked(SharedKongContainerName, branchID) {
+				_, _ = o.writeMergedKongConfigLocked(branchID, nil)
 			}
 		} else {
 			kongFilePath, err = o.writeMergedKongConfigLocked(branchID, spec)
@@ -1209,7 +1361,7 @@ func (o *Orchestrator) buildStatusLocked(ctx context.Context, m *managedStack) *
 		})
 	}
 
-	stackState := "running"
+	stackState := containerStateRunning
 	if len(services) > 0 && !allRunning {
 		stackState = "degraded"
 	}

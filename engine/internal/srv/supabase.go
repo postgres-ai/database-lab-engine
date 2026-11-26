@@ -149,6 +149,24 @@ func (s *Server) resolveClone(branchID string) (*models.Clone, error) {
 	return clone, nil
 }
 
+func (s *Server) resolveBranchHeadSnapshotID(branchID string) string {
+	if s.pm == nil {
+		return ""
+	}
+
+	fsm, err := s.getFSManagerForBranch(branchID)
+	if err != nil || fsm == nil {
+		return ""
+	}
+
+	branches, err := fsm.ListBranches()
+	if err != nil {
+		return ""
+	}
+
+	return strings.TrimSpace(branches[branchID])
+}
+
 func (s *Server) resolveCloneDSN(branchID string) (string, error) {
 	clone, err := s.resolveClone(branchID)
 	if err != nil {
@@ -294,8 +312,10 @@ func (s *Server) upsertSupabaseStack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Resolve clone DSN exclusively from server cloning state; require an existing clone when cloning is active.
-	snapshotID := strings.TrimSpace(req.SnapshotID)
+	// Resolve clone DSN and provenance snapshot exclusively from server-owned state;
+	// never trust client-supplied req.SnapshotID for governance checks.
+	snapshotID := ""
+	req.SnapshotID = ""
 
 	clone, err := s.resolveClone(branchID)
 	if err != nil {
@@ -311,8 +331,10 @@ func (s *Server) upsertSupabaseStack(w http.ResponseWriter, r *http.Request) {
 
 			return
 		}
+
+		snapshotID = s.resolveBranchHeadSnapshotID(branchID)
 	} else {
-		if snapshotID == "" && clone != nil && clone.Snapshot != nil {
+		if clone != nil && clone.Snapshot != nil {
 			snapshotID = strings.TrimSpace(clone.Snapshot.ID)
 		}
 

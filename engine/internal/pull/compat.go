@@ -369,6 +369,32 @@ func ApplyManifestHeaders(h http.Header, m models.SnapshotManifest, mode models.
 	}
 }
 
+// ApplyPushManifestHeaders writes all snapshot provenance, compatibility, ZFS feature, and DLE
+// property headers onto an outgoing push stream request to POST /pull/receive.
+func ApplyPushManifestHeaders(h http.Header, m models.SnapshotManifest, mode models.PullMode) {
+	ApplyManifestHeaders(h, m, mode)
+
+	if len(m.ZFSFeatures) > 0 {
+		h.Set(HeaderZFSFeatures, strings.Join(m.ZFSFeatures, ","))
+	}
+
+	if len(m.DLEProperties) > 0 {
+		filtered := make(map[string]string, len(m.DLEProperties))
+
+		for k, v := range m.DLEProperties {
+			if IsAllowedUserPropertyKey(k) {
+				filtered[k] = strings.TrimSpace(v)
+			}
+		}
+
+		if len(filtered) > 0 {
+			if encoded, err := json.Marshal(filtered); err == nil && len(encoded) <= maxDLEPropsHeaderSize {
+				h.Set(HeaderDLEProperties, string(encoded))
+			}
+		}
+	}
+}
+
 // ManifestFromHeaders parses incoming snapshot compatibility and provenance headers on a push receive endpoint.
 func ManifestFromHeaders(h http.Header, branch string) (models.SnapshotManifest, error) {
 	m := models.SnapshotManifest{

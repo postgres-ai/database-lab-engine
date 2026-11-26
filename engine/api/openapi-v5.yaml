@@ -2138,6 +2138,26 @@ paths:
           $ref: '#/components/responses/PullSync'
         default:
           $ref: '#/components/responses/Error'
+  /pull/push:
+    post:
+      operationId: pushPull
+      summary: Push a local branch snapshot to a configured remote over ZFS send/receive
+      tags:
+      - pull
+      x-dblab-feature: pull
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PullPushRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/PullPush'
+        default:
+          $ref: '#/components/responses/Error'
   /pull/push-plan:
     post:
       operationId: planPushReceive
@@ -3385,6 +3405,22 @@ components:
               properties:
                 data:
                   $ref: '#/components/schemas/PullSyncResult'
+    PullPush:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/PullPushResult'
     PushReceive:
       description: OK
       headers:
@@ -6105,6 +6141,32 @@ components:
           type: boolean
       additionalProperties: true
     PullSyncResult:
+      type: object
+      additionalProperties: true
+    PullPushRequest:
+      type: object
+      description: Request to push a local branch snapshot to a configured remote over ZFS send/receive.
+      properties:
+        remote:
+          type: string
+        branch:
+          type: string
+        dry_run:
+          type: boolean
+        target_dataset:
+          type: string
+        snapshot:
+          type: string
+        base_guid:
+          type: string
+        require_masked:
+          type: boolean
+        force:
+          type: boolean
+        skip_intermediaries:
+          type: boolean
+      additionalProperties: true
+    PullPushResult:
       type: object
       additionalProperties: true
     PushPlanRequest:
