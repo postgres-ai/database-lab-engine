@@ -4,22 +4,34 @@
 
 package models
 
-// Migration verdict statuses and CLI-compatible exit codes.
+// Migration verdict statuses, hazard severities, defaults, and CLI-compatible exit codes.
 const (
+	// VerdictPass indicates the migration succeeded with no policy failures or warnings.
 	VerdictPass = "pass"
+	// VerdictWarn indicates the migration succeeded with non-blocking warning hazards.
 	VerdictWarn = "warn"
+	// VerdictFail indicates the migration failed execution, post-checks, or a blocking policy check.
 	VerdictFail = "fail"
 
-	ExitCodeOK             = 0
+	// ExitCodeOK (0) indicates the verdict is pass or warn.
+	ExitCodeOK = 0
+	// ExitCodeInvalidRequest (2) indicates the request payload or timeout setting is invalid.
 	ExitCodeInvalidRequest = 2
-	ExitCodePolicyFailed   = 4
+	// ExitCodePolicyFailed (4) indicates a policy violation, lock threshold breach, SQL error, or post-check failure.
+	ExitCodePolicyFailed = 4
 
-	HazardSeverityError   = "error"
+	// HazardSeverityError marks a blocking hazard that forces VerdictFail and ExitCodePolicyFailed.
+	HazardSeverityError = "error"
+	// HazardSeverityWarning marks a non-blocking warning that produces VerdictWarn when no errors exist.
 	HazardSeverityWarning = "warning"
-	HazardSeverityInfo    = "info"
+	// HazardSeverityInfo marks an informational finding that does not affect pass/warn/fail status.
+	HazardSeverityInfo = "info"
 
-	DefaultLockTimeout          = "2s"
-	DefaultStatementTimeout     = "5m"
+	// DefaultLockTimeout is the default PostgreSQL lock_timeout applied to the migration session.
+	DefaultLockTimeout = "2s"
+	// DefaultStatementTimeout is the default PostgreSQL statement_timeout applied to the migration session.
+	DefaultStatementTimeout = "5m"
+	// DefaultMaxAccessExclusiveMS is the default maximum AccessExclusiveLock duration before failing.
 	DefaultMaxAccessExclusiveMS = int64(500)
 )
 
@@ -132,7 +144,8 @@ type MigrationLock struct {
 	MaxDurationMS int64  `json:"max_duration_ms"`
 }
 
-// TableRewrite reports an actual table rewrite detected via pg_class.relfilenode change.
+// TableRewrite reports a relation whose pg_class.relfilenode changed during migration execution
+// (for example, a full table rewrite or TRUNCATE).
 type TableRewrite struct {
 	Schema         string `json:"schema"`
 	Table          string `json:"table"`
@@ -151,7 +164,7 @@ type MigrationHazard struct {
 	Suggestion     string `json:"suggestion,omitempty"`
 }
 
-// InvalidConstraint reports a constraint left with convalidated = false after migration.
+// InvalidConstraint reports a constraint newly created or transitioned to convalidated = false by the migration.
 type InvalidConstraint struct {
 	Schema         string `json:"schema"`
 	Table          string `json:"table"`

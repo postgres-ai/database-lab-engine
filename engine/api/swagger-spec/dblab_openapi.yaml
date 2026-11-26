@@ -2029,6 +2029,13 @@ paths:
       summary: Run skip-release upgrade preflight checks
       description: Validate multi-major PostgreSQL upgrade readiness, extension compatibility, glibc changes, strategy selection, and clone dataset isolation.
       operationId: upgradeClonePreflight
+  /clone/{id}/verify-migration:
+      summary: Execute and verify a database migration on a clone
+      description: "Executes migration SQL against the specified clone while sampling pg_locks and comparing
+        pre- and post-migration pg_class and pg_constraint snapshots. Returns a machine-readable MigrationVerdict
+        with CLI-compatible exit codes: 0 (pass or warn), 2 (invalid request), and 4 (policy failure,
+        lock threshold breach, SQL execution error, or post-migration check failure)."
+      operationId: verifyCloneMigration
       parameters:
       - in: header
         name: Verification-Token
@@ -2043,6 +2050,7 @@ paths:
         description: Clone ID
       requestBody:
         description: Diff request
+        description: Migration verification request
         required: true
         content:
           application/json:
@@ -2119,6 +2127,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+              $ref: '#/components/schemas/VerifyMigrationRequest'
+          description: Migration verification completed (check verdict and exit_code for pass, warn, or fail)
+                $ref: '#/components/schemas/MigrationVerdict'
+          description: "Bad request: malformed JSON or invalid SQL/timeout (returns MigrationVerdict with exit_code 2 for validation errors)"
         401:
           description: Unauthorized access
           content:
@@ -2363,6 +2375,20 @@ paths:
           description: Recorded plan history entry
                 $ref: '#/components/schemas/LinkedPlanEntry'
           description: Invalid payload or size cap exceeded
+          description: Internal error or unable to connect to the clone database
+
+  /verify-migration/analyze:
+      - Observation
+      summary: Statically analyze migration SQL without executing against a database
+      description: "Runs offline static hazard analysis on migration SQL and returns a machine-readable
+        MigrationVerdict with exit_code 0 (pass or warn), 2 (invalid request), or 4 (policy failure)."
+      operationId: analyzeMigration
+        description: Migration analysis request
+              $ref: '#/components/schemas/VerifyMigrationRequest'
+          description: Static analysis completed
+                $ref: '#/components/schemas/MigrationVerdict'
+          description: "Bad request: empty or invalid SQL (returns MigrationVerdict with exit_code 2)"
+          description: Internal error
           content:
             application/json:
               schema:
@@ -3819,3 +3845,76 @@ components:
         fingerprint:
         normalizedSql:
         capturedAt:
+    VerifyMigrationRequest:
+      description: Request payload for executing or statically analyzing a database migration.
+        sql:
+          description: Raw SQL script (may contain multiple statements).
+        statements:
+          description: Explicit list of SQL statements to execute in order.
+        db_name:
+          description: Optional target database name override on the clone.
+        lock_timeout:
+          default: 2s
+          description: Session lock_timeout applied to the migration connection.
+        statement_timeout:
+          default: 5m
+          description: Session statement_timeout applied to the migration connection.
+        max_access_exclusive_ms:
+          default: 500
+          description: Maximum allowed AccessExclusiveLock hold duration in milliseconds.
+        fail_on_rewrite:
+          default: true
+          description: Fail verdict when a table relfilenode rewrite is detected.
+        fail_on_data_loss:
+          description: Fail verdict on destructive data-loss statements (DROP TABLE, DROP COLUMN, TRUNCATE, narrowing ALTER TYPE).
+        fail_on_non_concurrent_index:
+          description: Fail verdict on CREATE [UNIQUE] INDEX without CONCURRENTLY on existing tables.
+        fail_on_invalid_constraint:
+          default: false
+          description: Fail verdict when new unvalidated constraints (convalidated = false) remain after execution.
+        reset_after:
+          description: Reset the clone back to its snapshot after verification finishes.
+    MigrationVerdict:
+      description: Machine-readable migration verification result.
+        verdict:
+          enum: [pass, warn, fail]
+        exit_code:
+          enum: [0, 2, 4]
+          description: "0 = pass or warn; 2 = invalid request; 4 = policy failure, lock violation, SQL error, or post-check failure."
+        execution_time_ms:
+        succeeded:
+        error:
+          $ref: '#/components/schemas/MigrationError'
+        locks:
+            $ref: '#/components/schemas/MigrationLock'
+        rewrites:
+            $ref: '#/components/schemas/TableRewrite'
+        hazards:
+            $ref: '#/components/schemas/MigrationHazard'
+        invalid_constraints:
+            $ref: '#/components/schemas/InvalidConstraint'
+        summary:
+    MigrationError:
+        statement_index:
+        sqlstate:
+        message:
+        detail:
+        hint:
+    MigrationLock:
+        relation:
+        lock_mode:
+        duration_ms:
+        max_duration_ms:
+    TableRewrite:
+        schema:
+        table:
+        old_relfilenode:
+        new_relfilenode:
+        size_bytes:
+    MigrationHazard:
+        code:
+        severity:
+          enum: [error, warning, info]
+        suggestion:
+    InvalidConstraint:
+        constraint_name:
