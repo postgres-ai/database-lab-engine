@@ -257,8 +257,13 @@ func (c *Base) CreateClone(cloneRequest *types.CloneCreateRequest) (*models.Clon
 
 	c.IncrementCloneNumber(clone.Snapshot.ID)
 
+	// Return a snapshot copy so callers marshaling the HTTP 201 response do not race with
+	// the background provisioning goroutine updating clone.Status and clone.DB.
+	sessionClone := *clone
+	responseClone := *clone
+
 	goroutine.GoOnPanic("clone creation", func() {
-		session, err := c.provision.StartSession(clone, ephemeralUser, cloneRequest.ExtraConf)
+		session, err := c.provision.StartSession(&sessionClone, ephemeralUser, cloneRequest.ExtraConf)
 		if err != nil {
 			// TODO(anatoly): Empty room case.
 			log.Errf("failed to start session: %v", err)
@@ -283,14 +288,14 @@ func (c *Base) CreateClone(cloneRequest *types.CloneCreateRequest) (*models.Clon
 			},
 			Host:          c.Config().AccessHost,
 			Port:          session.Port,
-			Username:      clone.DB.Username,
-			DBName:        clone.DB.DBName,
-			OwnerUser:     clone.DB.OwnerUser,
+			Username:      sessionClone.DB.Username,
+			DBName:        sessionClone.DB.DBName,
+			OwnerUser:     sessionClone.DB.OwnerUser,
 			ContainerName: cloneID,
 		}
 	}, func() { c.settleAfterPanic(cloneID, models.StatusCreating, models.StatusFatal) })
 
-	return clone, nil
+	return &responseClone, nil
 }
 
 func (c *Base) fillCloneSession(cloneID string, session *resources.Session) {
@@ -520,7 +525,16 @@ func (c *Base) GetClone(id string) (*models.Clone, error) {
 
 	c.refreshCloneMetadata(w)
 
-	return w.Clone, nil
+	c.cloneMutex.RLock()
+	if w.Clone == nil {
+		c.cloneMutex.RUnlock()
+		return nil, errors.New("clone not found")
+	}
+
+	cloneCopy := *w.Clone
+	c.cloneMutex.RUnlock()
+
+	return &cloneCopy, nil
 }
 
 func (c *Base) refreshCloneMetadata(w *CloneWrapper) {
@@ -564,7 +578,8 @@ func (c *Base) UpdateClone(id string, patch types.CloneUpdateRequest) (*models.C
 		w.Clone.ProtectionWarningSent = false
 	}
 
-	clone = w.Clone
+	cloneCopy := *w.Clone
+	clone = &cloneCopy
 	c.cloneMutex.Unlock()
 
 	c.SaveClonesState()
