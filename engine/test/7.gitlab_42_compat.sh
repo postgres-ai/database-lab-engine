@@ -280,6 +280,7 @@ dblab clone create \
 
 dblab commit --clone-id "${BRANCH_CLONE_ID}" --message "gitlab compat commit"
 dblab clone destroy "${BRANCH_CLONE_ID}"
+dblab switch main
 dblab branch delete 001-gitlab-compat
 
 # Clean up primary clone and confirm empty clone list.
