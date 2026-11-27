@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -39,6 +40,7 @@ const (
 	maxPGIdentLen        = 63
 	blockCloningEnabled  = "enabled"
 	blockCloningActive   = "active"
+	blockCloningFeature  = "feature@block_cloning"
 	minRecordSize        = 512
 	maxRecordSize        = 16 << 20
 	largeRecordSize      = 128 << 10
@@ -540,27 +542,31 @@ func readBcloneEnabled(path string) string {
 
 // ProbeBlockCloning reads the OpenZFS version, pool feature@block_cloning state (using the root
 // pool name extracted from pool), and the kernel zfs_bclone_enabled parameter when available.
-func ProbeBlockCloning(runner runners.Runner, pool string) (BlockCloningProbe, error) {
+func ProbeBlockCloning(runner runners.StreamRunner, pool string) (BlockCloningProbe, error) {
 	rootPool := RootPoolName(pool)
 	if !validPoolNameRe.MatchString(rootPool) {
 		return BlockCloningProbe{}, fmt.Errorf("invalid zfs pool name %q", pool)
 	}
 
-	version, err := runner.Run("zfs version")
+	client := zfscmd.New(runner)
+
+	version, err := client.Version(context.Background())
 	if err != nil {
 		return BlockCloningProbe{}, fmt.Errorf("failed to read zfs version: %w", err)
 	}
 
-	cmd := "zpool get -H -o value feature@block_cloning " + runners.Quote(rootPool)
-
-	state, err := runner.Run(cmd)
+	properties, err := client.PoolGet(context.Background(), rootPool, blockCloningFeature)
 	if err != nil {
-		return BlockCloningProbe{}, fmt.Errorf("failed to read feature@block_cloning of %s: %w", rootPool, err)
+		return BlockCloningProbe{}, fmt.Errorf("failed to read %s of %s: %w", blockCloningFeature, rootPool, err)
+	}
+
+	if len(properties) != 1 {
+		return BlockCloningProbe{}, fmt.Errorf("zpool reported %d values for %s of %s", len(properties), blockCloningFeature, rootPool)
 	}
 
 	return BlockCloningProbe{
 		ZFSVersion:    version,
-		BlockCloning:  strings.TrimSpace(state),
+		BlockCloning:  properties[0].Raw,
 		BcloneEnabled: readBcloneEnabled(bcloneParamPath),
 	}, nil
 }

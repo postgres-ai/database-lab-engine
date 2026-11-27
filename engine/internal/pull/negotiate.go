@@ -5,8 +5,8 @@
 package pull
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -14,16 +14,31 @@ import (
 	"strings"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
 const (
 	defaultReceiveChildDataset = "dataset_1"
 	minSnapshotFields          = 2
-	snapshotCreationFields     = 3
-	flagArgPairSize            = 2
-	baseReceiveArgCount        = 5
+
+	nameColumn             = "name"
+	guidColumn             = "guid"
+	creationColumn         = "creation"
+	clonesColumn           = "clones"
+	resumeTokenProperty    = "receive_resume_token"
+	allProperties          = "all"
+	localSource            = "local"
+	creationTimestampBase  = 10
+	creationTimestampWidth = 64
 )
+
+var snapshotColumns = []string{guidColumn, nameColumn, creationColumn}
+
+// snapshotsUnder selects every snapshot below dataset.
+func snapshotsUnder(dataset string) zfscmd.Scope {
+	return zfscmd.Scope{Targets: []string{dataset}, Types: []zfscmd.DatasetType{zfscmd.TypeSnapshot}, Recursive: true}
+}
 
 // untrustedReceiveProperties lists ZFS properties stripped with `-x` on `zfs receive`
 // so a remote stream can never override local mount, execution, device, or sharing settings.
@@ -45,11 +60,8 @@ var untrustedReceiveProperties = []string{
 }
 
 var (
-	datasetNameRegexp  = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.:/-]*$`)
-	snapshotNameRegexp = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.:/-]*@[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$`)
-	bookmarkNameRegexp = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.:/-]*#[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$`)
-	guidRegexp         = regexp.MustCompile(`^[0-9]+$`)
-	branchNameRegexp   = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_-]*$`)
+	guidRegexp       = regexp.MustCompile(`^[0-9]+$`)
+	branchNameRegexp = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_-]*$`)
 )
 
 // LocalSnapshot identifies a snapshot on the local ZFS pool by its portable GUID.
@@ -61,7 +73,7 @@ type LocalSnapshot struct {
 
 // IsValidDatasetName reports whether name is a safe ZFS dataset name.
 func IsValidDatasetName(name string) bool {
-	return datasetNameRegexp.MatchString(name) && !strings.Contains(name, "..")
+	return zfscmd.IsDatasetName(name)
 }
 
 // IsChildDatasetName reports whether name is a valid ZFS child dataset (contains '/' and is never a bare pool root).
@@ -99,12 +111,12 @@ func DefaultReceiveDataset(poolOrDataset string) string {
 
 // IsValidSnapshotName reports whether name is a safe ZFS snapshot identifier (dataset@snap).
 func IsValidSnapshotName(name string) bool {
-	return snapshotNameRegexp.MatchString(name) && !strings.Contains(name, "..")
+	return zfscmd.IsSnapshotName(name)
 }
 
 // IsValidBookmarkName reports whether name is a safe ZFS bookmark identifier (dataset#bookmark).
 func IsValidBookmarkName(name string) bool {
-	return bookmarkNameRegexp.MatchString(name) && !strings.Contains(name, "..")
+	return zfscmd.IsBookmarkName(name)
 }
 
 // IsValidGUID reports whether guid is a valid ZFS unsigned integer GUID.
@@ -118,60 +130,42 @@ func IsValidBranchName(name string) bool {
 }
 
 // ListLocalSnapshots queries ZFS for snapshots under dataset, returning portable GUIDs and names.
+// Snapshots whose GUID or name is not a safe identifier are left out.
 func ListLocalSnapshots(ctx context.Context, runner runners.StreamRunner, dataset string) ([]LocalSnapshot, error) {
 	if !IsValidDatasetName(dataset) {
 		return nil, fmt.Errorf("invalid dataset name %q", dataset)
 	}
 
-	out, err := runZFSOutput(ctx, runner, "list", "-H", "-p", "-t", "snapshot", "-o", "guid,name,creation", "-r", dataset)
+	records, err := zfscmd.New(runner).List(ctx, zfscmd.ListOptions{Scope: snapshotsUnder(dataset), Columns: snapshotColumns})
 	if err != nil {
 		// Dataset may not exist yet on an initial full pull.
-		if strings.Contains(strings.ToLower(err.Error()), "dataset does not exist") {
+		if errors.Is(err, zfscmd.ErrNotFound) {
 			return nil, nil
 		}
 
 		return nil, fmt.Errorf("failed to list local snapshots for %s: %w", dataset, err)
 	}
 
-	return ParseLocalSnapshots(out), nil
-}
+	var snaps []LocalSnapshot
 
-// ParseLocalSnapshots parses `zfs list -H -p -t snapshot -o guid,name,creation` output.
-func ParseLocalSnapshots(raw string) []LocalSnapshot {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil
-	}
+	for _, record := range records {
+		row := record.Reader()
+		guid, name, created := row.Raw(guidColumn), row.Raw(nameColumn), row.Raw(creationColumn)
 
-	lines := strings.Split(trimmed, "\n")
-	snaps := make([]LocalSnapshot, 0, len(lines))
-
-	for _, line := range lines {
-		fields := strings.Split(strings.TrimSpace(line), "\t")
-		if len(fields) < minSnapshotFields {
-			continue
+		if err := row.Err(); err != nil {
+			return nil, err
 		}
-
-		guid := strings.TrimSpace(fields[0])
-		name := strings.TrimSpace(fields[1])
 
 		if !IsValidGUID(guid) || !IsValidSnapshotName(name) {
 			continue
 		}
 
-		var creation int64
-		if len(fields) >= snapshotCreationFields {
-			creation, _ = strconv.ParseInt(strings.TrimSpace(fields[2]), 10, 64)
-		}
+		creation, _ := strconv.ParseInt(created, creationTimestampBase, creationTimestampWidth)
 
-		snaps = append(snaps, LocalSnapshot{
-			GUID:     guid,
-			Name:     name,
-			Creation: creation,
-		})
+		snaps = append(snaps, LocalSnapshot{GUID: guid, Name: name, Creation: creation})
 	}
 
-	return snaps
+	return snaps, nil
 }
 
 // GetReceiveResumeToken reads the ZFS receive_resume_token property for dataset, returning empty if unset.
@@ -180,17 +174,16 @@ func GetReceiveResumeToken(ctx context.Context, runner runners.StreamRunner, dat
 		return "", fmt.Errorf("invalid dataset name %q", dataset)
 	}
 
-	out, err := runZFSOutput(ctx, runner, "get", "-H", "-o", "value", "receive_resume_token", dataset)
+	token, err := zfscmd.New(runner).GetValue(ctx, dataset, resumeTokenProperty)
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "dataset does not exist") {
+		if errors.Is(err, zfscmd.ErrNotFound) {
 			return "", nil
 		}
 
 		return "", fmt.Errorf("failed to read receive_resume_token for %s: %w", dataset, err)
 	}
 
-	token := strings.TrimSpace(out)
-	if token == "" || token == "-" {
+	if token == "" {
 		return "", nil
 	}
 
@@ -307,89 +300,64 @@ func findLatestCommonBase(
 	return candidates[0], true
 }
 
-// BuildSendArgs constructs the zfs send argument slice for the negotiated plan.
-// Incremental sends default to `-I` (including intermediary snapshots per #758) unless SkipIntermediaries is set.
-func BuildSendArgs(plan models.PullPlan) ([]string, error) {
+// BuildSendOptions describes the zfs send stream of the negotiated plan.
+// Incremental sends include intermediary snapshots (per #758) unless SkipIntermediaries is set.
+func BuildSendOptions(plan models.PullPlan) (zfscmd.SendOptions, error) {
 	switch plan.Mode {
 	case models.PullModeResume:
 		if !IsValidResumeToken(plan.ResumeToken) {
-			return nil, fmt.Errorf("invalid resume token %q", plan.ResumeToken)
+			return zfscmd.SendOptions{}, fmt.Errorf("invalid resume token %q", plan.ResumeToken)
 		}
 
-		return []string{"send", "-t", plan.ResumeToken}, nil
+		return zfscmd.SendOptions{ResumeToken: plan.ResumeToken}, nil
 
 	case models.PullModeIncremental:
 		if !IsValidSnapshotName(plan.BaseSnapshot) {
-			return nil, fmt.Errorf("invalid base snapshot %q", plan.BaseSnapshot)
+			return zfscmd.SendOptions{}, fmt.Errorf("invalid base snapshot %q", plan.BaseSnapshot)
 		}
 
 		if !IsValidSnapshotName(plan.TargetSnapshot) {
-			return nil, fmt.Errorf("invalid target snapshot %q", plan.TargetSnapshot)
+			return zfscmd.SendOptions{}, fmt.Errorf("invalid target snapshot %q", plan.TargetSnapshot)
 		}
 
-		flag := "-I"
-		if plan.SkipIntermediaries {
-			flag = "-i"
-		}
-
-		return []string{"send", "-c", flag, plan.BaseSnapshot, plan.TargetSnapshot}, nil
+		return zfscmd.SendOptions{
+			Snapshot:          plan.TargetSnapshot,
+			From:              plan.BaseSnapshot,
+			SkipIntermediates: plan.SkipIntermediaries,
+			Compressed:        true,
+		}, nil
 
 	case models.PullModeFull:
 		if !IsValidSnapshotName(plan.TargetSnapshot) {
-			return nil, fmt.Errorf("invalid target snapshot %q", plan.TargetSnapshot)
+			return zfscmd.SendOptions{}, fmt.Errorf("invalid target snapshot %q", plan.TargetSnapshot)
 		}
 
-		return []string{"send", "-c", plan.TargetSnapshot}, nil
+		return zfscmd.SendOptions{Snapshot: plan.TargetSnapshot, Compressed: true}, nil
 
 	case models.PullModeNoop:
-		return nil, fmt.Errorf("cannot build zfs send args for noop plan")
+		return zfscmd.SendOptions{}, fmt.Errorf("cannot build zfs send args for noop plan")
 
 	default:
-		return nil, fmt.Errorf("unsupported pull mode %q", plan.Mode)
+		return zfscmd.SendOptions{}, fmt.Errorf("unsupported pull mode %q", plan.Mode)
 	}
 }
 
-// BuildReceiveArgs constructs the zfs receive argument slice targeting a child dataset,
-// enabling resumable receive (-s), preventing auto-mount (-u), and stripping untrusted remote
-// ZFS properties (-x) so only allowlisted dle:* properties are applied via the manifest.
-func BuildReceiveArgs(targetDataset string, force bool) ([]string, error) {
+// BuildReceiveOptions describes a zfs receive into a child dataset: resumable (-s), never auto-mounted (-u),
+// and with untrusted remote ZFS properties stripped (-x), so only allowlisted dle:* properties are applied
+// via the manifest.
+func BuildReceiveOptions(targetDataset string, force bool) (zfscmd.ReceiveOptions, error) {
 	if !IsChildDatasetName(targetDataset) {
-		return nil, fmt.Errorf(
+		return zfscmd.ReceiveOptions{}, fmt.Errorf(
 			"invalid target dataset %q: must be a child dataset (e.g. <pool>/dataset_1), never a pool root",
 			targetDataset,
 		)
 	}
 
-	args := make([]string, 0, len(untrustedReceiveProperties)*flagArgPairSize+baseReceiveArgCount)
-	args = append(args, "receive", "-s", "-u")
-
-	if force {
-		args = append(args, "-F")
-	}
-
-	for _, prop := range untrustedReceiveProperties {
-		args = append(args, "-x", prop)
-	}
-
-	args = append(args, targetDataset)
-
-	return args, nil
-}
-
-// runZFSOutput executes a short metadata ZFS command via StreamRunner and returns stdout.
-func runZFSOutput(ctx context.Context, runner runners.StreamRunner, args ...string) (string, error) {
-	if runner == nil {
-		return "", fmt.Errorf("stream runner is nil")
-	}
-
-	var stdout bytes.Buffer
-
-	_, err := runner.RunStream(ctx, "zfs", args, runners.StreamOptions{
-		Stdout: &stdout,
-	})
-	if err != nil {
-		return "", err
-	}
-
-	return strings.TrimSpace(stdout.String()), nil
+	return zfscmd.ReceiveOptions{
+		Target:            targetDataset,
+		Resumable:         true,
+		NoMount:           true,
+		Force:             force,
+		ExcludeProperties: untrustedReceiveProperties,
+	}, nil
 }

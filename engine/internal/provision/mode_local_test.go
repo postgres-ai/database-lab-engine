@@ -231,18 +231,6 @@ func (m mockFSManager) SetMessage(_, _ string) error {
 	return nil
 }
 
-func (m mockFSManager) SetMountpoint(_, _ string) error {
-	return nil
-}
-
-func (m mockFSManager) Move(_, _, _ string) error {
-	return nil
-}
-
-func (m mockFSManager) Rename(_, _ string) error {
-	return nil
-}
-
 func (m mockFSManager) DeleteBranch(_ string) error {
 	return nil
 }
@@ -263,8 +251,8 @@ func (m mockFSManager) KeepRelation(_ string) error {
 	return nil
 }
 
-func (m mockFSManager) GetDatasetOrigins(_ string) []string {
-	return nil
+func (m mockFSManager) GetDatasetOrigins(_ string) ([]string, error) {
+	return nil, nil
 }
 
 func (m mockFSManager) GetActiveDatasets(_ string) ([]string, error) {

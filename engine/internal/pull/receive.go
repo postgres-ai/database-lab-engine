@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -93,7 +94,7 @@ func ReceiveStream(
 		return nil, fmt.Errorf("ZFS stream body is required")
 	}
 
-	recvArgs, err := BuildReceiveArgs(targetDataset, opts.Force)
+	receiveOptions, err := BuildReceiveOptions(targetDataset, opts.Force)
 	if err != nil {
 		return nil, err
 	}
@@ -101,9 +102,7 @@ func ReceiveStream(
 	prevHeads, _ := ListLocalBranchHeads(ctx, runner, targetDataset)
 	prevBranchHead, prevBranchProps := FindBranchHead(prevHeads, branch)
 
-	streamRes, err := runner.RunStream(ctx, "zfs", recvArgs, runners.StreamOptions{
-		Stdin: body,
-	})
+	streamRes, err := zfscmd.New(runner).Receive(ctx, receiveOptions, body, zfscmd.Progress{})
 	if err != nil {
 		if streamRes != nil {
 			result.BytesReceived = streamRes.BytesIn

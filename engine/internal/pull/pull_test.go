@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -42,6 +43,17 @@ type fakeStreamRunner struct {
 }
 
 func (f *fakeStreamRunner) RunStream(
+	ctx context.Context,
+	name string,
+	args []string,
+	opts runners.StreamOptions,
+) (*runners.StreamResult, error) {
+	return withUnsetGetDefault(name, args, opts, func(opts runners.StreamOptions) (*runners.StreamResult, error) {
+		return f.runStream(ctx, name, args, opts)
+	})
+}
+
+func (f *fakeStreamRunner) runStream(
 	ctx context.Context,
 	name string,
 	args []string,
@@ -335,13 +347,11 @@ func TestNegotiate_GUIDAndResumeToken(t *testing.T) {
 		assert.Equal(t, "cloud_pool/dataset_1@snap_20261126_01", plan.BaseSnapshot)
 		assert.Equal(t, "9002", plan.TargetGUID)
 
-		sendArgs, err := BuildSendArgs(plan)
-		require.NoError(t, err)
+		sendArgs := sendArgsOf(t, plan)
 		assert.Equal(t, []string{"send", "-c", "-I", "cloud_pool/dataset_1@snap_20261126_01", "cloud_pool/dataset_1@snap_20261126_02"}, sendArgs)
 
 		plan.SkipIntermediaries = true
-		sendArgsNoInterm, err := BuildSendArgs(plan)
-		require.NoError(t, err)
+		sendArgsNoInterm := sendArgsOf(t, plan)
 		assert.Equal(t, []string{"send", "-c", "-i", "cloud_pool/dataset_1@snap_20261126_01", "cloud_pool/dataset_1@snap_20261126_02"}, sendArgsNoInterm)
 	})
 
@@ -355,8 +365,7 @@ func TestNegotiate_GUIDAndResumeToken(t *testing.T) {
 		assert.Equal(t, models.PullModeFull, plan.Mode)
 		assert.Empty(t, plan.BaseGUID)
 
-		sendArgs, err := BuildSendArgs(plan)
-		require.NoError(t, err)
+		sendArgs := sendArgsOf(t, plan)
 		assert.Equal(t, []string{"send", "-c", "cloud_pool/dataset_1@snap_20261126_02"}, sendArgs)
 	})
 
@@ -387,12 +396,11 @@ func TestNegotiate_GUIDAndResumeToken(t *testing.T) {
 		assert.Equal(t, models.PullModeResume, plan.Mode)
 		assert.Equal(t, token, plan.ResumeToken)
 
-		sendArgs, err := BuildSendArgs(plan)
-		require.NoError(t, err)
+		sendArgs := sendArgsOf(t, plan)
 		assert.Equal(t, []string{"send", "-t", token}, sendArgs)
 
 		// Bare pool root must be rejected.
-		_, err = BuildReceiveArgs("laptop_pool", false)
+		_, err = BuildReceiveOptions("laptop_pool", false)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "child dataset")
 
@@ -401,7 +409,10 @@ func TestNegotiate_GUIDAndResumeToken(t *testing.T) {
 		assert.Equal(t, "laptop_pool/custom_ds", DefaultReceiveDataset("laptop_pool/custom_ds"))
 
 		// Receive args include -s, -u, and -x strips for untrusted ZFS properties.
-		recvArgs, err := BuildReceiveArgs("laptop_pool/dataset_1", false)
+		receiveOptions, err := BuildReceiveOptions("laptop_pool/dataset_1", false)
+		require.NoError(t, err)
+
+		recvArgs, err := receiveOptions.Args()
 		require.NoError(t, err)
 		assert.Equal(t, "receive", recvArgs[0])
 		assert.Contains(t, recvArgs, "-s")
@@ -433,7 +444,7 @@ func TestHold_LifecycleAndTTLExpiry(t *testing.T) {
 	fake.handler = func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 		fake.record(name, args, nil)
 
-		if len(args) >= 4 && args[0] == "list" && args[4] == "snapshot" {
+		if isZFSList(args, "snapshot") {
 			_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool/dataset_1@snap_old\t1700000100\n9002\tlocal_pool/dataset_1@snap_new\t1700000200\n")
 			return &runners.StreamResult{}, nil
 		}
@@ -447,7 +458,7 @@ func TestHold_LifecycleAndTTLExpiry(t *testing.T) {
 			return &runners.StreamResult{}, nil
 		}
 
-		if len(args) >= 5 && args[0] == "list" && args[4] == "bookmark" {
+		if isZFSList(args, "bookmark") {
 			lines := fmt.Sprintf(
 				"local_pool/dataset_1#dle_pull_prod_snap_old\t%d\t9001\nlocal_pool/dataset_1#dle_pull_prod_snap_new\t%d\t9002\nlocal_pool/dataset_1#other_bm\t%d\t9000\n",
 				expiredTS, freshTS, expiredTS,
@@ -488,12 +499,12 @@ func TestManifest_DLEPropertiesSanitizeAndBranchAdvance(t *testing.T) {
 	fake.handler = func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 		fake.record(name, args, nil)
 
-		if len(args) >= 6 && args[0] == "get" && args[5] == "guid" {
-			_, _ = io.WriteString(opts.Stdout, "9002\n")
+		if isZFSGet(args, "guid") {
+			_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "guid", "9002"))
 			return &runners.StreamResult{}, nil
 		}
 
-		if len(args) >= 7 && args[0] == "get" && args[6] == "all" {
+		if isZFSGet(args, "all") {
 			raw := strings.Join([]string{
 				"dle:branch\tmain",
 				"dle:parent\tcloud_pool/dataset_1@snap_01",
@@ -504,7 +515,7 @@ func TestManifest_DLEPropertiesSanitizeAndBranchAdvance(t *testing.T) {
 				"dblab:datastateat\t20261126020000",
 				"compression\tlz4",
 			}, "\n")
-			_, _ = io.WriteString(opts.Stdout, raw)
+			_, _ = io.WriteString(opts.Stdout, zfsGetPairs(zfsTarget(args), raw))
 			return &runners.StreamResult{}, nil
 		}
 
@@ -614,15 +625,12 @@ func TestEnvProbes(t *testing.T) {
 		assert.Equal(t, "2.36", glibc)
 	})
 
-	t.Run("ParseZFSFeatures differentiates activeOnly vs enabled+active", func(t *testing.T) {
-		raw := strings.Join([]string{
-			"size\t100G",
-			"feature@lz4_compress\tactive",
-			"feature@bookmarks\tenabled",
-			"feature@zstd_compress\tdisabled",
-		}, "\n")
-		assert.Equal(t, []string{"lz4_compress"}, ParseZFSFeatures(raw, true))
-		assert.Equal(t, []string{"bookmarks", "lz4_compress"}, ParseZFSFeatures(raw, false))
+	t.Run("SelectZFSFeatures differentiates activeOnly vs enabled+active", func(t *testing.T) {
+		properties := map[string]string{
+			"size": "100G", "feature@lz4_compress": "active", "feature@bookmarks": "enabled", "feature@zstd_compress": "disabled",
+		}
+		assert.Equal(t, []string{"lz4_compress"}, SelectZFSFeatures(properties, true))
+		assert.Equal(t, []string{"bookmarks", "lz4_compress"}, SelectZFSFeatures(properties, false))
 	})
 
 	t.Run("ParseLddGlibcVersion parses Ubuntu/Debian ldd output", func(t *testing.T) {
@@ -639,8 +647,8 @@ func TestEnvProbes(t *testing.T) {
 
 	t.Run("DetectZFSFeatures and ApplyManifestHeaders", func(t *testing.T) {
 		fake := &fakeStreamRunner{
-			handler: func(_ context.Context, _ string, _ []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-				_, _ = io.WriteString(opts.Stdout, "feature@lz4_compress\tactive\nfeature@bookmarks\tenabled\n")
+			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				_, _ = io.WriteString(opts.Stdout, zfsGetPairs(zfsTarget(args), "feature@lz4_compress\tactive\nfeature@bookmarks\tenabled\n"))
 				return &runners.StreamResult{}, nil
 			},
 		}
@@ -815,27 +823,27 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 
 		fake := &fakeStreamRunner{}
 		fake.handler = func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-			if len(args) >= 5 && args[0] == "list" && args[4] == "snapshot" {
+			if isZFSList(args, "snapshot") {
 				fake.record(name, args, nil)
 				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool/dataset_1@snap_20261126_01\t1700000100\n")
 				return &runners.StreamResult{}, nil
 			}
 
-			if len(args) >= 7 && args[0] == "get" && args[6] == "dle:branch" {
+			if isZFSGet(args, "dle:branch") {
 				fake.record(name, args, nil)
-				_, _ = io.WriteString(opts.Stdout, "local_pool/dataset_1@snap_20261126_01\tmain\n")
+				_, _ = io.WriteString(opts.Stdout, zfsGetRow("local_pool/dataset_1@snap_20261126_01", "dle:branch", "main"))
 				return &runners.StreamResult{}, nil
 			}
 
-			if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
+			if isZFSGet(args, "receive_resume_token") {
 				fake.record(name, args, nil)
-				_, _ = io.WriteString(opts.Stdout, "-\n")
+				_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", "-"))
 				return &runners.StreamResult{}, nil
 			}
 
-			if len(args) >= 5 && args[0] == "get" && args[4] == "dle:child" {
+			if isZFSGet(args, "dle:child") {
 				fake.record(name, args, nil)
-				_, _ = io.WriteString(opts.Stdout, "-\n")
+				_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "dle:child", "-"))
 				return &runners.StreamResult{}, nil
 			}
 
@@ -914,19 +922,19 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 		fake.handler = func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 			fake.record(name, args, nil)
 
-			if len(args) >= 5 && args[0] == "list" && args[4] == "snapshot" {
+			if isZFSList(args, "snapshot") {
 				// Local branch head has GUID 8888 which is NOT in remote AvailableSnapshots (diverged!).
 				_, _ = io.WriteString(opts.Stdout, "8888\tlocal_pool/dataset_1@diverged_local\t1700000150\n")
 				return &runners.StreamResult{}, nil
 			}
 
-			if len(args) >= 7 && args[0] == "get" && args[6] == "dle:branch" {
-				_, _ = io.WriteString(opts.Stdout, "local_pool/dataset_1@diverged_local\tmain\n")
+			if isZFSGet(args, "dle:branch") {
+				_, _ = io.WriteString(opts.Stdout, zfsGetRow("local_pool/dataset_1@diverged_local", "dle:branch", "main"))
 				return &runners.StreamResult{}, nil
 			}
 
-			if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
-				_, _ = io.WriteString(opts.Stdout, "-\n")
+			if isZFSGet(args, "receive_resume_token") {
+				_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", "-"))
 				return &runners.StreamResult{}, nil
 			}
 
@@ -980,16 +988,16 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 		fake.handler = func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 			fake.record(name, args, nil)
 
-			if len(args) >= 5 && args[0] == "list" && args[4] == "snapshot" {
+			if isZFSList(args, "snapshot") {
 				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool/dataset_1@snap_20261126_01\t1700000100\n")
 				return &runners.StreamResult{}, nil
 			}
 
-			if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
+			if isZFSGet(args, "receive_resume_token") {
 				if attempt == 0 {
-					_, _ = io.WriteString(opts.Stdout, "-\n")
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", "-"))
 				} else {
-					_, _ = io.WriteString(opts.Stdout, resumeToken+"\n")
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", resumeToken))
 				}
 				return &runners.StreamResult{}, nil
 			}
@@ -1084,8 +1092,8 @@ func TestPull_DialTimeIPGuardAndSanitizedHTTPErrors(t *testing.T) {
 
 		fake := &fakeStreamRunner{}
 		fake.handler = func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-			if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
-				_, _ = io.WriteString(opts.Stdout, "-\n")
+			if isZFSGet(args, "receive_resume_token") {
+				_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", "-"))
 			}
 
 			return &runners.StreamResult{}, nil
@@ -1175,8 +1183,8 @@ func TestSyncer_Pull_DisablesRedirectsAndNeverLeaksVerificationToken(t *testing.
 	require.NoError(t, err)
 
 	fake.handler = func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-		if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
-			_, _ = io.WriteString(opts.Stdout, "-\n")
+		if isZFSGet(args, "receive_resume_token") {
+			_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", "-"))
 		}
 		return &runners.StreamResult{}, nil
 	}
@@ -1212,4 +1220,169 @@ func TestCheckCompatibility_NormalizesMaskingPolicySHAs(t *testing.T) {
 
 	report := CheckCompatibility(env, manifest)
 	assert.True(t, report.Compatible, "sha256:-prefixed uppercase SHA must match bare lowercase allowed SHA: %+v", report.Issues)
+}
+
+// isZFSGet reports whether args is a "get" that asks for exactly this property list.
+func isZFSGet(args []string, property string) bool {
+	return len(args) > 2 && args[0] == "get" && args[len(args)-2] == property
+}
+
+// isZFSList reports whether args is a "list" of the given dataset type.
+func isZFSList(args []string, datasetType string) bool {
+	return len(args) > 0 && args[0] == "list" && slices.Contains(args, datasetType)
+}
+
+// zfsTarget returns the dataset a command is addressed to.
+func zfsTarget(args []string) string {
+	return args[len(args)-1]
+}
+
+// zfsGetRow formats one line of "get -H -o name,property,value,source".
+func zfsGetRow(target, property, value string) string {
+	return target + "\t" + property + "\t" + value + "\tlocal\n"
+}
+
+// zfsGetPairs turns "property<TAB>value" lines into the get rows of target.
+func zfsGetPairs(target, pairs string) string {
+	var b strings.Builder
+
+	for _, line := range strings.Split(strings.TrimSpace(pairs), "\n") {
+		property, value, _ := strings.Cut(line, "\t")
+		b.WriteString(zfsGetRow(target, property, value))
+	}
+
+	return b.String()
+}
+
+// withUnsetGetDefault runs a fake command and, like zfs, answers a "zfs get" of one dataset with
+// a row per property even when nothing is set: a get the fake left unanswered reads as unset.
+func withUnsetGetDefault(
+	name string,
+	args []string,
+	opts runners.StreamOptions,
+	run func(runners.StreamOptions) (*runners.StreamResult, error),
+) (*runners.StreamResult, error) {
+	if name != "zfs" || len(args) < 3 || args[0] != "get" || slices.Contains(args, "-r") || opts.Stdout == nil {
+		return run(opts)
+	}
+
+	var buf bytes.Buffer
+
+	out := opts.Stdout
+	opts.Stdout = &buf
+
+	res, err := run(opts)
+	if err == nil && buf.Len() == 0 && args[len(args)-2] != "all" {
+		for _, property := range strings.Split(args[len(args)-2], ",") {
+			buf.WriteString(zfsTarget(args) + "\t" + property + "\t-\t-\n")
+		}
+	}
+
+	_, _ = out.Write(buf.Bytes())
+
+	return res, err
+}
+
+// sendArgsOf returns the zfs send argument vector of a plan.
+func sendArgsOf(t *testing.T, plan models.PullPlan) []string {
+	t.Helper()
+
+	opts, err := BuildSendOptions(plan)
+	require.NoError(t, err)
+
+	args, err := opts.Args()
+	require.NoError(t, err)
+
+	return args
+}
+
+// failingZFS answers every command with an exit failure and the given diagnostics.
+func failingZFS(stderr string) *fakeStreamRunner {
+	return &fakeStreamRunner{handler: func(context.Context, string, []string, runners.StreamOptions) (*runners.StreamResult, error) {
+		return &runners.StreamResult{Stderr: stderr}, errors.New("exit status 1")
+	}}
+}
+
+func TestZFSFailures_OnlyTheExpectedDiagnosticsAreTolerated(t *testing.T) {
+	const (
+		dataset   = "pool/ds"
+		snapshot  = "pool/ds@s1"
+		remote    = "origin"
+		missing   = "cannot open 'pool/ds': dataset does not exist"
+		unrelated = "cannot open 'pool/ds': permission denied"
+	)
+
+	ctx := context.Background()
+
+	acquireHold := func(r runners.StreamRunner) error {
+		tag, err := NewHoldManager(r).AcquireHold(ctx, snapshot, remote)
+		if err == nil && tag != HoldTagPrefix+remote {
+			return fmt.Errorf("unexpected hold tag %q", tag)
+		}
+
+		return err
+	}
+	releaseHold := func(r runners.StreamRunner) error { return NewHoldManager(r).ReleaseHold(ctx, snapshot, remote) }
+	createBookmark := func(r runners.StreamRunner) error {
+		bookmark, err := NewHoldManager(r).CreateBookmark(ctx, snapshot, remote)
+		if err == nil && bookmark == "" {
+			return errors.New("no bookmark name returned")
+		}
+
+		return err
+	}
+	listBookmarks := func(r runners.StreamRunner) error {
+		bookmarks, err := NewHoldManager(r).ListBookmarks(ctx, dataset)
+		if err == nil && len(bookmarks) != 0 {
+			return fmt.Errorf("unexpected bookmarks %v", bookmarks)
+		}
+
+		return err
+	}
+	listSnapshots := func(r runners.StreamRunner) error {
+		snapshots, err := ListLocalSnapshots(ctx, r, dataset)
+		if err == nil && len(snapshots) != 0 {
+			return fmt.Errorf("unexpected snapshots %v", snapshots)
+		}
+
+		return err
+	}
+	resumeToken := func(r runners.StreamRunner) error {
+		token, err := GetReceiveResumeToken(ctx, r, dataset)
+		if err == nil && token != "" {
+			return fmt.Errorf("unexpected token %q", token)
+		}
+
+		return err
+	}
+	branchHeads := func(r runners.StreamRunner) error {
+		heads, err := ListLocalBranchHeads(ctx, r, dataset)
+		if err == nil && len(heads) != 0 {
+			return fmt.Errorf("unexpected branch heads %v", heads)
+		}
+
+		return err
+	}
+
+	tests := []struct {
+		name   string
+		stderr string
+		call   func(runners.StreamRunner) error
+	}{
+		{name: "hold that is already placed", stderr: "cannot hold snapshot 'pool/ds@s1': tag already exists on this dataset", call: acquireHold},
+		{name: "release of a hold that is gone", stderr: "cannot release hold from snapshot 'pool/ds@s1': no such tag on this dataset", call: releaseHold},
+		{name: "bookmark that already exists", stderr: "cannot create bookmark 'pool/ds#dle_pull_origin': bookmark exists", call: createBookmark},
+		{name: "bookmarks of a missing dataset", stderr: missing, call: listBookmarks},
+		{name: "snapshots of a missing dataset", stderr: missing, call: listSnapshots},
+		{name: "resume token of a missing dataset", stderr: missing, call: resumeToken},
+		{name: "branch heads of a missing dataset", stderr: missing, call: branchHeads},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, tc.call(failingZFS(tc.stderr)))
+			require.Error(t, tc.call(failingZFS(unrelated)))
+			require.Error(t, tc.call(failingZFS("")))
+		})
+	}
 }

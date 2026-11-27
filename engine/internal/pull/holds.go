@@ -6,12 +6,14 @@ package pull
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 )
 
 const (
@@ -20,11 +22,9 @@ const (
 
 	// DefaultHoldTTL is the default expiry window for pull holds and bookmarks.
 	DefaultHoldTTL = 7 * 24 * time.Hour
-
-	minHoldFields      = 3
-	minBookmarkFields  = 2
-	bookmarkGUIDFields = 3
 )
+
+var bookmarkColumns = []string{nameColumn, creationColumn, guidColumn}
 
 // HoldInfo describes an active ZFS user hold on a snapshot.
 type HoldInfo struct {
@@ -82,11 +82,12 @@ func BookmarkName(snapshotName, remoteName string) (string, error) {
 // HoldManager manages ZFS holds and bookmarks so retention never breaks incremental pull bases.
 type HoldManager struct {
 	runner runners.StreamRunner
+	zfs    *zfscmd.Client
 }
 
 // NewHoldManager creates a HoldManager backed by runner.
 func NewHoldManager(runner runners.StreamRunner) *HoldManager {
-	return &HoldManager{runner: runner}
+	return &HoldManager{runner: runner, zfs: zfscmd.New(runner)}
 }
 
 // AcquireHold places a dle_pull_<remote> hold on snapshot.
@@ -100,9 +101,9 @@ func (h *HoldManager) AcquireHold(ctx context.Context, snapshot, remoteName stri
 		return "", err
 	}
 
-	if _, err := runZFSOutput(ctx, h.runner, "hold", tag, snapshot); err != nil {
+	if err := h.zfs.Hold(ctx, tag, snapshot); err != nil {
 		// Treat an already-present hold with the same tag as idempotent.
-		if strings.Contains(strings.ToLower(err.Error()), "tag already exists") {
+		if errors.Is(err, zfscmd.ErrHoldExists) {
 			return tag, nil
 		}
 
@@ -136,8 +137,8 @@ func (h *HoldManager) ReleaseHoldByTag(ctx context.Context, snapshot, tag string
 		return fmt.Errorf("invalid pull hold tag %q", tag)
 	}
 
-	if _, err := runZFSOutput(ctx, h.runner, "release", tag, snapshot); err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "no such tag") {
+	if err := h.zfs.Release(ctx, tag, snapshot); err != nil {
+		if errors.Is(err, zfscmd.ErrHoldNotFound) {
 			return nil
 		}
 
@@ -154,8 +155,8 @@ func (h *HoldManager) CreateBookmark(ctx context.Context, snapshot, remoteName s
 		return "", err
 	}
 
-	if _, err := runZFSOutput(ctx, h.runner, "bookmark", snapshot, bookmark); err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "bookmark exists") {
+	if err := h.zfs.Bookmark(ctx, snapshot, bookmark); err != nil {
+		if errors.Is(err, zfscmd.ErrBookmarkExists) {
 			return bookmark, nil
 		}
 
@@ -171,7 +172,7 @@ func (h *HoldManager) DestroyBookmark(ctx context.Context, bookmark string) erro
 		return fmt.Errorf("invalid bookmark name %q", bookmark)
 	}
 
-	if _, err := runZFSOutput(ctx, h.runner, "destroy", bookmark); err != nil {
+	if err := h.zfs.Destroy(ctx, bookmark, zfscmd.DestroyTarget); err != nil {
 		return fmt.Errorf("failed to destroy bookmark %s: %w", bookmark, err)
 	}
 
@@ -217,53 +218,22 @@ func (h *HoldManager) ListHolds(ctx context.Context, dataset string) ([]HoldInfo
 		return nil, nil
 	}
 
-	args := append([]string{"holds", "-H", "-p"}, snapshotNames(snaps)...)
-
-	out, err := runZFSOutput(ctx, h.runner, args...)
+	all, err := h.zfs.Holds(ctx, snapshotNames(snaps)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list zfs holds for %s: %w", dataset, err)
 	}
 
-	return ParseHolds(out), nil
-}
+	var holds []HoldInfo
 
-// ParseHolds parses `zfs holds -H -p` output and returns only dle_pull_* holds.
-func ParseHolds(raw string) []HoldInfo {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil
+	for _, hold := range all {
+		if !strings.HasPrefix(hold.Tag, HoldTagPrefix) || !IsValidSnapshotName(hold.Snapshot) {
+			continue
+		}
+
+		holds = append(holds, HoldInfo{Snapshot: hold.Snapshot, Tag: hold.Tag, CreatedAt: hold.CreatedAt})
 	}
 
-	lines := strings.Split(trimmed, "\n")
-	holds := make([]HoldInfo, 0, len(lines))
-
-	for _, line := range lines {
-		fields := strings.Split(strings.TrimSpace(line), "\t")
-		if len(fields) < minHoldFields {
-			continue
-		}
-
-		snap := strings.TrimSpace(fields[0])
-		tag := strings.TrimSpace(fields[1])
-		tsRaw := strings.TrimSpace(fields[2])
-
-		if !strings.HasPrefix(tag, HoldTagPrefix) || !IsValidSnapshotName(snap) {
-			continue
-		}
-
-		unixSec, err := strconv.ParseInt(tsRaw, 10, 64)
-		if err != nil {
-			continue
-		}
-
-		holds = append(holds, HoldInfo{
-			Snapshot:  snap,
-			Tag:       tag,
-			CreatedAt: time.Unix(unixSec, 0).UTC(),
-		})
-	}
-
-	return holds
+	return holds, nil
 }
 
 // ListBookmarks lists all dle_pull_* bookmarks under dataset.
@@ -272,35 +242,28 @@ func (h *HoldManager) ListBookmarks(ctx context.Context, dataset string) ([]Book
 		return nil, fmt.Errorf("invalid dataset name %q", dataset)
 	}
 
-	out, err := runZFSOutput(ctx, h.runner, "list", "-H", "-p", "-t", "bookmark", "-o", "name,creation,guid", "-r", dataset)
+	records, err := h.zfs.List(ctx, zfscmd.ListOptions{
+		Scope:   zfscmd.Scope{Targets: []string{dataset}, Types: []zfscmd.DatasetType{zfscmd.TypeBookmark}, Recursive: true},
+		Columns: bookmarkColumns,
+	})
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "dataset does not exist") {
+		if errors.Is(err, zfscmd.ErrNotFound) {
 			return nil, nil
 		}
 
 		return nil, fmt.Errorf("failed to list bookmarks for %s: %w", dataset, err)
 	}
 
-	return ParseBookmarks(out), nil
-}
+	var bookmarks []BookmarkInfo
 
-// ParseBookmarks parses `zfs list -H -p -t bookmark -o name,creation,guid` output for dle_pull_* bookmarks.
-func ParseBookmarks(raw string) []BookmarkInfo {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil
-	}
+	for _, record := range records {
+		row := record.Reader()
+		name, created, guid := row.Raw(nameColumn), row.Raw(creationColumn), row.Value(guidColumn)
 
-	lines := strings.Split(trimmed, "\n")
-	bookmarks := make([]BookmarkInfo, 0, len(lines))
-
-	for _, line := range lines {
-		fields := strings.Split(strings.TrimSpace(line), "\t")
-		if len(fields) < minBookmarkFields {
-			continue
+		if err := row.Err(); err != nil {
+			return nil, err
 		}
 
-		name := strings.TrimSpace(fields[0])
 		if !IsValidBookmarkName(name) {
 			continue
 		}
@@ -310,24 +273,15 @@ func ParseBookmarks(raw string) []BookmarkInfo {
 			continue
 		}
 
-		unixSec, err := strconv.ParseInt(strings.TrimSpace(fields[1]), 10, 64)
+		unixSec, err := strconv.ParseInt(created, creationTimestampBase, creationTimestampWidth)
 		if err != nil {
 			continue
 		}
 
-		var guid string
-		if len(fields) >= bookmarkGUIDFields {
-			guid = strings.TrimSpace(fields[2])
-		}
-
-		bookmarks = append(bookmarks, BookmarkInfo{
-			Name:      name,
-			GUID:      guid,
-			CreatedAt: time.Unix(unixSec, 0).UTC(),
-		})
+		bookmarks = append(bookmarks, BookmarkInfo{Name: name, GUID: guid, CreatedAt: time.Unix(unixSec, 0).UTC()})
 	}
 
-	return bookmarks
+	return bookmarks, nil
 }
 
 // CleanupExpired releases all dle_pull_* holds and destroys all dle_pull_* bookmarks older than ttl.

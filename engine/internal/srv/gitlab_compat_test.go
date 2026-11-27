@@ -31,6 +31,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/zfs"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/dbmarker"
@@ -123,99 +124,95 @@ func newCompatZFSRunner(poolName, mountDir string) *compatZFSRunner {
 	return r
 }
 
-func (r *compatZFSRunner) Run(cmd string, _ ...bool) (string, error) {
+// Run answers the shell commands that do not go to zfs, such as the ownership fix of a new clone.
+func (r *compatZFSRunner) Run(string, ...bool) (string, error) {
+	return "", nil
+}
+
+// RunStream answers a zfs command that was run without a shell.
+func (r *compatZFSRunner) RunStream(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	switch {
-	case strings.HasPrefix(cmd, "zfs set "):
-		return r.handleSet(cmd)
+	out, err := r.zfs(args)
+	if err != nil {
+		return &runners.StreamResult{Stderr: err.Error()}, err
+	}
 
-	case strings.HasPrefix(cmd, "zfs get -H -o property,value -s local "):
-		return r.handleGetProtection(cmd)
+	_, _ = io.WriteString(opts.Stdout, out)
 
-	case strings.HasPrefix(cmd, "zfs get -H -o name,property,value -s local -t snapshot "):
-		return r.handleListProtection()
+	return &runners.StreamResult{}, nil
+}
 
-	case strings.HasPrefix(cmd, "zfs get -H -o value "):
-		return r.handleGetSingle(cmd)
+// zfsCall is a parsed zfs command line: the options that take a value, the flags and the operands.
+type zfsCall struct {
+	options  map[string][]string
+	flags    map[string]bool
+	operands []string
+}
 
-	case strings.HasPrefix(cmd, "zfs list -H -t snapshot -S ") && strings.Contains(cmd, "-o dle:branch,name"):
-		return r.handleListAllBranches(), nil
+func parseZFSCall(args []string) zfsCall {
+	call := zfsCall{options: map[string][]string{}, flags: map[string]bool{}}
 
-	case strings.HasPrefix(cmd, "zfs list -H -t snapshot -o dle:branch,name "):
-		return r.handleListAllBranches(), nil
-
-	case strings.HasPrefix(cmd, "zfs list -H -t snapshot -o name,dle:parent,dle:child,dle:branch,dle:root,dblab:datastateat,dle:message,clones,dle:protected_till,dle:delete_at"):
-		return r.handleGetRepoOrSnapshotProps(cmd)
-
-	case strings.HasPrefix(cmd, "zfs list -Ho name,mountpoint -t filesystem"):
-		return fmt.Sprintf("%s\t%s\n", r.poolName, filepath.Join(r.mountDir, r.poolName)), nil
-
-	case strings.HasPrefix(cmd, "zfs list -po ") && strings.Contains(cmd, "-t filesystem"):
-		return r.handleListFilesystems(), nil
-
-	case strings.HasPrefix(cmd, "zfs list -po ") && strings.Contains(cmd, "-t snapshot"):
-		return r.handleListSnapshots(), nil
-
-	case strings.HasPrefix(cmd, "zfs list -H -o name -r "):
-		return r.handleActiveDatasets(cmd), nil
-
-	case strings.HasPrefix(cmd, "zfs clone "):
-		return r.handleClone(cmd), nil
-
-	case strings.HasPrefix(cmd, "zfs snapshot "):
-		r.handleSnapshot(cmd)
-
-		return "", nil
-
-	case strings.HasPrefix(cmd, "zfs destroy "):
-		r.handleDestroy(cmd)
-
-		return "", nil
-
-	case strings.HasPrefix(cmd, "zfs create "):
-		fields := strings.Fields(cmd)
-		if len(fields) > 0 {
-			ds := fields[len(fields)-1]
-			if _, ok := r.datasets[ds]; !ok {
-				r.datasets[ds] = map[string]string{}
-			}
+	for i := 0; i < len(args); i++ {
+		switch arg := args[i]; arg {
+		case "-o", "-t", "-s", "-S", "-d":
+			i++
+			call.options[arg] = append(call.options[arg], args[i])
+		case "-H", "-p", "-r", "-R":
+			call.flags[arg] = true
+		default:
+			call.operands = append(call.operands, arg)
 		}
+	}
 
-		return "", nil
+	return call
+}
+
+func (c zfsCall) lastOperand() string {
+	if len(c.operands) == 0 {
+		return ""
+	}
+
+	return c.operands[len(c.operands)-1]
+}
+
+func (r *compatZFSRunner) zfs(args []string) (string, error) {
+	call := parseZFSCall(args[1:])
+
+	switch args[0] {
+	case "set":
+		prop, value, _ := strings.Cut(call.operands[0], "=")
+		r.setProp(call.lastOperand(), prop, value)
+	case "get":
+		return r.handleGet(call), nil
+	case "list":
+		return r.handleList(call)
+	case "clone", "create":
+		r.addDataset(call.lastOperand())
+	case "snapshot":
+		r.handleSnapshot(call)
+	case "destroy":
+		r.handleDestroy(call.lastOperand())
 	}
 
 	return "", nil
 }
 
-func (r *compatZFSRunner) handleSet(cmd string) (string, error) {
-	after := strings.TrimPrefix(cmd, "zfs set ")
-	prop, rest, _ := strings.Cut(after, "=")
-	closingQuote := strings.LastIndex(rest, `"`)
-	if closingQuote <= 0 {
-		return "", nil
+func (r *compatZFSRunner) addDataset(name string) {
+	if _, ok := r.datasets[name]; !ok {
+		r.datasets[name] = map[string]string{}
 	}
+}
 
-	val, err := strconv.Unquote(rest[:closingQuote+1])
-	if err != nil {
-		return "", err
-	}
-
-	target := strings.TrimSpace(rest[closingQuote+1:])
-
+func (r *compatZFSRunner) setProp(target, prop, val string) {
 	if snap, ok := r.snapshots[target]; ok {
 		r.setSnapProp(snap, prop, val)
-		return "", nil
+		return
 	}
 
-	if _, ok := r.datasets[target]; !ok {
-		r.datasets[target] = map[string]string{}
-	}
-
+	r.addDataset(target)
 	r.datasets[target][prop] = val
-
-	return "", nil
 }
 
 func (r *compatZFSRunner) setSnapProp(snap *fakeZFSSnap, prop, val string) {
@@ -247,6 +244,20 @@ func (r *compatZFSRunner) getSnapProp(snap *fakeZFSSnap, prop string) string {
 	var v string
 
 	switch prop {
+	case "name":
+		v = snap.name
+	case "type":
+		v = "snapshot"
+	case "creation":
+		v = strconv.FormatInt(snap.creationUnix, 10)
+	case "used":
+		v = "1048576"
+	case "compressratio":
+		v = "1.50"
+	case "referenced":
+		v = "104857600"
+	case "logicalreferenced":
+		v = "157286400"
 	case "dle:branch":
 		v = snap.branch
 	case "dle:parent":
@@ -274,195 +285,162 @@ func (r *compatZFSRunner) getSnapProp(snap *fakeZFSSnap, prop string) string {
 	return v
 }
 
-func (r *compatZFSRunner) handleGetProtection(cmd string) (string, error) {
-	after := strings.TrimPrefix(cmd, "zfs get -H -o property,value -s local ")
-	propsPart, target, _ := strings.Cut(after, " ")
-	target = strings.TrimSpace(target)
+func (r *compatZFSRunner) getDatasetProp(name, prop string) string {
+	switch prop {
+	case "name":
+		return name
+	case "type":
+		return "filesystem"
+	case "mountpoint":
+		return filepath.Join(r.mountDir, name)
+	case "creation":
+		return strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	case "used", "referenced":
+		return "104857600"
+	case "available":
+		return "10737418240"
+	case "compressratio":
+		return "1.50"
+	case "logicalreferenced", "logicalused":
+		return "157286400"
+	case "usedbysnapshots":
+		return "10485760"
+	case "usedbychildren":
+		return "20971520"
+	}
+
+	if prop == "dblab:datastateat" && name == r.poolName {
+		return "20261125010000"
+	}
+
+	if v := r.datasets[name][prop]; v != "" {
+		return v
+	}
+
+	return "-"
+}
+
+// getProp reads a property of a snapshot or a dataset; found is false when neither exists.
+func (r *compatZFSRunner) getProp(target, prop string) (value string, found bool) {
+	if snap, ok := r.snapshots[target]; ok {
+		return r.getSnapProp(snap, prop), true
+	}
+
+	if _, ok := r.datasets[target]; ok {
+		return r.getDatasetProp(target, prop), true
+	}
+
+	return "-", false
+}
+
+// handleGet prints the name, property, value and source columns. With "-s local" unset properties are left out.
+func (r *compatZFSRunner) handleGet(call zfsCall) string {
+	localOnly := slices.Contains(call.options["-s"], "local")
+	props := strings.Split(call.operands[0], ",")
+	targets := []string{call.lastOperand()}
+
+	if call.flags["-r"] {
+		targets = r.liveSnapshots()
+	}
 
 	var b strings.Builder
 
-	for _, prop := range strings.Split(propsPart, ",") {
-		val := "-"
-		if snap, ok := r.snapshots[target]; ok {
-			val = r.getSnapProp(snap, prop)
-		} else if ds, ok := r.datasets[target]; ok {
-			if stored, exists := ds[prop]; exists && stored != "" {
-				val = stored
+	for _, target := range targets {
+		for _, prop := range props {
+			value, _ := r.getProp(target, prop)
+
+			switch {
+			case value != "-":
+				b.WriteString(target + "\t" + prop + "\t" + value + "\tlocal\n")
+			case !localOnly:
+				b.WriteString(target + "\t" + prop + "\t-\t-\n")
 			}
 		}
-
-		b.WriteString(prop + "\t" + val + "\n")
-	}
-
-	return b.String(), nil
-}
-
-func (r *compatZFSRunner) handleListProtection() (string, error) {
-	var b strings.Builder
-
-	for _, name := range r.snapOrder {
-		snap, ok := r.snapshots[name]
-		if !ok {
-			continue
-		}
-
-		if snap.protectedTill != "" && snap.protectedTill != "-" {
-			b.WriteString(snap.name + "\tdle:protected_till\t" + snap.protectedTill + "\n")
-		}
-
-		if snap.deleteAt != "" && snap.deleteAt != "-" {
-			b.WriteString(snap.name + "\tdle:delete_at\t" + snap.deleteAt + "\n")
-		}
-	}
-
-	return b.String(), nil
-}
-
-func (r *compatZFSRunner) handleGetSingle(cmd string) (string, error) {
-	after := strings.TrimPrefix(cmd, "zfs get -H -o value ")
-	prop, target, _ := strings.Cut(after, " ")
-	target = strings.TrimSpace(target)
-
-	if snap, ok := r.snapshots[target]; ok {
-		return r.getSnapProp(snap, prop) + "\n", nil
-	}
-
-	if ds, ok := r.datasets[target]; ok {
-		if v, exists := ds[prop]; exists && v != "" {
-			return v + "\n", nil
-		}
-	}
-
-	return "-\n", nil
-}
-
-func (r *compatZFSRunner) handleListAllBranches() string {
-	var b strings.Builder
-
-	for _, name := range r.snapOrder {
-		snap, ok := r.snapshots[name]
-		if !ok || snap.branch == "" || snap.branch == "-" {
-			continue
-		}
-
-		b.WriteString(snap.branch + "\t" + snap.name + "\n")
 	}
 
 	return b.String()
 }
 
-func (r *compatZFSRunner) formatRepoLine(snap *fakeZFSSnap) string {
-	return strings.Join([]string{
-		snap.name,
-		r.getSnapProp(snap, "dle:parent"),
-		r.getSnapProp(snap, "dle:child"),
-		r.getSnapProp(snap, "dle:branch"),
-		r.getSnapProp(snap, "dle:root"),
-		r.getSnapProp(snap, "dblab:datastateat"),
-		r.getSnapProp(snap, "dle:message"),
-		r.getSnapProp(snap, "clones"),
-		r.getSnapProp(snap, "dle:protected_till"),
-		r.getSnapProp(snap, "dle:delete_at"),
-	}, "\t")
+// liveSnapshots returns the snapshot names, newest first.
+func (r *compatZFSRunner) liveSnapshots() []string {
+	names := make([]string, 0, len(r.snapOrder))
+
+	for _, name := range r.snapOrder {
+		if _, ok := r.snapshots[name]; ok {
+			names = append(names, name)
+		}
+	}
+
+	return names
 }
 
-func (r *compatZFSRunner) handleGetRepoOrSnapshotProps(cmd string) (string, error) {
-	fields := strings.Fields(cmd)
-	last := fields[len(fields)-1]
+// handleList prints one tab-separated line per selected snapshot or dataset.
+func (r *compatZFSRunner) handleList(call zfsCall) (string, error) {
+	columns := strings.Split(call.options["-o"][0], ",")
 
-	// GetSnapshotProperties targets a single snapshot (contains "@").
-	if strings.Contains(last, "@") {
-		snap, ok := r.snapshots[last]
-		if !ok {
-			return "", fmt.Errorf("cannot open '%s': dataset does not exist", last)
-		}
-
-		return r.formatRepoLine(snap) + "\n", nil
+	targets, err := r.listTargets(call)
+	if err != nil {
+		return "", err
 	}
 
 	var b strings.Builder
 
-	for _, name := range r.snapOrder {
-		snap, ok := r.snapshots[name]
-		if !ok {
-			continue
+	for _, target := range targets {
+		row := make([]string, 0, len(columns))
+
+		for _, column := range columns {
+			value, _ := r.getProp(target, column)
+			row = append(row, value)
 		}
 
-		b.WriteString(r.formatRepoLine(snap) + "\n")
+		b.WriteString(strings.Join(row, "\t") + "\n")
 	}
 
 	return b.String(), nil
 }
 
-func (r *compatZFSRunner) handleListFilesystems() string {
-	now := time.Now().UTC().Unix()
-	header := "NAME\tUSED\tMOUNTPOINT\tCOMPRESSRATIO\tAVAILABLE\tTYPE\tORIGIN\tCREATION\tREFER\tLREFER\tLUSED\tUSEDSNAP\tUSEDCHILD\tDSA\tBRANCH\tMSG"
-	line := fmt.Sprintf(
-		"%s\t104857600\t%s\t1.50x\t10737418240\tfilesystem\t-\t%d\t104857600\t157286400\t157286400\t10485760\t20971520\t20261125010000\t-\t-",
-		r.poolName, filepath.Join(r.mountDir, r.poolName), now,
-	)
+func (r *compatZFSRunner) listTargets(call zfsCall) ([]string, error) {
+	target := call.lastOperand()
 
-	return header + "\n" + line
-}
-
-func (r *compatZFSRunner) handleListSnapshots() string {
-	header := "NAME\tUSED\tMOUNTPOINT\tCOMPRESSRATIO\tAVAILABLE\tTYPE\tORIGIN\tCREATION\tREFER\tLREFER\tLUSED\tUSEDSNAP\tUSEDCHILD\tDSA\tBRANCH\tMSG"
-	lines := []string{header}
-
-	for _, name := range r.snapOrder {
-		snap, ok := r.snapshots[name]
-		if !ok {
-			continue
+	if target != "" && !call.flags["-r"] {
+		if _, found := r.getProp(target, "name"); !found {
+			return nil, fmt.Errorf("cannot open '%s': dataset does not exist", target)
 		}
 
-		lines = append(lines, fmt.Sprintf(
-			"%s\t1048576\t-\t1.50x\t-\tsnapshot\t-\t%d\t104857600\t157286400\t-\t-\t-\t%s\t%s\t%s",
-			snap.name,
-			snap.creationUnix,
-			r.getSnapProp(snap, "dblab:datastateat"),
-			r.getSnapProp(snap, "dle:branch"),
-			r.getSnapProp(snap, "dle:message"),
-		))
+		return []string{target}, nil
 	}
 
-	return strings.Join(lines, "\n")
-}
+	if slices.Contains(call.options["-t"], "snapshot") {
+		names := r.liveSnapshots()
 
-func (r *compatZFSRunner) handleActiveDatasets(cmd string) string {
-	fields := strings.Fields(cmd)
-	target := fields[len(fields)-1]
+		// snapshots are kept newest first; an ascending sort key asks for the oldest first.
+		if len(call.options["-s"]) > 0 {
+			slices.Reverse(names)
+		}
 
-	var out []string
+		return names, nil
+	}
 
-	for ds := range r.datasets {
-		if ds != target && strings.HasPrefix(ds, target+"/") {
-			out = append(out, ds)
+	names := make([]string, 0, len(r.datasets))
+
+	for name := range r.datasets {
+		if target == "" || name == target || strings.HasPrefix(name, target+"/") {
+			names = append(names, name)
 		}
 	}
 
-	return strings.Join(out, "\n")
-}
-
-func (r *compatZFSRunner) handleClone(cmd string) string {
-	fields := strings.Fields(cmd)
-	if len(fields) > 0 {
-		targetDS := fields[len(fields)-1]
-		if _, ok := r.datasets[targetDS]; !ok {
-			r.datasets[targetDS] = map[string]string{}
-		}
+	if target != "" && len(names) == 0 {
+		return nil, fmt.Errorf("cannot open '%s': dataset does not exist", target)
 	}
 
-	return ""
+	slices.Sort(names)
+
+	return names, nil
 }
 
-func (r *compatZFSRunner) handleSnapshot(cmd string) {
-	fields := strings.Fields(cmd)
-	if len(fields) == 0 {
-		return
-	}
-
-	snapName := fields[len(fields)-1]
-	r.snapshots[snapName] = &fakeZFSSnap{
+func (r *compatZFSRunner) handleSnapshot(call zfsCall) {
+	snapName := call.lastOperand()
+	snap := &fakeZFSSnap{
 		name:         snapName,
 		parent:       "-",
 		child:        "-",
@@ -473,16 +451,17 @@ func (r *compatZFSRunner) handleSnapshot(cmd string) {
 		clones:       "-",
 		creationUnix: time.Now().UTC().Unix(),
 	}
+
+	for _, assignment := range call.options["-o"] {
+		prop, value, _ := strings.Cut(assignment, "=")
+		r.setSnapProp(snap, prop, value)
+	}
+
+	r.snapshots[snapName] = snap
 	r.snapOrder = append([]string{snapName}, r.snapOrder...)
 }
 
-func (r *compatZFSRunner) handleDestroy(cmd string) {
-	fields := strings.Fields(cmd)
-	if len(fields) == 0 {
-		return
-	}
-
-	target := fields[len(fields)-1]
+func (r *compatZFSRunner) handleDestroy(target string) {
 	if strings.Contains(target, "@") {
 		delete(r.snapshots, target)
 		r.snapOrder = slices.DeleteFunc(r.snapOrder, func(s string) bool { return s == target })

@@ -1,9 +1,10 @@
 package zfs
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"os/exec"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -40,7 +42,7 @@ func (f *fakeZFS) Run(cmd string, _ ...bool) (string, error) {
 	target := fields[len(fields)-1]
 
 	switch {
-	case strings.HasPrefix(cmd, "zfs list -H -p -t snapshot -d 1"):
+	case strings.HasPrefix(cmd, "zfs list -H -p -d 1 -t snapshot -s createtxg"):
 		return f.list(target), nil
 	case strings.HasPrefix(cmd, "zfs snapshot "):
 		f.create(fields)
@@ -53,6 +55,17 @@ func (f *fakeZFS) Run(cmd string, _ ...bool) (string, error) {
 	}
 
 	return "", nil
+}
+
+func (f *fakeZFS) RunStream(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+	out, err := f.Run(name + " " + strings.Join(args, " "))
+	if err != nil {
+		return &runners.StreamResult{Stderr: out}, err
+	}
+
+	_, _ = io.WriteString(opts.Stdout, out)
+
+	return &runners.StreamResult{}, nil
 }
 
 func (f *fakeZFS) list(dataset string) string {
@@ -180,7 +193,8 @@ func TestCheckpointCreate(t *testing.T) {
 	assert.False(t, cp.CreatedAt.Before(before))
 
 	createCmd := f.cmds[len(f.cmds)-1]
-	assert.True(t, strings.HasPrefix(createCmd, "zfs snapshot -o dle:checkpoint=true -o dle:checkpoint_name=step1 -o dle:checkpoint_auto=true "))
+	assert.True(t, strings.HasPrefix(createCmd, "zfs snapshot -o dle:checkpoint=true -o dle:checkpoint_auto=true -o dle:checkpoint_msg="))
+	assert.Contains(t, createCmd, "-o dle:checkpoint_name=step1 ")
 	assert.True(t, strings.HasSuffix(createCmd, " "+testCloneDataset+"@cp_step1"))
 	assert.NotContains(t, createCmd, "`")
 	assert.NotContains(t, createCmd, "$(")
@@ -360,14 +374,20 @@ func TestRewindPGMajorValidation(t *testing.T) {
 }
 
 func TestSnapshotListSkipsCheckpoints(t *testing.T) {
-	header := "NAME USED MOUNTPOINT COMPRESSRATIO AVAILABLE TYPE ORIGIN CREATION REFER LOGICALREFER LOGICALUSED USEDSNAP USEDCHILD DSA BRANCH MSG"
+	// columns follow defaultFields: name, used, mountpoint, compressratio, available, type, origin, creation, referenced,
+	// logicalreferenced, logicalused, usedbysnapshots, usedbychildren, dsa, branch, message.
+	row := func(name, creation, dsa, branch string) string {
+		return strings.Join([]string{
+			name, "1024", "-", "1.00", "-", "snapshot", "-", creation, "2048", "2048", "-", "-", "-", dsa, branch, "-",
+		}, "\t")
+	}
+
 	rows := []string{
-		header,
-		"dblab_pool@snapshot_20261125000000 1024 - 1.00x - snapshot - 1764000000 2048 2048 - - - 20261125000000 main -",
-		"dblab_pool@snapshot_20261125000000_pre 1024 - 1.00x - snapshot - 1764000000 2048 2048 - - - 20261125000000 main -",
-		"dblab_pool/branch/main/c1/r0@cp_before 512 - 1.00x - snapshot - 1764000001 2048 2048 - - - - - -",
-		"dblab_pool/branch/main/c1/r0@cp_after 512 - 1.00x - snapshot - 1764000002 2048 2048 - - - 20261125000002 main -",
-		"dblab_pool/branch/main/c1/r0@20261125010000 1024 - 1.00x - snapshot - 1764000003 2048 2048 - - - 20261125010000 main -",
+		row("dblab_pool@snapshot_20261125000000", "1764000000", "20261125000000", "main"),
+		row("dblab_pool@snapshot_20261125000000_pre", "1764000000", "20261125000000", "main"),
+		row("dblab_pool/branch/main/c1/r0@cp_before", "1764000001", "-", "-"),
+		row("dblab_pool/branch/main/c1/r0@cp_after", "1764000002", "20261125000002", "main"),
+		row("dblab_pool/branch/main/c1/r0@20261125010000", "1764000003", "20261125010000", "main"),
 	}
 
 	m := NewFSManager(runnerMock{cmdOutput: strings.Join(rows, "\n")}, Config{
@@ -390,52 +410,24 @@ func TestSnapshotListSkipsCheckpoints(t *testing.T) {
 }
 
 func TestSnapshotCleanupSkipsCheckpoints(t *testing.T) {
-	t.Run("CleanupSnapshots includes grep -v @cp_ in logical and physical modes", func(t *testing.T) {
-		for _, mode := range []models.RetrievalMode{models.Logical, models.Physical} {
-			runner := newRecordingRunner()
-			m := NewFSManager(runner, Config{
-				Pool:              resources.NewPool("dblab_pool"),
-				PreSnapshotSuffix: "_pre",
-			})
+	snapshots := []string{
+		"dblab_pool@snapshot_20261125000000",
+		"dblab_pool/branch/main/c1/r0@cp_before",
+		"dblab_pool/branch/main/c1/r0@cp_after",
+		"dblab_pool/branch/main/myclone/r0@cp_x",
+		"dblab_pool@snapshot_20261125010000",
+	}
 
-			_, err := m.CleanupSnapshots(2, mode)
-			require.NoError(t, err)
+	for _, physical := range []bool{false, true} {
+		expired := selectExpiredSnapshots(retentionRequest{snapshots: snapshots, physical: physical})
 
-			var cleanupCmd string
-			for _, cmd := range runner.cmds {
-				if strings.Contains(cmd, "xargs -n1 --no-run-if-empty zfs destroy -R") {
-					cleanupCmd = cmd
-					break
-				}
-			}
-
-			require.NotEmpty(t, cleanupCmd, "expected cleanup destroy command for mode %s", mode)
-			assert.Contains(t, cleanupCmd, "| grep -v '@cp_'",
-				"retention cleanup must filter out checkpoint snapshots before head/xargs destroy")
+		for _, name := range expired {
+			assert.False(t, IsCheckpointSnapshot(name), "retention cleanup must never destroy checkpoint %s", name)
 		}
-	})
+	}
 
-	t.Run("grep -v @cp_ filters checkpoints even when clone name does not contain clone", func(t *testing.T) {
-		input := strings.Join([]string{
-			"dblab_pool@snapshot_20261125000000",
-			"dblab_pool/branch/main/c1/r0@cp_before",
-			"dblab_pool/branch/main/c1/r0@cp_after",
-			"dblab_pool/branch/main/myclone/r0@cp_x",
-			"dblab_pool@snapshot_20261125010000",
-		}, "\n") + "\n"
-
-		cmd := exec.Command("sh", "-c", "grep -v clone | grep -v '@"+CheckpointPrefix+"'")
-		cmd.Stdin = strings.NewReader(input)
-
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, string(out))
-
-		kept := strings.Split(strings.TrimSpace(string(out)), "\n")
-		assert.Equal(t, []string{
-			"dblab_pool@snapshot_20261125000000",
-			"dblab_pool@snapshot_20261125010000",
-		}, kept)
-	})
+	assert.Equal(t, []string{"dblab_pool@snapshot_20261125000000", "dblab_pool@snapshot_20261125010000"},
+		selectExpiredSnapshots(retentionRequest{snapshots: snapshots}))
 }
 
 func TestRepoSkipsCheckpoints(t *testing.T) {

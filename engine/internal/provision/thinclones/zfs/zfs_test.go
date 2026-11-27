@@ -1,11 +1,14 @@
 package zfs
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"os/exec"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
@@ -25,6 +29,26 @@ type runnerMock struct {
 
 func (r runnerMock) Run(string, ...bool) (string, error) {
 	return r.cmdOutput, r.err
+}
+
+func (r runnerMock) RunStream(_ context.Context, _ string, _ []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+	return streamResult(opts, r.cmdOutput, r.err)
+}
+
+// streamResult answers a command that was run without a shell with the given stdout or failure.
+func streamResult(opts runners.StreamOptions, out string, err error) (*runners.StreamResult, error) {
+	if err != nil {
+		return &runners.StreamResult{}, err
+	}
+
+	_, _ = io.WriteString(opts.Stdout, out)
+
+	return &runners.StreamResult{}, nil
+}
+
+// commandLine renders an argument vector the way the mocks key their outputs.
+func commandLine(name string, args []string) string {
+	return name + " " + strings.Join(args, " ")
 }
 
 type multiRunnerMock struct {
@@ -44,6 +68,14 @@ func (r multiRunnerMock) Run(cmd string, _ ...bool) (string, error) {
 	return "", nil
 }
 
+func (r multiRunnerMock) RunStream(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+	out, err := r.Run(commandLine(name, args))
+
+	return streamResult(opts, out, err)
+}
+
+// recordingRunnerMock keeps the properties written by zfs set and answers zfs get from them.
+// Any other command is answered from outputs, keyed by its command line.
 type recordingRunnerMock struct {
 	props   map[string]string
 	cmds    []string
@@ -57,55 +89,66 @@ func newRecordingRunner() *recordingRunnerMock {
 func (r *recordingRunnerMock) Run(cmd string, _ ...bool) (string, error) {
 	r.cmds = append(r.cmds, cmd)
 
-	// Handle: zfs set prop="value" snapshot  (setProperty uses %q for the value).
-	if after, ok := strings.CutPrefix(cmd, "zfs set "); ok {
-		prop, rest, _ := strings.Cut(after, "=")
-		closingQuote := strings.LastIndex(rest, `"`)
+	return r.outputs[cmd], nil
+}
 
-		if closingQuote > 0 {
-			val, _ := strconv.Unquote(rest[:closingQuote+1])
-			snap := strings.TrimSpace(rest[closingQuote+1:])
-			r.props[snap+":"+prop] = val
+func (r *recordingRunnerMock) RunStream(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+	cmd := commandLine(name, args)
+	r.cmds = append(r.cmds, cmd)
+
+	if out, ok := r.outputs[cmd]; ok {
+		return streamResult(opts, out, nil)
+	}
+
+	target := args[len(args)-1]
+
+	switch args[0] {
+	case "set":
+		prop, value, _ := strings.Cut(args[1], "=")
+		r.props[target+":"+prop] = value
+	case "get":
+		return streamResult(opts, r.get(target, args[len(args)-2], slices.Contains(args, "local")), nil)
+	}
+
+	return streamResult(opts, "", nil)
+}
+
+// get prints the name, property, value and source columns of zfs get for one target.
+func (r *recordingRunnerMock) get(target, properties string, localOnly bool) string {
+	var b strings.Builder
+
+	for _, prop := range strings.Split(properties, ",") {
+		value, ok := r.props[target+":"+prop]
+
+		switch {
+		case ok:
+			b.WriteString(target + "\t" + prop + "\t" + value + "\tlocal\n")
+		case !localOnly:
+			b.WriteString(target + "\t" + prop + "\t-\t-\n")
+		}
+	}
+
+	return b.String()
+}
+
+// parseOrigins turns "dataset<TAB>origin" lines into the dataset list that zfs reports for a pool.
+func parseOrigins(t *testing.T, out string) []datasetOrigin {
+	t.Helper()
+
+	var origins []datasetOrigin
+
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line == "" {
+			continue
 		}
 
-		return "", nil
+		dataset, origin, found := strings.Cut(line, "\t")
+		require.True(t, found, line)
+
+		origins = append(origins, datasetOrigin{dataset: dataset, origin: origin})
 	}
 
-	// Handle: zfs get -H -o property,value -s local prop1,prop2 target (GetProtection).
-	if after, ok := strings.CutPrefix(cmd, "zfs get -H -o property,value -s local "); ok {
-		props, target, _ := strings.Cut(after, " ")
-
-		var b strings.Builder
-
-		for _, prop := range strings.Split(props, ",") {
-			value := "-"
-			if v, ok := r.props[target+":"+prop]; ok {
-				value = v
-			}
-
-			b.WriteString(prop + "\t" + value + "\n")
-		}
-
-		return b.String(), nil
-	}
-
-	// Handle: zfs get -H -o value prop snapshot
-	if after, ok := strings.CutPrefix(cmd, "zfs get -H -o value "); ok {
-		prop, snap, _ := strings.Cut(after, " ")
-		key := snap + ":" + prop
-
-		if v, ok := r.props[key]; ok {
-			return v + "\n", nil
-		}
-
-		return "-\n", nil
-	}
-
-	if o, ok := r.outputs[cmd]; ok {
-		return o, nil
-	}
-
-	return "", nil
+	return origins
 }
 
 func TestListClones(t *testing.T) {
@@ -173,15 +216,8 @@ dblab_pool/branch/main/cls19p20l4rc73bc2v9g/r0
 	}
 
 	for _, testCase := range testCases {
-		m := Manager{
-			runner: runnerMock{
-				cmdOutput: testCase.cmdOutput,
-			},
-			config: Config{
-				Pool:              resources.NewPool(poolName),
-				PreSnapshotSuffix: preSnapshotSuffix,
-			},
-		}
+		m := NewFSManager(runnerMock{cmdOutput: testCase.cmdOutput},
+			Config{Pool: resources.NewPool(poolName), PreSnapshotSuffix: preSnapshotSuffix})
 
 		listClones, err := m.ListClonesNames()
 
@@ -191,9 +227,8 @@ dblab_pool/branch/main/cls19p20l4rc73bc2v9g/r0
 }
 
 func TestListCloneDatasets(t *testing.T) {
-	m := Manager{
-		runner: runnerMock{
-			cmdOutput: `datastore
+	m := NewFSManager(runnerMock{
+		cmdOutput: `datastore
 datastore/branch
 datastore/branch/main
 datastore/branch/main/clone_pre_20200831030000
@@ -206,9 +241,7 @@ datastore/branch/dev/broken/rev
 datastore/branch/dev/broken/x1
 dblab_pool/branch/main/cls19p20l4rc73bc2v9g/r0
 `,
-		},
-		config: Config{Pool: resources.NewPool("datastore"), PreSnapshotSuffix: "_pre"},
-	}
+	}, Config{Pool: resources.NewPool("datastore"), PreSnapshotSuffix: "_pre"})
 
 	datasets, err := m.ListCloneDatasets()
 	require.NoError(t, err)
@@ -221,16 +254,12 @@ dblab_pool/branch/main/cls19p20l4rc73bc2v9g/r0
 }
 
 func TestFailedListClones(t *testing.T) {
-	m := Manager{
-		runner: runnerMock{
-			err: errors.New("runner error"),
-		},
-	}
+	m := NewFSManager(runnerMock{err: errors.New("runner error")}, Config{})
 
 	cloneNames, err := m.ListClonesNames()
 
 	assert.Nil(t, cloneNames)
-	assert.EqualError(t, err, "failed to list clones: runner error")
+	assert.EqualError(t, err, "failed to list clones: zfs list failed: runner error")
 }
 
 func TestBusySnapshotList(t *testing.T) {
@@ -260,71 +289,344 @@ test_dblab_pool/branch/new001/cvn4n38n9i6s73as3kag/r0	test_dblab_pool/branch/new
 		"test_dblab_pool@snapshot_20250403061908_pre",
 	}
 
-	list := m.getBusySnapshotList(out)
+	list := m.getBusySnapshotList(parseOrigins(t, out))
 	require.Len(t, list, len(expected))
 	assert.ElementsMatch(t, list, expected)
 }
 
-func TestExcludingBusySnapshots(t *testing.T) {
-	testCases := []struct {
-		snapshotList []string
-		result       string
+func TestSelectExpiredSnapshots(t *testing.T) {
+	const (
+		oldest = "pool@snapshot_20250101000000_pre"
+		older  = "pool@snapshot_20250102000000_pre"
+		newer  = "pool@snapshot_20250103000000_pre"
+		newest = "pool@snapshot_20250104000000_pre"
+	)
+
+	physical := []string{oldest, older, newer, newest}
+
+	tests := []struct {
+		name string
+		req  retentionRequest
+		want []string
 	}{
-		{
-			snapshotList: []string{},
-			result:       "",
-		},
-		{
-			snapshotList: []string{"dblab_pool@snapshot_20210127133000_pre"},
-			result:       "| grep -Ev 'dblab_pool@snapshot_20210127133000_pre' ",
-		},
-		{
-			snapshotList: []string{"dblab_pool@snapshot_20210127133000_pre", "dblab_pool@snapshot_20210127123000_pre"},
-			result:       "| grep -Ev 'dblab_pool@snapshot_20210127133000_pre|dblab_pool@snapshot_20210127123000_pre' ",
-		},
+		{name: "keeps the newest snapshots within the limit", req: retentionRequest{snapshots: physical, limit: 2, physical: true}, want: []string{oldest, older}},
+		{name: "limit above the number of snapshots keeps all", req: retentionRequest{snapshots: physical, limit: 5, physical: true}},
+		{name: "limit equal to the number of snapshots keeps all", req: retentionRequest{snapshots: physical, limit: 4, physical: true}},
+		{name: "zero limit expires every candidate", req: retentionRequest{snapshots: physical, physical: true}, want: physical},
+		{name: "negative limit expires nothing", req: retentionRequest{snapshots: physical, limit: -1, physical: true}},
+		{name: "no snapshots", req: retentionRequest{limit: 1}},
+		{name: "busy snapshot survives and does not shift the window", req: retentionRequest{
+			snapshots: physical, limit: 1, physical: true, busy: []string{older},
+		}, want: []string{oldest, newer}},
+		{name: "busy name protects every snapshot that contains it", req: retentionRequest{
+			snapshots: []string{"pool@snapshot_1", "pool@snapshot_1_pre", "pool@snapshot_2", "pool@snapshot_3"}, limit: 1, busy: []string{"pool@snapshot_1"},
+		}, want: []string{"pool@snapshot_2"}},
+		{name: "empty busy name protects nothing", req: retentionRequest{snapshots: physical, limit: 3, physical: true, busy: []string{""}}, want: []string{oldest}},
+		{name: "physical mode ignores snapshots without the suffix", req: retentionRequest{
+			snapshots: []string{"pool@snapshot_1", oldest, "pool@snapshot_2", older, newer}, limit: 1, physical: true,
+		}, want: []string{oldest, older}},
+		{name: "logical mode counts every pool snapshot", req: retentionRequest{
+			snapshots: []string{"pool@snapshot_1", oldest, "pool@snapshot_2"}, limit: 1,
+		}, want: []string{"pool@snapshot_1", oldest}},
+		{name: "clone snapshots and checkpoints are not candidates and do not use the limit", req: retentionRequest{
+			snapshots: []string{
+				"pool@snapshot_1", "pool/branch/main/clone_pre_1/r0@snapshot_1", "pool/branch/main/c1/r0@cp_before",
+				"pool@snapshot_2", "pool/branch/main/myclone/r0@20250101", "pool/branch/main/c1/r0@cp_after",
+			},
+			limit: 1,
+		}, want: []string{"pool@snapshot_1"}},
 	}
 
-	for _, tc := range testCases {
-		assert.Equal(t, tc.result, excludeBusySnapshots(tc.snapshotList))
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, selectExpiredSnapshots(tc.req))
+		})
 	}
 }
 
-func TestProcessingMappingOutput(t *testing.T) {
-	out := `pgclusters     	           			/var/lib/postgresql/pools
-pgclusters/dblab           			/var/lib/postgresql/pools/dblab
-pgclusters/pgcluster1      			/var/lib/postgresql/pools/pgcluster1
-pgclusters/pgcluster2      			/var/lib/postgresql/pools/pgcluster2
-pgclusters/pgcluster5      			/var/lib/postgresql/pools/pgcluster5/data
-datastore                           /var/lib/postgresql/pools/datastore
-datastore/clone_pre_20210729130000  /var/lib/postgresql/pools/datastore/clones/clone_pre_20210729130000
-datastore/dblab_clone_6000          /var/lib/postgresql/pools/datastore/clones/dblab_clone_6000
-datastore/dblab_clone_6001          /var/lib/postgresql/pools/datastore/clones/dblab_clone_6001
-poolnext 							/var/lib/postgresql/pools/pool5`
-	mountDir := "/var/lib/postgresql/pools"
-	expected := map[string]string{
-		"dblab":      "pgclusters/dblab",
-		"pgcluster1": "pgclusters/pgcluster1",
-		"pgcluster2": "pgclusters/pgcluster2",
-		"datastore":  "datastore",
-		"pool5":      "poolnext",
+func TestCleanupSnapshots(t *testing.T) {
+	const (
+		originsCmd    = "zfs list -H -p -r -o name,origin pool"
+		branchesCmd   = "zfs list -H -p -r -t snapshot -o dle:branch,name pool"
+		protectionCmd = "zfs get -H -p -o name,property,value,source -r -t snapshot -s local dle:protected_till,dle:delete_at pool"
+		snapshotsCmd  = "zfs list -H -p -r -t snapshot -s dblab:datastateat -s creation -o name pool"
+	)
+
+	newRunner := func() *recordingRunnerMock {
+		runner := newRecordingRunner()
+		runner.outputs[originsCmd] = "pool\t-\npool/branch\t-\npool/branch/main\t-\npool/branch/main/orphan\t-\n"
+		runner.outputs[branchesCmd] = "-\tpool@snapshot_1\n-\tpool@snapshot_2\nmain\tpool@snapshot_5\n"
+		runner.outputs[protectionCmd] = "pool@snapshot_2\tdle:protected_till\tforever\tlocal\n"
+		runner.outputs[snapshotsCmd] = "pool@snapshot_1\npool@snapshot_2\npool/branch/main/c1/r0@cp_a\npool@snapshot_3\n" +
+			"pool@snapshot_4\npool@snapshot_5\n"
+
+		return runner
 	}
 
-	poolMappings := processMappingOutput(out, mountDir)
-	assert.Equal(t, len(expected), len(poolMappings))
-	assert.Equal(t, expected, poolMappings)
+	destroyCmds := func(runner *recordingRunnerMock) []string {
+		var cmds []string
+
+		for _, cmd := range runner.cmds {
+			if strings.HasPrefix(cmd, "zfs destroy ") {
+				cmds = append(cmds, cmd)
+			}
+		}
+
+		return cmds
+	}
+
+	t.Run("destroys expired snapshots without a shell and sweeps empty clone datasets", func(t *testing.T) {
+		runner := newRunner()
+		m := NewFSManager(runner, Config{Pool: resources.NewPool("pool"), PreSnapshotSuffix: "_pre"})
+
+		destroyed, err := m.CleanupSnapshots(2, models.Logical)
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{"pool@snapshot_1", "pool@snapshot_3"}, destroyed)
+		assert.Equal(t, []string{
+			"zfs destroy -R pool@snapshot_1", "zfs destroy -R pool@snapshot_3", "zfs destroy -R pool/branch/main/orphan",
+		}, destroyCmds(runner))
+
+		for _, cmd := range runner.cmds {
+			assert.NotContains(t, cmd, "|", "cleanup must not build a shell pipeline")
+		}
+	})
+
+	t.Run("a failed listing destroys nothing", func(t *testing.T) {
+		for _, failing := range []string{originsCmd, branchesCmd, protectionCmd, snapshotsCmd} {
+			runner := newRunner()
+			delete(runner.outputs, failing)
+
+			m := NewFSManager(failingRunner{recordingRunnerMock: runner, failOn: failing}, Config{Pool: resources.NewPool("pool")})
+
+			_, err := m.CleanupSnapshots(0, models.Logical)
+			require.Error(t, err, failing)
+			assert.Empty(t, destroyCmds(runner), failing)
+		}
+	})
+
+	t.Run("a failed destroy does not stop the rest and is reported", func(t *testing.T) {
+		runner := newRunner()
+		m := NewFSManager(failingRunner{recordingRunnerMock: runner, failOn: "zfs destroy -R pool@snapshot_1"},
+			Config{Pool: resources.NewPool("pool")})
+
+		destroyed, err := m.CleanupSnapshots(2, models.Logical)
+		require.Error(t, err)
+		assert.Equal(t, []string{"pool@snapshot_3"}, destroyed)
+	})
+}
+
+// failingRunner fails one command line with stderr and passes the rest to the recording runner.
+type failingRunner struct {
+	*recordingRunnerMock
+	failOn string
+	stderr string
+}
+
+func (r failingRunner) RunStream(ctx context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+	if commandLine(name, args) == r.failOn {
+		return &runners.StreamResult{Stderr: r.stderr}, errors.New("exit status 1")
+	}
+
+	return r.recordingRunnerMock.RunStream(ctx, name, args, opts)
+}
+
+func TestCloneAndSnapshotCommands(t *testing.T) {
+	const (
+		cloneRevision = "pool/branch/main/c1/r0"
+		existsCmd     = "zfs list -H -p -o name " + cloneRevision
+		missing       = "cannot open '" + cloneRevision + "': dataset does not exist"
+	)
+
+	config := Config{Pool: resources.NewPool("pool"), PreSnapshotSuffix: "_pre", OSUsername: "dblab"}
+
+	t.Run("clone is created with its mount point, then ownership is fixed", func(t *testing.T) {
+		runner := newRecordingRunner()
+		m := NewFSManager(failingRunner{recordingRunnerMock: runner, failOn: existsCmd, stderr: missing}, config)
+
+		require.NoError(t, m.CreateClone("main", "c1", "pool@snapshot_1", 0))
+
+		cloneCmd := "zfs clone -p -o mountpoint=" + m.Pool().CloneLocation("main", "c1", 0) + " pool@snapshot_1 " + cloneRevision
+		require.Len(t, runner.cmds, 2)
+		assert.Equal(t, cloneCmd, runner.cmds[0])
+		assert.True(t, strings.HasPrefix(runner.cmds[1], "bash -c 'if "), runner.cmds[1])
+		assert.Contains(t, runner.cmds[1], "chown")
+	})
+
+	t.Run("existing clone at the default revision is refused", func(t *testing.T) {
+		runner := newRecordingRunner()
+		runner.outputs[existsCmd] = cloneRevision + "\n"
+		m := NewFSManager(runner, config)
+
+		require.Error(t, m.CreateClone("main", "c1", "pool@snapshot_1", 0))
+		assert.Equal(t, []string{existsCmd}, runner.cmds)
+	})
+
+	t.Run("failed existence check is not read as a missing clone", func(t *testing.T) {
+		runner := newRecordingRunner()
+		m := NewFSManager(failingRunner{recordingRunnerMock: runner, failOn: existsCmd, stderr: "permission denied"}, config)
+
+		require.Error(t, m.CreateClone("main", "c1", "pool@snapshot_1", 0))
+		assert.Empty(t, runner.cmds)
+	})
+
+	t.Run("missing clone is not destroyed", func(t *testing.T) {
+		runner := newRecordingRunner()
+		m := NewFSManager(failingRunner{recordingRunnerMock: runner, failOn: existsCmd, stderr: missing}, config)
+
+		require.NoError(t, m.DestroyClone("main", "c1", 0))
+		assert.Empty(t, runner.cmds)
+	})
+
+	t.Run("last revision destroys the whole clone dataset", func(t *testing.T) {
+		runner := newRecordingRunner()
+		runner.outputs[existsCmd] = cloneRevision + "\n"
+		runner.outputs["zfs list -H -p -r -o origin pool/branch/main/c1"] = "-\npool@snapshot_1\n"
+		m := NewFSManager(runner, config)
+
+		require.NoError(t, m.DestroyClone("main", "c1", 0))
+		assert.Equal(t, "zfs destroy -r pool/branch/main/c1", runner.cmds[len(runner.cmds)-1])
+	})
+
+	t.Run("failed origins listing does not destroy the clone dataset", func(t *testing.T) {
+		const originsCmd = "zfs list -H -p -r -o origin pool/branch/main/c1"
+
+		runner := newRecordingRunner()
+		runner.outputs[existsCmd] = cloneRevision + "\n"
+		m := NewFSManager(failingRunner{recordingRunnerMock: runner, failOn: originsCmd, stderr: "permission denied"}, config)
+
+		require.Error(t, m.DestroyClone("main", "c1", 0))
+		assert.Equal(t, []string{existsCmd}, runner.cmds)
+	})
+
+	t.Run("origins of a missing dataset are empty, any other failure is an error", func(t *testing.T) {
+		const originsCmd = "zfs list -H -p -r -o origin pool/branch/main/c1"
+
+		notFound := failingRunner{recordingRunnerMock: newRecordingRunner(), failOn: originsCmd, stderr: "cannot open 'pool/branch/main/c1': dataset does not exist"}
+
+		origins, err := NewFSManager(notFound, config).GetDatasetOrigins("pool/branch/main/c1")
+		require.NoError(t, err)
+		assert.Empty(t, origins)
+
+		denied := failingRunner{recordingRunnerMock: newRecordingRunner(), failOn: originsCmd, stderr: "permission denied"}
+
+		_, err = NewFSManager(denied, config).GetDatasetOrigins("pool/branch/main/c1")
+		assert.Error(t, err)
+	})
+
+	t.Run("snapshot is created together with its data state properties", func(t *testing.T) {
+		runner := newRecordingRunner()
+		m := NewFSManager(runner, config)
+
+		name, err := m.CreateSnapshot("", "20250101000000_pre")
+		require.NoError(t, err)
+		assert.Equal(t, "pool@snapshot_20250101000000_pre", name)
+		assert.Contains(t, runner.cmds, "zfs snapshot -o dblab:datastateat=20250101000000 pool@snapshot_20250101000000_pre")
+
+		for _, cmd := range runner.cmds {
+			assert.False(t, strings.HasPrefix(cmd, "zfs set "), cmd)
+		}
+	})
+
+	t.Run("snapshot destroy takes dependents only when forced", func(t *testing.T) {
+		runner := newRecordingRunner()
+		m := NewFSManager(runner, config)
+
+		require.NoError(t, m.DestroySnapshot("pool@snapshot_1", thinclones.DestroyOptions{}))
+		require.NoError(t, m.DestroySnapshot("pool@snapshot_2", thinclones.DestroyOptions{Force: true}))
+		assert.Contains(t, runner.cmds, "zfs destroy pool@snapshot_1")
+		assert.Contains(t, runner.cmds, "zfs destroy -R pool@snapshot_2")
+	})
+
+	t.Run("active datasets are the pool snapshots that contain the dataset name", func(t *testing.T) {
+		runner := newRecordingRunner()
+		runner.outputs["zfs list -H -p -r -t snapshot -o name pool"] = "pool@snapshot_1\n" + cloneRevision + "@20250101\n"
+		m := NewFSManager(runner, config)
+
+		active, err := m.GetActiveDatasets(cloneRevision)
+		require.NoError(t, err)
+		assert.Equal(t, []string{cloneRevision + "@20250101"}, active)
+	})
+
+	t.Run("failed snapshot listing is not read as no active datasets", func(t *testing.T) {
+		runner := newRecordingRunner()
+		failing := failingRunner{recordingRunnerMock: runner, failOn: "zfs list -H -p -r -t snapshot -o name pool", stderr: "permission denied"}
+
+		_, err := NewFSManager(failing, config).GetActiveDatasets(cloneRevision)
+		assert.Error(t, err)
+	})
+}
+
+func TestReviewParentProperty(t *testing.T) {
+	const (
+		parent   = "pool@snapshot_1"
+		snapshot = "pool@snapshot_2"
+		clearCmd = "zfs set dle:parent=- " + snapshot
+	)
+
+	parentCmd := "zfs list -H -p -t snapshot -o " + strings.Join(repoColumns, ",") + " " + parent
+
+	tests := []struct {
+		name      string
+		stderr    string
+		wantClear bool
+	}{
+		{name: "missing parent clears the property", stderr: "cannot open '" + parent + "': dataset does not exist", wantClear: true},
+		{name: "any other failure keeps the property", stderr: "cannot open '" + parent + "': permission denied"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := newRecordingRunner()
+			runner.props[snapshot+":dle:parent"] = parent
+			m := NewFSManager(failingRunner{recordingRunnerMock: runner, failOn: parentCmd, stderr: tc.stderr}, Config{Pool: resources.NewPool("pool")})
+
+			m.reviewParentProperty(snapshot)
+
+			assert.Equal(t, tc.wantClear, slices.Contains(runner.cmds, clearCmd), runner.cmds)
+		})
+	}
+
+	t.Run("existing parent keeps the property", func(t *testing.T) {
+		runner := newRecordingRunner()
+		runner.props[snapshot+":dle:parent"] = parent
+		runner.outputs[parentCmd] = parent + strings.Repeat("\t-", len(repoColumns)-1) + "\n"
+
+		NewFSManager(runner, Config{Pool: resources.NewPool("pool")}).reviewParentProperty(snapshot)
+
+		assert.NotContains(t, runner.cmds, clearCmd)
+	})
+}
+
+func TestPoolMappings(t *testing.T) {
+	const mountDir = "/var/lib/postgresql/pools"
+
+	out := "pgclusters\t/var/lib/postgresql/pools\n" +
+		"pgclusters/dblab\t/var/lib/postgresql/pools/dblab\n" +
+		"pgclusters/pgcluster1\t/var/lib/postgresql/pools/pgcluster1\n" +
+		"pgclusters/pgcluster5\t/var/lib/postgresql/pools/pgcluster5/data\n" +
+		"datastore\t/var/lib/postgresql/pools/datastore\n" +
+		"datastore/clone_pre_20210729130000\t/var/lib/postgresql/pools/datastore/clones/clone_pre_20210729130000\n" +
+		"datastore/dblab_clone_6000\t/var/lib/postgresql/pools/datastore/clones/dblab_clone_6000\n" +
+		"shadow_pre\t/var/lib/postgresql/pools/shadow\n" +
+		"spaced\t/var/lib/postgresql/pools/my pool\n" +
+		"poolnext\t/var/lib/postgresql/pools/pool5\n"
+
+	t.Run("maps first-level mount directories to pool names", func(t *testing.T) {
+		poolMappings, err := PoolMappings(runnerMock{cmdOutput: out}, mountDir, "_pre")
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{
+			"dblab": "pgclusters/dblab", "pgcluster1": "pgclusters/pgcluster1", "datastore": "datastore", "my pool": "spaced", "pool5": "poolnext",
+		}, poolMappings)
+	})
+
+	t.Run("a failed listing is an error", func(t *testing.T) {
+		_, err := PoolMappings(runnerMock{err: errors.New("runner error")}, mountDir, "_pre")
+		assert.Error(t, err)
+	})
 }
 
 func TestBuildingCommands(t *testing.T) {
-	t.Run("Origin Command", func(t *testing.T) {
-		command := buildOriginCommand("testClone")
-		require.Equal(t, "zfs get -H -o value origin testClone", command)
-	})
-
-	t.Run("Snapshot Size Command", func(t *testing.T) {
-		command := buildSizeCommand("testSnapshot")
-		require.Equal(t, "zfs get -H -p -o value used testSnapshot", command)
-	})
-
 	t.Run("chown clone command", func(t *testing.T) {
 		command := chownCloneCommand("/mnt/pool/branch/main/c1/r0/data", "/mnt/pool/branch/main/c1/r0", "dblab")
 		require.Equal(t, "if [ \"$(stat -c '%u' '/mnt/pool/branch/main/c1/r0/data' 2>/dev/null)\" = "+
@@ -336,6 +638,20 @@ func TestBuildingCommands(t *testing.T) {
 		command := ensureOwnershipCommand("/mnt/pool/data", "dblab")
 		require.Equal(t, "if ! [ \"$(stat -c '%u' '/mnt/pool/data' 2>/dev/null)\" = "+
 			"\"$(id -u 'dblab' 2>/dev/null || echo nouid)\" ]; then chown -R 'dblab' '/mnt/pool/data'; fi", command)
+	})
+
+	t.Run("ownership commands stay valid shell behind a sudo prefix", func(t *testing.T) {
+		const sudoPrefix = "sudo --non-interactive "
+
+		scripts := []string{
+			chownCloneCommand("/mnt/pool/branch/main/c1/r0/data", "/mnt/pool/branch/main/c1/r0", "dblab"),
+			ensureOwnershipCommand("/mnt/pool/it's data", "dblab"),
+		}
+
+		for _, script := range scripts {
+			require.Error(t, exec.Command("bash", "-n", "-c", sudoPrefix+script).Run(), "a bare if statement cannot follow sudo")
+			require.NoError(t, exec.Command("bash", "-n", "-c", sudoPrefix+shellCommand(script)).Run(), script)
+		}
 	})
 }
 
@@ -416,16 +732,6 @@ test_pool/temporary	-`,
 			expectedDestroyed: []string{},
 		},
 		{
-			name: "malformed lines should be skipped",
-			input: `test_pool	-
-test_pool/branch
-invalid line without tabs
-test_pool/orphaned	-
-	-
-test_pool/valid	test_pool@snap1`,
-			expectedDestroyed: []string{},
-		},
-		{
 			name: "original example",
 			input: `test_dblab_pool	-
 test_dblab_pool/branch	-
@@ -462,7 +768,7 @@ test_pool/other/dataset	-`,
 		t.Run(tt.name, func(t *testing.T) {
 			fsManager := NewFSManager(runnerMock{}, Config{Pool: &resources.Pool{Name: "testPool"}})
 
-			destroyedDatasets := fsManager.getEmptyDatasets(tt.input)
+			destroyedDatasets := fsManager.getEmptyDatasets(parseOrigins(t, tt.input))
 
 			sort.Strings(destroyedDatasets)
 			sort.Strings(tt.expectedDestroyed)
@@ -506,9 +812,9 @@ func TestListAllBranches(t *testing.T) {
 			expected: []models.BranchEntity{{Name: "br1", Dataset: "pool", SnapshotID: "pool@snap1"}, {Name: "br2", Dataset: "pool", SnapshotID: "pool@snap1"}},
 		},
 		{
-			name:     "line with wrong column count is skipped",
-			output:   "single_field_no_tab\nbranch1\tpool@snap2",
-			expected: []models.BranchEntity{{Name: "branch1", Dataset: "pool", SnapshotID: "pool@snap2"}},
+			name:     "snapshot without a branch is skipped, a branch name with hyphens is kept",
+			output:   "-\tpool@snap1\n-dev-\tpool@snap2",
+			expected: []models.BranchEntity{{Name: "-dev-", Dataset: "pool", SnapshotID: "pool@snap2"}},
 		},
 		{
 			name:   "multiple lines with tabs",
@@ -522,7 +828,7 @@ func TestListAllBranches(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			m := Manager{runner: runnerMock{cmdOutput: tc.output}, config: Config{Pool: resources.NewPool("pool")}}
+			m := NewFSManager(runnerMock{cmdOutput: tc.output}, Config{Pool: resources.NewPool("pool")})
 
 			branches, err := m.ListAllBranches(nil)
 			require.NoError(t, err)
@@ -553,9 +859,9 @@ func TestListBranches(t *testing.T) {
 			expected: map[string]string{"main": "pool@snap with spaces"},
 		},
 		{
-			name:     "single-field line without tab is skipped",
-			output:   "no_tab_here\nmain\tpool@snap1",
-			expected: map[string]string{"main": "pool@snap1"},
+			name:     "snapshot without a branch is skipped, a branch name with hyphens is kept",
+			output:   "-\tpool@snap0\n-dev-\tpool@snap1",
+			expected: map[string]string{"-dev-": "pool@snap1"},
 		},
 		{
 			name:     "comma-separated branches map to same snapshot",
@@ -566,7 +872,7 @@ func TestListBranches(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			m := Manager{runner: runnerMock{cmdOutput: tc.output}, config: Config{Pool: resources.NewPool("pool")}}
+			m := NewFSManager(runnerMock{cmdOutput: tc.output}, Config{Pool: resources.NewPool("pool")})
 
 			branches, err := m.listBranches()
 			require.NoError(t, err)
@@ -597,12 +903,6 @@ func TestGetRepo(t *testing.T) {
 			wantBranches:  map[string]string{"main": "pool@snap1"},
 		},
 		{
-			name:          "line with fewer than expected fields is skipped",
-			output:        "pool@snap1\tparent1\tchild1\tmain\troot1\t20250101\t" + msg,
-			wantSnapshots: 0,
-			wantBranches:  map[string]string{},
-		},
-		{
 			name:          "base64 commit message decodes correctly",
 			output:        "pool@snap1\t-\t-\tmain\t-\t20250101\t" + msg + "\t-\t-\t-",
 			wantSnapshots: 1,
@@ -619,7 +919,7 @@ func TestGetRepo(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			m := Manager{runner: runnerMock{cmdOutput: tc.output}, config: Config{Pool: resources.NewPool("pool")}}
+			m := NewFSManager(runnerMock{cmdOutput: tc.output}, Config{Pool: resources.NewPool("pool")})
 
 			repo, err := m.getRepo(cmdCfg{pool: "pool"})
 			require.NoError(t, err)
@@ -656,7 +956,7 @@ func TestGetRepoProtection(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			m := Manager{runner: runnerMock{cmdOutput: tc.output}, config: Config{Pool: resources.NewPool("pool")}}
+			m := NewFSManager(runnerMock{cmdOutput: tc.output}, Config{Pool: resources.NewPool("pool")})
 
 			repo, err := m.getRepo(cmdCfg{pool: "pool"})
 			require.NoError(t, err)
@@ -706,7 +1006,7 @@ func TestGetSnapshotProperties(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			m := Manager{runner: runnerMock{cmdOutput: tc.output}, config: Config{Pool: resources.NewPool("pool")}}
+			m := NewFSManager(runnerMock{cmdOutput: tc.output}, Config{Pool: resources.NewPool("pool")})
 
 			props, err := m.GetSnapshotProperties("pool@snap1")
 			require.NoError(t, err)
@@ -718,13 +1018,27 @@ func TestGetSnapshotProperties(t *testing.T) {
 func TestGetSnapshotPropertiesMalformed(t *testing.T) {
 	msg := base64.StdEncoding.EncodeToString([]byte("test message"))
 
-	m := Manager{
-		runner: runnerMock{cmdOutput: "pool@snap1\tparent1\tchild1\tmain\troot1\t20250101\t" + msg},
-		config: Config{Pool: resources.NewPool("pool")},
-	}
+	m := NewFSManager(runnerMock{cmdOutput: "pool@snap1\tparent1\tchild1\tmain\troot1\t20250101\t" + msg},
+		Config{Pool: resources.NewPool("pool")})
 
 	_, err := m.GetSnapshotProperties("pool@snap1")
 	assert.Error(t, err)
+}
+
+func TestMalformedZFSOutputFailsTheRead(t *testing.T) {
+	m := NewFSManager(runnerMock{cmdOutput: "single_field_no_tab\nmain\tpool@snap1"}, Config{Pool: resources.NewPool("pool")})
+
+	_, err := m.ListAllBranches(nil)
+	assert.ErrorContains(t, err, "unexpected zfs output")
+
+	_, err = m.listBranches()
+	assert.ErrorContains(t, err, "unexpected zfs output")
+
+	_, err = m.getRepo(cmdCfg{pool: "pool"})
+	assert.ErrorContains(t, err, "unexpected zfs output")
+
+	_, err = m.readRootProperties()
+	assert.ErrorContains(t, err, "unexpected zfs output")
 }
 
 func TestVerifyBranchMetadata_MultiBranchSnapshot(t *testing.T) {
@@ -776,13 +1090,15 @@ func TestSplitBranches(t *testing.T) {
 }
 
 func TestGetBranchHeadSnapshots(t *testing.T) {
+	const originCmd = "zfs get -H -p -o name,property,value,source origin "
+
 	t.Run("pool-level branch heads are protected directly", func(t *testing.T) {
-		listCmd := `zfs list -H -t snapshot -o dle:branch,name -r testpool | grep -v "^-" | cat`
+		listCmd := "zfs list -H -p -r -t snapshot -o dle:branch,name testpool"
 
 		m := NewFSManager(multiRunnerMock{
 			outputs: map[string]string{
-				listCmd:                               "main\ttestpool@snapshot_20250101_pre\n",
-				"zfs get -H -o value origin testpool": "-\n",
+				listCmd:                "main\ttestpool@snapshot_20250101_pre\n",
+				originCmd + "testpool": "testpool\torigin\t-\t-\n",
 			},
 		}, Config{Pool: resources.NewPool("testpool")})
 
@@ -792,13 +1108,13 @@ func TestGetBranchHeadSnapshots(t *testing.T) {
 	})
 
 	t.Run("clone-level branch heads protect both snapshot and origin", func(t *testing.T) {
-		listCmd := `zfs list -H -t snapshot -o dle:branch,name -r testpool | grep -v "^-" | cat`
+		listCmd := "zfs list -H -p -r -t snapshot -o dle:branch,name testpool"
 		cloneDataset := "testpool/branch/main/clone_pre_20250101/r0"
 
 		m := NewFSManager(multiRunnerMock{
 			outputs: map[string]string{
-				listCmd: "feature\t" + cloneDataset + "@snap_20250101\n",
-				"zfs get -H -o value origin " + cloneDataset: "testpool@snapshot_20250101_pre\n",
+				listCmd:                  "feature\t" + cloneDataset + "@snap_20250101\n",
+				originCmd + cloneDataset: cloneDataset + "\torigin\ttestpool@snapshot_20250101_pre\t-\n",
 			},
 		}, Config{Pool: resources.NewPool("testpool")})
 
@@ -809,7 +1125,7 @@ func TestGetBranchHeadSnapshots(t *testing.T) {
 	})
 
 	t.Run("list branches error returns error", func(t *testing.T) {
-		listCmd := `zfs list -H -t snapshot -o dle:branch,name -r testpool | grep -v "^-" | cat`
+		listCmd := "zfs list -H -p -r -t snapshot -o dle:branch,name testpool"
 
 		m := NewFSManager(multiRunnerMock{
 			errs: map[string]error{listCmd: errors.New("zfs error")},
@@ -823,7 +1139,7 @@ func TestGetBranchHeadSnapshots(t *testing.T) {
 
 func TestReadRootProperties(t *testing.T) {
 	t.Run("parses single and multiple roots", func(t *testing.T) {
-		listCmd := "zfs list -H -t snapshot -o name,dle:root -r pool"
+		listCmd := "zfs list -H -p -r -t snapshot -o name,dle:root pool"
 		m := NewFSManager(multiRunnerMock{
 			outputs: map[string]string{
 				listCmd: "pool@snap1\t-\npool@snap2\tfeature\npool@snap3\t-\npool@snap4\tbr1,br2\n",
@@ -839,7 +1155,7 @@ func TestReadRootProperties(t *testing.T) {
 	})
 
 	t.Run("returns empty map when no roots set", func(t *testing.T) {
-		listCmd := "zfs list -H -t snapshot -o name,dle:root -r pool"
+		listCmd := "zfs list -H -p -r -t snapshot -o name,dle:root pool"
 		m := NewFSManager(multiRunnerMock{
 			outputs: map[string]string{listCmd: "pool@snap1\t-\npool@snap2\t-\n"},
 		}, Config{Pool: resources.NewPool("pool")})
@@ -850,7 +1166,7 @@ func TestReadRootProperties(t *testing.T) {
 	})
 
 	t.Run("returns error on runner failure", func(t *testing.T) {
-		listCmd := "zfs list -H -t snapshot -o name,dle:root -r pool"
+		listCmd := "zfs list -H -p -r -t snapshot -o name,dle:root pool"
 		m := NewFSManager(multiRunnerMock{
 			errs: map[string]error{listCmd: errors.New("zfs error")},
 		}, Config{Pool: resources.NewPool("pool")})
@@ -874,7 +1190,7 @@ func TestVerifyBranchMetadata_CrossBranchLinks(t *testing.T) {
 		{ID: "pool@snap1", Branch: "main"},
 	}
 
-	listCmd := "zfs list -H -t snapshot -o name,dle:root -r pool"
+	listCmd := "zfs list -H -p -r -t snapshot -o name,dle:root pool"
 	runner.outputs[listCmd] = "pool@snap1\t-\npool@snap_f1\t-\npool@snap2\tfeature\npool@snap3\t-\n"
 
 	err := m.VerifyBranchMetadata()
@@ -970,7 +1286,7 @@ func TestVerifyBranchMetadata_SkipsUnchangedProperties(t *testing.T) {
 	assert.Equal(t, "pool@snap2", runner.props["pool@snap1:dle:child"])
 
 	// Pre-populate bulk read output with already-correct values so the second run can diff.
-	pcCmd := "zfs list -H -t snapshot -o name,dle:parent,dle:child -r pool"
+	pcCmd := "zfs list -H -p -r -t snapshot -o name,dle:parent,dle:child pool"
 	runner.outputs[pcCmd] = "pool@snap2\tpool@snap1\t-\npool@snap1\t-\tpool@snap2\n"
 	runner.cmds = nil
 

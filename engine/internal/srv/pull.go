@@ -23,6 +23,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/pull"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util"
@@ -449,7 +450,7 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sendArgs, err := pull.BuildSendArgs(plan)
+	sendOptions, err := pull.BuildSendOptions(plan)
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
 		return
@@ -459,9 +460,7 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 	pull.ApplyManifestHeaders(w.Header(), manifest, plan.Mode)
 	w.WriteHeader(http.StatusOK)
 
-	if _, err := svc.StreamRunner.RunStream(r.Context(), "zfs", sendArgs, runners.StreamOptions{
-		Stdout: w,
-	}); err != nil {
+	if _, err := zfscmd.New(svc.StreamRunner).Send(r.Context(), sendOptions, w, zfscmd.Progress{}); err != nil {
 		log.Err("pull stream failed:", err)
 	}
 }

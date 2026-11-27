@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -37,6 +38,17 @@ type fakeZFSSnap struct {
 	props map[string]string
 }
 
+func (f *fakeZFSRunner) RunStream(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+	out, err := f.Run(name + " " + strings.Join(args, " "))
+	if err != nil {
+		return &runners.StreamResult{Stderr: out}, err
+	}
+
+	_, _ = io.WriteString(opts.Stdout, out)
+
+	return &runners.StreamResult{}, nil
+}
+
 func (f *fakeZFSRunner) Run(cmd string, _ ...bool) (string, error) {
 	f.cmds = append(f.cmds, cmd)
 
@@ -48,7 +60,7 @@ func (f *fakeZFSRunner) Run(cmd string, _ ...bool) (string, error) {
 	case strings.HasPrefix(cmd, "zfs list -Ho name,mountpoint -t filesystem"):
 		return fmt.Sprintf("%s\t%s\n", f.poolName, path.Join(f.mountDir, f.poolName)), nil
 
-	case strings.HasPrefix(cmd, "zfs list -H -p -t snapshot -d 1"):
+	case strings.HasPrefix(cmd, "zfs list -H -p -d 1 -t snapshot -s createtxg"):
 		fields := strings.Fields(cmd)
 		dataset := fields[len(fields)-1]
 
@@ -124,7 +136,7 @@ func (f *fakeZFSRunner) Run(cmd string, _ ...bool) (string, error) {
 	}
 }
 
-func newCheckpointTestProvisioner(t *testing.T, mode string, runner runners.Runner, ops *checkpointOps) (*Provisioner, *resources.Pool) {
+func newCheckpointTestProvisioner(t *testing.T, mode string, runner runners.CommandRunner, ops *checkpointOps) (*Provisioner, *resources.Pool) {
 	t.Helper()
 
 	mountDir := t.TempDir()
@@ -227,7 +239,7 @@ func TestCheckpointProvisionerOperations(t *testing.T) {
 	})
 
 	t.Run("rejects non-ZFS pool", func(t *testing.T) {
-		p, _ := newCheckpointTestProvisioner(t, "ext4", &stubRunner{}, nil)
+		p, _ := newCheckpointTestProvisioner(t, "ext4", &fakeZFSRunner{}, nil)
 
 		_, err := p.CreateCheckpoint(session, clone, models.CheckpointCreateRequest{Name: "cp1"})
 		assert.ErrorIs(t, err, errCheckpointsUnsupported)

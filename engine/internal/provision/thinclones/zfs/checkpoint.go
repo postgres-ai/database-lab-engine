@@ -5,6 +5,7 @@
 package zfs
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"regexp"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
@@ -30,18 +32,27 @@ const (
 	// maxCheckpointMessageLen keeps the encoded message well below the 8 KiB limit of a ZFS user property value.
 	maxCheckpointMessageLen = 1024
 
-	checkpointListColumns = 8
+	nameColumn                = "name"
+	checkpointCreationColumn  = "creation"
+	checkpointCreationSortKey = "createtxg"
+	checkpointEnabled         = "true"
 )
 
 var (
-	// checkpointNameRe is the only accepted shape of a checkpoint name. Names are embedded in shell commands, so the
-	// allowed set excludes every shell metacharacter and whitespace.
+	// checkpointColumns are the properties read for every snapshot of a clone dataset.
+	checkpointColumns = []string{
+		nameColumn, checkpointCreationColumn, checkpointProp, checkpointNameProp, checkpointAutoProp,
+		checkpointMsgProp, checkpointTimeProp, checkpointPGMajorProp,
+	}
+
+	// checkpointNameRe is the only accepted shape of a checkpoint name. A name becomes part of a ZFS snapshot name
+	// and of API paths, so the allowed set is a subset of what ZFS accepts in a snapshot name, without whitespace.
 	checkpointNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
-	// checkpointDatasetRe accepts ZFS filesystem names without a snapshot part and without shell metacharacters.
+	// checkpointDatasetRe accepts ZFS filesystem names without a snapshot part.
 	checkpointDatasetRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$`)
 
-	// checkpointPGMajorRe accepts PostgreSQL major version strings (e.g. "16", "17", "9.6") without shell metacharacters.
+	// checkpointPGMajorRe accepts PostgreSQL major version strings (e.g. "16", "17", "9.6").
 	checkpointPGMajorRe = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
 
 	// ErrInvalidCheckpointName reports a checkpoint name outside the accepted pattern.
@@ -162,8 +173,8 @@ func (m *Manager) CreateCheckpoint(cloneDataset string, opts CheckpointOptions) 
 
 	createdAt := time.Now().UTC()
 
-	if out, err := m.runner.Run(createCheckpointCommand(snapshotName, opts, createdAt)); err != nil {
-		return models.Checkpoint{}, fmt.Errorf("failed to create checkpoint snapshot: %w. Out: %v", err, out)
+	if err := m.zfs.Snapshot(context.Background(), snapshotName, checkpointProperties(opts, createdAt)); err != nil {
+		return models.Checkpoint{}, fmt.Errorf("failed to create checkpoint snapshot: %w", err)
 	}
 
 	return models.Checkpoint{
@@ -177,23 +188,24 @@ func (m *Manager) CreateCheckpoint(cloneDataset string, opts CheckpointOptions) 
 	}, nil
 }
 
-func createCheckpointCommand(snapshotName string, opts CheckpointOptions, createdAt time.Time) string {
+func checkpointProperties(opts CheckpointOptions, createdAt time.Time) map[string]string {
 	pgMajor := opts.PGMajor
 	if pgMajor == "" {
 		pgMajor = empty
 	}
 
-	return fmt.Sprintf("zfs snapshot -o %s=true -o %s=%s -o %s=%t -o %s=%s -o %s=%s -o %s=%s %s",
-		checkpointProp,
-		checkpointNameProp, opts.Name,
-		checkpointAutoProp, opts.Auto,
-		checkpointMsgProp, encodeCheckpointMessage(opts.Message),
-		checkpointTimeProp, createdAt.Format(time.RFC3339Nano),
-		checkpointPGMajorProp, pgMajor,
-		snapshotName)
+	return map[string]string{
+		checkpointProp:        checkpointEnabled,
+		checkpointNameProp:    opts.Name,
+		checkpointAutoProp:    strconv.FormatBool(opts.Auto),
+		checkpointMsgProp:     encodeCheckpointMessage(opts.Message),
+		checkpointTimeProp:    createdAt.Format(time.RFC3339Nano),
+		checkpointPGMajorProp: pgMajor,
+	}
 }
 
-// encodeCheckpointMessage turns free text into a shell-safe value: base64 output holds only [A-Za-z0-9+/=].
+// encodeCheckpointMessage turns free text into a single-line value: base64 output holds only [A-Za-z0-9+/=],
+// so a message can never break the line-per-snapshot output it is read back from.
 func encodeCheckpointMessage(message string) string {
 	if message == "" {
 		return empty
@@ -273,10 +285,8 @@ func (m *Manager) RewindCheckpoint(cloneDataset, name string) (models.Checkpoint
 		return models.Checkpoint{}, err
 	}
 
-	cmd := "zfs rollback -r " + checkpoint.SnapshotID
-
-	if out, err := m.runner.Run(cmd, true); err != nil {
-		return models.Checkpoint{}, fmt.Errorf("failed to roll back to checkpoint: %w. Out: %v", err, out)
+	if err := m.zfs.Rollback(context.Background(), checkpoint.SnapshotID, true); err != nil {
+		return models.Checkpoint{}, fmt.Errorf("failed to roll back to checkpoint: %w", err)
 	}
 
 	log.Msg(fmt.Sprintf("clone dataset %s rolled back to checkpoint %s", cloneDataset, name))
@@ -291,10 +301,8 @@ func (m *Manager) DeleteCheckpoint(cloneDataset, name string) error {
 		return err
 	}
 
-	cmd := "zfs destroy " + snapshots[idx].name
-
-	if out, err := m.runner.Run(cmd); err != nil {
-		return fmt.Errorf("failed to destroy checkpoint: %w. Out: %v", err, out)
+	if err := m.zfs.Destroy(context.Background(), snapshots[idx].name, zfscmd.DestroyTarget); err != nil {
+		return fmt.Errorf("failed to destroy checkpoint: %w", err)
 	}
 
 	return nil
@@ -333,61 +341,68 @@ func findSnapshot(snapshots []datasetSnapshot, snapshotName string) int {
 // listDatasetSnapshots lists the direct snapshots of cloneDataset in creation order. createtxg orders snapshots
 // taken within the same second, which the creation property cannot.
 func (m *Manager) listDatasetSnapshots(cloneDataset string) ([]datasetSnapshot, error) {
-	cmd := fmt.Sprintf("zfs list -H -p -t snapshot -d 1 -s createtxg -o name,creation,%s,%s,%s,%s,%s,%s %s",
-		checkpointProp, checkpointNameProp, checkpointAutoProp, checkpointMsgProp, checkpointTimeProp, checkpointPGMajorProp, cloneDataset)
-
-	out, err := m.runner.Run(cmd, false)
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{
+		Scope:   zfscmd.Scope{Targets: []string{cloneDataset}, Types: []zfscmd.DatasetType{zfscmd.TypeSnapshot}, Depth: 1},
+		Columns: checkpointColumns,
+		Sort:    []zfscmd.SortKey{{Property: checkpointCreationSortKey}},
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to list snapshots of %s: %w. Out: %v", cloneDataset, err, out)
+		return nil, fmt.Errorf("failed to list snapshots of %s: %w", cloneDataset, err)
 	}
 
-	return parseDatasetSnapshots(cloneDataset, out), nil
+	return datasetSnapshots(cloneDataset, records)
 }
 
-func parseDatasetSnapshots(cloneDataset, out string) []datasetSnapshot {
-	snapshots := make([]datasetSnapshot, 0)
+func datasetSnapshots(cloneDataset string, records []zfscmd.Record) ([]datasetSnapshot, error) {
+	snapshots := make([]datasetSnapshot, 0, len(records))
 	prefix := cloneDataset + "@"
 
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		fields := strings.Split(line, "\t")
-		if len(fields) != checkpointListColumns || !strings.HasPrefix(fields[0], prefix) {
+	for _, record := range records {
+		row := record.Reader()
+		name, enabled := row.Value(nameColumn), row.Value(checkpointProp) == checkpointEnabled
+
+		if err := row.Err(); err != nil {
+			return nil, err
+		}
+
+		if !strings.HasPrefix(name, prefix) {
 			continue
 		}
 
-		snapshot := datasetSnapshot{name: fields[0]}
-		snapshot.checkpoint = fields[2] == "true" && strings.HasPrefix(fields[0], prefix+CheckpointPrefix)
+		snapshot := datasetSnapshot{name: name}
+		snapshot.checkpoint = enabled && strings.HasPrefix(name, prefix+CheckpointPrefix)
 
 		if snapshot.checkpoint {
-			snapshot.meta = checkpointFromFields(cloneDataset, fields)
+			snapshot.meta = checkpointFromRecord(cloneDataset, row)
+		}
+
+		if err := row.Err(); err != nil {
+			return nil, err
 		}
 
 		snapshots = append(snapshots, snapshot)
 	}
 
-	return snapshots
+	return snapshots, nil
 }
 
-func checkpointFromFields(cloneDataset string, fields []string) models.Checkpoint {
-	name := strings.TrimPrefix(fields[0], cloneDataset+"@"+CheckpointPrefix)
+// checkpointFromRecord reads the checkpoint metadata; a failed read is kept by row.
+func checkpointFromRecord(cloneDataset string, row *zfscmd.Reader) models.Checkpoint {
+	snapshotName := row.Value(nameColumn)
 
-	createdAt, err := time.Parse(time.RFC3339Nano, fields[6])
+	createdAt, err := time.Parse(time.RFC3339Nano, row.Value(checkpointTimeProp))
 	if err != nil {
-		createdAt = parseUnixSeconds(fields[1])
-	}
-
-	pgMajor := fields[7]
-	if pgMajor == empty {
-		pgMajor = ""
+		createdAt = parseUnixSeconds(row.Value(checkpointCreationColumn))
 	}
 
 	return models.Checkpoint{
-		Name:       name,
-		SnapshotID: fields[0],
+		Name:       strings.TrimPrefix(snapshotName, cloneDataset+"@"+CheckpointPrefix),
+		SnapshotID: snapshotName,
 		Dataset:    cloneDataset,
 		CreatedAt:  models.NewLocalTime(createdAt),
-		Message:    decodeCheckpointMessage(fields[5]),
-		Auto:       fields[4] == "true",
-		PGMajor:    pgMajor,
+		Message:    decodeCheckpointMessage(row.Value(checkpointMsgProp)),
+		Auto:       row.Value(checkpointAutoProp) == checkpointEnabled,
+		PGMajor:    row.Value(checkpointPGMajorProp),
 	}
 }
 

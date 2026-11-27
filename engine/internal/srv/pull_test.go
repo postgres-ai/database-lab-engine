@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -55,6 +56,17 @@ type stubStreamRunner struct {
 }
 
 func (r *stubStreamRunner) RunStream(
+	ctx context.Context,
+	name string,
+	args []string,
+	opts runners.StreamOptions,
+) (*runners.StreamResult, error) {
+	return withUnsetGetDefault(name, args, opts, func(opts runners.StreamOptions) (*runners.StreamResult, error) {
+		return r.runStream(ctx, name, args, opts)
+	})
+}
+
+func (r *stubStreamRunner) runStream(
 	ctx context.Context,
 	name string,
 	args []string,
@@ -451,19 +463,19 @@ func TestResolvePullManifest_DefaultMetadataPopulation(t *testing.T) {
 
 	stub := &stubStreamRunner{
 		handler: func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-			if name == "zpool" && len(args) >= 5 && args[0] == "get" {
-				_, _ = io.WriteString(opts.Stdout, "feature@lz4_compress\tactive\nfeature@bookmarks\tenabled\n")
+			if name == "zpool" && isZFSGet(args, "all") {
+				_, _ = io.WriteString(opts.Stdout, zfsGetPairs(zfsTarget(args), "feature@lz4_compress\tactive\nfeature@bookmarks\tenabled\n"))
 				return &runners.StreamResult{}, nil
 			}
-			if name == "zfs" && len(args) >= 5 && args[0] == "list" && args[4] == "snapshot" {
+			if name == "zfs" && isZFSList(args, "snapshot") {
 				_, _ = io.WriteString(opts.Stdout, "9001\tdblab_pool/dataset_1@snap_01\t1700000100\n9002\tdblab_pool/dataset_1@snap_02\t1700000200\n")
 				return &runners.StreamResult{}, nil
 			}
-			if name == "zfs" && len(args) >= 6 && args[0] == "get" && args[5] == "guid" {
-				_, _ = io.WriteString(opts.Stdout, "9002\n")
+			if name == "zfs" && isZFSGet(args, "guid") {
+				_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "guid", "9002"))
 				return &runners.StreamResult{}, nil
 			}
-			if name == "zfs" && len(args) >= 7 && args[0] == "get" && args[6] == "all" {
+			if name == "zfs" && isZFSGet(args, "all") {
 				props := strings.Join([]string{
 					"dle:branch\tmain",
 					"dle:masked_only\ttrue",
@@ -471,11 +483,11 @@ func TestResolvePullManifest_DefaultMetadataPopulation(t *testing.T) {
 					"dle:pg_minor\t2",
 					"dblab:datastateat\t20261126020000",
 				}, "\n")
-				_, _ = io.WriteString(opts.Stdout, props)
+				_, _ = io.WriteString(opts.Stdout, zfsGetPairs(zfsTarget(args), props))
 				return &runners.StreamResult{}, nil
 			}
-			if name == "zfs" && len(args) >= 5 && args[0] == "get" && args[4] == "clones" {
-				_, _ = io.WriteString(opts.Stdout, "-\n")
+			if name == "zfs" && isZFSGet(args, "clones") {
+				_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "clones", "-"))
 				return &runners.StreamResult{}, nil
 			}
 			return &runners.StreamResult{}, nil
@@ -516,7 +528,7 @@ func TestPullRoutes_BackgroundHoldCleanup(t *testing.T) {
 	var released bool
 	stub := &stubStreamRunner{
 		handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-			if len(args) >= 5 && args[0] == "list" && args[4] == "snapshot" {
+			if isZFSList(args, "snapshot") {
 				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool/dataset_1@snap_old\t1700000100\n")
 				return &runners.StreamResult{}, nil
 			}
@@ -713,16 +725,16 @@ func TestPullRoutes_SyncEndpoint(t *testing.T) {
 
 	localStub := &stubStreamRunner{
 		handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-			if len(args) >= 5 && args[0] == "list" && args[4] == "snapshot" {
+			if isZFSList(args, "snapshot") {
 				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool/dataset_1@snap_01\t1700000100\n")
 				return &runners.StreamResult{}, nil
 			}
-			if len(args) >= 7 && args[0] == "get" && args[6] == "dle:branch" {
-				_, _ = io.WriteString(opts.Stdout, "local_pool/dataset_1@snap_01\tmain\n")
+			if isZFSGet(args, "dle:branch") {
+				_, _ = io.WriteString(opts.Stdout, zfsGetRow("local_pool/dataset_1@snap_01", "dle:branch", "main"))
 				return &runners.StreamResult{}, nil
 			}
-			if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
-				_, _ = io.WriteString(opts.Stdout, "-\n")
+			if isZFSGet(args, "receive_resume_token") {
+				_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", "-"))
 				return &runners.StreamResult{}, nil
 			}
 			if len(args) >= 1 && args[0] == "receive" {
@@ -873,8 +885,8 @@ func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
 					receivedPayload = string(data)
 					return &runners.StreamResult{BytesIn: int64(len(data))}, err
 				}
-				if len(args) >= 7 && args[0] == "get" && args[6] == "dle:branch" {
-					_, _ = io.WriteString(opts.Stdout, "cloud_pool/dataset_1@snap_prev\tagent-feature\n")
+				if isZFSGet(args, "dle:branch") {
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow("cloud_pool/dataset_1@snap_prev", "dle:branch", "agent-feature"))
 					return &runners.StreamResult{}, nil
 				}
 				if len(args) >= 3 && args[0] == "set" {
@@ -1069,8 +1081,8 @@ func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
 				if len(args) >= 1 && args[0] == "receive" {
 					return &runners.StreamResult{BytesIn: 4096}, io.ErrUnexpectedEOF
 				}
-				if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
-					_, _ = io.WriteString(opts.Stdout, resumableTok+"\n")
+				if isZFSGet(args, "receive_resume_token") {
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", resumableTok))
 					return &runners.StreamResult{}, nil
 				}
 				return &runners.StreamResult{}, nil
@@ -1163,8 +1175,8 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 				remoteReceived = string(data)
 				return &runners.StreamResult{BytesIn: int64(len(data))}, err
 			}
-			if len(args) >= 7 && args[0] == "get" && args[6] == "dle:branch" {
-				_, _ = io.WriteString(opts.Stdout, "cloud_pool/dataset_1@snap_01\tagent-work\n")
+			if isZFSGet(args, "dle:branch") {
+				_, _ = io.WriteString(opts.Stdout, zfsGetRow("cloud_pool/dataset_1@snap_01", "dle:branch", "agent-work"))
 				return &runners.StreamResult{}, nil
 			}
 			if len(args) >= 3 && args[0] == "set" {
@@ -1439,8 +1451,8 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 
 		stub := &stubStreamRunner{
 			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-				if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
-					_, _ = io.WriteString(opts.Stdout, crossPoolTok+"\n")
+				if isZFSGet(args, "receive_resume_token") {
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", crossPoolTok))
 					return &runners.StreamResult{}, nil
 				}
 				if len(args) >= 1 && args[0] == "receive" {
@@ -1510,4 +1522,65 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 		assert.Equal(t, "main", prov.ParentBranch)
 		assert.Equal(t, "18.1", prov.PGVersion)
 	})
+}
+
+// isZFSGet reports whether args is a "get" that asks for exactly this property list.
+func isZFSGet(args []string, property string) bool {
+	return len(args) > 2 && args[0] == "get" && args[len(args)-2] == property
+}
+
+// isZFSList reports whether args is a "list" of the given dataset type.
+func isZFSList(args []string, datasetType string) bool {
+	return len(args) > 0 && args[0] == "list" && slices.Contains(args, datasetType)
+}
+
+// zfsTarget returns the dataset a command is addressed to.
+func zfsTarget(args []string) string {
+	return args[len(args)-1]
+}
+
+// zfsGetRow formats one line of "get -H -o name,property,value,source".
+func zfsGetRow(target, property, value string) string {
+	return target + "\t" + property + "\t" + value + "\tlocal\n"
+}
+
+// zfsGetPairs turns "property<TAB>value" lines into the get rows of target.
+func zfsGetPairs(target, pairs string) string {
+	var b strings.Builder
+
+	for _, line := range strings.Split(strings.TrimSpace(pairs), "\n") {
+		property, value, _ := strings.Cut(line, "\t")
+		b.WriteString(zfsGetRow(target, property, value))
+	}
+
+	return b.String()
+}
+
+// withUnsetGetDefault runs a fake command and, like zfs, answers a "zfs get" of one dataset with
+// a row per property even when nothing is set: a get the fake left unanswered reads as unset.
+func withUnsetGetDefault(
+	name string,
+	args []string,
+	opts runners.StreamOptions,
+	run func(runners.StreamOptions) (*runners.StreamResult, error),
+) (*runners.StreamResult, error) {
+	if name != "zfs" || len(args) < 3 || args[0] != "get" || slices.Contains(args, "-r") || opts.Stdout == nil {
+		return run(opts)
+	}
+
+	var buf bytes.Buffer
+
+	out := opts.Stdout
+	opts.Stdout = &buf
+
+	res, err := run(opts)
+	if err == nil && buf.Len() == 0 && args[len(args)-2] != "all" {
+		for _, property := range strings.Split(args[len(args)-2], ",") {
+			buf.WriteString(zfsTarget(args) + "\t" + property + "\t-\t-\n")
+		}
+	}
+
+	_, _ = out.Write(buf.Bytes())
+
+	return res, err
 }

@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 )
 
 const (
@@ -23,7 +24,6 @@ const (
 	zpoolFeaturePrefix    = "feature@"
 	zpoolFeatureActive    = "active"
 	zpoolFeatureEnabled   = "enabled"
-	minZPoolPropFields    = 2
 	minGlibcDigits        = 2
 	minImagePGVersionSubs = 2
 	minImageMinorSubs     = 3
@@ -107,36 +107,27 @@ func DetectZFSFeatures(
 		return nil, nil
 	}
 
-	var stdout bytes.Buffer
-
-	_, err := runner.RunStream(ctx, "zpool", []string{"get", "-H", "-o", "property,value", "all", rootPool}, runners.StreamOptions{
-		Stdout: &stdout,
-	})
+	properties, err := zfscmd.New(runner).PoolGet(ctx, rootPool, allProperties)
 	if err != nil {
 		return nil, err
 	}
 
-	return ParseZFSFeatures(stdout.String(), activeOnly), nil
-}
+	values := make(map[string]string, len(properties))
 
-// ParseZFSFeatures parses `zpool get -H -o property,value all <pool>` output.
-func ParseZFSFeatures(raw string, activeOnly bool) []string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil
+	for _, property := range properties {
+		values[property.Name] = property.Raw
 	}
 
-	lines := strings.Split(trimmed, "\n")
-	features := make([]string, 0, len(lines))
+	return SelectZFSFeatures(values, activeOnly), nil
+}
 
-	for _, line := range lines {
-		fields := strings.Split(strings.TrimSpace(line), "\t")
-		if len(fields) < minZPoolPropFields {
-			continue
-		}
+// SelectZFSFeatures picks the feature flags out of pool properties, keyed by property name.
+// With activeOnly it keeps the active features, otherwise the enabled ones as well.
+func SelectZFSFeatures(poolProperties map[string]string, activeOnly bool) []string {
+	features := make([]string, 0, len(poolProperties))
 
-		prop := strings.TrimSpace(fields[0])
-		val := strings.ToLower(strings.TrimSpace(fields[1]))
+	for prop, raw := range poolProperties {
+		val := strings.ToLower(strings.TrimSpace(raw))
 
 		if !strings.HasPrefix(prop, zpoolFeaturePrefix) {
 			continue
@@ -210,12 +201,12 @@ func DetectBRTSubclones(
 		return false
 	}
 
-	out, err := runZFSOutput(ctx, runner, "get", "-H", "-o", "value", "clones", snapshotName)
+	clones, err := zfscmd.New(runner).GetValue(ctx, snapshotName, clonesColumn)
 	if err != nil {
 		return false
 	}
 
-	return HasBRTCloneNames(out)
+	return HasBRTCloneNames(clones)
 }
 
 // HasBRTCloneNames reports whether a comma-separated ZFS clones property lists any BRT subclone dataset.

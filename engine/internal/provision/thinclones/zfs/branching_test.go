@@ -1,7 +1,6 @@
 package zfs
 
 import (
-	"strings"
 	"testing"
 	"time"
 
@@ -80,13 +79,12 @@ func TestGetProtection(t *testing.T) {
 
 func TestListProtection(t *testing.T) {
 	runner := newRecordingRunner()
-	// the property list must precede the dataset, matching real `zfs get` syntax.
-	cmd := "zfs get -H -o name,property,value -s local -t snapshot -r dle:protected_till,dle:delete_at pool"
-	runner.outputs[cmd] = "pool@snap1\tdle:protected_till\t2026-06-17T14:30:00Z\n" +
-		"pool@snap1\tdle:delete_at\t-\n" +
-		"pool@snap2\tdle:delete_at\t2026-06-18T00:00:00Z\n"
+	cmd := "zfs get -H -p -o name,property,value,source -r -t snapshot -s local dle:protected_till,dle:delete_at pool"
+	runner.outputs[cmd] = "pool@snap1\tdle:protected_till\t2026-06-17T14:30:00Z\tlocal\n" +
+		"pool@snap1\tdle:delete_at\t-\tlocal\n" +
+		"pool@snap2\tdle:delete_at\t2026-06-18T00:00:00Z\tlocal\n"
 
-	m := Manager{runner: runner, config: Config{Pool: resources.NewPool("pool")}}
+	m := NewFSManager(runner, Config{Pool: resources.NewPool("pool")})
 
 	protection, err := m.ListProtection()
 	require.NoError(t, err)
@@ -96,7 +94,7 @@ func TestListProtection(t *testing.T) {
 	assert.Empty(t, protection["pool@snap1"].DeleteAt)
 	assert.Equal(t, "2026-06-18T00:00:00Z", protection["pool@snap2"].DeleteAt)
 	assert.Empty(t, protection["pool@snap2"].ProtectedTill)
-	assert.Contains(t, runner.cmds, cmd, "ListProtection must place the property list before the dataset")
+	assert.Contains(t, runner.cmds, cmd)
 }
 
 func TestDestroyBranchDataset(t *testing.T) {
@@ -118,29 +116,16 @@ func TestGetProtectedSnapshots(t *testing.T) {
 	past := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 
 	runner := newRecordingRunner()
-	cmd := "zfs get -H -o name,property,value -s local -t snapshot -r dle:protected_till,dle:delete_at pool"
-	runner.outputs[cmd] = "pool@snap1\tdle:protected_till\t" + future + "\n" +
-		"pool@snap2\tdle:protected_till\t" + past + "\n" +
-		"pool@snap3\tdle:delete_at\t2026-06-18T00:00:00Z\n"
+	cmd := "zfs get -H -p -o name,property,value,source -r -t snapshot -s local dle:protected_till,dle:delete_at pool"
+	runner.outputs[cmd] = "pool@snap1\tdle:protected_till\t" + future + "\tlocal\n" +
+		"pool@snap2\tdle:protected_till\t" + past + "\tlocal\n" +
+		"pool@snap3\tdle:delete_at\t2026-06-18T00:00:00Z\tlocal\n"
 
-	m := Manager{runner: runner, config: Config{Pool: resources.NewPool("pool")}}
+	m := NewFSManager(runner, Config{Pool: resources.NewPool("pool")})
 
 	protected, err := m.getProtectedSnapshots()
 	require.NoError(t, err)
 	assert.Equal(t, []string{"pool@snap1"}, protected)
-}
-
-func TestExcludeBusySnapshots(t *testing.T) {
-	t.Run("empty list returns empty filter", func(t *testing.T) {
-		assert.Equal(t, "", excludeBusySnapshots(nil))
-	})
-
-	t.Run("escapes regex metacharacters", func(t *testing.T) {
-		out := excludeBusySnapshots([]string{"pool@snap.1", "pool@snap+2"})
-		assert.True(t, strings.HasPrefix(out, "| grep -Ev '"))
-		assert.Contains(t, out, `pool@snap\.1`)
-		assert.Contains(t, out, `pool@snap\+2`)
-	})
 }
 
 func TestProtectionTimestampRoundTrip(t *testing.T) {
@@ -157,5 +142,24 @@ func TestProtectionTimestampRoundTrip(t *testing.T) {
 
 	parsed, err := time.Parse(time.RFC3339, props.ProtectedTill)
 	require.NoError(t, err)
-	assert.True(t, original.Equal(parsed), "round-trip must not corrupt the timestamp via the trailing - trim")
+	assert.True(t, original.Equal(parsed))
+}
+
+func TestPropertyValuesKeepHyphens(t *testing.T) {
+	runner := newRecordingRunner()
+	m := NewFSManager(runner, Config{Pool: resources.NewPool("pool")})
+
+	require.NoError(t, m.AddBranchProp("-dev-", "pool@snap1"))
+	require.NoError(t, m.AddBranchProp("feature-", "pool@snap1"))
+
+	value, err := m.getProperty(branchProp, "pool@snap1")
+	require.NoError(t, err)
+	assert.Equal(t, "-dev-,feature-", value)
+
+	require.NoError(t, m.DeleteBranchProp("-dev-", "pool@snap1"))
+	require.NoError(t, m.DeleteBranchProp("feature-", "pool@snap1"))
+
+	value, err = m.getProperty(branchProp, "pool@snap1")
+	require.NoError(t, err)
+	assert.Empty(t, value, "a property cleared to - reads as unset")
 }

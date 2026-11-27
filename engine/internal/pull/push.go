@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -458,7 +459,7 @@ func (s *Syncer) streamPushToRemote(
 	sendPlan models.PullPlan,
 	plannedDataset string,
 ) (*models.PushReceiveResult, int64, error) {
-	sendArgs, err := BuildSendArgs(sendPlan)
+	sendOptions, err := BuildSendOptions(sendPlan)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -498,9 +499,7 @@ func (s *Syncer) streamPushToRemote(
 	sendCh := make(chan sendOutcome, 1)
 
 	go func() {
-		res, runErr := s.StreamRunner.RunStream(sendCtx, "zfs", sendArgs, runners.StreamOptions{
-			Stdout: pw,
-		})
+		res, runErr := zfscmd.New(s.StreamRunner).Send(sendCtx, sendOptions, pw, zfscmd.Progress{})
 		if runErr != nil {
 			_ = pw.CloseWithError(runErr)
 		} else {

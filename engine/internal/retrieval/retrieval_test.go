@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/zfs"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/config"
@@ -597,19 +599,18 @@ type zfsStubRunner struct {
 	poolNames []string
 }
 
-func (r *zfsStubRunner) Run(cmd string, _ ...bool) (string, error) {
-	if len(r.poolNames) > 0 && len(cmd) >= 8 && cmd[:8] == "zfs list" {
-		if len(cmd) >= 25 && cmd[:25] == "zfs list -Ho name,mountpo" {
-			out := ""
-			for _, name := range r.poolNames {
-				out += fmt.Sprintf("%s\t%s\n", name, path.Join(r.mountDir, name))
-			}
+func (r *zfsStubRunner) Run(string, ...bool) (string, error) {
+	return "", nil
+}
 
-			return out, nil
+func (r *zfsStubRunner) RunStream(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+	if slices.Contains(args, "name,mountpoint") {
+		for _, name := range r.poolNames {
+			_, _ = fmt.Fprintf(opts.Stdout, "%s\t%s\n", name, path.Join(r.mountDir, name))
 		}
 	}
 
-	return "", nil
+	return &runners.StreamResult{}, nil
 }
 
 func newRunTestRetrieval(t *testing.T, poolName string) (*Retrieval, *pool.Manager) {

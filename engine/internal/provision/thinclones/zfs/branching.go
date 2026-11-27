@@ -5,13 +5,13 @@
 package zfs
 
 import (
-	"bytes"
+	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"strings"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/branching"
@@ -25,8 +25,10 @@ const (
 	messageProp       = "dle:message"
 	protectedTillProp = "dle:protected_till"
 	deleteAtProp      = "dle:delete_at"
-	branchSep         = ","
-	empty             = "-"
+	empty             = zfscmd.Unset
+	clonesColumn      = "clones"
+	originColumn      = "origin"
+	localSource       = "local"
 )
 
 type cmdCfg struct {
@@ -62,7 +64,7 @@ func (m *Manager) InitBranching() error {
 		return fmt.Errorf("failed to read snapshot property: %w", err)
 	}
 
-	if latestBranchProperty != "" && latestBranchProperty != "-" {
+	if latestBranchProperty != "" {
 		log.Dbg("data branching is already initialized")
 
 		return nil
@@ -198,7 +200,7 @@ func (m *Manager) VerifyBranchMetadata() error {
 
 		childVal := empty
 		if c, ok := children[sn.ID]; ok {
-			childVal = strings.Join(c, branchSep)
+			childVal = branching.JoinPropertySet(c)
 		}
 
 		cur := existing[sn.ID]
@@ -248,28 +250,35 @@ type parentChild struct {
 	child  string
 }
 
-// readParentChildProperties reads dle:parent and dle:child for all snapshots in one zfs call.
-func (m *Manager) readParentChildProperties() (map[string]parentChild, error) {
-	cmd := fmt.Sprintf("zfs list -H -t snapshot -o name,%s,%s -r %s", parentProp, childProp, m.Pool().Name)
+// snapshotsOf selects every snapshot below the given datasets.
+func snapshotsOf(datasets ...string) zfscmd.Scope {
+	return zfscmd.Scope{Targets: datasets, Types: []zfscmd.DatasetType{zfscmd.TypeSnapshot}, Recursive: true}
+}
 
-	out, err := m.runner.Run(cmd)
+// snapshotScope selects one snapshot.
+func snapshotScope(snapshotName string) zfscmd.Scope {
+	return zfscmd.Scope{Targets: []string{snapshotName}, Types: []zfscmd.DatasetType{zfscmd.TypeSnapshot}}
+}
+
+// readParentChildProperties reads dle:parent and dle:child for all snapshots in one zfs call.
+// Values are kept as zfs prints them, so an unset property compares equal to the "-" written for it.
+func (m *Manager) readParentChildProperties() (map[string]parentChild, error) {
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{
+		Scope:   snapshotsOf(m.Pool().Name),
+		Columns: []string{nameColumn, parentProp, childProp},
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to read parent/child properties: %w", err)
 	}
 
-	result := make(map[string]parentChild)
+	result := make(map[string]parentChild, len(records))
 
-	const expectedColumns = 3
+	for _, record := range records {
+		row := record.Reader()
+		result[row.Raw(nameColumn)] = parentChild{parent: row.Raw(parentProp), child: row.Raw(childProp)}
 
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		fields := strings.SplitN(line, "\t", expectedColumns)
-		if len(fields) != expectedColumns {
-			continue
-		}
-
-		result[fields[0]] = parentChild{
-			parent: fields[1],
-			child:  fields[2],
+		if err := row.Err(); err != nil {
+			return nil, err
 		}
 	}
 
@@ -278,33 +287,26 @@ func (m *Manager) readParentChildProperties() (map[string]parentChild, error) {
 
 // readRootProperties reads dle:root for all snapshots in the pool.
 func (m *Manager) readRootProperties() (map[string][]string, error) {
-	cmd := fmt.Sprintf("zfs list -H -t snapshot -o name,%s -r %s", rootProp, m.Pool().Name)
-
-	out, err := m.runner.Run(cmd)
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{
+		Scope:   snapshotsOf(m.Pool().Name),
+		Columns: []string{nameColumn, rootProp},
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to read root properties: %w", err)
 	}
 
 	roots := make(map[string][]string)
 
-	const expectedColumns = 2
+	for _, record := range records {
+		row := record.Reader()
+		name, branches := row.Raw(nameColumn), branching.SplitPropertySet(row.Raw(rootProp))
 
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		fields := strings.SplitN(line, "\t", expectedColumns)
-		if len(fields) != expectedColumns {
-			continue
+		if err := row.Err(); err != nil {
+			return nil, err
 		}
 
-		rootVal := fields[1]
-		if rootVal == "" || rootVal == empty {
-			continue
-		}
-
-		for _, br := range strings.Split(rootVal, branchSep) {
-			br = strings.TrimSpace(br)
-			if br != "" && br != empty {
-				roots[fields[0]] = append(roots[fields[0]], br)
-			}
+		if len(branches) > 0 {
+			roots[name] = branches
 		}
 	}
 
@@ -325,24 +327,7 @@ func appendUnique(slice []string, val string) []string {
 // Snapshots with no branch tag (empty or "-") default to the main branch to maintain
 // consistency with InitBranching, which assigns untagged snapshots to the default branch.
 func splitBranches(branch string) []string {
-	if branch == "" || branch == empty {
-		return []string{branching.DefaultBranch}
-	}
-
-	if !strings.Contains(branch, branchSep) {
-		return []string{branch}
-	}
-
-	branches := make([]string, 0)
-
-	for _, b := range strings.Split(branch, branchSep) {
-		b = strings.TrimSpace(b)
-
-		if b != "" && b != empty {
-			branches = append(branches, b)
-		}
-	}
-
+	branches := branching.SplitPropertySet(branch)
 	if len(branches) == 0 {
 		return []string{branching.DefaultBranch}
 	}
@@ -352,14 +337,8 @@ func splitBranches(branch string) []string {
 
 // CreateBranch clones data as a new branch.
 func (m *Manager) CreateBranch(branchName, snapshotID string) error {
-	// zfs clone -p pool@snapshot_20221019094237 pool/branch/001-branch
-	cmd := []string{
-		"zfs clone -p", snapshotID, branchName,
-	}
-
-	out, err := m.runner.Run(strings.Join(cmd, " "))
-	if err != nil {
-		return fmt.Errorf("zfs clone error: %w. Out: %v", err, out)
+	if err := m.zfs.Clone(context.Background(), snapshotID, branchName, zfscmd.CreateOptions{Parents: true}); err != nil {
+		return fmt.Errorf("zfs clone error: %w", err)
 	}
 
 	return nil
@@ -367,55 +346,8 @@ func (m *Manager) CreateBranch(branchName, snapshotID string) error {
 
 // Snapshot takes a snapshot of the current data state.
 func (m *Manager) Snapshot(snapshotName string) error {
-	cmd := []string{
-		"zfs snapshot ", snapshotName,
-	}
-
-	out, err := m.runner.Run(strings.Join(cmd, " "))
-	if err != nil {
-		return fmt.Errorf("zfs snapshot error: %w. Out: %v", err, out)
-	}
-
-	return nil
-}
-
-// Move sends and receives snapshot diff.
-func (m *Manager) Move(baseSnap, currentSnap, target string) error {
-	cmd := fmt.Sprintf(
-		"zfs send -I %s %s | zfs receive -F %s", baseSnap, currentSnap, target,
-	)
-
-	out, err := m.runner.Run(cmd)
-	if err != nil {
-		return fmt.Errorf("zfs moving snapshot error: %w. Out: %v", err, out)
-	}
-
-	return nil
-}
-
-// Rename renames clone.
-func (m *Manager) Rename(oldName, newName string) error {
-	cmd := []string{
-		"zfs rename -p", oldName, newName,
-	}
-
-	out, err := m.runner.Run(strings.Join(cmd, " "))
-	if err != nil {
-		return fmt.Errorf("zfs renaming error: %w. Out: %v", err, out)
-	}
-
-	return nil
-}
-
-// SetMountpoint sets clone mount point.
-func (m *Manager) SetMountpoint(path, name string) error {
-	cmd := []string{
-		"zfs set", "mountpoint=" + path, name,
-	}
-
-	out, err := m.runner.Run(strings.Join(cmd, " "))
-	if err != nil {
-		return fmt.Errorf("zfs mountpoint error: %w. Out: %v", err, out)
+	if err := m.zfs.Snapshot(context.Background(), snapshotName, nil); err != nil {
+		return fmt.Errorf("zfs snapshot error: %w", err)
 	}
 
 	return nil
@@ -428,89 +360,71 @@ func (m *Manager) ListBranches() (map[string]string, error) {
 
 // ListAllBranches lists all branches.
 func (m *Manager) ListAllBranches(poolList []string) ([]models.BranchEntity, error) {
-	poolFilter := ""
+	scope := zfscmd.Scope{Types: []zfscmd.DatasetType{zfscmd.TypeSnapshot}}
 
 	if len(poolList) > 0 {
-		poolFilter += "-r " + strings.Join(poolList, " ")
+		scope = snapshotsOf(poolList...)
 	}
 
-	cmd := fmt.Sprintf(
-		// Get all ZFS snapshots (-t) with options (-o) without output headers (-H).
-		// Excluding snapshots without "dle:branch" property ("grep -v").
-		`zfs list -H -t snapshot -S %s -o %s,name %s | grep -v "^-" | cat`, dataStateAtLabel, branchProp, poolFilter,
-	)
-
-	out, err := m.runner.Run(cmd)
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{
+		Scope:   scope,
+		Columns: []string{branchProp, nameColumn},
+		Sort:    []zfscmd.SortKey{{Property: dataStateAtLabel, Descending: true}},
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to list branches: %w. Out: %v", err, out)
+		return nil, fmt.Errorf("failed to list branches: %w", err)
 	}
 
 	branches := make([]models.BranchEntity, 0)
-	lines := strings.Split(strings.TrimSpace(out), "\n")
 
-	const expectedColumns = 2
+	for _, record := range records {
+		row := record.Reader()
+		snapshotID, branchNames := row.Raw(nameColumn), branching.SplitPropertySet(row.Raw(branchProp))
 
-	for _, line := range lines {
-		fields := strings.SplitN(line, "\t", expectedColumns)
-
-		if len(fields) != expectedColumns {
-			continue
+		if err := row.Err(); err != nil {
+			return nil, err
 		}
 
-		dataset := branching.ParseBaseDatasetFromSnapshot(fields[1])
+		dataset := branching.ParseBaseDatasetFromSnapshot(snapshotID)
 
-		if !strings.Contains(fields[0], branchSep) {
-			branches = append(branches, models.BranchEntity{Name: fields[0], Dataset: dataset, SnapshotID: fields[1]})
-			continue
-		}
-
-		for _, branchName := range strings.Split(fields[0], branchSep) {
-			branches = append(branches, models.BranchEntity{Name: branchName, Dataset: dataset, SnapshotID: fields[1]})
+		for _, branchName := range branchNames {
+			branches = append(branches, models.BranchEntity{Name: branchName, Dataset: dataset, SnapshotID: snapshotID})
 		}
 	}
 
 	return branches, nil
 }
 
+// listBranches maps every branch of the pool to the snapshot that carries its dle:branch tag.
 func (m *Manager) listBranches() (map[string]string, error) {
-	cmd := fmt.Sprintf(
-		// Get ZFS snapshots (-t) with options (-o) without output headers (-H) filtered by pool (-r).
-		// Excluding snapshots without "dle:branch" property ("grep -v").
-		`zfs list -H -t snapshot -o %s,name -r %s | grep -v "^-" | cat`, branchProp, m.Pool().Name,
-	)
-
-	out, err := m.runner.Run(cmd)
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{
+		Scope:   snapshotsOf(m.Pool().Name),
+		Columns: []string{branchProp, nameColumn},
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to list branches: %w. Out: %v", err, out)
+		return nil, fmt.Errorf("failed to list branches: %w", err)
 	}
 
 	branches := make(map[string]string)
-	lines := strings.Split(strings.TrimSpace(out), "\n")
 
-	const expectedColumns = 2
+	for _, record := range records {
+		row := record.Reader()
+		snapshotID, branchNames := row.Raw(nameColumn), branching.SplitPropertySet(row.Raw(branchProp))
 
-	for _, line := range lines {
-		fields := strings.SplitN(line, "\t", expectedColumns)
-
-		if len(fields) != expectedColumns {
-			continue
+		if err := row.Err(); err != nil {
+			return nil, err
 		}
 
-		if !strings.Contains(fields[0], branchSep) {
-			branches[fields[0]] = fields[1]
-			continue
-		}
-
-		for _, branchName := range strings.Split(fields[0], branchSep) {
-			branches[branchName] = fields[1]
+		for _, branchName := range branchNames {
+			branches[branchName] = snapshotID
 		}
 	}
 
 	return branches, nil
 }
 
-var repoFields = []any{
-	"name", parentProp, childProp, branchProp, rootProp, dataStateAtLabel, messageProp, "clones",
+var repoColumns = []string{
+	nameColumn, parentProp, childProp, branchProp, rootProp, dataStateAtLabel, messageProp, clonesColumn,
 	protectedTillProp, deleteAtProp,
 }
 
@@ -525,75 +439,62 @@ func (m *Manager) GetAllRepo() (*models.Repo, error) {
 }
 
 func (m *Manager) getRepo(cmdCfg cmdCfg) (*models.Repo, error) {
-	strFields := bytes.TrimRight(bytes.Repeat([]byte(`%s,`), len(repoFields)), ",")
-
-	// Get ZFS snapshots (-t) with options (-o) without output headers (-H) filtered by pool (-r).
-	format := `zfs list -H -t snapshot -o ` + string(strFields)
-	args := repoFields
+	scope := zfscmd.Scope{Types: []zfscmd.DatasetType{zfscmd.TypeSnapshot}}
 
 	if cmdCfg.pool != "" {
-		format += " -r %s"
-
-		args = append(args, cmdCfg.pool)
+		scope = snapshotsOf(cmdCfg.pool)
 	}
 
-	out, err := m.runner.Run(fmt.Sprintf(format, args...))
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{Scope: scope, Columns: repoColumns})
 	if err != nil {
-		return nil, fmt.Errorf("failed to list branches: %w. Out: %v", err, out)
+		return nil, fmt.Errorf("failed to list branches: %w", err)
 	}
-
-	lines := strings.Split(strings.TrimSpace(out), "\n")
 
 	repo := models.NewRepo()
 
-	for _, line := range lines {
-		fields := strings.SplitN(line, "\t", len(repoFields))
+	for _, record := range records {
+		row := record.Reader()
+		snapshotID := row.Raw(nameColumn)
 
-		if len(fields) != len(repoFields) {
-			log.Dbg(fmt.Sprintf("Skip invalid line: %#v\n", line))
-
+		if IsCheckpointSnapshot(snapshotID) {
 			continue
 		}
 
-		if IsCheckpointSnapshot(fields[0]) {
-			continue
-		}
+		dataset, _, _ := strings.Cut(snapshotID, "@")
 
-		dataset, _, _ := strings.Cut(fields[0], "@")
-
-		protected, protectedTill, err := models.ParseProtectedTill(strings.Trim(fields[8], empty))
+		protected, protectedTill, err := models.ParseProtectedTill(row.Value(protectedTillProp))
 		if err != nil {
 			log.Warn(err)
 		}
 
-		deleteAt, err := models.ParseDeleteAt(strings.Trim(fields[9], empty))
+		deleteAt, err := models.ParseDeleteAt(row.Value(deleteAtProp))
 		if err != nil {
 			log.Warn(err)
 		}
 
 		snDetail := models.SnapshotDetails{
-			ID:            fields[0],
-			Parent:        fields[1],
-			Child:         unwindField(fields[2]),
-			Branch:        unwindField(fields[3]),
-			Root:          unwindField(fields[4]),
-			DataStateAt:   strings.Trim(fields[5], empty),
-			Message:       decodeCommitMessage(fields[6]),
+			ID:            snapshotID,
+			Parent:        row.Raw(parentProp),
+			Child:         branching.SplitPropertySet(row.Raw(childProp)),
+			Branch:        branching.SplitPropertySet(row.Raw(branchProp)),
+			Root:          branching.SplitPropertySet(row.Raw(rootProp)),
+			DataStateAt:   row.Value(dataStateAtLabel),
+			Message:       decodeCommitMessage(row.Raw(messageProp)),
 			Dataset:       dataset,
-			Clones:        unwindField(fields[7]),
+			Clones:        branching.SplitPropertySet(row.Raw(clonesColumn)),
 			Protected:     protected,
 			ProtectedTill: protectedTill,
 			DeleteAt:      deleteAt,
 		}
 
-		repo.Snapshots[fields[0]] = snDetail
+		if err := row.Err(); err != nil {
+			return nil, err
+		}
 
-		for _, sn := range snDetail.Branch {
-			if sn == "" {
-				continue
-			}
+		repo.Snapshots[snapshotID] = snDetail
 
-			repo.Branches[sn] = fields[0]
+		for _, branchName := range snDetail.Branch {
+			repo.Branches[branchName] = snapshotID
 		}
 	}
 
@@ -614,60 +515,34 @@ func decodeCommitMessage(field string) string {
 	return string(decodedString)
 }
 
-func unwindField(field string) []string {
-	trimValue := strings.Trim(field, empty)
-
-	if len(trimValue) == 0 {
-		return nil
-	}
-
-	if !strings.Contains(field, branchSep) {
-		return []string{trimValue}
-	}
-
-	items := make([]string, 0)
-	for _, item := range strings.Split(field, branchSep) {
-		items = append(items, strings.Trim(item, empty))
-	}
-
-	return items
-}
-
 // GetSnapshotProperties get custom snapshot properties.
 func (m *Manager) GetSnapshotProperties(snapshotName string) (thinclones.SnapshotProperties, error) {
-	strFields := bytes.TrimRight(bytes.Repeat([]byte(`%s,`), len(repoFields)), ",")
-
-	// Get ZFS snapshot (-t) with options (-o) without output headers (-H) filtered by snapshot.
-	format := `zfs list -H -t snapshot -o ` + string(strFields) + ` %s`
-
-	args := append(repoFields, snapshotName)
-
-	out, err := m.runner.Run(fmt.Sprintf(format, args...))
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{Scope: snapshotScope(snapshotName), Columns: repoColumns})
 	if err != nil {
-		log.Dbg(out)
-
 		return thinclones.SnapshotProperties{}, err
 	}
 
-	fields := strings.SplitN(strings.TrimSpace(out), "\t", len(repoFields))
-
-	if len(fields) != len(repoFields) {
-		log.Dbg("Retrieved fields values:", fields)
-
-		return thinclones.SnapshotProperties{}, errors.New("some snapshot properties could not be retrieved")
+	if len(records) != 1 {
+		return thinclones.SnapshotProperties{}, fmt.Errorf("expected one snapshot %s, zfs listed %d", snapshotName, len(records))
 	}
 
+	row := records[0].Reader()
+
 	properties := thinclones.SnapshotProperties{
-		Name:          strings.Trim(fields[0], empty),
-		Parent:        strings.Trim(fields[1], empty),
-		Child:         strings.Trim(fields[2], empty),
-		Branch:        strings.Trim(fields[3], empty),
-		Root:          strings.Trim(fields[4], empty),
-		DataStateAt:   strings.Trim(fields[5], empty),
-		Message:       decodeCommitMessage(fields[6]),
-		Clones:        strings.Trim(fields[7], empty),
-		ProtectedTill: strings.Trim(fields[8], empty),
-		DeleteAt:      strings.Trim(fields[9], empty),
+		Name:          row.Raw(nameColumn),
+		Parent:        row.Value(parentProp),
+		Child:         row.Value(childProp),
+		Branch:        row.Value(branchProp),
+		Root:          row.Value(rootProp),
+		DataStateAt:   row.Value(dataStateAtLabel),
+		Message:       decodeCommitMessage(row.Raw(messageProp)),
+		Clones:        row.Value(clonesColumn),
+		ProtectedTill: row.Value(protectedTillProp),
+		DeleteAt:      row.Value(deleteAtProp),
+	}
+
+	if err := row.Err(); err != nil {
+		return thinclones.SnapshotProperties{}, err
 	}
 
 	return properties, nil
@@ -787,16 +662,14 @@ func (m *Manager) KeepRelation(snapshotName string) error {
 	return nil
 }
 
+// addToSet adds value to a set property of the snapshot.
 func (m *Manager) addToSet(property, snapshot, value string) error {
 	original, err := m.getProperty(property, snapshot)
 	if err != nil {
 		return err
 	}
 
-	dirtyList := append(strings.Split(original, branchSep), value)
-	uniqueList := unique(dirtyList)
-
-	return m.setProperty(property, strings.Join(uniqueList, branchSep), snapshot)
+	return m.setProperty(property, branching.AddToPropertySet(original, value), snapshot)
 }
 
 // deleteFromSet deletes specific value from snapshot property.
@@ -806,47 +679,27 @@ func (m *Manager) deleteFromSet(prop, branch, snapshotName string) error {
 		return err
 	}
 
-	originalList := strings.Split(propertyValue, branchSep)
-	resultList := make([]string, 0, len(originalList)-1)
-
-	for _, item := range originalList {
-		if item != branch {
-			resultList = append(resultList, item)
-		}
-	}
-
-	value := strings.Join(resultList, branchSep)
-
-	if value == "" {
-		value = empty
-	}
-
-	return m.setProperty(prop, value, snapshotName)
+	return m.setProperty(prop, branching.RemoveFromPropertySet(propertyValue, branch), snapshotName)
 }
 
+// getProperty reads one property and returns an empty string when it is unset.
 func (m *Manager) getProperty(property, snapshotName string) (string, error) {
-	cmd := fmt.Sprintf("zfs get -H -o value %s %s", property, snapshotName)
-
-	out, err := m.runner.Run(cmd)
+	value, err := m.zfs.GetValue(context.Background(), snapshotName, property)
 	if err != nil {
-		return "", fmt.Errorf("error when trying to get property: %w. Out: %v", err, out)
+		return "", fmt.Errorf("error when trying to get property: %w", err)
 	}
-
-	value := strings.Trim(strings.TrimSpace(out), "-")
 
 	return value, nil
 }
 
+// setProperty writes one property. An empty value is stored as "-", which reads back as unset.
 func (m *Manager) setProperty(property, value, snapshotName string) error {
 	if value == "" {
 		value = empty
 	}
 
-	cmd := fmt.Sprintf("zfs set %s=%q %s", property, value, snapshotName)
-
-	out, err := m.runner.Run(cmd)
-	if err != nil {
-		return fmt.Errorf("error when trying to set property: %w. Out: %v", err, out)
+	if err := m.zfs.Set(context.Background(), snapshotName, map[string]string{property: value}); err != nil {
+		return fmt.Errorf("error when trying to set property: %w", err)
 	}
 
 	return nil
@@ -868,18 +721,19 @@ func (m *Manager) SetDeleteAt(value, target string) error {
 // dataset in a single zfs call. Inherited values are excluded (-s local) so a branch-level
 // property is not reported for nested clones or snapshots that merely inherit it.
 func (m *Manager) GetProtection(target string) (thinclones.ProtectionProperties, error) {
-	cmd := fmt.Sprintf("zfs get -H -o property,value -s local %s,%s %s", protectedTillProp, deleteAtProp, target)
-
-	out, err := m.runner.Run(cmd)
+	properties, err := m.zfs.Get(context.Background(), zfscmd.GetOptions{
+		Scope:      zfscmd.Scope{Targets: []string{target}},
+		Properties: []string{protectedTillProp, deleteAtProp},
+		Sources:    []string{localSource},
+	})
 	if err != nil {
-		return thinclones.ProtectionProperties{}, fmt.Errorf("failed to get protection properties: %w. Out: %v", err, out)
+		return thinclones.ProtectionProperties{}, fmt.Errorf("failed to get protection properties: %w", err)
 	}
 
 	props := thinclones.ProtectionProperties{}
 
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		property, value, _ := strings.Cut(line, "\t")
-		setProtectionField(&props, property, strings.Trim(value, empty))
+	for _, property := range properties {
+		setProtectionField(&props, property.Name, property.Value())
 	}
 
 	return props, nil
@@ -889,27 +743,21 @@ func (m *Manager) GetProtection(target string) (thinclones.ProtectionProperties,
 // pool, keyed by snapshot name, in a single zfs call. Inherited values are excluded
 // (-s local), so callers do not read each entity separately.
 func (m *Manager) ListProtection() (map[string]thinclones.ProtectionProperties, error) {
-	cmd := fmt.Sprintf("zfs get -H -o name,property,value -s local -t snapshot -r %s,%s %s",
-		protectedTillProp, deleteAtProp, m.Pool().Name)
-
-	out, err := m.runner.Run(cmd)
+	properties, err := m.zfs.Get(context.Background(), zfscmd.GetOptions{
+		Scope:      snapshotsOf(m.Pool().Name),
+		Properties: []string{protectedTillProp, deleteAtProp},
+		Sources:    []string{localSource},
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to list protection properties: %w. Out: %v", err, out)
+		return nil, fmt.Errorf("failed to list protection properties: %w", err)
 	}
 
 	result := make(map[string]thinclones.ProtectionProperties)
 
-	const namePropertyValueColumns = 3
-
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		fields := strings.SplitN(line, "\t", namePropertyValueColumns)
-		if len(fields) != namePropertyValueColumns {
-			continue
-		}
-
-		props := result[fields[0]]
-		setProtectionField(&props, fields[1], strings.Trim(fields[2], empty))
-		result[fields[0]] = props
+	for _, property := range properties {
+		props := result[property.Dataset]
+		setProtectionField(&props, property.Name, property.Value())
+		result[property.Dataset] = props
 	}
 
 	return result, nil
@@ -925,32 +773,10 @@ func setProtectionField(props *thinclones.ProtectionProperties, property, value 
 	}
 }
 
-func unique(originalList []string) []string {
-	keys := make(map[string]struct{}, 0)
-	branchList := make([]string, 0, len(originalList))
-
-	for _, item := range originalList {
-		if _, ok := keys[item]; !ok {
-			if item == "" || item == "-" {
-				continue
-			}
-
-			keys[item] = struct{}{}
-
-			branchList = append(branchList, item)
-		}
-	}
-
-	return branchList
-}
-
 // Reset rollbacks data to ZFS snapshot.
 func (m *Manager) Reset(snapshotID string, _ thinclones.ResetOptions) error {
-	// zfs rollback pool@snapshot_20221019094237
-	cmd := fmt.Sprintf("zfs rollback %s", snapshotID)
-
-	if out, err := m.runner.Run(cmd, true); err != nil {
-		return fmt.Errorf("failed to rollback a snapshot: %w. Out: %v", err, out)
+	if err := m.zfs.Rollback(context.Background(), snapshotID, false); err != nil {
+		return fmt.Errorf("failed to rollback a snapshot: %w", err)
 	}
 
 	return nil

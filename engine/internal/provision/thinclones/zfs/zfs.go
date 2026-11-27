@@ -6,23 +6,24 @@
 package zfs
 
 import (
+	"context"
 	"encoding/base64"
+	stderrors "errors"
 	"fmt"
 	"path"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/pkg/errors"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util"
@@ -30,9 +31,18 @@ import (
 )
 
 const (
-	headerOffset        = 1
 	dataStateAtLabel    = "dblab:datastateat"
 	isRoughStateAtLabel = "dblab:isroughdsa"
+	roughStateAtValue   = "1"
+
+	mountpointColumn = "mountpoint"
+	usedColumn       = "used"
+	creationColumn   = "creation"
+
+	// cloneMarker is the part of a dataset name that keeps its snapshots out of retention cleanup.
+	cloneMarker = "clone"
+	// physicalSnapshotSuffix ends the names of the snapshots that retention cleanup removes in physical mode.
+	physicalSnapshotSuffix = "_pre"
 
 	// PoolMode defines the zfs filesystem name.
 	PoolMode = "zfs"
@@ -135,8 +145,20 @@ type ListEntry struct {
 type setFunc func(s string) error
 
 type setTuple struct {
-	field   string
+	column  string
 	setFunc setFunc
+}
+
+// datasetOrigin is a filesystem and the snapshot it was cloned from; origin is "-" when it is not a clone.
+type datasetOrigin struct {
+	dataset string
+	origin  string
+}
+
+// poolMount is a filesystem and its mount point.
+type poolMount struct {
+	name       string
+	mountpoint string
 }
 
 // EmptyPoolError defines an error when storage pool has no available elements.
@@ -158,6 +180,7 @@ func (e *EmptyPoolError) Error() string {
 // Manager describes a filesystem manager for ZFS.
 type Manager struct {
 	runner    runners.Runner
+	zfs       *zfscmd.Client
 	cfgMu     sync.RWMutex
 	config    Config
 	mu        *sync.Mutex
@@ -171,10 +194,12 @@ type Config struct {
 	OSUsername        string
 }
 
-// NewFSManager creates a new Manager instance for ZFS.
-func NewFSManager(runner runners.Runner, config Config) *Manager {
+// NewFSManager creates a new Manager instance for ZFS. zfs commands run through the runner as argument
+// vectors; the shell interface of the runner is used only for the ownership commands.
+func NewFSManager(runner runners.CommandRunner, config Config) *Manager {
 	m := Manager{
 		runner:    runner,
+		zfs:       zfscmd.New(runner),
 		config:    config,
 		mu:        &sync.Mutex{},
 		snapshots: make([]resources.Snapshot, 0),
@@ -226,15 +251,19 @@ func (m *Manager) CreateClone(branchName, cloneName, snapshotID string, revision
 	cloneMountLocation := m.Pool().CloneLocation(branchName, cloneName, revision)
 	cloneDataDir := m.Pool().ClonePath(branchName, cloneName, revision)
 
-	cmd := fmt.Sprintf("zfs clone -p -o mountpoint=%s %s %s && %s",
-		cloneMountLocation, snapshotID, cloneMountName,
-		chownCloneCommand(cloneDataDir, cloneMountLocation, m.Config().OSUsername))
+	cloneOptions := zfscmd.CreateOptions{Parents: true, Properties: map[string]string{mountpointColumn: cloneMountLocation}}
+
+	if err := m.zfs.Clone(context.Background(), snapshotID, cloneMountName, cloneOptions); err != nil {
+		return fmt.Errorf("zfs clone error: %w", err)
+	}
+
+	cmd := shellCommand(chownCloneCommand(cloneDataDir, cloneMountLocation, m.Config().OSUsername))
 
 	log.Dbg(cmd)
 
 	out, err := m.runner.Run(cmd)
 	if err != nil {
-		return errors.Wrapf(err, "zfs clone error. Out: %v", out)
+		return errors.Wrapf(err, "failed to set clone ownership. Out: %v", out)
 	}
 
 	return nil
@@ -244,7 +273,7 @@ func (m *Manager) CreateClone(branchName, cloneName, snapshotID string, revision
 // only when it is not already owned by that user. Running it once while preparing a snapshot lets
 // every clone created from that snapshot inherit correct ownership and skip the recursive walk.
 func (m *Manager) EnsureDataOwnership(dataDir string) error {
-	cmd := ensureOwnershipCommand(dataDir, m.Config().OSUsername)
+	cmd := shellCommand(ensureOwnershipCommand(dataDir, m.Config().OSUsername))
 
 	log.Dbg(cmd)
 
@@ -254,6 +283,12 @@ func (m *Manager) EnsureDataOwnership(dataDir string) error {
 	}
 
 	return nil
+}
+
+// shellCommand wraps a compound shell command into one simple command. The runner puts sudo in front of
+// the line it is given, and sudo runs a program, not shell syntax such as an if statement.
+func shellCommand(script string) string {
+	return "bash -c " + runners.Quote(script)
 }
 
 // ownedByUserCondition returns a shell test that succeeds when path is owned by osUsername. The
@@ -300,7 +335,11 @@ func (m *Manager) DestroyClone(branchName, cloneName string, revision int) error
 	}
 
 	cloneDataset := m.Pool().CloneDataset(branchName, cloneName)
-	cloneOrigins := m.GetDatasetOrigins(cloneDataset)
+
+	cloneOrigins, err := m.GetDatasetOrigins(cloneDataset)
+	if err != nil {
+		return fmt.Errorf("failed to check clone dataset %s: %w", cloneDataset, err)
+	}
 
 	if m.hasDependentSnapshots(cloneOrigins, cloneMountName) {
 		log.Msg(fmt.Sprintf("clone %q has dependent snapshot; skipping", cloneMountName))
@@ -313,15 +352,7 @@ func (m *Manager) DestroyClone(branchName, cloneName string, revision int) error
 		cloneMountName = cloneDataset
 	}
 
-	// Delete the clone and all snapshots and clones depending on it.
-	// TODO(anatoly): right now, we are using this function only for
-	// deleting thin clones created by users. If we are going to use
-	// this function to delete clones used during the preparation
-	// of baseline snapshots, we need to omit `-R`, to avoid
-	// unexpected deletion of users' clones.
-	cmd := fmt.Sprintf("zfs destroy -r %s", cloneMountName)
-
-	if _, err = m.runner.Run(cmd); err != nil {
+	if err = m.zfs.Destroy(context.Background(), cloneMountName, zfscmd.DestroyChildren); err != nil {
 		if strings.Contains(cloneName, "clone_pre") {
 			return errors.Wrap(err, "failed to run command")
 		}
@@ -332,39 +363,56 @@ func (m *Manager) DestroyClone(branchName, cloneName string, revision int) error
 	return nil
 }
 
-func (m *Manager) GetDatasetOrigins(cloneDataset string) []string {
-	listZfsClonesCmd := "zfs list -H -o origin -r " + cloneDataset
-
-	out, err := m.runner.Run(listZfsClonesCmd, false)
-	if err != nil {
-		log.Warn(fmt.Sprintf("failed to check clone dataset %s: %v", cloneDataset, err))
-		return nil
+// GetDatasetOrigins returns the origin of the dataset and of every dataset below it, one entry per dataset.
+// A dataset that is not a clone contributes "-", and a dataset that does not exist has no entries.
+func (m *Manager) GetDatasetOrigins(cloneDataset string) ([]string, error) {
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{
+		Scope:   zfscmd.Scope{Targets: []string{cloneDataset}, Recursive: true},
+		Columns: []string{originColumn},
+	})
+	if errors.Is(err, zfscmd.ErrNotFound) {
+		return nil, nil
 	}
 
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-
-	return lines
-}
-
-func (m *Manager) GetActiveDatasets(cloneDataset string) ([]string, error) {
-	listZfsClonesCmd := fmt.Sprintf("zfs list -t snapshot -H -o name -r %s | grep %s", m.Pool().Name, cloneDataset)
-
-	out, err := m.runner.Run(listZfsClonesCmd, false)
 	if err != nil {
-		log.Dbg(fmt.Sprintf("no active datasets %s: %v", cloneDataset, err))
+		return nil, err
 	}
 
-	lines := strings.Split(strings.TrimSpace(out), "\n")
+	origins := make([]string, 0, len(records))
 
-	datasetRegistry := make([]string, 0, len(lines))
-
-	for _, line := range lines {
-		name := strings.TrimSpace(line)
-		if name == "" || name == empty {
-			continue
+	for _, record := range records {
+		origin, err := record.Raw(originColumn)
+		if err != nil {
+			return nil, err
 		}
 
-		datasetRegistry = append(datasetRegistry, name)
+		origins = append(origins, origin)
+	}
+
+	return origins, nil
+}
+
+// GetActiveDatasets returns the snapshots of the pool whose names contain cloneDataset.
+func (m *Manager) GetActiveDatasets(cloneDataset string) ([]string, error) {
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{
+		Scope:   snapshotsOf(m.Pool().Name),
+		Columns: []string{nameColumn},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to list snapshots of dataset %s: %w", cloneDataset, err)
+	}
+
+	datasetRegistry := make([]string, 0, len(records))
+
+	for _, record := range records {
+		name, err := record.Raw(nameColumn)
+		if err != nil {
+			return nil, err
+		}
+
+		if strings.Contains(name, cloneDataset) {
+			datasetRegistry = append(datasetRegistry, name)
+		}
 	}
 
 	return datasetRegistry, nil
@@ -387,14 +435,12 @@ func (m *Manager) hasDependentSnapshots(origins []string, cloneMountName string)
 
 // cloneExists checks whether a ZFS clone exists.
 func (m *Manager) cloneExists(name string) (bool, error) {
-	listZfsClonesCmd := "zfs list -r " + m.Pool().Name
-
-	out, err := m.runner.Run(listZfsClonesCmd, false)
+	exists, err := m.zfs.Exists(context.Background(), name)
 	if err != nil {
 		return false, errors.Wrap(err, "failed to list clones")
 	}
 
-	return strings.Contains(out, name), nil
+	return exists, nil
 }
 
 // ListClonesNames lists ZFS clones.
@@ -415,9 +461,7 @@ func (m *Manager) ListClonesNames() ([]string, error) {
 
 // ListCloneDatasets lists ZFS clone datasets of the pool with their branch and revision.
 func (m *Manager) ListCloneDatasets() ([]thinclones.CloneDataset, error) {
-	listZfsClonesCmd := "zfs list -o name -H"
-
-	cmdOutput, err := m.runner.Run(listZfsClonesCmd, false)
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{Columns: []string{nameColumn}})
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to list clones")
 	}
@@ -425,8 +469,13 @@ func (m *Manager) ListCloneDatasets() ([]thinclones.CloneDataset, error) {
 	datasets := []thinclones.CloneDataset{}
 	branchPrefix := m.Pool().Name + "/" + branching.BranchDir + "/"
 
-	for _, line := range strings.Split(strings.TrimSpace(cmdOutput), "\n") {
-		bcr, found := strings.CutPrefix(line, branchPrefix)
+	for _, record := range records {
+		name, err := record.Raw(nameColumn)
+		if err != nil {
+			return nil, err
+		}
+
+		bcr, found := strings.CutPrefix(name, branchPrefix)
 		if !found {
 			// It's a pool dataset, not a clone. Skip it.
 			continue
@@ -473,11 +522,7 @@ func parseCloneDataset(bcr string) (thinclones.CloneDataset, bool) {
 
 // CreateDataset creates a new dataset.
 func (m *Manager) CreateDataset(datasetName string) error {
-	datasetCmd := fmt.Sprintf("zfs create -p %s", datasetName)
-
-	cmdOutput, err := m.runner.Run(datasetCmd)
-	if err != nil {
-		log.Dbg(cmdOutput)
+	if err := m.zfs.Create(context.Background(), datasetName, zfscmd.CreateOptions{Parents: true}); err != nil {
 		return fmt.Errorf("failed to create dataset: %w", err)
 	}
 
@@ -514,26 +559,16 @@ func (m *Manager) CreateSnapshot(poolSuffix, dataStateAt string) (string, error)
 		}
 	}
 
-	cmd := fmt.Sprintf("zfs snapshot %s", snapshotName)
-
-	if _, err := m.runner.Run(cmd, true); err != nil {
-		return "", errors.Wrap(err, "failed to create snapshot")
-	}
-
 	preSnapshotSuffix := m.Config().PreSnapshotSuffix
-
-	cmd = fmt.Sprintf("zfs set %s=%q %s", dataStateAtLabel, strings.TrimSuffix(dataStateAt, preSnapshotSuffix), snapshotName)
-
-	if _, err := m.runner.Run(cmd, true); err != nil {
-		return "", errors.Wrap(err, "failed to set the dataStateAt option for snapshot")
-	}
+	properties := map[string]string{dataStateAtLabel: strings.TrimSuffix(dataStateAt, preSnapshotSuffix)}
 
 	if originalDSA == "" {
-		cmd = fmt.Sprintf("zfs set %s=%q %s", isRoughStateAtLabel, "1", snapshotName)
+		properties[isRoughStateAtLabel] = roughStateAtValue
+	}
 
-		if _, err := m.runner.Run(cmd, true); err != nil {
-			return "", errors.Wrap(err, "failed to set the rough flag of dataStateAt option for snapshot")
-		}
+	// the properties are set by the command that creates the snapshot, so it never exists without them.
+	if err := m.zfs.Snapshot(context.Background(), snapshotName, properties); err != nil {
+		return "", errors.Wrap(err, "failed to create snapshot")
 	}
 
 	dataStateTime, err := util.ParseCustomTime(strings.TrimSuffix(dataStateAt, preSnapshotSuffix))
@@ -577,16 +612,14 @@ func (m *Manager) DestroySnapshot(snapshotName string, opts thinclones.DestroyOp
 		return fmt.Errorf("failed to inspect snapshot properties: %w", err)
 	}
 
-	flags := ""
+	scope := zfscmd.DestroyTarget
 
 	if opts.Force {
-		flags = "-R"
+		scope = zfscmd.DestroyDependents
 	}
 
-	cmd := fmt.Sprintf("zfs destroy %s %s", flags, snapshotName)
-
-	if _, err := m.runner.Run(cmd); err != nil {
-		return fmt.Errorf("failed to run command: %w", err)
+	if err := m.zfs.Destroy(context.Background(), snapshotName, scope); err != nil {
+		return fmt.Errorf("failed to destroy snapshot: %w", err)
 	}
 
 	if rel != nil {
@@ -602,10 +635,8 @@ func (m *Manager) DestroySnapshot(snapshotName string, opts thinclones.DestroyOp
 
 // DestroyDataset destroys dataset with all dependent objects.
 func (m *Manager) DestroyDataset(dataset string) error {
-	cmd := fmt.Sprintf("zfs destroy -R %s", dataset)
-
-	if _, err := m.runner.Run(cmd); err != nil {
-		return fmt.Errorf("failed to run command: %w", err)
+	if err := m.zfs.Destroy(context.Background(), dataset, zfscmd.DestroyDependents); err != nil {
+		return fmt.Errorf("failed to destroy dataset: %w", err)
 	}
 
 	return nil
@@ -627,26 +658,32 @@ type snapshotRelation struct {
 	branch string
 }
 
+// detectBranching returns the parent and the branch of a snapshot, or nil when either is not set.
 func (m *Manager) detectBranching(snapshotName string) (*snapshotRelation, error) {
-	cmd := fmt.Sprintf("zfs list -H -o dle:parent,dle:branch %s", snapshotName)
-
-	out, err := m.runner.Run(cmd)
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{
+		Scope:   zfscmd.Scope{Targets: []string{snapshotName}},
+		Columns: []string{parentProp, branchProp},
+	})
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to run command")
+		return nil, errors.Wrap(err, "failed to read snapshot relations")
 	}
 
-	response := strings.Fields(out)
-
-	const fieldsCounter = 2
-
-	if len(response) != fieldsCounter || response[0] == "-" || response[1] == "-" {
+	if len(records) != 1 {
 		return nil, nil
 	}
 
-	return &snapshotRelation{
-		parent: response[0],
-		branch: response[1],
-	}, nil
+	row := records[0].Reader()
+	parent, branch := row.Value(parentProp), row.Value(branchProp)
+
+	if err := row.Err(); err != nil {
+		return nil, err
+	}
+
+	if parent == "" || branch == "" {
+		return nil, nil
+	}
+
+	return &snapshotRelation{parent: parent, branch: branch}, nil
 }
 
 func (m *Manager) moveBranchPointer(rel *snapshotRelation, snapshotName string) error {
@@ -676,28 +713,32 @@ func (m *Manager) moveBranchPointer(rel *snapshotRelation, snapshotName string) 
 	return nil
 }
 
+// checkDependentClones returns the comma-separated clones of a snapshot, empty when there are none.
 func (m *Manager) checkDependentClones(snapshotName string) (string, error) {
-	clonesCmd := fmt.Sprintf("zfs list -t snapshot -H -o clones %s", snapshotName)
-
-	clonesOutput, err := m.runner.Run(clonesCmd)
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{
+		Scope:   snapshotScope(snapshotName),
+		Columns: []string{clonesColumn},
+	})
 	if err != nil {
-		log.Dbg(clonesOutput)
 		return "", fmt.Errorf("failed to list dependent clones: %w", err)
 	}
 
-	return strings.Trim(strings.TrimSpace(clonesOutput), "-"), nil
+	if len(records) != 1 {
+		return "", fmt.Errorf("expected one snapshot %s, zfs listed %d", snapshotName, len(records))
+	}
+
+	return records[0].Value(clonesColumn)
 }
 
 // CleanupSnapshots destroys old snapshots considering retention limit and related clones.
+// It returns the names of the destroyed snapshots.
 func (m *Manager) CleanupSnapshots(retentionLimit int, mode models.RetrievalMode) ([]string, error) {
-	clonesCmd := fmt.Sprintf("zfs list -S clones -o name,origin -H -r %s", m.Pool().Name)
-
-	clonesOutput, err := m.runner.Run(clonesCmd)
+	origins, err := m.listDatasetOrigins()
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to list snapshots")
+		return nil, errors.Wrap(err, "failed to list datasets")
 	}
 
-	busySnapshots := m.getBusySnapshotList(clonesOutput)
+	busySnapshots := m.getBusySnapshotList(origins)
 
 	branchHeads, err := m.getBranchHeadSnapshots()
 	if err != nil {
@@ -713,29 +754,26 @@ func (m *Manager) CleanupSnapshots(retentionLimit int, mode models.RetrievalMode
 
 	busySnapshots = append(busySnapshots, protectedSnapshots...)
 
-	modeFilter := ""
-
-	if mode == models.Physical {
-		modeFilter = "| grep _pre$"
-	}
-
-	cleanupCmd := fmt.Sprintf(
-		"zfs list -t snapshot -H -o name -s %s -s creation -r %s | grep -v clone | grep -v '@"+CheckpointPrefix+"' %s | head -n -%d %s"+
-			"| xargs -n1 --no-run-if-empty zfs destroy -R ",
-		dataStateAtLabel, m.Pool().Name, modeFilter, retentionLimit, excludeBusySnapshots(busySnapshots))
-
-	out, err := m.runner.Run(cleanupCmd)
+	snapshotNames, err := m.listSnapshotsOldestFirst()
 	if err != nil {
-		log.Dbg(out)
-
-		return nil, errors.Wrap(err, "failed to clean up snapshots")
+		return nil, errors.Wrap(err, "failed to list snapshots")
 	}
 
-	if err := m.cleanupEmptyDatasets(clonesOutput); err != nil {
-		return nil, fmt.Errorf("failed to clean up empty datasets: %w", err)
+	expired := selectExpiredSnapshots(retentionRequest{
+		snapshots: snapshotNames,
+		limit:     retentionLimit,
+		physical:  mode == models.Physical,
+		busy:      busySnapshots,
+	})
+
+	destroyed, err := m.destroySnapshots(expired)
+	if err != nil {
+		return destroyed, errors.Wrap(err, "failed to clean up snapshots")
 	}
 
-	lines := strings.Split(out, "\n")
+	if err := m.cleanupEmptyDatasets(origins); err != nil {
+		return destroyed, fmt.Errorf("failed to clean up empty datasets: %w", err)
+	}
 
 	m.RefreshSnapshotList()
 
@@ -749,7 +787,136 @@ func (m *Manager) CleanupSnapshots(retentionLimit int, mode models.RetrievalMode
 
 	m.reviewParentProperty(firstSnapshotID)
 
-	return lines, nil
+	return destroyed, nil
+}
+
+// listDatasetOrigins lists the filesystems of the pool with their origins.
+func (m *Manager) listDatasetOrigins() ([]datasetOrigin, error) {
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{
+		Scope:   zfscmd.Scope{Targets: []string{m.Pool().Name}, Recursive: true},
+		Columns: []string{nameColumn, originColumn},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	origins := make([]datasetOrigin, 0, len(records))
+
+	for _, record := range records {
+		row := record.Reader()
+		origins = append(origins, datasetOrigin{dataset: row.Raw(nameColumn), origin: row.Raw(originColumn)})
+
+		if err := row.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	return origins, nil
+}
+
+// listSnapshotsOldestFirst lists the snapshots of the pool ordered by data state time, then by creation time.
+func (m *Manager) listSnapshotsOldestFirst() ([]string, error) {
+	records, err := m.zfs.List(context.Background(), zfscmd.ListOptions{
+		Scope:   snapshotsOf(m.Pool().Name),
+		Columns: []string{nameColumn},
+		Sort:    []zfscmd.SortKey{{Property: dataStateAtLabel}, {Property: creationColumn}},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	names := make([]string, 0, len(records))
+
+	for _, record := range records {
+		name, err := record.Raw(nameColumn)
+		if err != nil {
+			return nil, err
+		}
+
+		names = append(names, name)
+	}
+
+	return names, nil
+}
+
+// retentionRequest describes one retention cleanup.
+type retentionRequest struct {
+	// snapshots are all snapshots of the pool, oldest first.
+	snapshots []string
+	// limit is the number of newest candidates to keep.
+	limit int
+	// physical restricts the candidates to the snapshots taken in physical mode.
+	physical bool
+	// busy are the snapshots that must survive: clone origins, branch heads and protected snapshots.
+	busy []string
+}
+
+// selectExpiredSnapshots returns the snapshots a retention cleanup destroys, oldest first.
+// A snapshot whose name contains the clone marker and a checkpoint are never candidates. The newest limit
+// candidates are kept, and of the rest every snapshot whose name contains a busy name is kept as well.
+// A negative limit is not a retention setting and destroys nothing.
+func selectExpiredSnapshots(req retentionRequest) []string {
+	if req.limit < 0 {
+		return nil
+	}
+
+	candidates := make([]string, 0, len(req.snapshots))
+
+	for _, name := range req.snapshots {
+		if strings.Contains(name, cloneMarker) || IsCheckpointSnapshot(name) {
+			continue
+		}
+
+		if req.physical && !strings.HasSuffix(name, physicalSnapshotSuffix) {
+			continue
+		}
+
+		candidates = append(candidates, name)
+	}
+
+	outdated := len(candidates) - req.limit
+	if outdated <= 0 {
+		return nil
+	}
+
+	expired := make([]string, 0, outdated)
+
+	for _, name := range candidates[:outdated] {
+		if !containsAny(name, req.busy) {
+			expired = append(expired, name)
+		}
+	}
+
+	return expired
+}
+
+func containsAny(name string, fragments []string) bool {
+	for _, fragment := range fragments {
+		if fragment != "" && strings.Contains(name, fragment) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// destroySnapshots destroys every snapshot with its dependents. A failure does not stop the rest;
+// the destroyed names are returned together with the joined failures.
+func (m *Manager) destroySnapshots(snapshotNames []string) ([]string, error) {
+	destroyed := make([]string, 0, len(snapshotNames))
+
+	var failures []error
+
+	for _, name := range snapshotNames {
+		if err := m.zfs.Destroy(context.Background(), name, zfscmd.DestroyDependents); err != nil {
+			failures = append(failures, err)
+			continue
+		}
+
+		destroyed = append(destroyed, name)
+	}
+
+	return destroyed, stderrors.Join(failures...)
 }
 
 func (m *Manager) reviewParentProperty(snapshotID string) {
@@ -769,16 +936,24 @@ func (m *Manager) reviewParentProperty(snapshotID string) {
 	}
 
 	_, err = m.GetSnapshotProperties(parent)
-	if err != nil {
-		// Parent snapshot not found, clean up the property.
-		if err = m.setParent("", snapshotID); err != nil {
-			log.Err(err)
-		}
+	if err == nil {
+		return
+	}
+
+	if !errors.Is(err, zfscmd.ErrNotFound) {
+		log.Err("failed to review parent property:", err)
+
+		return
+	}
+
+	// parent snapshot not found, clean up the property.
+	if err = m.setParent("", snapshotID); err != nil {
+		log.Err(err)
 	}
 }
 
-func (m *Manager) cleanupEmptyDatasets(clonesOutput string) error {
-	datasetsToRemove := m.getEmptyDatasets(clonesOutput)
+func (m *Manager) cleanupEmptyDatasets(origins []datasetOrigin) error {
+	datasetsToRemove := m.getEmptyDatasets(origins)
 
 	for _, dataset := range datasetsToRemove {
 		log.Dbg("Remove empty dataset: ", dataset)
@@ -791,26 +966,13 @@ func (m *Manager) cleanupEmptyDatasets(clonesOutput string) error {
 	return nil
 }
 
-func (m *Manager) getEmptyDatasets(clonesOutput string) []string {
-	const outputParts = 2
-
-	lines := strings.Split(strings.TrimSpace(clonesOutput), "\n")
-
+func (m *Manager) getEmptyDatasets(origins []datasetOrigin) []string {
 	allDatasets := make(map[string]struct{})
 	emptyDatasets := []string{}
 
-	for _, line := range lines {
-		if line == "" {
-			continue
-		}
-
-		parts := strings.Fields(line)
-		if len(parts) != outputParts {
-			continue
-		}
-
-		dataset := parts[0]
-		origin := parts[1]
+	for _, entry := range origins {
+		dataset := entry.dataset
+		origin := entry.origin
 
 		// Skip branch datasets (only process clones)
 		// <pool_name>/branch/<branch_name>/<clone_name>/r<number>
@@ -853,28 +1015,26 @@ func (m *Manager) getEmptyDatasets(clonesOutput string) []string {
 	return datasetsToRemove
 }
 
-func (m *Manager) getBusySnapshotList(clonesOutput string) []string {
+func (m *Manager) getBusySnapshotList(origins []datasetOrigin) []string {
 	systemClones := make(map[string]string)
 	branchingSnapshotDatasets := []string{}
 
 	systemDatasetPrefix := fmt.Sprintf("%s/%s/%s/clone_pre_", m.Pool().Name, branching.BranchDir, branching.DefaultBranch)
 
-	for _, line := range strings.Split(clonesOutput, "\n") {
-		cloneLine := strings.FieldsFunc(line, unicode.IsSpace)
-
-		if len(cloneLine) != 2 || cloneLine[1] == "-" {
+	for _, entry := range origins {
+		if entry.origin == empty {
 			continue
 		}
 
 		// Make dataset-snapshot map for system snapshots.
-		if strings.HasPrefix(cloneLine[0], systemDatasetPrefix) {
-			systemClones[cloneLine[0]] = cloneLine[1]
+		if strings.HasPrefix(entry.dataset, systemDatasetPrefix) {
+			systemClones[entry.dataset] = entry.origin
 			continue
 		}
 
 		// Keep snapshots related to the user-defined datasets.
-		if strings.HasPrefix(cloneLine[1], systemDatasetPrefix) {
-			systemDataset, _, found := strings.Cut(cloneLine[1], "@")
+		if strings.HasPrefix(entry.origin, systemDatasetPrefix) {
+			systemDataset, _, found := strings.Cut(entry.origin, "@")
 			if found {
 				branchingSnapshotDatasets = append(branchingSnapshotDatasets, systemDataset)
 			}
@@ -914,39 +1074,18 @@ func (m *Manager) getBranchHeadSnapshots() ([]string, error) {
 			continue
 		}
 
-		origin, err := m.runner.Run("zfs get -H -o value origin " + dataset)
+		origin, err := m.zfs.GetValue(context.Background(), dataset, originColumn)
 		if err != nil {
 			log.Dbg("failed to get origin for dataset", dataset, ":", err)
 			continue
 		}
 
-		origin = strings.TrimSpace(origin)
-		if origin != "" && origin != "-" {
+		if origin != "" {
 			protected = append(protected, origin)
 		}
 	}
 
 	return protected, nil
-}
-
-// excludeBusySnapshots excludes snapshots that match a pattern by name.
-// Names are regexp-quoted so metacharacters in a snapshot/dataset name (`.`, etc.) match
-// literally and a protected name cannot accidentally over- or under-match another.
-// regexp.QuoteMeta escapes regex metacharacters, not shell ones: the result is embedded in a
-// single-quoted grep argument run via bash, so a name containing a single quote would break
-// out of the quoting. This is safe only because ZFS rejects single quotes and shell
-// metacharacters in dataset/snapshot names; the patterns here always come from ZFS-listed names.
-func excludeBusySnapshots(busySnapshots []string) string {
-	if len(busySnapshots) == 0 {
-		return ""
-	}
-
-	quoted := make([]string, 0, len(busySnapshots))
-	for _, name := range busySnapshots {
-		quoted = append(quoted, regexp.QuoteMeta(name))
-	}
-
-	return fmt.Sprintf("| grep -Ev '%s' ", strings.Join(quoted, "|"))
 }
 
 // getProtectedSnapshots returns names of snapshots with a locally-set, currently-active
@@ -1217,14 +1356,18 @@ func (m *Manager) calculateEntrySize(listEntries []*ListEntry) {
 		}
 
 		// Get the pre-clone origin.
-		preSnapshot, err := m.runner.Run(buildOriginCommand(preClone), false)
+		preSnapshot, err := m.zfs.GetValue(context.Background(), preClone, originColumn)
 		if err != nil {
 			log.Err("failed to get pre-clone origin", err.Error())
 			continue
 		}
 
+		if preSnapshot == "" {
+			continue
+		}
+
 		// Get the pre-snapshot size.
-		sizeStr, err := m.runner.Run(buildSizeCommand(preSnapshot), false)
+		sizeStr, err := m.zfs.GetValue(context.Background(), preSnapshot, usedColumn)
 		if err != nil {
 			log.Err("failed to get pre-snapshot size:", err.Error())
 			continue
@@ -1240,87 +1383,63 @@ func (m *Manager) calculateEntrySize(listEntries []*ListEntry) {
 	}
 }
 
-func buildOriginCommand(clone string) string {
-	return "zfs get -H -o value origin " + clone
-}
-
-func buildSizeCommand(snapshot string) string {
-	return "zfs get -H -p -o value used " + snapshot
-}
-
-// listDetails lists all ZFS types.
+// listDetails lists the datasets the filter selects. Sizes are exact byte counts and times are epoch seconds.
 func (m *Manager) listDetails(filter snapshotFilter) ([]*ListEntry, error) {
-	// TODO(anatoly): Return map.
-	// TODO(anatoly): Generalize.
-	listCommand := buildListCommand(filter)
-
-	out, err := m.runner.Run(listCommand, false)
+	records, err := m.zfs.List(context.Background(), filter.listOptions())
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to list details")
 	}
 
-	lines := strings.Split(out, "\n")
-
-	// First line is header.
-	if len(lines) <= headerOffset {
+	if len(records) == 0 {
 		return nil, NewEmptyPoolError(filter.dsType, filter.pool)
 	}
 
-	numberFields := len([]string(filter.fields)) // 16
-	entries := make([]*ListEntry, len(lines)-headerOffset)
+	entries := make([]*ListEntry, 0, len(records))
 
-	for i := headerOffset; i < len(lines); i++ {
-		fields := strings.Fields(lines[i])
-
-		// Empty value of standard ZFS params is "-", but for custom
-		// params it will be just an empty string. Which mean that fields
-		// array contain less elements. It's still bad to not have our
-		// custom variables, but we don't want fail completely in this case.
-		if len(fields) == numberFields-1 {
-			log.Dbg(fmt.Sprintf("Probably %q is not set. Manually check ZFS snapshots.", dataStateAtLabel))
-
-			fields = append(fields, "-")
-		}
-
-		// In other cases something really wrong with output format.
-		if len(fields) != numberFields {
-			return nil, errors.Errorf("ZFS error: some fields are empty. First of all, check " + dataStateAtLabel)
-		}
-
+	for _, record := range records {
+		row := record.Reader()
 		zfsListEntry := &ListEntry{
-			Name:       fields[0],
-			MountPoint: fields[2],
-			Type:       fields[5],
-			Origin:     fields[6],
-			Branch:     fields[14],
+			Name:       row.Raw(nameColumn),
+			MountPoint: row.Raw(mountpointColumn),
+			Type:       row.Raw(typeColumn),
+			Origin:     row.Raw(originColumn),
+			Branch:     row.Raw(branchProp),
+		}
+
+		if err := row.Err(); err != nil {
+			return nil, err
 		}
 
 		setRules := []setTuple{
-			{field: fields[1], setFunc: zfsListEntry.setUsed},
-			{field: fields[3], setFunc: zfsListEntry.setCompressRatio},
-			{field: fields[4], setFunc: zfsListEntry.setAvailable},
-			{field: fields[7], setFunc: zfsListEntry.setCreation},
-			{field: fields[8], setFunc: zfsListEntry.setReferenced},
-			{field: fields[9], setFunc: zfsListEntry.setLogicalReferenced},
-			{field: fields[10], setFunc: zfsListEntry.setLogicalUsed},
-			{field: fields[11], setFunc: zfsListEntry.setUsedBySnapshots},
-			{field: fields[12], setFunc: zfsListEntry.setUsedByChildren},
-			{field: fields[13], setFunc: zfsListEntry.setDataStateAt},
-			{field: fields[15], setFunc: zfsListEntry.setMessage},
+			{column: usedColumn, setFunc: zfsListEntry.setUsed},
+			{column: compressRatioColumn, setFunc: zfsListEntry.setCompressRatio},
+			{column: availableColumn, setFunc: zfsListEntry.setAvailable},
+			{column: creationColumn, setFunc: zfsListEntry.setCreation},
+			{column: referencedColumn, setFunc: zfsListEntry.setReferenced},
+			{column: logicalReferencedColumn, setFunc: zfsListEntry.setLogicalReferenced},
+			{column: logicalUsedColumn, setFunc: zfsListEntry.setLogicalUsed},
+			{column: usedBySnapshotsColumn, setFunc: zfsListEntry.setUsedBySnapshots},
+			{column: usedByChildrenColumn, setFunc: zfsListEntry.setUsedByChildren},
+			{column: dataStateAtLabel, setFunc: zfsListEntry.setDataStateAt},
+			{column: messageProp, setFunc: zfsListEntry.setMessage},
 		}
 
 		for _, rule := range setRules {
-			if len(rule.field) == 0 || rule.field == "-" {
+			value, err := record.Value(rule.column)
+			if err != nil {
+				return nil, err
+			}
+
+			if value == "" {
 				continue
 			}
 
-			if err := rule.setFunc(rule.field); err != nil {
-				return nil, errors.Errorf("ZFS error: cannot parse output.\nCommand: %s.\nOutput: %s\nErr: %v",
-					listCommand, out, err)
+			if err := rule.setFunc(value); err != nil {
+				return nil, fmt.Errorf("cannot parse %s %q of %s: %w", rule.column, value, zfsListEntry.Name, err)
 			}
 		}
 
-		entries[i-1] = zfsListEntry
+		entries = append(entries, zfsListEntry)
 	}
 
 	return entries, nil
@@ -1455,42 +1574,51 @@ func (z *ListEntry) setMessage(field string) error {
 }
 
 // PoolMappings provides a mapping of pool name and mount point directory.
-func PoolMappings(runner runners.Runner, mountDir, preSnapshotSuffix string) (map[string]string, error) {
-	listCmd := "zfs list -Ho name,mountpoint -t filesystem | grep -v " + preSnapshotSuffix
-
-	output, err := runner.Run(listCmd, false)
+// Filesystems whose name or mount point contains preSnapshotSuffix are left out.
+func PoolMappings(runner runners.StreamRunner, mountDir, preSnapshotSuffix string) (map[string]string, error) {
+	records, err := zfscmd.New(runner).List(context.Background(), zfscmd.ListOptions{
+		Scope:   zfscmd.Scope{Types: []zfscmd.DatasetType{zfscmd.TypeFilesystem}},
+		Columns: []string{nameColumn, mountpointColumn},
+	})
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to list pools")
 	}
 
-	return processMappingOutput(output, mountDir), nil
-}
+	mounts := make([]poolMount, 0, len(records))
 
-func processMappingOutput(commandOutput, mountDir string) map[string]string {
-	poolMappings := make(map[string]string)
+	for _, record := range records {
+		row := record.Reader()
+		mount := poolMount{name: row.Raw(nameColumn), mountpoint: row.Raw(mountpointColumn)}
 
-	lines := strings.Split(commandOutput, "\n")
+		if err := row.Err(); err != nil {
+			return nil, err
+		}
 
-	for i := range lines {
-		fields := strings.Fields(lines[i])
-
-		const poolFieldsNum = 2
-
-		if len(fields) < poolFieldsNum {
-			log.Dbg("Mapping fields not found: ", fields)
+		if preSnapshotSuffix != "" && strings.Contains(mount.name+" "+mount.mountpoint, preSnapshotSuffix) {
 			continue
 		}
 
+		mounts = append(mounts, mount)
+	}
+
+	return mapPoolMounts(mounts, mountDir), nil
+}
+
+// mapPoolMounts maps the directory of every pool mounted directly under mountDir to the pool name.
+func mapPoolMounts(mounts []poolMount, mountDir string) map[string]string {
+	poolMappings := make(map[string]string)
+
+	for _, mount := range mounts {
 		// Select pools from the first nested level.
-		trimPrefix := strings.TrimPrefix(fields[1], mountDir)
+		trimPrefix := strings.TrimPrefix(mount.mountpoint, mountDir)
 		poolDir := strings.Trim(trimPrefix, "/")
-		baseDir := path.Base(fields[1])
+		baseDir := path.Base(mount.mountpoint)
 
 		if poolDir == "" || baseDir != poolDir {
 			continue
 		}
 
-		poolMappings[poolDir] = fields[0]
+		poolMappings[poolDir] = mount.name
 	}
 
 	return poolMappings

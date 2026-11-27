@@ -5,6 +5,7 @@
 package governance
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -149,35 +151,33 @@ func TestProvenance_LagSeconds(t *testing.T) {
 func TestProvenance_ZFSPropertiesDirectArgv(t *testing.T) {
 	var calls []recordedCall
 
-	execFn := func(name string, args ...string) ([]byte, error) {
+	z := NewZFSPropertiesWithRunner(streamRunnerFunc(func(name string, args []string) error {
 		calls = append(calls, recordedCall{name: name, args: args})
-		return nil, nil
-	}
+		return nil
+	}))
 
-	z := NewZFSPropertiesWithExec(false, execFn)
 	require.NoError(t, z.SetProperty(PropPGVersion, "18", "pool@snap1"))
-	require.Len(t, calls, 1)
+	require.NoError(t, z.SetProperty(PropDataStateAt, "2026-11-25T11:58:30Z", "dblab_pool/dataset_1@snap1"))
+	require.Len(t, calls, 2)
 	assert.Equal(t, "zfs", calls[0].name)
 	assert.Equal(t, []string{"set", "dle:pg_version=18", "pool@snap1"}, calls[0].args)
+	assert.Equal(t, []string{"set", "dle:provenance_data_state_at=2026-11-25T11:58:30Z", "dblab_pool/dataset_1@snap1"}, calls[1].args)
+}
 
-	zSudo := NewZFSPropertiesWithExec(true, execFn)
-	require.NoError(t, zSudo.SetProperty(PropDataStateAt, "2026-11-25T11:58:30Z", "dblab_pool/dataset_1@snap1"))
-	require.Len(t, calls, 2)
-	assert.Equal(t, "sudo", calls[1].name)
-	assert.Equal(t, []string{
-		"--non-interactive", "zfs", "set",
-		"dle:provenance_data_state_at=2026-11-25T11:58:30Z",
-		"dblab_pool/dataset_1@snap1",
-	}, calls[1].args)
+// streamRunnerFunc runs a command without a shell by calling the function with its argument vector.
+type streamRunnerFunc func(name string, args []string) error
+
+func (f streamRunnerFunc) RunStream(_ context.Context, name string, args []string, _ runners.StreamOptions) (*runners.StreamResult, error) {
+	return &runners.StreamResult{}, f(name, args)
 }
 
 func TestProvenance_ZFSPropertiesRejectsInjection(t *testing.T) {
 	var calls int
 
-	z := NewZFSPropertiesWithExec(false, func(string, ...string) ([]byte, error) {
+	z := NewZFSPropertiesWithRunner(streamRunnerFunc(func(string, []string) error {
 		calls++
-		return nil, nil
-	})
+		return nil
+	}))
 
 	badValues := []string{
 		"$(id)",

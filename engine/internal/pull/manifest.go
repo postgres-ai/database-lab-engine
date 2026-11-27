@@ -7,6 +7,7 @@ package pull
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -15,7 +16,9 @@ import (
 	"unicode"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/branching"
 )
 
 const (
@@ -31,7 +34,7 @@ const (
 	glibcVersionPropKey     = "dle:glibc_version"
 	collationVersionPropKey = "dle:collation_version"
 	dataStateAtKey          = "dblab:datastateat"
-	zfsEmptyProperty        = "-"
+	zfsEmptyProperty        = zfscmd.Unset
 )
 
 var (
@@ -63,39 +66,28 @@ func ReadDLEProperties(ctx context.Context, runner runners.StreamRunner, snapsho
 		return nil, fmt.Errorf("invalid snapshot name %q", snapshotName)
 	}
 
-	out, err := runZFSOutput(ctx, runner, "get", "-H", "-o", "property,value", "-s", "local", "all", snapshotName)
+	properties, err := zfscmd.New(runner).Get(ctx, zfscmd.GetOptions{
+		Scope:      zfscmd.Scope{Targets: []string{snapshotName}},
+		Properties: []string{allProperties},
+		Sources:    []string{localSource},
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to read ZFS user properties for %s: %w", snapshotName, err)
 	}
 
-	return ParseDLEProperties(out), nil
-}
-
-// ParseDLEProperties parses `zfs get -H -o property,value` output, keeping only dle:* and dblab:* keys.
-func ParseDLEProperties(raw string) map[string]string {
 	props := make(map[string]string)
 
-	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
-		if strings.TrimSpace(line) == "" {
+	for _, property := range properties {
+		value := strings.TrimSpace(property.Value())
+
+		if !IsAllowedUserPropertyKey(property.Name) || value == "" {
 			continue
 		}
 
-		key, val, ok := strings.Cut(line, "\t")
-		if !ok {
-			continue
-		}
-
-		key = strings.TrimSpace(key)
-		val = strings.TrimSpace(val)
-
-		if !IsAllowedUserPropertyKey(key) || val == "" || val == zfsEmptyProperty {
-			continue
-		}
-
-		props[key] = val
+		props[property.Name] = value
 	}
 
-	return props
+	return props, nil
 }
 
 // SanitizeReceivedProperties builds the local ZFS user properties to apply to a received snapshot.
@@ -153,12 +145,12 @@ func RewritePoolReferences(props map[string]string, sourcePool, targetPool strin
 			continue
 		}
 
-		parts := strings.Split(val, ",")
+		parts := branching.SplitPropertySet(val)
 		for i, part := range parts {
-			parts[i] = rewriteDatasetPrefix(strings.TrimSpace(part), sourcePool, targetPool)
+			parts[i] = rewriteDatasetPrefix(part, sourcePool, targetPool)
 		}
 
-		out[refKey] = strings.Join(parts, ",")
+		out[refKey] = branching.JoinPropertySet(parts)
 	}
 
 	return out
@@ -204,6 +196,7 @@ func ApplyDLEProperties(
 
 	sort.Strings(keys)
 
+	client := zfscmd.New(runner)
 	applied := 0
 
 	for _, k := range keys {
@@ -216,7 +209,7 @@ func ApplyDLEProperties(
 			return applied, fmt.Errorf("property %q contains disallowed control characters", k)
 		}
 
-		if _, err := runZFSOutput(ctx, runner, "set", k+"="+val, localSnapshot); err != nil {
+		if err := client.Set(ctx, localSnapshot, map[string]string{k: val}); err != nil {
 			return applied, fmt.Errorf("failed to set ZFS property %s on %s: %w", k, localSnapshot, err)
 		}
 
@@ -237,19 +230,7 @@ func MergeBranchProperty(props map[string]string, branch string) map[string]stri
 		return out
 	}
 
-	existing := out[branchPropKey]
-	if existing == "" || existing == zfsEmptyProperty {
-		out[branchPropKey] = branch
-		return out
-	}
-
-	for _, part := range strings.Split(existing, ",") {
-		if strings.TrimSpace(part) == branch {
-			return out
-		}
-	}
-
-	out[branchPropKey] = existing + "," + branch
+	out[branchPropKey] = branching.AddToPropertySet(out[branchPropKey], branch)
 
 	return out
 }
@@ -257,28 +238,12 @@ func MergeBranchProperty(props map[string]string, branch string) map[string]stri
 // RemoveBranchProperty removes branch from a comma-separated dle:branch property,
 // returning "-" if no branches remain.
 func RemoveBranchProperty(existing, branch string) string {
-	trimmed := strings.TrimSpace(existing)
-	if trimmed == "" || trimmed == zfsEmptyProperty {
+	remaining := branching.RemoveFromPropertySet(existing, branch)
+	if remaining == "" {
 		return zfsEmptyProperty
 	}
 
-	parts := strings.Split(trimmed, ",")
-	remaining := make([]string, 0, len(parts))
-
-	for _, part := range parts {
-		b := strings.TrimSpace(part)
-		if b == "" || b == zfsEmptyProperty || b == branch {
-			continue
-		}
-
-		remaining = append(remaining, b)
-	}
-
-	if len(remaining) == 0 {
-		return zfsEmptyProperty
-	}
-
-	return strings.Join(remaining, ",")
+	return remaining
 }
 
 // ListLocalBranchHeads reads dle:branch across all snapshots under dataset and returns
@@ -292,43 +257,31 @@ func ListLocalBranchHeads(
 		return nil, fmt.Errorf("invalid dataset name %q", dataset)
 	}
 
-	out, err := runZFSOutput(ctx, runner, "get", "-H", "-t", "snapshot", "-o", "name,value", branchPropKey, "-r", dataset)
+	properties, err := zfscmd.New(runner).Get(ctx, zfscmd.GetOptions{
+		Scope:      snapshotsUnder(dataset),
+		Properties: []string{branchPropKey},
+	})
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "dataset does not exist") {
+		if errors.Is(err, zfscmd.ErrNotFound) {
 			return map[string]string{}, nil
 		}
 
 		return nil, fmt.Errorf("failed to list branch heads for %s: %w", dataset, err)
 	}
 
-	return ParseBranchHeads(out), nil
-}
-
-// ParseBranchHeads parses `zfs get -H -t snapshot -o name,value dle:branch` output.
-func ParseBranchHeads(raw string) map[string]string {
 	heads := make(map[string]string)
 
-	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
-		if strings.TrimSpace(line) == "" {
+	for _, property := range properties {
+		value := strings.TrimSpace(property.Value())
+
+		if !IsValidSnapshotName(property.Dataset) || value == "" {
 			continue
 		}
 
-		snap, val, ok := strings.Cut(line, "\t")
-		if !ok {
-			continue
-		}
-
-		snap = strings.TrimSpace(snap)
-		val = strings.TrimSpace(val)
-
-		if !IsValidSnapshotName(snap) || val == "" || val == zfsEmptyProperty {
-			continue
-		}
-
-		heads[snap] = val
+		heads[property.Dataset] = value
 	}
 
-	return heads
+	return heads, nil
 }
 
 // FindBranchHead returns the snapshot name and raw dle:branch value for branch, or ("", "") if not found.
@@ -345,11 +298,8 @@ func FindBranchHead(branchProps map[string]string, branch string) (string, strin
 	sort.Strings(snaps)
 
 	for _, snap := range snaps {
-		raw := branchProps[snap]
-		for _, part := range strings.Split(raw, ",") {
-			if strings.TrimSpace(part) == branch {
-				return snap, raw
-			}
+		if raw := branchProps[snap]; branching.InPropertySet(raw, branch) {
+			return snap, raw
 		}
 	}
 
@@ -375,7 +325,7 @@ func AdvanceBranchHead(
 	}
 
 	updated := RemoveBranchProperty(prevHeadBranches, branch)
-	if _, err := runZFSOutput(ctx, runner, "set", branchPropKey+"="+updated, prevHeadSnap); err != nil {
+	if err := zfscmd.New(runner).Set(ctx, prevHeadSnap, map[string]string{branchPropKey: updated}); err != nil {
 		return fmt.Errorf("failed to clear branch %q from previous head %s: %w", branch, prevHeadSnap, err)
 	}
 
@@ -397,28 +347,20 @@ func LinkLocalChild(
 		return fmt.Errorf("invalid snapshot names for parent-child link: %q -> %q", localParent, localChild)
 	}
 
-	existing, err := runZFSOutput(ctx, runner, "get", "-H", "-o", "value", childPropKey, localParent)
+	client := zfscmd.New(runner)
+
+	existing, err := client.GetValue(ctx, localParent, childPropKey)
 	if err != nil {
 		return fmt.Errorf("failed to read %s on %s: %w", childPropKey, localParent, err)
 	}
 
-	existing = strings.TrimSpace(existing)
-
-	var nextVal string
-
-	if existing == "" || existing == zfsEmptyProperty {
-		nextVal = localChild
-	} else {
-		for _, part := range strings.Split(existing, ",") {
-			if strings.TrimSpace(part) == localChild {
-				return nil
-			}
-		}
-
-		nextVal = existing + "," + localChild
+	if branching.InPropertySet(existing, localChild) {
+		return nil
 	}
 
-	if _, err := runZFSOutput(ctx, runner, "set", childPropKey+"="+nextVal, localParent); err != nil {
+	nextVal := branching.AddToPropertySet(existing, localChild)
+
+	if err := client.Set(ctx, localParent, map[string]string{childPropKey: nextVal}); err != nil {
 		return fmt.Errorf("failed to update %s on %s: %w", childPropKey, localParent, err)
 	}
 
@@ -462,12 +404,11 @@ func BuildManifest(
 		return models.SnapshotManifest{}, fmt.Errorf("invalid snapshot name %q", snapshotName)
 	}
 
-	guidOut, err := runZFSOutput(ctx, runner, "get", "-H", "-p", "-o", "value", "guid", snapshotName)
+	guid, err := zfscmd.New(runner).GetValue(ctx, snapshotName, guidColumn)
 	if err != nil {
 		return models.SnapshotManifest{}, fmt.Errorf("failed to read snapshot guid for %s: %w", snapshotName, err)
 	}
 
-	guid := strings.TrimSpace(guidOut)
 	if !IsValidGUID(guid) {
 		return models.SnapshotManifest{}, fmt.Errorf("invalid guid %q returned for %s", guid, snapshotName)
 	}

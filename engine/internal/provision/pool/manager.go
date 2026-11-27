@@ -86,9 +86,6 @@ type Branching interface {
 	GetAllRepo() (*models.Repo, error)
 	SetRelation(parent, snapshotName string) error
 	Snapshot(snapshotName string) error
-	Move(baseSnap, currentSnap, target string) error
-	SetMountpoint(path, branch string) error
-	Rename(oldName, branch string) error
 	GetSnapshotProperties(snapshotName string) (thinclones.SnapshotProperties, error)
 	AddBranchProp(branch, snapshotName string) error
 	DeleteBranchProp(branch, snapshotName string) error
@@ -100,7 +97,7 @@ type Branching interface {
 	Reset(snapshotID string, options thinclones.ResetOptions) error
 	HasDependentEntity(snapshotName string) ([]string, error)
 	KeepRelation(snapshotName string) error
-	GetDatasetOrigins(snapshotName string) []string
+	GetDatasetOrigins(snapshotName string) ([]string, error)
 	GetActiveDatasets(dataset string) ([]string, error)
 	SetProtectedTill(value, target string) error
 	SetDeleteAt(value, target string) error
@@ -120,7 +117,7 @@ type ManagerConfig struct {
 }
 
 // NewManager defines constructor for thin-clone managers.
-func NewManager(runner runners.Runner, config ManagerConfig) (FSManager, error) {
+func NewManager(runner runners.CommandRunner, config ManagerConfig) (FSManager, error) {
 	if config.Pool == nil {
 		return nil, errors.New("storage pool configuration is required")
 	}

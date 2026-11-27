@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -130,4 +132,51 @@ func TestStreamRunner_BoundsStderrBuffer(t *testing.T) {
 	_, err := buf.Write([]byte(strings.Repeat("x", 100)))
 	require.NoError(t, err)
 	assert.Len(t, buf.String(), 32)
+}
+
+func TestStreamRunner_PassesEnvToTheProcess(t *testing.T) {
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+
+	var stdout bytes.Buffer
+
+	_, err := NewLocalStreamRunner(false).RunStream(context.Background(), "env", nil, StreamOptions{Stdout: &stdout, Env: []string{"LC_ALL=C"}})
+	require.NoError(t, err)
+
+	variables := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	assert.Contains(t, variables, "LC_ALL=C")
+	assert.NotContains(t, variables, "LC_ALL=en_US.UTF-8")
+	assert.Contains(t, variables, "PATH="+os.Getenv("PATH"), "the rest of the environment is kept")
+}
+
+func TestStreamRunner_SudoWrapsTheArgumentVector(t *testing.T) {
+	binDir := t.TempDir()
+	fakeSudo := "#!/bin/sh\nprintf '%s\\n' \"$@\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "sudo"), []byte(fakeSudo), 0o755))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	tests := []struct {
+		name   string
+		runner StreamRunner
+	}{
+		{name: "stream runner", runner: NewLocalStreamRunner(true)},
+		{name: "local runner", runner: &LocalRunner{UseSudo: true}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout bytes.Buffer
+
+			_, err := tc.runner.RunStream(context.Background(), "zfs", []string{"set", "dle:msg=a b", "pool/ds"}, StreamOptions{Stdout: &stdout})
+			require.NoError(t, err)
+			assert.Equal(t, "--non-interactive\nzfs\nset\ndle:msg=a b\npool/ds\n", stdout.String())
+		})
+	}
+
+	t.Run("without sudo the command runs directly", func(t *testing.T) {
+		var stdout bytes.Buffer
+
+		_, err := (&LocalRunner{}).RunStream(context.Background(), "printf", []string{"%s", "direct"}, StreamOptions{Stdout: &stdout})
+		require.NoError(t, err)
+		assert.Equal(t, "direct", stdout.String())
+	})
 }
