@@ -522,6 +522,7 @@ func (v *MigrationVerifier) Verify(
 
 	// stop lock sampler cleanly via stopCh and wait for any in-flight poll to finish normally.
 	var samplerErr error
+
 	verdict.Locks, samplerErr = sampler.stopAndCollect()
 	if samplerErr != nil {
 		verdict.Hazards = append(verdict.Hazards, models.MigrationHazard{

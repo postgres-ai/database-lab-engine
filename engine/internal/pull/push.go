@@ -327,6 +327,7 @@ func resolvePushManifestTarget(manifest models.SnapshotManifest, req models.Push
 
 	if tok := strings.TrimSpace(req.ResumeToken); tok != "" {
 		branchDataset, _, _ := strings.Cut(manifest.SnapshotName, "@")
+
 		decoded, err := ValidateResumeTokenForBranch(tok, branchDataset, manifest.AvailableSnapshots, manifest.SnapshotName)
 		if err != nil {
 			return models.SnapshotManifest{}, fmt.Errorf("invalid push resume_token: %w", err)

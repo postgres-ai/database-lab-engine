@@ -375,6 +375,7 @@ func (p *StorageProxy) handleRead(w http.ResponseWriter, r *http.Request, bucket
 func (p *StorageProxy) proxyUpstreamRead(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	keySegments := strings.Split(key, "/")
 	escapedSegments := make([]string, len(keySegments))
+
 	for i, seg := range keySegments {
 		escapedSegments[i] = url.PathEscape(seg)
 	}
