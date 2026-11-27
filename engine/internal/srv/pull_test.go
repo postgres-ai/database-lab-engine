@@ -7,6 +7,7 @@ package srv
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -28,6 +29,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/pull"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval"
 	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
@@ -1583,4 +1585,115 @@ func withUnsetGetDefault(
 	_, _ = out.Write(buf.Bytes())
 
 	return res, err
+}
+
+func TestPullReceive_GuardsForcedAndReplicationStreams(t *testing.T) {
+	receivesOf := func(stub *stubStreamRunner) int {
+		stub.mu.Lock()
+		defer stub.mu.Unlock()
+
+		count := 0
+
+		for _, call := range stub.calls {
+			if len(call) > 1 && call[1] == "receive" {
+				count++
+			}
+		}
+
+		return count
+	}
+
+	newServer := func(t *testing.T) (*Server, *stubStreamRunner, http.Handler) {
+		t.Helper()
+
+		stub := &stubStreamRunner{
+			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if len(args) >= 1 && args[0] == "receive" {
+					data, readErr := io.ReadAll(opts.Stdin)
+					return &runners.StreamResult{BytesIn: int64(len(data))}, readErr
+				}
+
+				return &runners.StreamResult{}, nil
+			},
+		}
+
+		s := newTestPullServer(t, "admin-secret")
+		s.governancePolicyPath = filepath.Join(t.TempDir(), "governance_policy.json")
+		s.Retrieval = &retrieval.Retrieval{}
+		s.SetPullService(&PullService{
+			StreamRunner: stub,
+			PoolName:     "cloud_pool",
+			LocalEnv:     pull.LocalEnv{Arch: "arm64", PGMajor: 18, GlibcVersion: "2.39", CollationVersion: "2.39"},
+		})
+
+		return s, stub, s.newRouter()
+	}
+
+	receive := func(router http.Handler, query string, body []byte) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/pull/receive?branch=main&"+query, bytes.NewReader(body))
+		req.Header.Set("Verification-Token", "admin-secret")
+		req.Header.Set(pull.HeaderArch, "arm64")
+		req.Header.Set(pull.HeaderPGMajor, "18")
+		req.Header.Set(pull.HeaderGlibcVersion, "2.39")
+		req.Header.Set(pull.HeaderCollationVersion, "2.39")
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		return rec
+	}
+
+	t.Run("a forced receive is refused while retrieval writes to the pool", func(t *testing.T) {
+		for _, status := range []models.RetrievalStatus{models.Refreshing, models.Snapshotting, models.Renewed} {
+			s, stub, router := newServer(t)
+			s.Retrieval.State.SetStatus(status)
+
+			rec := receive(router, "target_dataset=cloud_pool/branch/main&force=true", []byte("stream"))
+			require.Equal(t, http.StatusBadRequest, rec.Code, "%s: %s", status, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), "refusing a forced receive")
+			assert.Zero(t, receivesOf(stub), status)
+		}
+	})
+
+	t.Run("the same receive without force goes through", func(t *testing.T) {
+		s, stub, router := newServer(t)
+		s.Retrieval.State.SetStatus(models.Refreshing)
+
+		rec := receive(router, "target_dataset=cloud_pool/branch/main", []byte("stream"))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Equal(t, 1, receivesOf(stub))
+	})
+
+	t.Run("a forced receive goes through when nothing writes to the pool", func(t *testing.T) {
+		s, stub, router := newServer(t)
+		s.Retrieval.State.SetStatus(models.Finished)
+
+		rec := receive(router, "target_dataset=cloud_pool/branch/main&force=true", []byte("stream"))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Equal(t, 1, receivesOf(stub))
+	})
+
+	t.Run("a forced dry run is not refused", func(t *testing.T) {
+		s, _, router := newServer(t)
+		s.Retrieval.State.SetStatus(models.Refreshing)
+
+		rec := receive(router, "target_dataset=cloud_pool/branch/main&force=true&dry_run=true", nil)
+		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	})
+
+	t.Run("a replication stream is refused before zfs receive runs", func(t *testing.T) {
+		_, stub, router := newServer(t)
+
+		// the begin record of a send stream: magic at byte 8, version info at byte 16 with the
+		// compound header type in its two low bits.
+		header := make([]byte, 24)
+		binary.LittleEndian.PutUint64(header[8:], 0x2F5bacbac)
+		binary.LittleEndian.PutUint64(header[16:], 0x2)
+
+		rec := receive(router, "target_dataset=cloud_pool/branch/main&force=true", append(header, "payload"...))
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "replication streams")
+		assert.NotContains(t, rec.Body.String(), "resume")
+		assert.Zero(t, receivesOf(stub))
+	})
 }

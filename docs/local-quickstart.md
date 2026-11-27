@@ -115,3 +115,7 @@ Stop containers or reset local state:
 ./engine/scripts/local/dblab-local.sh down
 ./engine/scripts/local/dblab-local.sh reset --force
 ```
+
+`reset --force` destroys the ZFS pool only when the local setup created it. A pool with the same
+name that was already on the host, such as the pool of a DBLab server, is left in place, and the
+command prints how to remove it by hand.

@@ -206,6 +206,31 @@ func TestClient_AgainstRealZFS(t *testing.T) {
 		assert.ErrorIs(t, err, ErrNotFound)
 	})
 
+	t.Run("a replication stream is recognised and refused, a plain one is not", func(t *testing.T) {
+		var plain bytes.Buffer
+
+		_, err := client.Send(ctx, SendOptions{Snapshot: first}, &plain, Progress{})
+		require.NoError(t, err)
+		assert.False(t, isCompoundStreamHeader(plain.Bytes()[:streamHeaderLen]))
+
+		for _, flag := range []string{"-R", "-p"} {
+			var replication bytes.Buffer
+
+			_, err = client.stream(ctx, zfsBinary, []string{"send", flag, first}, runners.StreamOptions{Stdout: &replication})
+			require.NoError(t, err, flag)
+			assert.True(t, isCompoundStreamHeader(replication.Bytes()[:streamHeaderLen]), flag)
+
+			target := root + "/refused"
+
+			_, err = client.Receive(ctx, ReceiveOptions{Target: target, NoMount: true, Force: true}, &replication, Progress{})
+			require.ErrorIs(t, err, ErrReplicationStream, flag)
+
+			exists, err := client.Exists(ctx, target)
+			require.NoError(t, err)
+			assert.False(t, exists, flag)
+		}
+	})
+
 	t.Run("pool properties and version", func(t *testing.T) {
 		rootPool, _, _ := strings.Cut(pool, "/")
 

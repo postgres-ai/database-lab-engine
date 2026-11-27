@@ -136,6 +136,9 @@ if ! ${SUDO} zpool list -H "${POOL_NAME}" >/dev/null 2>&1; then
       -m "${POOL_MNT}" \
       "${POOL_NAME}" \
       "${VDEV}"
+    # mark the pool as created here, so that "dblab-local.sh reset --force" never destroys a pool
+    # of the same name that this script only found.
+    ${SUDO} zfs set dblab:local-setup=on "${POOL_NAME}"
   fi
 else
   echo "==> ZFS pool ${POOL_NAME} already exists"

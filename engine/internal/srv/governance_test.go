@@ -431,6 +431,14 @@ func TestSubclone_HTTPRejects(t *testing.T) {
 			major: 18, dbName: "app", status: http.StatusBadRequest,
 		},
 		{
+			name: "clone database as the template", path: "/clone/c1/subclones", body: `{"templateDb": "app", "count": 1}`,
+			major: 18, dbName: "app", status: http.StatusBadRequest,
+		},
+		{
+			name: "clone database as the target", path: "/clone/c1/subclones", body: `{"targetDb": "app", "name": "feature_x"}`,
+			major: 18, dbName: "app", status: http.StatusBadRequest,
+		},
+		{
 			name: "missing template and empty clone db", path: "/clone/c1/subclones", body: `{"count": 1}`,
 			major: 18, dbName: "", status: http.StatusBadRequest,
 		},

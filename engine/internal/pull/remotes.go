@@ -48,7 +48,9 @@ func IsValidTokenEnv(envName string) bool {
 	return envVarRegexp.MatchString(envName)
 }
 
-// ValidateRemoteURL verifies that rawURL is a safe http/https remote endpoint, rejecting
+// ValidateRemoteURL verifies that rawURL is a safe https remote endpoint. Plain http is rejected
+// because the remote's token travels in a request header; it is accepted only for a loopback host
+// when allowLoopback is enabled. The function also rejects
 // userinfo, query parameters, URL fragments, private/CGNAT/link-local/cloud metadata endpoints
 // (e.g. 169.254.169.254, 10/8, 172.16/12, 192.168/16, 100.64/10, fe80::/10), unspecified
 // addresses, and loopback addresses unless allowLoopback is explicitly enabled (tests only).
@@ -71,6 +73,10 @@ func ValidateRemoteURL(rawURL string, allowLoopback bool) error {
 	}
 
 	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if parsed.Scheme == "http" && !(allowLoopback && isLoopbackHost(host)) {
+		return fmt.Errorf("invalid remote url %q: must use https, the remote's token would be sent in clear text", rawURL)
+	}
+
 	if host == "" {
 		return fmt.Errorf("invalid remote url %q: empty host", rawURL)
 	}
@@ -95,6 +101,17 @@ func ValidateRemoteURL(rawURL string, allowLoopback bool) error {
 	}
 
 	return nil
+}
+
+// isLoopbackHost reports whether host names the local machine.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsLoopback()
 }
 
 // validateRemoteIP rejects loopback (unless allowLoopback), RFC 1918 / IPv6 ULA private,

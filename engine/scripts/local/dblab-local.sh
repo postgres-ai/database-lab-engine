@@ -46,7 +46,7 @@ Commands:
   up         Bootstrap local ZFS, generate server.yml, initialize data, and start DBLab
   down       Stop local DBLab containers
   status     Show ZFS pool, mount propagation, containers, and access URLs
-  reset      Stop containers and remove local config/state (use --force to wipe pool)
+  reset      Stop containers and remove local config/state (use --force to wipe a pool the setup created)
   doctor     Verify OS, arch, Docker/Colima, OpenZFS, rshared mount, and watchdog health
   ttl-sweep  Sweep idle agent-managed clones via the local DBLab API (requires dblab-local binary)
 
@@ -794,6 +794,25 @@ cmd_reset() {
   cmd_down
   if [[ "${FORCE}" != "true" ]]; then
     echo "Local containers removed. Pass --force to also destroy ZFS pool ${POOL_NAME} and ${CONFIG_DIR}."
+    return
+  fi
+
+  if ! vm_sudo zpool list -H "${POOL_NAME}" >/dev/null 2>&1; then
+    echo "==> ZFS pool ${POOL_NAME} not found, removing ${CONFIG_DIR}"
+    rm -rf "${CONFIG_DIR}"
+    echo "Reset complete."
+    return
+  fi
+
+  # only a pool that the local setup created carries this property. A pool of the same name that
+  # was already on the host, for example the pool of a DBLab server, is never destroyed here.
+  local created_here
+  created_here="$(vm_sudo zfs get -H -o value dblab:local-setup "${POOL_NAME}" 2>/dev/null || true)"
+  if [[ "${created_here}" != "on" ]]; then
+    echo "ZFS pool ${POOL_NAME} was not created by the local setup and is left in place." >&2
+    echo "If it is safe to remove, run: zpool destroy ${POOL_NAME}" >&2
+    rm -rf "${CONFIG_DIR}"
+    echo "Reset complete, the pool was kept."
     return
   fi
 
