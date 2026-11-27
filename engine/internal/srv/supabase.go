@@ -382,9 +382,7 @@ func (s *Server) upsertSupabaseStack(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if decision := s.getGovernance().evaluatePreviewIsolation(branchID, snapshotID, piiIsolated); !decision.Allowed {
-		if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
-			api.SendError(w, r, err)
-		}
+		sendPolicyDenied(w, r, decision)
 
 		return
 	}

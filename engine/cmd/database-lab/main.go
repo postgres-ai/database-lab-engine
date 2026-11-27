@@ -68,6 +68,15 @@ func main() {
 		log.Fatal("Failed to create a Docker client:", err)
 	}
 
+	// exitCode is applied after every other deferred cleanup has run.
+	exitCode := 0
+
+	defer func() {
+		if exitCode != 0 {
+			os.Exit(exitCode)
+		}
+	}()
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -124,6 +133,12 @@ func main() {
 	pm := pool.NewPoolManager(&cfg.PoolManager, runner)
 	if err = pm.ReloadPools(); err != nil {
 		log.Err(err.Error())
+
+		if errors.Is(err, pool.ErrLVMRemoved) {
+			exitCode = 1
+
+			return
+		}
 	}
 
 	// Create a new retrieval service to prepare a data directory and start snapshotting.

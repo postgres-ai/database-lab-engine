@@ -652,6 +652,8 @@ func TestPullStream_EnforcesGovernanceRequireMaskedForPullOnStreamedSnapshot(t *
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	assert.Empty(t, stub.calls)
 
+	assertPolicyDenialBody(t, rec.Body.Bytes())
+
 	var decision governance.Decision
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &decision))
 	assert.False(t, decision.Allowed)
@@ -670,6 +672,7 @@ func TestPullStream_EnforcesGovernanceRequireMaskedForPullOnStreamedSnapshot(t *
 	pull.ApplyEnvHeaders(req.Header, compatibleEnv)
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assertPolicyDenialBody(t, rec.Body.Bytes())
 	assert.Empty(t, stub.calls)
 }
 
@@ -1046,6 +1049,8 @@ func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
 		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 		assert.Empty(t, stub.calls)
 
+		assertPolicyDenialBody(t, rec.Body.Bytes())
+
 		var decision governance.Decision
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &decision))
 		assert.False(t, decision.Allowed)
@@ -1379,6 +1384,8 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 
 		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 		assert.Empty(t, localStub.calls)
+
+		assertPolicyDenialBody(t, rec.Body.Bytes())
 
 		var decision governance.Decision
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &decision))

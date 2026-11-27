@@ -182,6 +182,8 @@ Rules that keep the numbers honest:
 - Report cold and warm runs separately.
 - One experiment per clone. Two indexes tested on one clone change the buffer pool for each other. For a second idea in parallel, start a second session on a second clone.
 - On the clone, a plain `create index` is fine and faster. In the SQL you propose for production, write `create index concurrently`.
+- Each Joe statement is cancelled after 5 minutes. An index build on a large table can pass that limit; build it over a direct connection to the clone instead.
+- Joe and `verify-migration` refuse a clone created with a restricted user (`--restricted`). Connect to such a clone as its own user.
 - Use `POST /joe/plan` when you only need the plan shape. It does not run the query.
 
 What to hand back to the human: the snapshot ID and the PostgreSQL version of the clone (`GET /clone/task-42`), the query, both plans with buffers, the size of the new index, and the exact SQL for production.
@@ -271,3 +273,27 @@ The DBLab tool set below is the plan: a small number of tools, each a thin call 
 | `supabase_inbox` | `GET /clone/{id}/supabase/inbox` | read OTP codes and magic links |
 
 Until these tools ship, give the agent this document and the `dblab` shell function from section 0.
+
+## 8. Upgrading an instance that used LVM
+
+DBLab 5 supports ZFS pools only. When the pool selected in the configuration is an LVM volume, or
+when the engine finds an LVM volume and no ZFS pool at all, it exits with code 1 and prints the
+message `LVM thin cloning was removed in DBLab 5`. It does not convert anything and does not touch
+the volume. Under a container restart policy the engine keeps restarting until the pool is replaced,
+so stop the DBLab 5 container before you begin.
+
+To move the instance to ZFS:
+
+1. Keep both the 4.x and the 5 engine stopped. Stop and remove the clone containers that 4.x left
+   running, unmount every clone volume under the pool directory (by default
+   `/var/lib/dblab/<pool>`), and remove the clone logical volumes. Each 4.x clone was its own
+   volume, and the pool directory cannot be unmounted while one of them is still mounted.
+2. Unmount the LVM volume from the pool directory.
+3. Create a ZFS pool on separate disks and mount it under the same pool directory. The
+   [installation guide](https://postgres.ai/docs/how-to-guides/administration/install-dle-manually)
+   has the `zpool create` options the engine expects.
+4. Start the DBLab 5 engine. The pool is empty, so retrieval runs again and builds the first
+   snapshot from the source.
+5. Recreate clones. They were thin volumes of the LVM pool and cannot be carried over. LVM pools
+   had no branches, so there are none to recreate.
+6. Remove the LVM volume group once the new pool has served its first snapshot.

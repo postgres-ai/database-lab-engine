@@ -321,7 +321,12 @@ func (s *Service) resolveClone(ctx context.Context, cloneID string) (*models.Clo
 		return nil, err
 	}
 
-	if err := checkCloneOwnership(ctx, clone); err != nil {
+	authorize := s.cloneAuthorizer()
+	if authorize == nil {
+		return clone, nil
+	}
+
+	if err := authorize(ctx, clone); err != nil {
 		return nil, err
 	}
 
@@ -385,24 +390,6 @@ func checkSessionOwnership(ctx context.Context, sess *Session) error {
 
 	if !strings.EqualFold(sess.User, caller) {
 		return models.New(models.ErrCodeUnauthorized, fmt.Sprintf("access denied to joe session %q", sess.ID))
-	}
-
-	return nil
-}
-
-func checkCloneOwnership(ctx context.Context, clone *models.Clone) error {
-	if clone == nil {
-		return nil
-	}
-
-	owner := strings.TrimSpace(clone.DB.OwnerUser)
-	if owner == "" {
-		return nil
-	}
-
-	caller, ok := CallerFromContext(ctx)
-	if !ok || !strings.EqualFold(caller, owner) {
-		return models.New(models.ErrCodeUnauthorized, fmt.Sprintf("access denied to clone %q", clone.ID))
 	}
 
 	return nil

@@ -296,6 +296,20 @@ func (s *BaseCloningSuite) TestUpdateCloneSnapshotNotFound() {
 	assert.Contains(t, err.Error(), "not found")
 }
 
+func (s *BaseCloningSuite) TestConnectToCloneWithoutSession() {
+	t := s.T()
+
+	s.cloning.setWrapper("creating", &CloneWrapper{Clone: &models.Clone{ID: "creating", Status: models.Status{Code: models.StatusCreating}}})
+
+	_, err := s.cloning.ConnectToClone(context.Background(), "creating")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not running")
+
+	_, err = s.cloning.CloneUserIsSuperuser(context.Background(), "creating")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not running")
+}
+
 func TestConnectionString(t *testing.T) {
 	tests := []struct {
 		name     string

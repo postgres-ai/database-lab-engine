@@ -656,6 +656,8 @@ func TestSupabaseHTTPHandlers_PIIIsolationAndGovernance(t *testing.T) {
 	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/pii-unmasked/stack", `{"profile":"api"}`, true)
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 
+	assertPolicyDenialBody(t, rec.Body.Bytes())
+
 	var denied governance.Decision
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &denied))
 	assert.False(t, denied.Allowed)
@@ -749,6 +751,8 @@ func TestSupabaseHTTPHandlers_PIIIsolationAndGovernance(t *testing.T) {
 		"appContainerImage": "evil/exfil:latest"
 	}`, true)
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+
+	assertPolicyDenialBody(t, rec.Body.Bytes())
 
 	var spoofDenied governance.Decision
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &spoofDenied))

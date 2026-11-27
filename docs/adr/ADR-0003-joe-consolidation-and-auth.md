@@ -48,7 +48,7 @@ Every caller sends `Verification-Token: <shared-secret>`.
 
 Each user or agent authenticates with a personal Platform token validated by `platform.PersonalTokenVerifier`. The middleware attaches `platform.UserIdentity` to the request context, and `srv/joe.go` binds `joe.WithCaller(ctx, identity.Email)`.
 
-- Pros: clean end-to-end user attribution; `authorizeCloneAccess` (`engine/internal/srv/clone_auth.go`) and `checkSessionOwnership`/`checkCloneOwnership` (`engine/internal/joe/sessions.go`) isolate sessions, history, and clones per user without trusting client-supplied headers; `/admin/*` stays closed to personal tokens (`AdminMW`).
+- Pros: clean end-to-end user attribution; `authorizeCloneAccess` (`engine/internal/srv/clone_auth.go`), which embedded Joe also calls for every clone, and `checkSessionOwnership` (`engine/internal/joe/sessions.go`) isolate sessions, history, and clones per user without trusting client-supplied headers; `/admin/*` stays closed to personal tokens (`AdminMW`).
 - Cons: requires Platform token verification on every uncached call and per-user token setup; a Slack bot acting on behalf of a workspace user does not hold that user's personal token.
 
 #### Option C: Thin-proxy identity forwarding (`X-DBLab-User` / `X-Forwarded-User-Email`)
@@ -67,9 +67,9 @@ For a thin Slack Joe proxy, giving the proxy the engine's shared verification to
 Whether the caller identity arrives from a personal token or a trusted forwarded header, the engine enforces isolation in two places:
 
 - **Clone routes (`authorizeCloneAccess` in `engine/internal/srv/clone_auth.go`)**: when `clone.DB.OwnerUser` is set and the request carries a `mw.UserIdentityFromContext` identity, any non-owner receives HTTP 403 (`ErrCodeForbidden`).
-- **Embedded Joe (`checkSessionOwnership` and `checkCloneOwnership` in `engine/internal/joe/sessions.go`)**: every `GET`/`PATCH`/`DELETE /joe/sessions/{id}`, `explain`, `plan`, `exec`, `reset`, and `history` call scopes results to `CallerFromContext(ctx)` and rejects access to another user's session or owned clone.
+- **Embedded Joe (`checkSessionOwnership` in `engine/internal/joe/sessions.go`, and the engine's `authorizeCloneForContext` installed through `Service.SetCloneAuthorizer`)**: every `GET`/`PATCH`/`DELETE /joe/sessions/{id}`, `explain`, `plan`, `exec`, `reset`, and `history` call scopes results to `CallerFromContext(ctx)` and rejects access to another user's session or owned clone. Clones are checked by the same function as every other clone route.
 
-Current boundary to note: a caller using the raw shared verification token with no forwarded user identity acts as an engine admin on clone routes (`authorizeCloneAccess` allows it). On owned clones accessed through Joe, `checkCloneOwnership` requires a matching caller identity when `OwnerUser` is set, so automated shared-token admin flows that target owned clones should either forward the owner identity or operate on unowned automation clones.
+Current boundary to note: a caller using the raw shared verification token with no forwarded user identity acts as an engine admin on clone routes (`authorizeCloneAccess` allows it). The same holds for clones accessed through Joe: a shared-token caller is an admin there too. Sessions are different: a session created under a forwarded identity is visible only to that identity.
 
 ## Consequences
 
@@ -87,6 +87,6 @@ Costs:
 ## Open decisions for Artyom and team review
 
 1. **Proxy credential scope**: should the thin Slack Joe proxy reuse the shared verification token + `X-Forwarded-User-Email` (matching Console today), or should we add a dedicated non-admin proxy token with HMAC-signed `X-DBLab-User` headers?
-2. **Error code alignment**: `checkSessionOwnership` and `checkCloneOwnership` currently return `ErrCodeUnauthorized` (401), while `authorizeCloneAccess` returns `ErrCodeForbidden` (403). Should Joe ownership denials standardize on 403?
+2. **Error code alignment**: a clone denial is `ErrCodeForbidden` (403) on every route, Joe included. `checkSessionOwnership` still returns `ErrCodeUnauthorized` (401) for another user's session. Should session denials move to 403 as well?
 3. **`exec` gating**: should `POST /joe/exec` obey a separate per-role or governance flag (for example, read-only Joe sessions that allow `explain`/`plan` but block `exec`)?
 4. **Standalone `engine/joe` retirement**: confirm the release window for removing the legacy `engine/joe` binary once the thin Slack proxy switches to `/api/v5/joe/*`.

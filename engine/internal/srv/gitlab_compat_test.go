@@ -1198,3 +1198,59 @@ func TestGitLab42Compat_ClonesAndObservationLifecycle(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, code)
 	})
 }
+
+func TestGitLab42Compat_ResetTargetSnapshot(t *testing.T) {
+	env := newGitLabCompatEnv(t)
+
+	// the clone's branch has its head on the older snapshot, so a lookup by branch head and the
+	// instance's latest snapshot give different answers.
+	env.zfsRunner.snapshots[compatInitialSnapID].branch = "feature"
+
+	latest, err := env.server.Cloning.GetLatestSnapshot()
+	require.NoError(t, err)
+	require.Equal(t, compatSecondSnapID, latest.ID)
+
+	branches, err := env.server.pm.First().ListBranches()
+	require.NoError(t, err)
+	require.Equal(t, compatInitialSnapID, branches["feature"])
+
+	clone := &models.Clone{Branch: "feature", Snapshot: &models.Snapshot{ID: compatInitialSnapID}}
+
+	testCases := []struct {
+		name     string
+		options  types.ResetCloneRequest
+		expected string
+	}{
+		{name: "explicit snapshot wins", options: types.ResetCloneRequest{SnapshotID: compatInitialSnapID}, expected: compatInitialSnapID},
+		{name: "no option keeps the clone snapshot", options: types.ResetCloneRequest{}, expected: compatInitialSnapID},
+		{name: "latest is the instance latest snapshot", options: types.ResetCloneRequest{Latest: true}, expected: latest.ID},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, env.server.resolveResetTargetSnapshot(clone, tc.options))
+		})
+	}
+
+	t.Run("no cloning service resolves nothing for latest", func(t *testing.T) {
+		assert.Empty(t, (&Server{}).resolveResetTargetSnapshot(clone, types.ResetCloneRequest{Latest: true}))
+	})
+}
+
+func TestGitLab42Compat_PolicyDenialDecodesAsError(t *testing.T) {
+	env := newGitLabCompatEnv(t)
+
+	_, err := env.server.getGovernance().policy.Set(models.QuotaPolicy{RequireMaskedForAgents: true})
+	require.NoError(t, err)
+
+	_, err = env.personalClient.CreateCloneAsync(context.Background(), types.CloneCreateRequest{
+		ID:     "denied-clone",
+		Branch: "main",
+		DB:     &types.DatabaseRequest{Username: "gitlab_user", Password: "StrongCompatPassword!2026", DBName: "postgres"},
+	})
+
+	var apiErr models.Error
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, models.ErrCodeForbidden, apiErr.Code)
+	assert.NotEmpty(t, apiErr.Message)
+}

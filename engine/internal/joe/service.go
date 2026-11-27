@@ -39,6 +39,26 @@ type Service struct {
 	maxHistory      int
 	maxHistoryBytes int
 	maxSessions     int
+	authorizeClone  CloneAuthorizer
+}
+
+// CloneAuthorizer decides whether the caller bound to ctx may use clone. The engine owns access
+// control, so the service only asks; a nil authorizer allows every clone.
+type CloneAuthorizer func(ctx context.Context, clone *models.Clone) error
+
+// SetCloneAuthorizer installs the access check applied to every clone the service resolves.
+func (s *Service) SetCloneAuthorizer(authorize CloneAuthorizer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.authorizeClone = authorize
+}
+
+func (s *Service) cloneAuthorizer() CloneAuthorizer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return s.authorizeClone
 }
 
 // NewService creates a new embedded Joe service. If executor is nil, a pgx/v5 executor backed

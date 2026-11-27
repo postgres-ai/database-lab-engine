@@ -11,10 +11,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,6 +33,8 @@ type stubJoeClones struct {
 	clones     map[string]*models.Clone
 	resetCount int
 }
+
+func (c *stubJoeClones) CloneUserIsSuperuser(context.Context, string) (bool, error) { return true, nil }
 
 func (c *stubJoeClones) GetClone(id string) (*models.Clone, error) {
 	clone, ok := c.clones[id]
@@ -116,7 +120,7 @@ func newJoeTestServer(t *testing.T, token string) (*Server, *stubJoeClones, *stu
 	s := &Server{
 		Config:     &srvCfg.Config{VerificationToken: token},
 		Platform:   pl,
-		joeService: joe.NewService(clones, exec),
+		joeService: newJoeService(clones, exec),
 	}
 
 	return s, clones, exec
@@ -374,4 +378,109 @@ func TestRequestContextWithCaller_NormalizesEmailViaOwnerFromEmail(t *testing.T)
 	caller, ok := joe.CallerFromContext(ctx)
 	require.True(t, ok)
 	assert.Equal(t, "nik@example.com", caller)
+}
+
+type ownedCloneProvider struct {
+	clone      *models.Clone
+	restricted bool
+}
+
+func (p ownedCloneProvider) CloneUserIsSuperuser(context.Context, string) (bool, error) {
+	return !p.restricted, nil
+}
+
+func (p ownedCloneProvider) GetClone(string) (*models.Clone, error) {
+	return p.clone, nil
+}
+
+func (p ownedCloneProvider) ResetClone(string, types.ResetCloneRequest) error {
+	return nil
+}
+
+func TestNewJoeService_UsesEngineCloneAuthorization(t *testing.T) {
+	svc := newJoeService(ownedCloneProvider{clone: &models.Clone{ID: "c-alice", DB: models.Database{OwnerUser: "alice@example.com"}}}, nil)
+
+	identityCtx := func(email string) context.Context {
+		req := httptest.NewRequest(http.MethodPost, "/joe/sessions", nil)
+
+		return requestContextWithCaller(req.WithContext(mw.WithUserIdentity(req.Context(), platform.UserIdentity{Email: email})))
+	}
+
+	t.Run("another user is refused with forbidden", func(t *testing.T) {
+		_, err := svc.CreateSession(identityCtx("bob@example.com"), joe.CreateSessionRequest{CloneID: "c-alice"})
+
+		var modelErr *models.Error
+		require.ErrorAs(t, err, &modelErr)
+		assert.Equal(t, models.ErrCodeForbidden, modelErr.Code)
+	})
+
+	t.Run("the owner is allowed", func(t *testing.T) {
+		_, err := svc.CreateSession(identityCtx("alice@example.com"), joe.CreateSessionRequest{CloneID: "c-alice"})
+		require.NoError(t, err)
+	})
+
+	t.Run("the shared token is allowed, as on every other clone route", func(t *testing.T) {
+		_, err := svc.CreateSession(context.Background(), joe.CreateSessionRequest{CloneID: "c-alice"})
+		require.NoError(t, err)
+	})
+
+	t.Run("a clone with a restricted user is refused, even for its owner and the shared token", func(t *testing.T) {
+		clone := &models.Clone{ID: "c-restricted", DB: models.Database{OwnerUser: "alice@example.com"}}
+		restrictedSvc := newJoeService(ownedCloneProvider{clone: clone, restricted: true}, nil)
+
+		for _, ctx := range []context.Context{identityCtx("alice@example.com"), context.Background()} {
+			_, err := restrictedSvc.CreateSession(ctx, joe.CreateSessionRequest{CloneID: "c-restricted"})
+
+			var modelErr *models.Error
+			require.ErrorAs(t, err, &modelErr)
+			assert.Equal(t, models.ErrCodeForbidden, modelErr.Code)
+			assert.Contains(t, modelErr.Message, "restricted user")
+		}
+	})
+}
+
+func TestJoeRoutes_EnforceCloneAuthorization(t *testing.T) {
+	const adminToken = "admin-secret"
+
+	verifier := fakePersonalTokenVerifier{"alice-token": "alice@example.com", "bob-token": "bob@example.com"}
+	clones := &stubJoeClones{clones: map[string]*models.Clone{
+		"c-alice": {ID: "c-alice", Branch: "main", DB: models.Database{OwnerUser: "alice@example.com"}},
+	}}
+
+	s := &Server{
+		Config:               &srvCfg.Config{VerificationToken: adminToken},
+		governancePolicyPath: filepath.Join(t.TempDir(), "governance_policy.json"),
+		joeService:           newJoeService(clones, &stubJoeExecutor{}),
+	}
+
+	router := mux.NewRouter().StrictSlash(true)
+	s.registerJoeRoutes(router, mw.NewAuth(s.verificationToken, verifier))
+
+	requests := []struct {
+		path string
+		body string
+	}{
+		{path: "/joe/explain", body: `{"clone_id":"c-alice","query":"select 1"}`},
+		{path: "/joe/exec", body: `{"clone_id":"c-alice","query":"select 1"}`},
+		{path: "/joe/reset", body: `{"clone_id":"c-alice"}`},
+	}
+
+	testCases := []struct {
+		name  string
+		token string
+		code  int
+	}{
+		{name: "the shared token is allowed", token: adminToken, code: http.StatusOK},
+		{name: "the owner is allowed", token: "alice-token", code: http.StatusOK},
+		{name: "another user is refused", token: "bob-token", code: http.StatusForbidden},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, request := range requests {
+				rec := doJoeRequest(router, http.MethodPost, request.path, tc.token, request.body)
+				assert.Equal(t, tc.code, rec.Code, "%s: %s", request.path, rec.Body.String())
+			}
+		})
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -145,20 +146,60 @@ func TestBuildSetupStatements_RLSAndRoleOrdering(t *testing.T) {
 }
 
 func TestMergeFallbackRoleSetup(t *testing.T) {
-	stmts, err := mergeFallbackRoleSetup("app_user", []string{`set local request.jwt.claims = '{}'`})
-	require.NoError(t, err)
-	assert.Equal(t, []string{"set local role app_user", `set local request.jwt.claims = '{}'`}, stmts)
+	claims := `set local request.jwt.claims = '{}'`
+	existing := []string{"set local role authenticated", claims}
 
-	// Already has set local role -> keep existing.
-	existing := []string{"set local role authenticated", `set local request.jwt.claims = '{}'`}
-	stmts, err = mergeFallbackRoleSetup("app_user", existing)
-	require.NoError(t, err)
-	assert.Equal(t, existing, stmts)
+	testCases := []struct {
+		name    string
+		plan    ConnectionPlan
+		setup   []string
+		want    []string
+		wantErr bool
+	}{
+		{name: "requested role goes first", plan: ConnectionPlan{FallbackRole: "app_user"}, setup: []string{claims}, want: []string{"set local role app_user", claims}},
+		{name: "a role already set by the caller is kept", plan: ConnectionPlan{FallbackRole: "app_user"}, setup: existing, want: existing},
+		{name: "the default superuser needs no switch", plan: ConnectionPlan{FallbackRole: "postgres"}},
+		{name: "no fallback role", plan: ConnectionPlan{}},
+		{name: "clone user with a hyphen is quoted", plan: ConnectionPlan{FallbackRole: "app-user", fallbackIsCloneUser: true}, want: []string{`set local role "app-user"`}},
+		{name: "clone user keeps its case", plan: ConnectionPlan{FallbackRole: "Alice", fallbackIsCloneUser: true}, want: []string{`set local role "Alice"`}},
+		{name: "clone user with a quote is escaped", plan: ConnectionPlan{FallbackRole: `a"b`, fallbackIsCloneUser: true}, want: []string{`set local role "a""b"`}},
+		{name: "requested role must be a plain identifier", plan: ConnectionPlan{FallbackRole: "app-user"}, wantErr: true},
+	}
 
-	// Superuser or empty fallback -> untouched.
-	stmts, err = mergeFallbackRoleSetup("postgres", nil)
-	require.NoError(t, err)
-	assert.Nil(t, stmts)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stmts, err := mergeFallbackRoleSetup(tc.plan, tc.setup)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, stmts)
+		})
+	}
+}
+
+func TestExecRoleStatement(t *testing.T) {
+	testCases := []struct {
+		name      string
+		plan      ConnectionPlan
+		requested string
+		want      string
+	}{
+		{name: "role from the request wins", plan: ConnectionPlan{FallbackRole: "app-user", fallbackIsCloneUser: true}, requested: "reader", want: "set role reader"},
+		{name: "clone user is quoted", plan: ConnectionPlan{FallbackRole: "app-user", fallbackIsCloneUser: true}, want: `set role "app-user"`},
+		{name: "requested user stays unquoted", plan: ConnectionPlan{FallbackRole: "app_user"}, want: "set role app_user"},
+		{name: "the default superuser needs no switch", plan: ConnectionPlan{FallbackRole: "postgres", fallbackIsCloneUser: true}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := execRoleStatement(tc.plan, tc.requested)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, stmt)
+		})
+	}
 }
 
 func TestBuildCloneDSNForUser(t *testing.T) {
@@ -220,120 +261,85 @@ func TestBuildCloneDSNForUser(t *testing.T) {
 	})
 }
 
-func TestPlanCloneConnection_SecurityPolicies(t *testing.T) {
-	t.Run("restricted clone with credentials uses direct DSN instead of superuser connector", func(t *testing.T) {
-		clone := &models.Clone{
-			ID: "c-restricted",
-			DB: models.Database{
-				Host:     "127.0.0.1",
-				Port:     "6001",
-				Username: "restricted_app",
-				Password: "pw",
-				DBName:   "app",
-			},
-		}
+func TestPlanCloneConnection(t *testing.T) {
+	endpoint := models.Database{Host: "127.0.0.1", Port: "6001", Username: "app_user", Password: "pw", DBName: "app"}
 
-		plan, err := PlanCloneConnection(clone, "", true, false)
+	testCases := []struct {
+		name          string
+		db            models.Database
+		requestedUser string
+		hasConnector  bool
+		useConnector  bool
+		effectiveUser string
+		fallbackRole  string
+		dsnContains   string
+	}{
+		{name: "connector serves a clone with a non-default user", db: models.Database{Username: "app_user"}, hasConnector: true,
+			useConnector: true, effectiveUser: "app_user", fallbackRole: "app_user"},
+		{name: "connector is preferred over clone credentials", db: endpoint, hasConnector: true,
+			useConnector: true, effectiveUser: "app_user", fallbackRole: "app_user"},
+		{name: "connector serves the default user", db: models.Database{Username: "postgres"}, hasConnector: true,
+			useConnector: true, effectiveUser: "postgres", fallbackRole: "postgres"},
+		{name: "requested user becomes the role", db: models.Database{Username: "app_user"}, requestedUser: "authenticated", hasConnector: true,
+			useConnector: true, effectiveUser: "authenticated", fallbackRole: "authenticated"},
+		{name: "without a connector the clone parameters are used", db: endpoint,
+			effectiveUser: "app_user", dsnContains: "user=app_user"},
+		{name: "without a connector the requested user overrides the dsn user", db: endpoint, requestedUser: "reporting",
+			effectiveUser: "reporting", dsnContains: "user=reporting"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := PlanCloneConnection(&models.Clone{ID: "c1", DB: tc.db}, tc.requestedUser, tc.hasConnector)
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.useConnector, plan.UseConnector)
+			assert.Equal(t, tc.effectiveUser, plan.EffectiveUser)
+			assert.Equal(t, tc.fallbackRole, plan.FallbackRole)
+			assert.Contains(t, plan.DSN, tc.dsnContains)
+		})
+	}
+
+	t.Run("connector plan carries no dsn", func(t *testing.T) {
+		plan, err := PlanCloneConnection(&models.Clone{ID: "c1", DB: endpoint}, "", true)
 		require.NoError(t, err)
-		assert.False(t, plan.UseConnector)
-		assert.Equal(t, "restricted_app", plan.EffectiveUser)
-		assert.Contains(t, plan.DSN, "user=restricted_app")
-	})
-
-	t.Run("restricted clone without direct DSN rejects superuser connector by default", func(t *testing.T) {
-		clone := &models.Clone{
-			ID: "c-restricted-nodsn",
-			DB: models.Database{
-				Username: "restricted_app",
-			},
-		}
-
-		_, err := PlanCloneConnection(clone, "", true, false)
-		require.Error(t, err)
-
-		var modelErr *models.Error
-		require.ErrorAs(t, err, &modelErr)
-		assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
-	})
-
-	t.Run("restricted clone without direct DSN allowed when superuser explicitly permitted with fallback role", func(t *testing.T) {
-		clone := &models.Clone{
-			ID: "c-restricted-nodsn",
-			DB: models.Database{
-				Username: "restricted_app",
-			},
-		}
-
-		plan, err := PlanCloneConnection(clone, "", true, true)
-		require.NoError(t, err)
-		assert.True(t, plan.UseConnector)
-		assert.Equal(t, "restricted_app", plan.EffectiveUser)
-		assert.Equal(t, "restricted_app", plan.FallbackRole)
-	})
-
-	t.Run("rejects explicit superuser username when not permitted", func(t *testing.T) {
-		clone := &models.Clone{
-			ID: "c1",
-			DB: models.Database{Host: "localhost", Port: "5432", DBName: "app"},
-		}
-
-		_, err := PlanCloneConnection(clone, "postgres", true, false)
-		require.Error(t, err)
-
-		var modelErr *models.Error
-		require.ErrorAs(t, err, &modelErr)
-		assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
-	})
-
-	t.Run("unrestricted clone with connector uses connector", func(t *testing.T) {
-		clone := &models.Clone{
-			ID: "c-unrestricted",
-			DB: models.Database{Username: "postgres"},
-		}
-
-		plan, err := PlanCloneConnection(clone, "", true, false)
-		require.NoError(t, err)
-		assert.True(t, plan.UseConnector)
+		assert.Empty(t, plan.DSN)
 	})
 
 	t.Run("nil clone returns not found", func(t *testing.T) {
-		_, err := PlanCloneConnection(nil, "", true, false)
-		require.Error(t, err)
+		_, err := PlanCloneConnection(nil, "", true)
 
 		var modelErr *models.Error
 		require.ErrorAs(t, err, &modelErr)
 		assert.Equal(t, models.ErrCodeNotFound, modelErr.Code)
 	})
 
-	t.Run("PGXExecutor enforces policy before dialing", func(t *testing.T) {
-		provider := &stubConnectorProvider{
-			fakeCloneProvider: newFakeCloneProvider(),
-			connectErr:        errors.New("connector unavailable"),
-		}
-		exec := NewPGXExecutor(provider)
-
-		restrictedClone := &models.Clone{
-			ID: "c-restricted",
-			DB: models.Database{Username: "restricted_user"},
-		}
-
-		_, err := exec.QueryExplain(context.Background(), restrictedClone, ExplainQueryInput{SQL: "explain select 1"})
+	t.Run("invalid requested user is rejected", func(t *testing.T) {
+		_, err := PlanCloneConnection(&models.Clone{ID: "c1", DB: endpoint}, "bad;user", true)
 		require.Error(t, err)
-
-		var modelErr *models.Error
-		require.ErrorAs(t, err, &modelErr)
-		assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
-
-		_, err = exec.ExecQuery(context.Background(), restrictedClone, ExecQueryInput{SQL: "analyze"})
-		require.ErrorAs(t, err, &modelErr)
-		assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
-
-		// WithAllowSuperuser enables connector path (which returns connectorErr here).
-		exec.WithAllowSuperuser(true)
-		_, err = exec.ExecQuery(context.Background(), restrictedClone, ExecQueryInput{SQL: "analyze"})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "connector unavailable")
 	})
+
+	t.Run("no connector and no endpoint is rejected", func(t *testing.T) {
+		_, err := PlanCloneConnection(&models.Clone{ID: "c1", DB: models.Database{Username: "app_user"}}, "", false)
+		require.Error(t, err)
+	})
+}
+
+func TestPGXExecutor_ConnectorFailureIsReported(t *testing.T) {
+	provider := &stubConnectorProvider{fakeCloneProvider: newFakeCloneProvider(), connectErr: errors.New("connector unavailable")}
+	exec := NewPGXExecutor(provider)
+	clone := &models.Clone{ID: "c1", DB: models.Database{Host: "127.0.0.1", Port: "6001", Username: "app_user", DBName: "app"}}
+
+	_, err := exec.QueryExplain(context.Background(), clone, ExplainQueryInput{SQL: "explain select 1"})
+	require.ErrorContains(t, err, "connector unavailable")
+
+	_, err = exec.ExecQuery(context.Background(), clone, ExecQueryInput{SQL: "analyze"})
+	require.ErrorContains(t, err, "connector unavailable")
+}
+
+func TestStatementTimeoutSQL(t *testing.T) {
+	assert.Equal(t, "set statement_timeout = 300000", statementTimeoutSQL(defaultStatementTimeout))
+	assert.Equal(t, "set statement_timeout = 1500", statementTimeoutSQL(1500*time.Millisecond))
 }
 
 func TestClassifyPGError(t *testing.T) {

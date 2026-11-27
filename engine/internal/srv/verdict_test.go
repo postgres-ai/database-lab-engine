@@ -193,12 +193,21 @@ func TestVerdictRoutes_AnalyzeEndpoint(t *testing.T) {
 func TestVerdictRoutes_CloneVerifyMigrationEndpoint(t *testing.T) {
 	origOpen := openVerdictDB
 	origGet := getVerdictClone
-	origReset := resetVerdictClone
+	origCheckpoint := checkpointVerdictClone
+	origRewind := rewindVerdictClone
+	origDrop := dropVerdictCheckpoint
+	origCheckUser := checkVerdictCloneUser
 	t.Cleanup(func() {
+		checkVerdictCloneUser = origCheckUser
 		openVerdictDB = origOpen
 		getVerdictClone = origGet
-		resetVerdictClone = origReset
+		checkpointVerdictClone = origCheckpoint
+		rewindVerdictClone = origRewind
+		dropVerdictCheckpoint = origDrop
 	})
+
+	checkpointVerdictClone = func(_ context.Context, _ *Server, _ string) (string, error) { return "pre-verify-test", nil }
+	checkVerdictCloneUser = func(_ context.Context, _ *Server, _ string) error { return nil }
 
 	pl, err := platform.New(context.Background(), platform.Config{}, "instanceID")
 	require.NoError(t, err)
@@ -245,8 +254,9 @@ func TestVerdictRoutes_CloneVerifyMigrationEndpoint(t *testing.T) {
 			assert.Equal(t, "custom_db", clone.DB.DBName)
 			return stubDB, nil
 		}
-		resetVerdictClone = func(_ *Server, cloneID string) error {
+		rewindVerdictClone = func(_ *Server, cloneID, checkpoint string) error {
 			assert.Equal(t, "clone-1", cloneID)
+			assert.Equal(t, "pre-verify-test", checkpoint)
 			resetCalled = true
 			closedBeforeReset = stubDB.closed
 			return nil
@@ -258,8 +268,8 @@ func TestVerdictRoutes_CloneVerifyMigrationEndpoint(t *testing.T) {
 		router.ServeHTTP(rec, req)
 
 		require.Equal(t, http.StatusOK, rec.Code)
-		assert.True(t, resetCalled, "expected clone reset when reset_after is true")
-		assert.True(t, closedBeforeReset, "expected DB connections to be closed before clone reset")
+		assert.True(t, resetCalled, "expected a rewind to the checkpoint when reset_after is true")
+		assert.True(t, closedBeforeReset, "expected DB connections to be closed before the rewind")
 
 		var verdict models.MigrationVerdict
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &verdict))
@@ -307,7 +317,7 @@ func TestVerdictRoutes_CloneVerifyMigrationEndpoint(t *testing.T) {
 		openVerdictDB = func(_ context.Context, _ *models.Clone, _ string) (observer.MigrationDB, error) {
 			return stubDB, nil
 		}
-		resetVerdictClone = func(_ *Server, _ string) error {
+		rewindVerdictClone = func(_ *Server, _, _ string) error {
 			return errors.New("zfs rollback failed")
 		}
 
@@ -326,6 +336,86 @@ func TestVerdictRoutes_CloneVerifyMigrationEndpoint(t *testing.T) {
 		assert.Equal(t, observer.HazardCloneResetFailed, verdict.Hazards[0].Code)
 		assert.Equal(t, models.HazardSeverityWarning, verdict.Hazards[0].Severity)
 		assert.Contains(t, verdict.Summary, "zfs rollback failed")
+	})
+
+	t.Run("a clone with a restricted user is refused before anything runs", func(t *testing.T) {
+		opened := false
+
+		getVerdictClone = func(_ *Server, cloneID string) (*models.Clone, string, error) {
+			return &models.Clone{ID: cloneID, DB: models.Database{Port: "6000", DBName: "app"}}, "", nil
+		}
+		openVerdictDB = func(_ context.Context, _ *models.Clone, _ string) (observer.MigrationDB, error) {
+			opened = true
+			return &stubMigrationDB{}, nil
+		}
+		checkVerdictCloneUser = func(ctx context.Context, _ *Server, cloneID string) error {
+			return refuseRestrictedClone(ctx, ownedCloneProvider{restricted: true}, cloneID)
+		}
+
+		t.Cleanup(func() {
+			checkVerdictCloneUser = func(_ context.Context, _ *Server, _ string) error { return nil }
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/clone/clone-1/verify-migration", strings.NewReader(`{"sql":"SELECT 1;"}`))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Contains(t, rec.Body.String(), "restricted user")
+		assert.False(t, opened)
+	})
+
+	t.Run("reset_after without a checkpoint refuses to run the migration", func(t *testing.T) {
+		opened, rewound := false, false
+
+		getVerdictClone = func(_ *Server, cloneID string) (*models.Clone, string, error) {
+			return &models.Clone{ID: cloneID, DB: models.Database{Port: "6000", DBName: "app"}}, "", nil
+		}
+		openVerdictDB = func(_ context.Context, _ *models.Clone, _ string) (observer.MigrationDB, error) {
+			opened = true
+			return &stubMigrationDB{}, nil
+		}
+		checkpointVerdictClone = func(_ context.Context, _ *Server, _ string) (string, error) {
+			return "", errors.New("checkpoints are not supported by this pool")
+		}
+		rewindVerdictClone = func(_ *Server, _, _ string) error {
+			rewound = true
+			return nil
+		}
+
+		t.Cleanup(func() {
+			checkpointVerdictClone = func(_ context.Context, _ *Server, _ string) (string, error) { return "pre-verify-test", nil }
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/clone/clone-1/verify-migration",
+			strings.NewReader(`{"sql":"DROP TABLE public.payments;","reset_after":true}`))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Contains(t, rec.Body.String(), errVerifyCheckpoint)
+		assert.False(t, opened, "the migration must not run without a checkpoint to rewind to")
+		assert.False(t, rewound)
+	})
+
+	t.Run("reset_after drops the checkpoint when the clone cannot be reached", func(t *testing.T) {
+		dropped := ""
+
+		getVerdictClone = func(_ *Server, cloneID string) (*models.Clone, string, error) {
+			return &models.Clone{ID: cloneID, DB: models.Database{Port: "6000"}}, "", nil
+		}
+		openVerdictDB = func(_ context.Context, _ *models.Clone, _ string) (observer.MigrationDB, error) {
+			return nil, errors.New("connection refused")
+		}
+		dropVerdictCheckpoint = func(_ *Server, _, checkpoint string) { dropped = checkpoint }
+
+		req := httptest.NewRequest(http.MethodPost, "/clone/clone-1/verify-migration",
+			strings.NewReader(`{"sql":"SELECT 1;","reset_after":true}`))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Equal(t, "pre-verify-test", dropped)
 	})
 
 	t.Run("openVerdictDB failure returns 500", func(t *testing.T) {
@@ -355,6 +445,53 @@ func TestVerdictRoutes_CloneVerifyMigrationEndpoint(t *testing.T) {
 		router.ServeHTTP(rec, req)
 
 		assert.Equal(t, http.StatusNotFound, rec.Code)
+	})
+
+	t.Run("a second verification on the same clone is refused while one is running", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+
+		getVerdictClone = func(_ *Server, cloneID string) (*models.Clone, string, error) {
+			return &models.Clone{ID: cloneID, DB: models.Database{Port: "6000", DBName: "app"}}, "", nil
+		}
+		openVerdictDB = func(_ context.Context, clone *models.Clone, _ string) (observer.MigrationDB, error) {
+			if clone.ID == "clone-busy" {
+				close(started)
+				<-release
+
+				return nil, errors.New("connection refused")
+			}
+
+			return &stubMigrationDB{}, nil
+		}
+
+		verify := func(cloneID string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "/clone/"+cloneID+"/verify-migration", strings.NewReader(`{"sql":"SELECT 1;"}`))
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			return rec
+		}
+
+		first := make(chan *httptest.ResponseRecorder, 1)
+		go func() { first <- verify("clone-busy") }()
+
+		<-started
+
+		refused := verify("clone-busy")
+		require.Equal(t, http.StatusBadRequest, refused.Code)
+		assert.Contains(t, refused.Body.String(), errVerifyInProgress)
+
+		assert.Equal(t, http.StatusOK, verify("clone-other").Code, "a run on another clone must not be refused")
+
+		close(release)
+		assert.Equal(t, http.StatusInternalServerError, (<-first).Code)
+
+		openVerdictDB = func(_ context.Context, _ *models.Clone, _ string) (observer.MigrationDB, error) {
+			return &stubMigrationDB{}, nil
+		}
+
+		assert.Equal(t, http.StatusOK, verify("clone-busy").Code, "the clone must be free again after a failed run")
 	})
 
 	t.Run("invalid payloads return 400 before clone lookup", func(t *testing.T) {
@@ -417,7 +554,7 @@ func TestVerdictRoutes_CloneVerifyMigrationEndpoint(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "cloning service is not initialized")
 
-		err = origReset(&Server{}, "clone-1")
+		_, err = origCheckpoint(context.Background(), &Server{}, "clone-1")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "cloning service is not initialized")
 	})

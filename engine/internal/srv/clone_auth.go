@@ -5,6 +5,7 @@
 package srv
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -21,6 +22,12 @@ func (s *Server) authorizeCloneAccess(r *http.Request, clone *models.Clone) erro
 }
 
 func authorizeCloneAccess(r *http.Request, clone *models.Clone) error {
+	return authorizeCloneForContext(r.Context(), clone)
+}
+
+// authorizeCloneForContext is the single place that decides whether the identity carried by ctx
+// may use a clone. Every route and embedded service that touches a clone goes through it.
+func authorizeCloneForContext(ctx context.Context, clone *models.Clone) error {
 	if clone == nil {
 		return nil
 	}
@@ -30,7 +37,7 @@ func authorizeCloneAccess(r *http.Request, clone *models.Clone) error {
 		return nil
 	}
 
-	identity, hasIdentity := mw.UserIdentityFromContext(r.Context())
+	identity, hasIdentity := mw.UserIdentityFromContext(ctx)
 	if !hasIdentity {
 		// Shared verification token without a forwarded user identity has admin access.
 		return nil
@@ -55,4 +62,28 @@ func callerOwnerFromEmail(email string) string {
 	}
 
 	return trimmed
+}
+
+const errRestrictedCloneSQL = "clone %q was created with a restricted user: the engine runs statements as a superuser, " +
+	"so it does not run them on this clone; connect to the clone as its own user instead"
+
+// cloneUserInspector tells whether a clone's user is a superuser in that clone.
+type cloneUserInspector interface {
+	CloneUserIsSuperuser(ctx context.Context, cloneID string) (bool, error)
+}
+
+// refuseRestrictedClone guards every route that runs caller-supplied SQL over the engine's own
+// connection. That connection is a superuser one and a session cannot give the privilege up for
+// good, so on a clone whose user is not a superuser the statement would escape the restriction.
+func refuseRestrictedClone(ctx context.Context, inspector cloneUserInspector, cloneID string) error {
+	isSuperuser, err := inspector.CloneUserIsSuperuser(ctx, cloneID)
+	if err != nil {
+		return err
+	}
+
+	if !isSuperuser {
+		return models.New(models.ErrCodeForbidden, fmt.Sprintf(errRestrictedCloneSQL, cloneID))
+	}
+
+	return nil
 }

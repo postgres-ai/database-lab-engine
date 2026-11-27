@@ -933,7 +933,8 @@ paths:
       tags:
       - joe
       x-dblab-feature: joe
-      description: Runs `explain (analyze, buffers)`. The query really runs on the clone.
+      description: >-
+        Runs `explain (analyze, buffers)`. The query really runs on the clone. A statement is cancelled after 5 minutes (SQLSTATE 57014, returned as `BAD_REQUEST`). A clone created with a restricted user is refused with 403, because the engine runs the statement over its own superuser connection.
       parameters:
       - $ref: '#/components/parameters/RequestId'
       requestBody:
@@ -975,7 +976,8 @@ paths:
       tags:
       - joe
       x-dblab-feature: joe
-      description: Use it for DDL in an experiment, for example `create index`.
+      description: >-
+        Use it for DDL in an experiment, for example `create index`. A statement is cancelled after 5 minutes (SQLSTATE 57014, returned as `BAD_REQUEST`). A clone created with a restricted user is refused with 403, because the engine runs the statement over its own superuser connection.
       parameters:
       - $ref: '#/components/parameters/RequestId'
       requestBody:
@@ -3954,7 +3956,10 @@ components:
           default: false
         reset_after:
           type: boolean
-          description: Reset the clone back to its pre-run state synchronously after verification.
+          description: >-
+            Rewind the clone to a checkpoint taken just before the run, synchronously after verification.
+            Other changes on the clone and its checkpoints are kept. If the checkpoint cannot be taken,
+            the request fails and the migration is not run.
           default: false
     MigrationVerdict:
       type: object
