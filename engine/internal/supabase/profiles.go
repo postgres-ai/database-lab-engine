@@ -297,30 +297,53 @@ func rewriteIsolatedDBConnStr(rawDSN, internalHost string) string {
 	return strings.Join(fields, " ")
 }
 
-// extractContainerHostFromDSN returns the container hostname embedded in rawDSN when it refers to
-// a Docker container rather than loopback, host.docker.internal, or a literal IP address.
-func extractContainerHostFromDSN(rawDSN string) string {
+// extractDSNHost extracts the host component from either a postgres:// URL or a libpq DSN.
+func extractDSNHost(rawDSN string) string {
 	trimmed := strings.TrimSpace(rawDSN)
 	if trimmed == "" {
 		return ""
 	}
 
-	var host string
-
 	if strings.HasPrefix(trimmed, "postgres://") || strings.HasPrefix(trimmed, "postgresql://") {
 		if u, err := url.Parse(trimmed); err == nil {
-			host = strings.TrimSpace(u.Hostname())
+			return strings.TrimSpace(u.Hostname())
 		}
-	} else {
-		for _, field := range strings.Fields(trimmed) {
-			if strings.HasPrefix(strings.ToLower(field), "host=") {
-				host = strings.Trim(strings.TrimSpace(field[len("host="):]), "'\"")
 
-				break
-			}
+		return ""
+	}
+
+	for _, field := range strings.Fields(trimmed) {
+		if strings.HasPrefix(strings.ToLower(field), "host=") {
+			return strings.Trim(strings.TrimSpace(field[len("host="):]), "'\"")
 		}
 	}
 
+	return ""
+}
+
+// isLoopbackDBConnStr reports whether rawDSN targets a host loopback address (localhost, 127.0.0.1, ::1)
+// that is unreachable as-is from inside companion Docker containers.
+func isLoopbackDBConnStr(rawDSN string) bool {
+	host := extractDSNHost(rawDSN)
+	if host == "" {
+		return false
+	}
+
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.IsLoopback()
+	}
+
+	return false
+}
+
+// extractContainerHostFromDSN returns the container hostname embedded in rawDSN when it refers to
+// a Docker container rather than loopback, host.docker.internal, or a literal IP address.
+func extractContainerHostFromDSN(rawDSN string) string {
+	host := extractDSNHost(rawDSN)
 	if host == "" {
 		return ""
 	}
@@ -689,6 +712,23 @@ func BuildStackSpecWithOptions(
 		dbConnStr = rewriteIsolatedDBConnStr(dbConnStr, cloneAlias)
 	}
 
+	// Companion containers run on Docker bridge networks where localhost/127.0.0.1 refers to the
+	// companion container itself, not the Postgres clone. Rewrite loopback DSNs to the attached
+	// clone alias (or host.docker.internal when no clone container name is known) while keeping
+	// spec.URLs.Postgres host-facing for engine/client callers.
+	containerDBConnStr := dbConnStr
+
+	var dbExtraHosts []string
+
+	if !piiIsolated && isLoopbackDBConnStr(dbConnStr) {
+		if strings.TrimSpace(opts.CloneContainerName) != "" {
+			containerDBConnStr = rewriteIsolatedDBConnStr(dbConnStr, cloneAlias)
+		} else {
+			containerDBConnStr = rewriteIsolatedDBConnStr(dbConnStr, "host.docker.internal")
+			dbExtraHosts = []string{HostGatewayExtraHost}
+		}
+	}
+
 	blockWebhooks := true
 
 	if req.BlockExternalWebhooks != nil {
@@ -760,9 +800,9 @@ func BuildStackSpecWithOptions(
 
 		if appImage != "" {
 			appSpec := buildPreviewAppContainerSpec(
-				branchID, branchPrefix, network, dbConnStr, "", appImage,
+				branchID, branchPrefix, network, containerDBConnStr, "", appImage,
 				req.AppContainerEnv, req.AppContainerPort, req.AppContainerMemoryMB,
-				piiIsolated, blockWebhooks, baseLabels,
+				piiIsolated, blockWebhooks, dbExtraHosts, baseLabels,
 			)
 			spec.Containers = append(spec.Containers, appSpec)
 			spec.PerBranchMemoryMB += appSpec.MemoryLimitMB
@@ -864,9 +904,10 @@ func BuildStackSpecWithOptions(
 		Network:          network,
 		NetworkAliases:   []string{postgrestName},
 		Internal:         piiIsolated,
+		ExtraHosts:       append([]string(nil), dbExtraHosts...),
 		Labels:           baseLabels("postgrest", false),
 		Env: map[string]string{
-			"PGRST_DB_URI":                      dbConnStr,
+			"PGRST_DB_URI":                      containerDBConnStr,
 			"PGRST_DB_SCHEMAS":                  "public,storage,graphql_public",
 			"PGRST_DB_ANON_ROLE":                RoleAnon,
 			"PGRST_JWT_SECRET":                  jwtSecret,
@@ -882,7 +923,7 @@ func BuildStackSpecWithOptions(
 		"GOTRUE_API_PORT":               strconv.Itoa(PortGoTrue),
 		"API_EXTERNAL_URL":              kongBase + routePrefix,
 		"GOTRUE_DB_DRIVER":              "postgres",
-		"GOTRUE_DB_DATABASE_URL":        dbConnStr,
+		"GOTRUE_DB_DATABASE_URL":        containerDBConnStr,
 		"GOTRUE_SITE_URL":               siteURL,
 		"GOTRUE_JWT_SECRET":             jwtSecret,
 		"GOTRUE_JWT_DEFAULT_GROUP_NAME": RoleAuthenticated,
@@ -928,6 +969,7 @@ func BuildStackSpecWithOptions(
 		Network:          network,
 		NetworkAliases:   []string{authName},
 		Internal:         piiIsolated,
+		ExtraHosts:       append([]string(nil), dbExtraHosts...),
 		Labels:           baseLabels("auth", false),
 		Env:              authEnv,
 	}
@@ -972,22 +1014,23 @@ func BuildStackSpecWithOptions(
 			routePrefix,
 			network,
 			kongBase,
-			dbConnStr,
+			containerDBConnStr,
 			jwtSecret,
 			postgrestName,
 			enginePort,
 			isolatedStudioPort,
 			blockWebhooks,
 			piiIsolated,
+			dbExtraHosts,
 			baseLabels,
 		)
 	}
 
 	if appImage != "" {
 		appSpec := buildPreviewAppContainerSpec(
-			branchID, branchPrefix, network, dbConnStr, kongBase+routePrefix, appImage,
+			branchID, branchPrefix, network, containerDBConnStr, kongBase+routePrefix, appImage,
 			req.AppContainerEnv, req.AppContainerPort, req.AppContainerMemoryMB,
-			piiIsolated, blockWebhooks, baseLabels,
+			piiIsolated, blockWebhooks, dbExtraHosts, baseLabels,
 		)
 		spec.Containers = append(spec.Containers, appSpec)
 		spec.KongRoutes = append(spec.KongRoutes, KongRoute{
@@ -1048,6 +1091,7 @@ func buildPreviewAppContainerSpec(
 	appPort int,
 	memMB int64,
 	piiIsolated, blockWebhooks bool,
+	extraHosts []string,
 	baseLabels func(service string, shared bool) map[string]string,
 ) ContainerSpec {
 	if appPort <= 0 {
@@ -1094,6 +1138,7 @@ func buildPreviewAppContainerSpec(
 		Network:          network,
 		NetworkAliases:   []string{appName, ServicePreviewApp},
 		Internal:         piiIsolated,
+		ExtraHosts:       append([]string(nil), extraHosts...),
 		Labels:           baseLabels(ServicePreviewApp, false),
 		Env:              env,
 	}
@@ -1105,6 +1150,7 @@ func appendFullProfileServices(
 	enginePort, isolatedStudioPort int,
 	blockWebhooks bool,
 	piiIsolated bool,
+	dbExtraHosts []string,
 	baseLabels func(service string, shared bool) map[string]string,
 ) {
 	realtimeName := branchPrefix + "-realtime"
@@ -1137,6 +1183,7 @@ func appendFullProfileServices(
 		Network:          network,
 		NetworkAliases:   []string{realtimeName},
 		Internal:         piiIsolated,
+		ExtraHosts:       append([]string(nil), dbExtraHosts...),
 		Labels:           baseLabels("realtime", false),
 		Env:              realtimeEnv,
 	}
@@ -1215,6 +1262,7 @@ func appendFullProfileServices(
 		Network:          network,
 		NetworkAliases:   []string{functionsName},
 		Internal:         piiIsolated,
+		ExtraHosts:       append([]string(nil), dbExtraHosts...),
 		Labels:           baseLabels("functions", false),
 		Cmd:              []string{"start", "--main-service", "/home/deno/functions/main"},
 		Env:              functionsEnv,

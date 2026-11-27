@@ -30,7 +30,8 @@ import (
 
 const (
 	defaultContainerStopTimeoutSec = 10
-	kongConfigFilePerm             = 0o640
+	kongConfigDirPerm              = 0o755
+	kongConfigFilePerm             = 0o644
 	kongConfigFileName             = "kong.yml"
 	defaultVarLibDBLabDir          = "/var/lib/dblab"
 	extraContainerLabelSlots       = 3
@@ -930,6 +931,7 @@ type managedStack struct {
 	spec                   *StackSpec
 	cloneContainerName     string
 	attachedCloneContainer string
+	attachedCloneNetwork   string
 	jwtSecret              string
 	anonKey                string
 	serviceKey             string
@@ -1055,32 +1057,44 @@ func NewOrchestrator(runtime ContainerRuntime, opts ...OrchestratorOption) *Orch
 	}
 
 	if strings.TrimSpace(o.storageBaseDir) == "" {
-		o.storageBaseDir = defaultSupabaseStateDir("supabase-storage")
+		o.storageBaseDir = defaultSupabaseStateDir("supabase-storage", overlayDirPerm)
 	}
 
 	if strings.TrimSpace(o.kongConfigDir) == "" {
-		o.kongConfigDir = defaultSupabaseStateDir("supabase-kong")
+		o.kongConfigDir = defaultSupabaseStateDir("supabase-kong", kongConfigDirPerm)
 	}
 
 	return o
 }
 
-func defaultSupabaseStateDir(subdir string) string {
+func defaultSupabaseStateDir(subdir string, perm os.FileMode) string {
 	if info, err := os.Stat(defaultVarLibDBLabDir); err == nil && info.IsDir() {
 		candidate := filepath.Join(defaultVarLibDBLabDir, subdir)
-		if err := os.MkdirAll(candidate, overlayDirPerm); err == nil {
+		if err := os.MkdirAll(candidate, perm); err == nil {
+			if perm == kongConfigDirPerm {
+				_ = os.Chmod(candidate, perm)
+			}
+
 			return candidate
 		}
 	}
 
 	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
 		candidate := filepath.Join(cacheDir, "dblab", subdir)
-		if err := os.MkdirAll(candidate, overlayDirPerm); err == nil {
+		if err := os.MkdirAll(candidate, perm); err == nil {
+			if perm == kongConfigDirPerm {
+				_ = os.Chmod(candidate, perm)
+			}
+
 			return candidate
 		}
 	}
 
 	if tmpDir, err := os.MkdirTemp("", "dblab-"+subdir+"-"); err == nil {
+		if perm == kongConfigDirPerm {
+			_ = os.Chmod(tmpDir, perm)
+		}
+
 		return tmpDir
 	}
 
@@ -1247,6 +1261,7 @@ func (o *Orchestrator) UpWithOptions(
 	}
 
 	attachedClone := ""
+	attachedCloneNet := ""
 	newlyAttachedClone := false
 	createdInternalNet := ""
 	writtenIsolatedKongFile := ""
@@ -1259,9 +1274,9 @@ func (o *Orchestrator) UpWithOptions(
 			}
 		}
 
-		if newlyAttachedClone && attachedClone != "" && spec.InternalNetwork != "" {
+		if newlyAttachedClone && attachedClone != "" && attachedCloneNet != "" {
 			if irt, ok := o.runtime.(InternalNetworkRuntime); ok {
-				_ = irt.DisconnectContainerFromNetwork(ctx, attachedClone, spec.InternalNetwork)
+				_ = irt.DisconnectContainerFromNetwork(ctx, attachedClone, attachedCloneNet)
 			}
 		}
 
@@ -1323,10 +1338,10 @@ func (o *Orchestrator) UpWithOptions(
 				}
 
 				attachedClone = cloneContainer
+				attachedCloneNet = spec.InternalNetwork
 				newlyAttachedClone = !exists ||
 					existing.attachedCloneContainer != cloneContainer ||
-					existing.spec == nil ||
-					existing.spec.InternalNetwork != spec.InternalNetwork
+					existing.attachedCloneNetwork != spec.InternalNetwork
 			}
 		} else if err := o.runtime.EnsureNetwork(ctx, spec.InternalNetwork); err != nil {
 			rollback()
@@ -1340,6 +1355,26 @@ func (o *Orchestrator) UpWithOptions(
 			rollback()
 
 			return nil, fmt.Errorf("ensure supabase network: %w", err)
+		}
+
+		// Attach the branch Postgres clone container to the Supabase bridge with its DNS alias so
+		// companion containers (PostgREST, GoTrue, Realtime, Storage) reach it over the bridge
+		// instead of their own container loopback.
+		if cloneContainer != "" {
+			if irt, ok := o.runtime.(InternalNetworkRuntime); ok {
+				aliases := []string{CloneNetworkAlias(slug)}
+				if err := irt.ConnectContainerToNetwork(ctx, cloneContainer, spec.Network, aliases); err != nil {
+					rollback()
+
+					return nil, fmt.Errorf("attach clone container %q to %q: %w", cloneContainer, spec.Network, err)
+				}
+
+				attachedClone = cloneContainer
+				attachedCloneNet = spec.Network
+				newlyAttachedClone = !exists ||
+					existing.attachedCloneContainer != cloneContainer ||
+					existing.attachedCloneNetwork != spec.Network
+			}
 		}
 	}
 
@@ -1405,16 +1440,22 @@ func (o *Orchestrator) UpWithOptions(
 			}
 		}
 
+		prevAttachedNet := existing.attachedCloneNetwork
+		if prevAttachedNet == "" && existing.spec != nil && existing.spec.NetworkIsolated {
+			prevAttachedNet = existing.spec.InternalNetwork
+		}
+
+		if existing.attachedCloneContainer != "" && prevAttachedNet != "" {
+			if prevAttachedNet != attachedCloneNet || existing.attachedCloneContainer != attachedClone {
+				if irt, ok := o.runtime.(InternalNetworkRuntime); ok {
+					_ = irt.DisconnectContainerFromNetwork(ctx, existing.attachedCloneContainer, prevAttachedNet)
+				}
+			}
+		}
+
 		if existing.spec != nil && existing.spec.NetworkIsolated && existing.spec.InternalNetwork != "" {
 			oldNet := existing.spec.InternalNetwork
 			netChanged := !spec.NetworkIsolated || oldNet != spec.InternalNetwork
-			cloneChanged := existing.attachedCloneContainer != "" && (netChanged || existing.attachedCloneContainer != attachedClone)
-
-			if cloneChanged {
-				if irt, ok := o.runtime.(InternalNetworkRuntime); ok {
-					_ = irt.DisconnectContainerFromNetwork(ctx, existing.attachedCloneContainer, oldNet)
-				}
-			}
 
 			if netChanged {
 				if nr, ok := o.runtime.(networkRemover); ok {
@@ -1496,6 +1537,7 @@ func (o *Orchestrator) UpWithOptions(
 		spec:                   spec,
 		cloneContainerName:     cloneContainer,
 		attachedCloneContainer: attachedClone,
+		attachedCloneNetwork:   attachedCloneNet,
 		jwtSecret:              jwtSecret,
 		anonKey:                anonKey,
 		serviceKey:             serviceKey,
@@ -1531,24 +1573,29 @@ func (o *Orchestrator) Down(ctx context.Context, branchID string) error {
 		}
 	}
 
-	if managed.spec.NetworkIsolated && managed.spec.InternalNetwork != "" {
-		if managed.attachedCloneContainer != "" {
-			if irt, ok := o.runtime.(InternalNetworkRuntime); ok {
-				if err := irt.DisconnectContainerFromNetwork(
-					ctx,
+	attachedNet := managed.attachedCloneNetwork
+	if attachedNet == "" && managed.spec.NetworkIsolated {
+		attachedNet = managed.spec.InternalNetwork
+	}
+
+	if managed.attachedCloneContainer != "" && attachedNet != "" {
+		if irt, ok := o.runtime.(InternalNetworkRuntime); ok {
+			if err := irt.DisconnectContainerFromNetwork(
+				ctx,
+				managed.attachedCloneContainer,
+				attachedNet,
+			); err != nil && cleanupErr == nil {
+				cleanupErr = fmt.Errorf(
+					"disconnect clone container %q from %q: %w",
 					managed.attachedCloneContainer,
-					managed.spec.InternalNetwork,
-				); err != nil && cleanupErr == nil {
-					cleanupErr = fmt.Errorf(
-						"disconnect clone container %q from %q: %w",
-						managed.attachedCloneContainer,
-						managed.spec.InternalNetwork,
-						err,
-					)
-				}
+					attachedNet,
+					err,
+				)
 			}
 		}
+	}
 
+	if managed.spec.NetworkIsolated && managed.spec.InternalNetwork != "" {
 		if nr, ok := o.runtime.(networkRemover); ok {
 			_ = nr.RemoveNetwork(ctx, managed.spec.InternalNetwork)
 		}
@@ -1938,7 +1985,7 @@ func (o *Orchestrator) reloadKongContainerLocked(ctx context.Context, containerN
 func (o *Orchestrator) isolatedKongConfigPath(slug string) string {
 	dir := strings.TrimSpace(o.kongConfigDir)
 	if dir == "" {
-		dir = defaultSupabaseStateDir("supabase-kong")
+		dir = defaultSupabaseStateDir("supabase-kong", kongConfigDirPerm)
 	}
 
 	return filepath.Join(dir, fmt.Sprintf("kong-%s.yml", slug))
@@ -1968,17 +2015,21 @@ func (o *Orchestrator) writeMergedKongConfigLocked(pendingBranchID string, pendi
 
 	dir := strings.TrimSpace(o.kongConfigDir)
 	if dir == "" {
-		dir = defaultSupabaseStateDir("supabase-kong")
+		dir = defaultSupabaseStateDir("supabase-kong", kongConfigDirPerm)
 	}
 
-	if err := os.MkdirAll(dir, overlayDirPerm); err != nil {
+	if err := os.MkdirAll(dir, kongConfigDirPerm); err != nil {
 		return "", fmt.Errorf("create kong config dir: %w", err)
 	}
+
+	_ = os.Chmod(dir, kongConfigDirPerm)
 
 	target := filepath.Join(dir, kongConfigFileName)
 	if err := os.WriteFile(target, []byte(rendered), kongConfigFilePerm); err != nil {
 		return "", fmt.Errorf("write kong declarative config: %w", err)
 	}
+
+	_ = os.Chmod(target, kongConfigFilePerm)
 
 	o.kongConfigFile = target
 	o.mergedKongYAML = rendered
@@ -1994,17 +2045,21 @@ func (o *Orchestrator) writeIsolatedKongConfigLocked(spec *StackSpec) (string, e
 
 	dir := strings.TrimSpace(o.kongConfigDir)
 	if dir == "" {
-		dir = defaultSupabaseStateDir("supabase-kong")
+		dir = defaultSupabaseStateDir("supabase-kong", kongConfigDirPerm)
 	}
 
-	if err := os.MkdirAll(dir, overlayDirPerm); err != nil {
+	if err := os.MkdirAll(dir, kongConfigDirPerm); err != nil {
 		return "", fmt.Errorf("create kong config dir: %w", err)
 	}
+
+	_ = os.Chmod(dir, kongConfigDirPerm)
 
 	target := o.isolatedKongConfigPath(spec.SanitizedBranch)
 	if err := os.WriteFile(target, []byte(rendered), kongConfigFilePerm); err != nil {
 		return "", fmt.Errorf("write isolated kong declarative config: %w", err)
 	}
+
+	_ = os.Chmod(target, kongConfigFilePerm)
 
 	return target, nil
 }

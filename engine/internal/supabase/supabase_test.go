@@ -1799,4 +1799,68 @@ func TestSupabasePIIIsolation_StudioPortsFailClosedRollbackReloadAndSinks(t *tes
 		require.NoError(t, err)
 		assert.Equal(t, 1, rt.KongReloadCount(isoKongName), "updating routes on an existing PII-isolated stack must reload isolated Kong")
 	})
+
+	t.Run("non-isolated Kong config is world-readable and companion containers reach clone via bridge alias", func(t *testing.T) {
+		rt := NewMemoryRuntime()
+		kongDir := filepath.Join(t.TempDir(), "supabase-kong")
+		require.NoError(t, os.MkdirAll(kongDir, 0o700))
+
+		orch := NewOrchestrator(rt, WithKongConfigDir(kongDir), WithStorageBaseDir(t.TempDir()))
+
+		status, err := orch.UpWithOptions(ctx, "live-api", models.SupabaseBranchRequest{
+			Profile:   models.SupabaseProfileAPI,
+			DBConnStr: "postgres://testuser@localhost:6000/postgres?sslmode=disable",
+		}, StartOptions{CloneContainerName: "live-api"})
+		require.NoError(t, err)
+
+		// Host-facing URL remains loopback while container-facing DSN uses the bridge DNS alias.
+		assert.Equal(t, "postgres://testuser@localhost:6000/postgres?sslmode=disable", status.URLs.Postgres)
+
+		pgrstSpec, ok := rt.SpecFor("dblab-sb-live-api-postgrest")
+		require.True(t, ok)
+		assert.Equal(t, "postgres://testuser@dblab-clone-live-api:6000/postgres?sslmode=disable", pgrstSpec.Env["PGRST_DB_URI"])
+
+		authSpec, ok := rt.SpecFor("dblab-sb-live-api-auth")
+		require.True(t, ok)
+		assert.Equal(t, "postgres://testuser@dblab-clone-live-api:6000/postgres?sslmode=disable", authSpec.Env["GOTRUE_DB_DATABASE_URL"])
+
+		aliases, attached := rt.NetworkAliasesFor(DefaultNetwork, "live-api")
+		assert.True(t, attached, "clone container must be attached to DefaultNetwork")
+		assert.Equal(t, []string{"dblab-clone-live-api"}, aliases)
+
+		// Kong directory (0755) and kong.yml (0644) must be readable by non-root kong UID 100.
+		dirInfo, err := os.Stat(kongDir)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o755), dirInfo.Mode().Perm())
+
+		fileInfo, err := os.Stat(orch.KongConfigPath())
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o644), fileInfo.Mode().Perm())
+
+		// Down must detach the clone container from DefaultNetwork.
+		require.NoError(t, orch.Down(ctx, "live-api"))
+		_, stillAttached := rt.NetworkAliasesFor(DefaultNetwork, "live-api")
+		assert.False(t, stillAttached, "clone container must be detached from DefaultNetwork on Down")
+	})
+
+	t.Run("non-isolated loopback DSN without clone container falls back to host.docker.internal", func(t *testing.T) {
+		spec, err := BuildStackSpecWithOptions("no-container", models.SupabaseBranchRequest{
+			Profile:   models.SupabaseProfileAPI,
+			DBConnStr: "postgres://postgres:pw@127.0.0.1:6005/appdb?sslmode=disable",
+		}, StackBuildOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, "postgres://postgres:pw@127.0.0.1:6005/appdb?sslmode=disable", spec.URLs.Postgres)
+
+		var foundPgrst bool
+
+		for _, c := range spec.Containers {
+			if c.Service == "postgrest" {
+				foundPgrst = true
+				assert.Equal(t, "postgres://postgres:pw@host.docker.internal:6005/appdb?sslmode=disable", c.Env["PGRST_DB_URI"])
+				assert.Contains(t, c.ExtraHosts, HostGatewayExtraHost)
+			}
+		}
+
+		assert.True(t, foundPgrst)
+	})
 }
