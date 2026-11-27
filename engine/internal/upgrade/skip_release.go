@@ -274,7 +274,7 @@ func logicalSteps(req models.SkipReleaseUpgradeRequest, l CloneLayout) []Step {
 
 func pgCtlStart(req models.SkipReleaseUpgradeRequest, l CloneLayout, dataDir string, port int) Step {
 	return Step{Name: "start target cluster", Command: path.Join(binDir(l, req.TargetPGMajor), "pg_ctl"),
-		Args: []string{"start", "--pgdata", dataDir, "--wait",
+		Args: []string{"start", "--pgdata", dataDir, "--log", path.Join(l.CloneDir, "pg_ctl_target.log"), "--wait",
 			"--options", fmt.Sprintf("-p %d -k %s -c listen_addresses=''", port, l.SocketDir)}}
 }
 

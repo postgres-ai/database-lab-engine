@@ -598,3 +598,19 @@ func TestPlanRegression_FailingQueryOnUpgradedIsMajor(t *testing.T) {
 	assert.Contains(t, out[0].Error, "upgraded:")
 	assert.Equal(t, []string{"begin transaction read only", "rollback"}, upgraded.execs)
 }
+
+func TestPGCtlStart_RedirectsLogInsideCloneDir(t *testing.T) {
+	step := pgCtlStart(
+		models.SkipReleaseUpgradeRequest{TargetPGMajor: 18},
+		CloneLayout{
+			CloneDir:      "/var/lib/dblab/clones/c1",
+			BinDirPattern: "/usr/lib/postgresql/%d/bin",
+			SocketDir:     "/var/lib/dblab/sockets/c1",
+		},
+		"/var/lib/dblab/clones/c1/new18",
+		6001,
+	)
+
+	assert.Contains(t, step.Args, "--log")
+	assert.Contains(t, step.Args, "/var/lib/dblab/clones/c1/pg_ctl_target.log")
+}
