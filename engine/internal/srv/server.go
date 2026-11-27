@@ -84,6 +84,7 @@ type Server struct {
 	syncMonitor          *physical.SyncLagMonitor
 	syncMonitorOnce      sync.Once
 	governanceOnce       sync.Once
+	verifyInFlight       sync.Map
 	governance           *governanceAPI
 	governancePolicyPath string
 	joeService           *joe.Service
@@ -149,7 +150,7 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 		metricsRegistry: metricsRegistry,
 		imageRegistry:   probe.NewRegistry(),
 		syncMonitor:     syncMonitor,
-		joeService:      joe.NewService(cloning, nil),
+		joeService:      newJoeService(cloning, nil),
 		cdcTracker: logicalcdc.NewStatusTracker(
 			logicalcdc.SlotGuardConfig{},
 			logicalcdc.DDLCaptureModeEventTrigger,

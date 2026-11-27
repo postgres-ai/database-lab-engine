@@ -88,11 +88,15 @@ func findMountSourceForPath(targetPath, mountsContent string) (source, mountPoin
 	return source, mountPoint, fsType, ok
 }
 
-// isLVMMountFromTable reports whether targetPath is backed by a dedicated non-root LVM mount
-// (device-mapper source /dev/mapper/* or /dev/dm-*) in mountsContent.
+// isLVMMountFromTable reports whether targetPath is itself the mount point of an LVM volume
+// (device-mapper source /dev/mapper/* or /dev/dm-*) in mountsContent. A directory that only
+// inherits a device-mapper filesystem from a parent mount, such as an LVM or LUKS root or a
+// bind-mounted parent directory, is not an LVM pool. A pool directory that is itself the target of
+// a bind mount from a device-mapper filesystem cannot be told from a real LVM volume here and is
+// reported as one.
 func isLVMMountFromTable(targetPath, mountsContent string) bool {
 	source, mountPoint, _, ok := findMountSourceForPath(targetPath, mountsContent)
-	if !ok || mountPoint == "/" {
+	if !ok || mountPoint != filepath.Clean(strings.TrimSpace(targetPath)) {
 		return false
 	}
 

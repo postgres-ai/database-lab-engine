@@ -343,6 +343,10 @@ func (c *Base) ConnectToClone(ctx context.Context, cloneID string) (*pgx.Conn, e
 		return nil, errors.New("not found")
 	}
 
+	if w.Session == nil {
+		return nil, models.New(models.ErrCodeBadRequest, fmt.Sprintf("clone %q is not running", cloneID))
+	}
+
 	connStr := connectionString(
 		w.Session.SocketHost, strconv.FormatUint(uint64(w.Session.Port), 10), w.Session.User, w.Clone.DB.DBName)
 
@@ -354,11 +358,43 @@ func (c *Base) ConnectToClone(ctx context.Context, cloneID string) (*pgx.Conn, e
 	return db, nil
 }
 
+// CloneUserIsSuperuser reports whether the user a clone was created for is a superuser in that
+// clone. The answer comes from the clone's own catalog, so it also holds for clones restored from
+// an earlier engine's state. A user that no longer exists is reported as not a superuser.
+func (c *Base) CloneUserIsSuperuser(ctx context.Context, cloneID string) (bool, error) {
+	clone, err := c.GetClone(cloneID)
+	if err != nil {
+		return false, err
+	}
+
+	conn, err := c.ConnectToClone(ctx, cloneID)
+	if err != nil {
+		return false, fmt.Errorf("failed to connect to clone %q: %w", cloneID, err)
+	}
+
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+
+	isSuperuser := false
+
+	err = conn.QueryRow(ctx, cloneUserSuperuserQuery, clone.DB.Username).Scan(&isSuperuser)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("failed to read the role of clone %q user: %w", cloneID, err)
+	}
+
+	return isSuperuser, nil
+}
+
 // cloneConnStr builds the connection string reported to the clone's users.
 func cloneConnStr(cloneDB models.Database) string {
 	return fmt.Sprintf("host=%s port=%s user=%s dbname=%s",
 		db.QuoteLibpqValue(cloneDB.Host), cloneDB.Port, db.QuoteLibpqValue(cloneDB.Username), db.QuoteLibpqValue(cloneDB.DBName))
 }
+
+const cloneUserSuperuserQuery = "select rolsuper from pg_catalog.pg_roles where rolname = $1"
 
 func connectionString(host, port, username, dbname string) string {
 	return fmt.Sprintf("host='%s' port=%s user='%s' database='%s'",

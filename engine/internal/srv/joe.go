@@ -40,10 +40,31 @@ func (s *Server) registerJoeRoutes(r *mux.Router, authMW *mw.Auth) {
 
 func (s *Server) joeSvc() *joe.Service {
 	if s.joeService == nil {
-		return joe.NewService(s.Cloning, nil)
+		return newJoeService(s.Cloning, nil)
 	}
 
 	return s.joeService
+}
+
+// joeClones is what the embedded Joe service needs from the cloning service.
+type joeClones interface {
+	joe.CloneProvider
+	cloneUserInspector
+}
+
+// newJoeService is the only constructor the server uses, so every embedded Joe service carries the
+// engine's clone checks. A nil executor selects the default one.
+func newJoeService(cloning joeClones, executor joe.QueryExecutor) *joe.Service {
+	svc := joe.NewService(cloning, executor)
+	svc.SetCloneAuthorizer(func(ctx context.Context, clone *models.Clone) error {
+		if err := authorizeCloneForContext(ctx, clone); err != nil {
+			return err
+		}
+
+		return refuseRestrictedClone(ctx, cloning, clone.ID)
+	})
+
+	return svc
 }
 
 func requestContextWithCaller(r *http.Request) context.Context {
@@ -188,18 +209,14 @@ func (s *Server) joeReset(w http.ResponseWriter, r *http.Request) {
 		})
 
 		if decision := s.getGovernance().evaluateCloneReset(r, cloneID, targetSnap, ownerUser); !decision.Allowed {
-			if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
-				api.SendError(w, r, err)
-			}
+			sendPolicyDenied(w, r, decision)
 
 			return
 		}
 
 		if s.hasNonIsolatedSupabaseStack(r.Context(), cloneID) {
 			if decision := s.getGovernance().evaluatePreviewIsolation(cloneID, targetSnap, false); !decision.Allowed {
-				if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
-					api.SendError(w, r, err)
-				}
+				sendPolicyDenied(w, r, decision)
 
 				return
 			}

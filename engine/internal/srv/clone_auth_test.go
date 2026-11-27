@@ -147,10 +147,14 @@ func TestCloneOwnershipEnforcedAcrossAllV5Handlers(t *testing.T) {
 	// 1. Verdict routes (hooked to return aliceClone / bobClone).
 	origGetVerdict := getVerdictClone
 	origOpenVerdict := openVerdictDB
+	origCheckUser := checkVerdictCloneUser
 	t.Cleanup(func() {
 		getVerdictClone = origGetVerdict
 		openVerdictDB = origOpenVerdict
+		checkVerdictCloneUser = origCheckUser
 	})
+
+	checkVerdictCloneUser = func(_ context.Context, _ *Server, _ string) error { return nil }
 
 	getVerdictClone = func(_ *Server, cloneID string) (*models.Clone, string, error) {
 		if c, ok := clonesByID[cloneID]; ok {

@@ -51,7 +51,7 @@ That is one layer where we want two. For DBLab 5:
 - The storage module is the only module that builds `zfs` commands ([ADR-0001](ADR-0001-v5-agent-first-architecture.md)). No feature module formats one.
 - Open: move `runners.Runner` from one command string to an argument list, so that `bash -c` is used only where a pipe needs it.
 
-**SQL.** Role and ownership management uses `pq.QuoteIdentifier`, `pq.QuoteLiteral` and `format('%I', ...)` inside PL/pgSQL. New code does the same. A migration or a query that an agent sends for a verdict, a diff or Joe is different, because it is SQL on purpose. The engine runs it only inside the clone, as the user of the clone, over a database connection, so it never becomes part of a shell command and never runs on the source.
+**SQL.** Role and ownership management uses `pq.QuoteIdentifier`, `pq.QuoteLiteral` and `format('%I', ...)` inside PL/pgSQL. New code does the same. A migration or a query that an agent sends for a verdict, a diff or Joe is different, because it is SQL on purpose. The engine runs it only inside the clone, over its own database connection, so it never becomes part of a shell command and never runs on the source. That connection is a superuser one: Joe switches to the clone's user with `set role` so that created objects belong to it, but a role switch is not an access boundary. Access is decided by `authorizeCloneForContext`, and a clone whose user is not a superuser (`restricted: true`) is refused by Joe and by `verify-migration` (`refuseRestrictedClone`).
 
 **psql in Joe.** Meta-commands are allow-listed, and `` ` ``, `|`, `\`, `;` and newlines are rejected.
 

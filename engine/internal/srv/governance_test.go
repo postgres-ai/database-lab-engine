@@ -712,10 +712,27 @@ func TestGovernance_ResetCloneEnforcesMaskingPolicy(t *testing.T) {
 
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 
+	assertPolicyDenialBody(t, rec.Body.Bytes())
+
 	var decision governance.Decision
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &decision))
 	assert.False(t, decision.Allowed)
 	assert.Equal(t, governance.RuleMaskedForAgents, decision.Rule)
+
+	var legacyErr models.Error
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &legacyErr))
+	assert.Equal(t, models.ErrCodeForbidden, legacyErr.Code)
+	assert.Equal(t, decision.Reason, legacyErr.Message)
+
+	// The same reset through Joe is refused with the same body.
+	joeReq := httptest.NewRequest(http.MethodPost, "/joe/reset", strings.NewReader(`{"clone_id":"c1","snapshot_id":"pool@unmasked"}`))
+	joeReq.Header.Set(mw.VerificationTokenHeader, govToken)
+	joeReq.Header.Set(AgentHeader, "agent-1")
+	joeRec := httptest.NewRecorder()
+	router.ServeHTTP(joeRec, joeReq)
+
+	require.Equal(t, http.StatusForbidden, joeRec.Code, joeRec.Body.String())
+	assertPolicyDenialBody(t, joeRec.Body.Bytes())
 
 	// Clone previously created by an agent is still blocked even if reset omits X-DBLab-Agent.
 	gov.setCloneAgent("c-agent", "agent-1")
@@ -761,4 +778,38 @@ func TestGovernance_PerUserQuotaCountsWithoutCloneUserBinding(t *testing.T) {
 	f.api.onCloneDestroyed("c1")
 	delete(f.source.clones, "c1")
 	assert.True(t, f.api.evaluateCloneCreate(aliceReq, "pool@snap1", "").Allowed)
+}
+
+// assertPolicyDenialBody checks that a governance refusal decodes as the models.Error that clients
+// of the unversioned routes expect.
+func assertPolicyDenialBody(t *testing.T, body []byte) {
+	t.Helper()
+
+	var apiErr models.Error
+	require.NoError(t, json.Unmarshal(body, &apiErr))
+	assert.Equal(t, models.ErrCodeForbidden, apiErr.Code)
+	assert.NotEmpty(t, apiErr.Message)
+}
+
+func TestNewPolicyDenial(t *testing.T) {
+	testCases := []struct {
+		name     string
+		decision governance.Decision
+		message  string
+	}{
+		{name: "reason becomes the message", decision: governance.Decision{ExitCode: 4, Rule: "max_clones_per_user", Reason: "quota reached"}, message: "quota reached"},
+		{name: "empty reason gets a default message", decision: governance.Decision{ExitCode: 4, Rule: "max_clones_per_user"}, message: policyDeniedMessage},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			denial := newPolicyDenial(tc.decision)
+
+			assert.Equal(t, models.ErrCodeForbidden, denial.Code)
+			assert.Equal(t, tc.message, denial.Message)
+			assert.False(t, denial.Allowed)
+			assert.Equal(t, tc.decision.ExitCode, denial.ExitCode)
+			assert.Equal(t, tc.decision.Rule, denial.Rule)
+		})
+	}
 }

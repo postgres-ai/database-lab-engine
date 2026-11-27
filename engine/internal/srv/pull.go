@@ -444,9 +444,7 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if decision := s.getGovernance().evaluatePull(r, streamedSnapshot); !decision.Allowed {
-		if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
-			api.SendError(w, r, err)
-		}
+		sendPolicyDenied(w, r, decision)
 
 		return
 	}
@@ -655,9 +653,7 @@ func (s *Server) pushPull(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if decision := s.getGovernance().evaluatePull(r, targetSnap); !decision.Allowed {
-		if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
-			api.SendError(w, r, err)
-		}
+		sendPolicyDenied(w, r, decision)
 
 		return
 	}
@@ -880,9 +876,7 @@ func (s *Server) executePushReceive(
 
 	// Enforce live governance policy (requireMaskedForPull) before compatibility or ZFS receive.
 	if decision := s.evaluatePushGovernance(r, manifest); !decision.Allowed {
-		if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
-			api.SendError(w, r, err)
-		}
+		sendPolicyDenied(w, r, decision)
 
 		return
 	}

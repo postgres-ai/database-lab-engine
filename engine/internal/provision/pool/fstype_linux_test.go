@@ -40,3 +40,29 @@ func TestDetectFSInfoFromMounts_LVMMounts(t *testing.T) {
 	assert.Equal(t, removedLVMMode, detectFSInfoFromMounts("/var/lib/dblab/pool2", xfs, mounts))
 	assert.Equal(t, ext4, detectFSInfoFromMounts("/var/lib/dblab/plain", ext4, mounts))
 }
+
+func TestIsLVMMountFromTable_RequiresOwnMountPoint(t *testing.T) {
+	testCases := []struct {
+		name     string
+		mounts   string
+		target   string
+		expected bool
+	}{
+		{name: "pool is its own LVM mount", mounts: "/dev/mapper/vg-lv /var/lib/dblab/pool ext4 rw 0 0\n", target: "/var/lib/dblab/pool", expected: true},
+		{name: "trailing slash on the target", mounts: "/dev/dm-3 /var/lib/dblab/pool xfs rw 0 0\n", target: "/var/lib/dblab/pool/", expected: true},
+		{name: "directory on an LVM root", mounts: "/dev/mapper/vg-root / ext4 rw 0 0\n", target: "/var/lib/dblab/pool", expected: false},
+		{name: "directory under a bind-mounted LVM parent", mounts: "/dev/mapper/vg-root /var/lib/dblab ext4 rw 0 0\n", target: "/var/lib/dblab/pool", expected: false},
+		{name: "directory under a LUKS volume", mounts: "/dev/mapper/luks-data /srv ext4 rw 0 0\n", target: "/srv/dblab/pool", expected: false},
+		{
+			name:   "pool directory that is itself bind-mounted from an LVM root is indistinguishable from a volume",
+			mounts: "/dev/mapper/vg-root / ext4 rw 0 0\n/dev/mapper/vg-root /var/lib/dblab/pool ext4 rw 0 0\n", target: "/var/lib/dblab/pool", expected: true,
+		},
+		{name: "own mount on a plain device", mounts: "/dev/nvme0n1p1 /var/lib/dblab/pool ext4 rw 0 0\n", target: "/var/lib/dblab/pool", expected: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, isLVMMountFromTable(tc.target, tc.mounts))
+		})
+	}
+}

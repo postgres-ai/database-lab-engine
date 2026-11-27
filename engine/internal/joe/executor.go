@@ -18,7 +18,16 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
-const dsnPartsCap = 5
+const (
+	dsnPartsCap = 5
+
+	// defaultStatementTimeout bounds a single explain or exec statement on a clone.
+	defaultStatementTimeout = 5 * time.Minute
+
+	// deadlineGrace is added on top of the statement timeout for the context deadline, which also
+	// stops a statement that changed its own statement_timeout.
+	deadlineGrace = 10 * time.Second
+)
 
 var connStrUserTokenRe = regexp.MustCompile(`(?:\buser\s*=\s*(?:'(?:\\.|[^'])*'|\S+))`)
 
@@ -69,44 +78,75 @@ type ConnectionPlan struct {
 	DSN           string
 	EffectiveUser string
 	FallbackRole  string
+
+	// fallbackIsCloneUser marks a FallbackRole taken from the clone's own record. Such a name was
+	// created by the engine with any characters the caller chose, so it is quoted, while a role
+	// named in the request has to be a plain identifier.
+	fallbackIsCloneUser bool
+}
+
+// fallbackRoleStatement builds the statement that switches to the plan's fallback role, or an
+// empty string when no switch is needed.
+func (p ConnectionPlan) fallbackRoleStatement(command string) (string, error) {
+	if p.FallbackRole == "" || IsSuperuserRole(p.FallbackRole) {
+		return "", nil
+	}
+
+	if p.fallbackIsCloneUser {
+		return command + " " + pgx.Identifier{p.FallbackRole}.Sanitize(), nil
+	}
+
+	role, err := ValidateRoleIdentifier(p.FallbackRole)
+	if err != nil {
+		return "", err
+	}
+
+	return command + " " + role, nil
 }
 
 // PGXExecutor is the default QueryExecutor backed by pgx/v5.
 type PGXExecutor struct {
-	connector      CloneConnector
-	allowSuperuser bool
+	connector        CloneConnector
+	statementTimeout time.Duration
 }
 
 // NewPGXExecutor builds a pgx/v5 executor. When provider implements CloneConnector (as
-// *cloning.Base does), it can connect locally for unrestricted clones while preferring
-// clone-configured non-superuser credentials when present.
+// *cloning.Base does), every clone is reached through the engine's own local connection.
 func NewPGXExecutor(provider CloneProvider) *PGXExecutor {
 	var connector CloneConnector
 	if c, ok := provider.(CloneConnector); ok {
 		connector = c
 	}
 
-	return &PGXExecutor{connector: connector}
+	return &PGXExecutor{connector: connector, statementTimeout: defaultStatementTimeout}
 }
 
-// WithAllowSuperuser configures whether superuser connector fallback is permitted for
-// restricted clones lacking direct connection parameters.
-func (e *PGXExecutor) WithAllowSuperuser(allow bool) *PGXExecutor {
-	e.allowSuperuser = allow
+// WithStatementTimeout overrides the limit applied to every statement the executor runs. The whole
+// call is also bound by a context deadline slightly above it.
+func (e *PGXExecutor) WithStatementTimeout(timeout time.Duration) *PGXExecutor {
+	e.statementTimeout = timeout
 
 	return e
+}
+
+// statementTimeoutSQL builds the session setting that makes Postgres cancel a long statement.
+func statementTimeoutSQL(timeout time.Duration) string {
+	return fmt.Sprintf("set statement_timeout = %d", timeout.Milliseconds())
 }
 
 // QueryExplain executes an explain statement inside a rolled-back transaction so any set local
 // statements (such as role switching and request.jwt.claims) and DML explain analyze calls leave
 // clone state intact.
 func (e *PGXExecutor) QueryExplain(ctx context.Context, clone *models.Clone, input ExplainQueryInput) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, e.statementTimeout+deadlineGrace)
+	defer cancel()
+
 	conn, plan, err := e.connect(ctx, clone, input.Username)
 	if err != nil {
 		return "", err
 	}
 
-	defer func() { _ = conn.Close(ctx) }()
+	defer closeConn(conn)
 
 	tx, err := conn.Begin(ctx)
 	if err != nil {
@@ -115,7 +155,7 @@ func (e *PGXExecutor) QueryExplain(ctx context.Context, clone *models.Clone, inp
 
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	setupStmts, err := mergeFallbackRoleSetup(plan.FallbackRole, input.SetupStatements)
+	setupStmts, err := mergeFallbackRoleSetup(plan, input.SetupStatements)
 	if err != nil {
 		return "", err
 	}
@@ -157,24 +197,22 @@ func (e *PGXExecutor) QueryExplain(ctx context.Context, clone *models.Clone, inp
 
 // ExecQuery executes a DDL/DML statement against the target clone.
 func (e *PGXExecutor) ExecQuery(ctx context.Context, clone *models.Clone, input ExecQueryInput) (ExecQueryResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, e.statementTimeout+deadlineGrace)
+	defer cancel()
+
 	conn, plan, err := e.connect(ctx, clone, input.Username)
 	if err != nil {
 		return ExecQueryResult{}, err
 	}
 
-	defer func() { _ = conn.Close(ctx) }()
+	defer closeConn(conn)
 
-	effectiveRole := strings.TrimSpace(input.Role)
-	if effectiveRole == "" && plan.FallbackRole != "" && !IsSuperuserRole(plan.FallbackRole) {
-		effectiveRole = plan.FallbackRole
+	roleStmt, err := execRoleStatement(plan, input.Role)
+	if err != nil {
+		return ExecQueryResult{}, err
 	}
 
-	if effectiveRole != "" {
-		roleStmt, err := BuildExecRoleStatement(effectiveRole)
-		if err != nil {
-			return ExecQueryResult{}, err
-		}
-
+	if roleStmt != "" {
 		if _, err := conn.Exec(ctx, roleStmt); err != nil {
 			return ExecQueryResult{}, ClassifyPGError(fmt.Errorf("failed to switch execution role: %w", err))
 		}
@@ -194,35 +232,50 @@ func (e *PGXExecutor) ExecQuery(ctx context.Context, clone *models.Clone, input 
 	}, nil
 }
 
+// closeConn closes conn with its own short deadline, so the connection is released even when the
+// statement context has already expired.
+func closeConn(conn *pgx.Conn) {
+	ctx, cancel := context.WithTimeout(context.Background(), deadlineGrace)
+	defer cancel()
+
+	_ = conn.Close(ctx)
+}
+
 func (e *PGXExecutor) connect(ctx context.Context, clone *models.Clone, requestedUser string) (*pgx.Conn, ConnectionPlan, error) {
-	plan, err := PlanCloneConnection(clone, requestedUser, e.connector != nil, e.allowSuperuser)
+	plan, err := PlanCloneConnection(clone, requestedUser, e.connector != nil)
 	if err != nil {
 		return nil, ConnectionPlan{}, err
 	}
 
-	if plan.UseConnector {
-		conn, err := e.connector.ConnectToClone(ctx, clone.ID)
-		if err == nil {
-			return conn, plan, nil
-		}
-
-		if plan.DSN == "" {
-			return nil, ConnectionPlan{}, fmt.Errorf("failed to connect to clone %q: %w", clone.ID, err)
-		}
-	}
-
-	conn, err := pgx.Connect(ctx, plan.DSN)
+	conn, err := e.dial(ctx, clone.ID, plan)
 	if err != nil {
 		return nil, ConnectionPlan{}, fmt.Errorf("failed to connect to clone %q: %w", clone.ID, err)
+	}
+
+	if _, err := conn.Exec(ctx, statementTimeoutSQL(e.statementTimeout)); err != nil {
+		closeConn(conn)
+
+		return nil, ConnectionPlan{}, fmt.Errorf("failed to set statement timeout on clone %q: %w", clone.ID, err)
 	}
 
 	return conn, plan, nil
 }
 
-// PlanCloneConnection resolves how to connect to a clone while enforcing non-superuser
-// restrictions: restricted clones prefer their own configured credentials and refuse superuser
-// connector fallback unless explicitly permitted.
-func PlanCloneConnection(clone *models.Clone, requestedUser string, hasConnector, allowSuperuser bool) (ConnectionPlan, error) {
+func (e *PGXExecutor) dial(ctx context.Context, cloneID string, plan ConnectionPlan) (*pgx.Conn, error) {
+	if plan.UseConnector {
+		return e.connector.ConnectToClone(ctx, cloneID)
+	}
+
+	return pgx.Connect(ctx, plan.DSN)
+}
+
+// PlanCloneConnection resolves how to connect to a clone. With a connector the engine uses its
+// own local connection for every clone and runs statements under the requested user, else the
+// clone's user, so objects they create belong to that role. No switch is made for the default
+// superuser or an empty user. The role is a convenience, not an access boundary: access to
+// a clone is decided by the engine before a statement reaches the executor. Without a connector
+// the clone's connection parameters are used.
+func PlanCloneConnection(clone *models.Clone, requestedUser string, hasConnector bool) (ConnectionPlan, error) {
 	if clone == nil {
 		return ConnectionPlan{}, models.New(models.ErrCodeNotFound, "clone not found")
 	}
@@ -232,64 +285,23 @@ func PlanCloneConnection(clone *models.Clone, requestedUser string, hasConnector
 		return ConnectionPlan{}, err
 	}
 
-	if validReqUser != "" && IsSuperuserRole(validReqUser) && !allowSuperuser {
-		return ConnectionPlan{}, models.New(models.ErrCodeUnauthorized, "superuser execution is not permitted")
-	}
-
-	cloneUser := strings.TrimSpace(clone.DB.Username)
-	isRestrictedClone := cloneUser != "" && !IsSuperuserRole(cloneUser)
-
-	targetUser := cloneUser
+	targetUser := strings.TrimSpace(clone.DB.Username)
 	if validReqUser != "" {
 		targetUser = validReqUser
 	}
 
-	dsn, dsnErr := BuildCloneDSNForUser(clone, validReqUser)
-
-	if isRestrictedClone || validReqUser != "" {
-		if dsnErr == nil {
-			return ConnectionPlan{
-				UseConnector:  false,
-				DSN:           dsn,
-				EffectiveUser: targetUser,
-			}, nil
-		}
-
-		if !hasConnector {
-			return ConnectionPlan{}, dsnErr
-		}
-
-		if !allowSuperuser {
-			return ConnectionPlan{}, models.New(
-				models.ErrCodeUnauthorized,
-				fmt.Sprintf("refusing superuser connection to restricted clone %q without explicit permission", clone.ID),
-			)
-		}
-
-		return ConnectionPlan{
-			UseConnector:  true,
-			EffectiveUser: targetUser,
-			FallbackRole:  targetUser,
-		}, nil
-	}
-
 	if hasConnector {
 		return ConnectionPlan{
-			UseConnector:  true,
-			DSN:           dsn,
-			EffectiveUser: cloneUser,
+			UseConnector: true, EffectiveUser: targetUser, FallbackRole: targetUser, fallbackIsCloneUser: validReqUser == "",
 		}, nil
 	}
 
-	if dsnErr != nil {
-		return ConnectionPlan{}, dsnErr
+	dsn, err := BuildCloneDSNForUser(clone, validReqUser)
+	if err != nil {
+		return ConnectionPlan{}, err
 	}
 
-	return ConnectionPlan{
-		UseConnector:  false,
-		DSN:           dsn,
-		EffectiveUser: cloneUser,
-	}, nil
+	return ConnectionPlan{DSN: dsn, EffectiveUser: targetUser}, nil
 }
 
 // BuildCloneDSN constructs a libpq/pgx connection string from clone.DB metadata.
@@ -361,18 +373,24 @@ func BuildCloneDSNForUser(clone *models.Clone, usernameOverride string) (string,
 	return strings.Join(parts, " "), nil
 }
 
-func mergeFallbackRoleSetup(fallbackRole string, setupStmts []string) ([]string, error) {
-	if fallbackRole == "" || IsSuperuserRole(fallbackRole) {
-		return setupStmts, nil
+// execRoleStatement picks the role an exec statement runs under: the one named in the request,
+// else the plan's fallback role.
+func execRoleStatement(plan ConnectionPlan, requestedRole string) (string, error) {
+	if strings.TrimSpace(requestedRole) != "" {
+		return BuildExecRoleStatement(requestedRole)
 	}
 
+	return plan.fallbackRoleStatement("set role")
+}
+
+func mergeFallbackRoleSetup(plan ConnectionPlan, setupStmts []string) ([]string, error) {
 	for _, stmt := range setupStmts {
 		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(stmt)), "set local role ") {
 			return setupStmts, nil
 		}
 	}
 
-	roleStmt, err := BuildRoleStatement(fallbackRole)
+	roleStmt, err := plan.fallbackRoleStatement("set local role")
 	if err != nil {
 		return nil, err
 	}

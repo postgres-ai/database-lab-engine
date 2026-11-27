@@ -341,14 +341,22 @@ func TestEmbeddedJoeCallerOwnershipAndCloneIsolation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0, bobHist.Total)
 
-	// Bob and unidentified callers cannot open sessions or query Alice's owned clone directly.
+	// access to a clone is decided by the authorizer the engine installs, on every resolved clone.
+	svc.SetCloneAuthorizer(func(ctx context.Context, clone *models.Clone) error {
+		if caller, _ := CallerFromContext(ctx); caller == clone.DB.OwnerUser {
+			return nil
+		}
+
+		return models.New(models.ErrCodeForbidden, "access denied")
+	})
+
 	_, err = svc.CreateSession(bobCtx, CreateSessionRequest{CloneID: "clone-alice"})
 	require.ErrorAs(t, err, &modelErr)
-	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+	assert.Equal(t, models.ErrCodeForbidden, modelErr.Code)
 
 	_, err = svc.Explain(context.Background(), ExplainRequest{CloneID: "clone-alice", Query: "select 1"})
 	require.ErrorAs(t, err, &modelErr)
-	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+	assert.Equal(t, models.ErrCodeForbidden, modelErr.Code)
 
 	// Alice sees her own session and history.
 	assert.Len(t, svc.ListSessions(aliceCtx, ""), 1)

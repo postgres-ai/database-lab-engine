@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/pkg/errors"
@@ -17,7 +16,6 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/observer"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
-	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi/types"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
@@ -65,42 +63,49 @@ var (
 		return &cloneCopy, socketDir, nil
 	}
 
-	resetVerdictClone = func(s *Server, cloneID string) error {
+	checkVerdictCloneUser = func(ctx context.Context, s *Server, cloneID string) error {
 		if s.Cloning == nil {
 			return errors.New("cloning service is not initialized")
 		}
 
-		if err := s.Cloning.ResetClone(cloneID, types.ResetCloneRequest{}); err != nil {
+		return refuseRestrictedClone(ctx, s.Cloning, cloneID)
+	}
+
+	checkpointVerdictClone = func(ctx context.Context, s *Server, cloneID string) (string, error) {
+		if s.Cloning == nil {
+			return "", errors.New("cloning service is not initialized")
+		}
+
+		name := "pre-verify-" + xid.New().String()
+
+		request := models.CheckpointCreateRequest{Name: name, Message: "ephemeral pre-migration checkpoint (reset_after)"}
+		if _, err := s.Cloning.CreateCheckpoint(ctx, cloneID, request); err != nil {
+			return "", err
+		}
+
+		return name, nil
+	}
+
+	rewindVerdictClone = func(s *Server, cloneID, checkpoint string) error {
+		if _, err := s.Cloning.RewindCheckpoint(context.Background(), cloneID, checkpoint); err != nil {
 			return err
 		}
 
-		// Wait until the asynchronous reset brings the clone back to StatusOK so immediate
-		// follow-up calls against the clone do not observe connection refused / EOF.
-		const (
-			resetPollInterval = 100 * time.Millisecond
-			resetWaitTimeout  = 60 * time.Second
-		)
+		dropVerdictCheckpoint(s, cloneID, checkpoint)
 
-		deadline := time.Now().Add(resetWaitTimeout)
-
-		for time.Now().Before(deadline) {
-			cl, err := s.Cloning.GetClone(cloneID)
-			if err != nil {
-				return err
-			}
-
-			switch cl.Status.Code {
-			case models.StatusOK:
-				return nil
-			case models.StatusFatal:
-				return fmt.Errorf("clone reset failed: %s", cl.Status.Message)
-			}
-
-			time.Sleep(resetPollInterval)
-		}
-
-		return fmt.Errorf("timed out waiting for clone %s to become ready after reset", cloneID)
+		return nil
 	}
+
+	dropVerdictCheckpoint = func(s *Server, cloneID, checkpoint string) {
+		if err := s.Cloning.DeleteCheckpoint(context.Background(), cloneID, checkpoint); err != nil {
+			log.Warn(fmt.Sprintf("failed to delete ephemeral checkpoint %s on clone %s: %v", checkpoint, cloneID, err))
+		}
+	}
+)
+
+const (
+	errVerifyInProgress = "a migration verification is already running on this clone"
+	errVerifyCheckpoint = "cannot take the checkpoint that reset_after rewinds to, the migration was not run"
 )
 
 func (s *Server) registerVerdictRoutes(r *mux.Router, authMW *mw.Auth) {
@@ -182,29 +187,40 @@ func (s *Server) verifyMigration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := checkVerdictCloneUser(r.Context(), s, cloneID); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
+	// a verification changes the clone and may rewind it, so two of them must not overlap.
+	if _, busy := s.verifyInFlight.LoadOrStore(cloneID, struct{}{}); busy {
+		api.SendBadRequestError(w, r, errVerifyInProgress)
+		return
+	}
+
+	defer s.verifyInFlight.Delete(cloneID)
+
 	if req.DBName != "" {
 		clone.DB.DBName = req.DBName
 	}
 
-	// When reset_after is requested, prefer taking a lightweight ZFS checkpoint before the
-	// migration and rewinding + deleting it afterwards so existing clone state and user
-	// checkpoints are preserved. Only fall back to a full clone reset if checkpoints are unavailable.
+	// reset_after undoes the migration by rewinding to a checkpoint taken here. Without that
+	// checkpoint the only way back is a full clone reset, which would discard everything else on
+	// the clone, so the migration is not run at all.
 	preVerifyCP := ""
 
-	if req.ResetAfter && s.Cloning != nil {
-		cpName := "pre-verify-" + xid.New().String()
-		if _, cpErr := s.Cloning.CreateCheckpoint(r.Context(), cloneID, models.CheckpointCreateRequest{
-			Name:    cpName,
-			Message: "ephemeral pre-migration checkpoint (reset_after)",
-		}); cpErr == nil {
-			preVerifyCP = cpName
+	if req.ResetAfter {
+		preVerifyCP, err = checkpointVerdictClone(r.Context(), s, cloneID)
+		if err != nil {
+			api.SendError(w, r, newVerifyCheckpointError(err))
+			return
 		}
 	}
 
 	migDB, err := openVerdictDB(r.Context(), clone, socketDir)
 	if err != nil {
 		if preVerifyCP != "" {
-			_ = s.Cloning.DeleteCheckpoint(context.Background(), cloneID, preVerifyCP)
+			dropVerdictCheckpoint(s, cloneID, preVerifyCP)
 		}
 
 		api.SendError(w, r, errors.Wrap(err, "cannot connect to clone database"))
@@ -220,21 +236,10 @@ func (s *Server) verifyMigration(w http.ResponseWriter, r *http.Request) {
 		log.Warn(fmt.Sprintf("failed to close migration verifier connections for clone %s: %v", cloneID, err))
 	}
 
-	if req.ResetAfter {
-		if preVerifyCP != "" {
-			if _, rwErr := s.Cloning.RewindCheckpoint(context.Background(), cloneID, preVerifyCP); rwErr != nil {
-				log.Err(fmt.Sprintf("failed to rewind clone %s to checkpoint %s after migration verification: %v", cloneID, preVerifyCP, rwErr))
-				recordCloneResetFailure(&verdict, rwErr)
-			} else if delErr := s.Cloning.DeleteCheckpoint(context.Background(), cloneID, preVerifyCP); delErr != nil {
-				log.Warn(fmt.Sprintf("failed to delete ephemeral checkpoint %s on clone %s: %v", preVerifyCP, cloneID, delErr))
-			}
-		} else {
-			if decision := s.getGovernance().evaluateCloneReset(r, cloneID, "", clone.DB.OwnerUser); !decision.Allowed {
-				recordCloneResetFailure(&verdict, errors.New(decision.Reason))
-			} else if err := resetVerdictClone(s, cloneID); err != nil {
-				log.Err(fmt.Sprintf("failed to reset clone %s after migration verification: %v", cloneID, err))
-				recordCloneResetFailure(&verdict, err)
-			}
+	if preVerifyCP != "" {
+		if err := rewindVerdictClone(s, cloneID, preVerifyCP); err != nil {
+			log.Err(fmt.Sprintf("failed to rewind clone %s to checkpoint %s after migration verification: %v", cloneID, preVerifyCP, err))
+			recordCloneResetFailure(&verdict, err)
 		}
 	}
 
@@ -242,6 +247,19 @@ func (s *Server) verifyMigration(w http.ResponseWriter, r *http.Request) {
 		api.SendError(w, r, err)
 		return
 	}
+}
+
+// newVerifyCheckpointError keeps the code of the checkpoint failure, so a caller mistake stays a 4xx,
+// and says in the message that nothing was executed.
+func newVerifyCheckpointError(err error) error {
+	code := models.ErrCodeInternal
+
+	var modelErr *models.Error
+	if errors.As(err, &modelErr) {
+		code = modelErr.Code
+	}
+
+	return models.New(code, fmt.Sprintf("%s: %s", errVerifyCheckpoint, err.Error()))
 }
 
 func validateVerifyMigrationRequest(req models.VerifyMigrationRequest) (models.MigrationVerdict, bool) {

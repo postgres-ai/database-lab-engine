@@ -773,9 +773,7 @@ func (s *Server) createClone(w http.ResponseWriter, r *http.Request) {
 	if decision := s.getGovernance().evaluateCloneCreate(
 		r, cloneRequest.Snapshot.ID, cloneRequest.DB.OwnerUser,
 	); !decision.Allowed {
-		if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
-			api.SendError(w, r, err)
-		}
+		sendPolicyDenied(w, r, decision)
 
 		return
 	}
@@ -1138,34 +1136,16 @@ func (s *Server) resolveResetTargetSnapshot(clone *models.Clone, resetOptions ty
 		return ""
 	}
 
-	branch := branching.DefaultBranch
-	if clone != nil && clone.Branch != "" {
-		branch = clone.Branch
+	if s.Cloning == nil {
+		return ""
 	}
 
-	if s.pm != nil {
-		if fsm, err := s.getFSManagerForBranch(branch); err == nil && fsm != nil {
-			if branches, err := fsm.ListBranches(); err == nil {
-				if snapID, ok := branches[branch]; ok && snapID != "" {
-					return snapID
-				}
-			}
-		}
+	latest, err := s.Cloning.GetLatestSnapshot()
+	if err != nil || latest == nil {
+		return ""
 	}
 
-	if s.Cloning != nil {
-		if snapshots, err := s.Cloning.GetSnapshots(); err == nil && len(snapshots) > 0 {
-			for _, snap := range snapshots {
-				if snap.Branch == branch {
-					return snap.ID
-				}
-			}
-
-			return snapshots[0].ID
-		}
-	}
-
-	return ""
+	return latest.ID
 }
 
 func (s *Server) resetClone(w http.ResponseWriter, r *http.Request) {
@@ -1209,18 +1189,14 @@ func (s *Server) resetClone(w http.ResponseWriter, r *http.Request) {
 
 	targetSnapshotID := s.resolveResetTargetSnapshot(clone, resetOptions)
 	if decision := s.getGovernance().evaluateCloneReset(r, cloneID, targetSnapshotID, ownerUser); !decision.Allowed {
-		if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
-			api.SendError(w, r, err)
-		}
+		sendPolicyDenied(w, r, decision)
 
 		return
 	}
 
 	if s.hasNonIsolatedSupabaseStack(r.Context(), cloneID) {
 		if decision := s.getGovernance().evaluatePreviewIsolation(cloneID, targetSnapshotID, false); !decision.Allowed {
-			if err := api.WriteJSON(w, http.StatusForbidden, decision); err != nil {
-				api.SendError(w, r, err)
-			}
+			sendPolicyDenied(w, r, decision)
 
 			return
 		}

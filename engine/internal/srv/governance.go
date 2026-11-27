@@ -1072,3 +1072,38 @@ func (g *governanceAPI) evaluate(w http.ResponseWriter, r *http.Request) {
 		log.Err("failed to write policy decision:", err)
 	}
 }
+
+const policyDeniedMessage = "request denied by the governance policy"
+
+// policyDenial is the body of a governance refusal. The code and message fields make it decode as
+// models.Error for clients of the unversioned routes; the remaining fields carry the decision.
+type policyDenial struct {
+	Code     models.ErrorCode `json:"code"`
+	Message  string           `json:"message"`
+	Allowed  bool             `json:"allowed"`
+	ExitCode int              `json:"exit_code"`
+	Rule     string           `json:"rule,omitempty"`
+	Reason   string           `json:"reason,omitempty"`
+}
+
+func newPolicyDenial(decision governance.Decision) policyDenial {
+	message := strings.TrimSpace(decision.Reason)
+	if message == "" {
+		message = policyDeniedMessage
+	}
+
+	return policyDenial{
+		Code:     models.ErrCodeForbidden,
+		Message:  message,
+		Allowed:  false,
+		ExitCode: decision.ExitCode,
+		Rule:     decision.Rule,
+		Reason:   decision.Reason,
+	}
+}
+
+func sendPolicyDenied(w http.ResponseWriter, r *http.Request, decision governance.Decision) {
+	if err := api.WriteJSON(w, http.StatusForbidden, newPolicyDenial(decision)); err != nil {
+		api.SendError(w, r, err)
+	}
+}
