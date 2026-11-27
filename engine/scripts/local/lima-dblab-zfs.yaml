@@ -113,6 +113,7 @@ provision:
             -m "${POOL_MNT}" \
             "${POOL_NAME}" \
             "${LOOP_DEV}"
+          zfs set dblab:local-setup=on "${POOL_NAME}"
         fi
       fi
 

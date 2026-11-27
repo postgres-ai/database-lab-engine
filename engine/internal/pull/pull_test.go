@@ -742,6 +742,13 @@ func TestRemoteStore_CRUDAndSecurityGuards(t *testing.T) {
 	require.NoError(t, ValidateRemoteURL("https://100.63.255.254:2345", false))
 	require.NoError(t, ValidateRemoteURL("https://100.128.0.1:2345", false))
 
+	// plain http would send the remote's token in clear text; only a loopback host in tests may use it.
+	require.ErrorContains(t, ValidateRemoteURL("http://dblab.example.com:2345", false), "must use https")
+	require.ErrorContains(t, ValidateRemoteURL("http://dblab.example.com:2345", true), "must use https")
+	require.ErrorContains(t, ValidateRemoteURL("http://127.0.0.1:2345", false), "must use https")
+	require.NoError(t, ValidateRemoteURL("http://127.0.0.1:2345", true))
+	require.NoError(t, ValidateRemoteURL("http://localhost:2345", true))
+
 	// Even when AllowLoopback is enabled for tests, link-local metadata IP is STILL blocked.
 	testStore := NewRemoteStore(filepath.Join(t.TempDir(), "test-remotes.json"))
 	testStore.AllowLoopback = true

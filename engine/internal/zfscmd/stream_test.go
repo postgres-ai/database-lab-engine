@@ -7,7 +7,9 @@ package zfscmd
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -95,8 +97,19 @@ func TestClient_SendAndReceiveConnectTheStream(t *testing.T) {
 		_, err := New(runner).Receive(context.Background(), ReceiveOptions{Target: "pool/ds", Resumable: true}, in, Progress{})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"receive", "-s", "pool/ds"}, runner.lastArgs(t))
-		assert.Same(t, in, runner.calls[0].opts.Stdin)
+		received, err := io.ReadAll(runner.calls[0].opts.Stdin)
+		require.NoError(t, err)
+		assert.Equal(t, "STREAM", string(received), "the stream reaches zfs receive from its first byte")
 		assert.Nil(t, runner.calls[0].opts.Stdout)
+	})
+
+	t.Run("receive refuses a replication stream before running zfs", func(t *testing.T) {
+		runner := &fakeRunner{}
+		in := bytes.NewReader(append(streamHeader(binary.LittleEndian, streamCompound), "payload"...))
+
+		_, err := New(runner).Receive(context.Background(), ReceiveOptions{Target: "pool/ds", Force: true}, in, Progress{})
+		require.ErrorIs(t, err, ErrReplicationStream)
+		assert.Empty(t, runner.calls)
 	})
 
 	t.Run("a failed transfer is a classified error", func(t *testing.T) {
@@ -117,4 +130,48 @@ func TestClient_SendAndReceiveConnectTheStream(t *testing.T) {
 		require.Error(t, err)
 		assert.Empty(t, runner.calls)
 	})
+}
+
+// streamHeader builds the start of a send stream's begin record with the given header type.
+func streamHeader(order binary.ByteOrder, headerType uint64) []byte {
+	header := make([]byte, streamHeaderLen)
+	order.PutUint64(header[streamMagicPos:], streamMagic)
+	order.PutUint64(header[streamInfoPos:], 17<<2|headerType)
+
+	return header
+}
+
+func TestRejectReplicationStream(t *testing.T) {
+	const substream uint64 = 0x1
+
+	tests := []struct {
+		name    string
+		input   []byte
+		refused bool
+	}{
+		{name: "plain stream", input: append(streamHeader(binary.LittleEndian, substream), "data"...)},
+		{name: "plain stream from a big-endian sender", input: append(streamHeader(binary.BigEndian, substream), "data"...)},
+		{name: "replication stream", input: streamHeader(binary.LittleEndian, streamCompound), refused: true},
+		{name: "replication stream from a big-endian sender", input: streamHeader(binary.BigEndian, streamCompound), refused: true},
+		{name: "shorter than a header", input: []byte("short")},
+		{name: "empty", input: nil},
+		{name: "not a send stream", input: bytes.Repeat([]byte{0x2}, 64)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := rejectReplicationStream(bytes.NewReader(tc.input))
+			if tc.refused {
+				require.ErrorIs(t, err, ErrReplicationStream)
+				return
+			}
+
+			require.NoError(t, err)
+
+			passed, err := io.ReadAll(out)
+			require.NoError(t, err)
+			assert.Equal(t, len(tc.input), len(passed))
+			assert.True(t, bytes.Equal(tc.input, passed), "the stream passes through unchanged")
+		})
+	}
 }

@@ -547,6 +547,16 @@ func (s *Server) syncPull(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	receiveTarget := strings.TrimSpace(req.TargetDataset)
+	if receiveTarget == "" {
+		receiveTarget = pull.DefaultReceiveDataset(svc.Syncer.DefaultDataset)
+	}
+
+	if err := s.checkForcedReceive(r.Context(), svc, receiveTarget, req.Force || svc.Syncer.ForceReceive); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
 	result, err := svc.Syncer.Pull(r.Context(), req, nil)
 	if err != nil {
 		if errors.Is(err, pull.ErrRemoteNotFound) {
@@ -852,6 +862,13 @@ func (s *Server) executePushReceive(
 		return
 	}
 
+	if !dryRun {
+		if err := s.checkForcedReceive(r.Context(), svc, targetDataset, req.Force); err != nil {
+			api.SendError(w, r, err)
+			return
+		}
+	}
+
 	resumeToken := strings.TrimSpace(req.ResumeToken)
 	if resumeToken != "" {
 		if !pull.IsValidResumeToken(resumeToken) {
@@ -1151,6 +1168,91 @@ func (s *Server) validatePullTargetDataset(svc *PullService, targetDataset strin
 	}
 
 	return nil
+}
+
+// checkForcedReceive refuses a forced receive into a pool the engine is writing to. zfs receive -F
+// first rolls the target back to its latest snapshot, which would cut the data directory from
+// under a running refresh or a sync instance.
+func (s *Server) checkForcedReceive(ctx context.Context, svc *PullService, targetDataset string, force bool) error {
+	if !force || s.Retrieval == nil || !s.isEnginePoolDataset(svc, targetDataset) {
+		return nil
+	}
+
+	activity := s.poolWriteActivity(ctx)
+	if activity == "" {
+		return nil
+	}
+
+	return models.New(models.ErrCodeBadRequest, fmt.Sprintf(
+		"refusing a forced receive into %q: %s, and force rolls the dataset back to its latest snapshot; "+
+			"retry when it has finished or without force", targetDataset, activity))
+}
+
+// poolWriteActivity names what is writing to the engine's pools right now, or returns an empty string.
+func (s *Server) poolWriteActivity(ctx context.Context) string {
+	switch status := s.Retrieval.GetRetrievalStatus(); status {
+	case models.Refreshing, models.Snapshotting, models.Renewed:
+		return fmt.Sprintf("data retrieval is %s", status)
+	}
+
+	if s.Retrieval.GetRetrievalMode() != models.Physical {
+		return ""
+	}
+
+	syncState, err := s.Retrieval.ReportSyncStatus(ctx)
+	if err != nil || syncState == nil {
+		return ""
+	}
+
+	switch syncState.Status.Code {
+	case models.SyncStatusOK, models.SyncStatusStarting:
+		return "the sync instance is running"
+	}
+
+	return ""
+}
+
+// isEnginePoolDataset reports whether dataset is a pool the engine serves, lies inside one, or
+// contains one.
+func (s *Server) isEnginePoolDataset(svc *PullService, dataset string) bool {
+	target := strings.Trim(strings.TrimSpace(dataset), "/")
+
+	for _, poolDataset := range s.enginePoolDatasets(svc) {
+		if target == poolDataset || strings.HasPrefix(target, poolDataset+"/") || strings.HasPrefix(poolDataset, target+"/") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// enginePoolDatasets lists the datasets of the pools the engine serves.
+func (s *Server) enginePoolDatasets(svc *PullService) []string {
+	datasets := make([]string, 0)
+
+	add := func(name string) {
+		if trimmed := strings.Trim(strings.TrimSpace(name), "/"); trimmed != "" {
+			datasets = append(datasets, trimmed)
+		}
+	}
+
+	if s.pm != nil {
+		for _, fsm := range s.pm.GetFSManagerList() {
+			if fsm != nil && fsm.Pool() != nil {
+				add(fsm.Pool().Name)
+			}
+		}
+	}
+
+	if svc != nil {
+		if svc.FSManager != nil && svc.FSManager.Pool() != nil {
+			add(svc.FSManager.Pool().Name)
+		}
+
+		add(svc.PoolName)
+	}
+
+	return datasets
 }
 
 func (s *Server) configuredPullPoolRoots(svc *PullService) map[string]struct{} {

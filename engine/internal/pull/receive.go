@@ -6,6 +6,7 @@ package pull
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -104,6 +105,11 @@ func ReceiveStream(
 
 	streamRes, err := zfscmd.New(runner).Receive(ctx, receiveOptions, body, zfscmd.Progress{})
 	if err != nil {
+		// nothing reached zfs receive, so the dataset holds no resume state for this stream.
+		if errors.Is(err, zfscmd.ErrReplicationStream) {
+			return result, err
+		}
+
 		if streamRes != nil {
 			result.BytesReceived = streamRes.BytesIn
 		}

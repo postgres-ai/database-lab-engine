@@ -4838,7 +4838,7 @@ components:
           default: 1
         templateDb:
           type: string
-          description: 'Database to copy. Default: the database of the clone.'
+          description: 'Database to copy. It is locked against connections, so it cannot be the database of the clone. Default: a dedicated copy of the clone database.'
       additionalProperties: false
     GovernancePolicy:
       type: object

@@ -138,6 +138,7 @@ func (c *Client) Send(ctx context.Context, opts SendOptions, out io.Writer, prog
 }
 
 // Receive feeds in to zfs receive without buffering it. The result reports the bytes read, also on failure.
+// A replication stream is refused before zfs receive starts.
 func (c *Client) Receive(ctx context.Context, opts ReceiveOptions, in io.Reader, progress Progress) (*runners.StreamResult, error) {
 	args, err := opts.Args()
 	if err != nil {
@@ -148,8 +149,13 @@ func (c *Client) Receive(ctx context.Context, opts ReceiveOptions, in io.Reader,
 		return nil, fmt.Errorf("zfs receive needs a stream to read from")
 	}
 
+	stream, err := rejectReplicationStream(in)
+	if err != nil {
+		return nil, err
+	}
+
 	return c.stream(ctx, zfsBinary, args, runners.StreamOptions{
-		Stdin:            in,
+		Stdin:            stream,
 		OnProgress:       progress.OnProgress,
 		ProgressInterval: progress.Interval,
 	})

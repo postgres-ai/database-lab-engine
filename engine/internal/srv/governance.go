@@ -556,8 +556,9 @@ func (g *governanceAPI) cloneOrNotFound(w http.ResponseWriter, r *http.Request) 
 }
 
 // resolveTemplateTarget picks the immutable template database for a subclone request.
-// It never defaults to locking clone.DB.DBName: when no explicit template is specified, it derives
-// a dedicated template database (<dbname>_template) cloned from clone.DB.DBName.
+// It never locks clone.DB.DBName: an explicit template has to be another database, and when none
+// is specified, it derives a dedicated template database (<dbname>_template) cloned from
+// clone.DB.DBName.
 func resolveTemplateTarget(clone *models.Clone, req subcloneRequest) (templateDB, sourceDB string, err error) {
 	explicit := strings.TrimSpace(req.TemplateDB)
 	target := strings.TrimSpace(req.TargetDB)
@@ -576,6 +577,14 @@ func resolveTemplateTarget(clone *models.Clone, req subcloneRequest) (templateDB
 	if explicit != "" {
 		if err := cloning.ValidateTemplateDB(explicit); err != nil {
 			return "", "", models.New(models.ErrCodeBadRequest, err.Error())
+		}
+
+		// a template is locked with allow_connections = false and nothing unlocks it again, so the
+		// clone's own database as a template would cut the clone's connection string for good.
+		if explicit == clone.DB.DBName {
+			return "", "", models.New(models.ErrCodeBadRequest, fmt.Sprintf(
+				"templateDb must differ from the clone database %q, which would be locked against connections; "+
+					"omit templateDb to use a dedicated copy", explicit))
 		}
 
 		return explicit, "", nil
