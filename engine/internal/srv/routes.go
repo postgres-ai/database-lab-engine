@@ -19,7 +19,6 @@ import (
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/observer"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
-	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools/activity"
@@ -27,6 +26,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/telemetry"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/webhooks"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi/types"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/platform"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/config/global"
@@ -358,8 +358,9 @@ func (s *Server) destroySnapshotByID(snapshotID string, force bool) error {
 
 	// Check if snapshot exists.
 	if _, err := fsm.GetSnapshotProperties(snapshotID); err != nil {
-		if runnerError, ok := err.(runners.RunnerError); ok {
-			return errors.New(runnerError.Stderr)
+		var zfsError *zfscmd.Error
+		if errors.As(err, &zfsError) && zfsError.Stderr != "" {
+			return errors.New(zfsError.Stderr)
 		}
 
 		return err
@@ -516,7 +517,11 @@ func (s *Server) cleanupSnapshotDataset(
 	// check if the dataset ends with a revision (for example, /r0).
 	if branching.RevisionPattern.MatchString(fullDataset) {
 		baseDataset := branching.RevisionPattern.ReplaceAllString(fullDataset, "")
-		origins := fsm.GetDatasetOrigins(baseDataset)
+
+		origins, err := fsm.GetDatasetOrigins(baseDataset)
+		if err != nil {
+			return err
+		}
 
 		// if this is the last revision, remove the base dataset.
 		if len(origins) < branching.MinDatasetNumber {

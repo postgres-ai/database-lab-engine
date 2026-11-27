@@ -100,10 +100,10 @@ func TestRunWatchdogCheck(t *testing.T) {
 			cmd := strings.Join(append([]string{name}, args...), " ")
 
 			switch {
-			case strings.Contains(cmd, "zpool list -H -o health"):
-				return []byte("ONLINE\n"), nil
-			case strings.Contains(cmd, "zfs list -H -o name,mounted,mountpoint"):
-				return []byte("dblab_pool/dataset_1\tyes\t/var/lib/dblab/dblab_pool/dataset_1\n"), nil
+			case strings.Contains(cmd, "zpool get -H -p -o name,property,value,source health dblab_pool"):
+				return []byte("dblab_pool\thealth\tONLINE\t-\n"), nil
+			case strings.Contains(cmd, "zfs list -H -p -r -o name,mounted dblab_pool"):
+				return []byte("dblab_pool\tyes\ndblab_pool/dataset_1\tyes\n"), nil
 			case strings.Contains(cmd, "findmnt -no PROPAGATION"):
 				return []byte("shared\n"), nil
 			default:

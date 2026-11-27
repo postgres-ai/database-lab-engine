@@ -33,6 +33,17 @@ func (r *stubReceiveRunner) RunStream(
 	args []string,
 	opts runners.StreamOptions,
 ) (*runners.StreamResult, error) {
+	return withUnsetGetDefault(name, args, opts, func(opts runners.StreamOptions) (*runners.StreamResult, error) {
+		return r.runStream(ctx, name, args, opts)
+	})
+}
+
+func (r *stubReceiveRunner) runStream(
+	ctx context.Context,
+	name string,
+	args []string,
+	opts runners.StreamOptions,
+) (*runners.StreamResult, error) {
 	r.calls = append(r.calls, append([]string{name}, args...))
 	if r.handler != nil {
 		return r.handler(ctx, name, args, opts)
@@ -134,8 +145,8 @@ func TestReceiveStream(t *testing.T) {
 					receivedBytes = data
 					return &runners.StreamResult{BytesIn: int64(len(data))}, err
 				}
-				if len(args) >= 7 && args[0] == "get" && args[6] == "dle:branch" {
-					_, _ = io.WriteString(opts.Stdout, "cloud_pool/dataset_1@agent_00\tagent-work\n")
+				if isZFSGet(args, "dle:branch") {
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow("cloud_pool/dataset_1@agent_00", "dle:branch", "agent-work"))
 					return &runners.StreamResult{}, nil
 				}
 				if len(args) >= 3 && args[0] == "set" {
@@ -214,9 +225,9 @@ func TestReceiveStream(t *testing.T) {
 		var receivedPayload string
 		stub := &stubReceiveRunner{
 			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-				if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
-					assert.Equal(t, "cloud_pool/branch/main", args[5])
-					_, _ = io.WriteString(opts.Stdout, crossPoolTok+"\n")
+				if isZFSGet(args, "receive_resume_token") {
+					assert.Equal(t, "cloud_pool/branch/main", zfsTarget(args))
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", crossPoolTok))
 					return &runners.StreamResult{}, nil
 				}
 				if len(args) >= 1 && args[0] == "receive" {
@@ -253,8 +264,8 @@ func TestReceiveStream(t *testing.T) {
 				if len(args) >= 1 && args[0] == "receive" {
 					return &runners.StreamResult{BytesIn: 128}, errors.New("connection reset")
 				}
-				if len(args) >= 5 && args[0] == "get" && args[4] == "receive_resume_token" {
-					_, _ = io.WriteString(opts.Stdout, resumableTok+"\n")
+				if isZFSGet(args, "receive_resume_token") {
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", resumableTok))
 					return &runners.StreamResult{}, nil
 				}
 				return &runners.StreamResult{}, nil

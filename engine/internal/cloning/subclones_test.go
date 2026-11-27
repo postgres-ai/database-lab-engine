@@ -7,6 +7,7 @@ package cloning
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -80,21 +82,23 @@ func (f *fakeSubcloneDB) QueryRow(_ context.Context, sql string, args ...any) pg
 	return fakeRow{err: errors.New("unexpected query")}
 }
 
+// fakeProbeRunner answers commands by their binary and subcommand, such as "zpool get".
 type fakeProbeRunner struct {
 	cmds    []string
 	outputs map[string]string
 }
 
-func (r *fakeProbeRunner) Run(cmd string, _ ...bool) (string, error) {
-	r.cmds = append(r.cmds, cmd)
+func (r *fakeProbeRunner) RunStream(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+	r.cmds = append(r.cmds, name+" "+strings.Join(args, " "))
 
-	for prefix, out := range r.outputs {
-		if strings.HasPrefix(cmd, prefix) {
-			return out, nil
-		}
+	out, ok := r.outputs[name+" "+args[0]]
+	if !ok {
+		return &runners.StreamResult{}, errors.New("unexpected command: " + name)
 	}
 
-	return "", errors.New("unexpected command: " + cmd)
+	_, _ = io.WriteString(opts.Stdout, out)
+
+	return &runners.StreamResult{}, nil
 }
 
 func TestSubclone_ValidateName(t *testing.T) {
@@ -307,7 +311,7 @@ func TestSubclone_ProbeBlockCloningExtractsRootPool(t *testing.T) {
 	runner := &fakeProbeRunner{
 		outputs: map[string]string{
 			"zfs version": "zfs-2.3.1-1\nzfs-kmod-2.3.1-1",
-			"zpool get":   "enabled",
+			"zpool get":   "dblab_pool\tfeature@block_cloning\tenabled\tlocal\n",
 		},
 	}
 
@@ -316,7 +320,7 @@ func TestSubclone_ProbeBlockCloningExtractsRootPool(t *testing.T) {
 	assert.Equal(t, "enabled", probed.BlockCloning)
 	assert.Equal(t, "1", probed.BcloneEnabled)
 	require.Len(t, runner.cmds, 2)
-	assert.Equal(t, "zpool get -H -o value feature@block_cloning 'dblab_pool'", runner.cmds[1])
+	assert.Equal(t, "zpool get -H -p -o name,property,value,source feature@block_cloning dblab_pool", runner.cmds[1])
 
 	_, err = ProbeBlockCloning(runner, "bad;pool/ds")
 	require.Error(t, err)

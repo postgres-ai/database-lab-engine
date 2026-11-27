@@ -16,6 +16,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/telemetry"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/webhooks"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi/types"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
@@ -23,14 +24,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/branching"
 )
 
-var (
-	branchNameRegexp = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_-]*$`)
-	// snapshotIDRegexp matches a legal ZFS snapshot id (dataset@snapshot). Both parts allow only
-	// ZFS-legal characters (alphanumerics and _ . : / -), which excludes every shell metacharacter.
-	// Snapshot ids reach the runner interpolated into shell commands, so this gate blocks command
-	// injection through the id before it touches any runner.
-	snapshotIDRegexp = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.:/-]*@[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$`)
-)
+var branchNameRegexp = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_-]*$`)
 
 // listBranches returns branch list.
 func (s *Server) listBranches(w http.ResponseWriter, r *http.Request) {
@@ -313,9 +307,9 @@ func isValidBranchName(branchName string) bool {
 	return branchNameRegexp.MatchString(branchName)
 }
 
-// isValidSnapshotID reports whether the id is a syntactically valid, injection-safe ZFS snapshot id.
+// isValidSnapshotID reports whether the id is a safe ZFS snapshot id (dataset@snapshot).
 func isValidSnapshotID(snapshotID string) bool {
-	return snapshotIDRegexp.MatchString(snapshotID)
+	return zfscmd.IsSnapshotName(snapshotID)
 }
 
 func (s *Server) getSnapshot(w http.ResponseWriter, r *http.Request) {

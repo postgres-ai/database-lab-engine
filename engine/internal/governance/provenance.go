@@ -6,9 +6,9 @@
 package governance
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"regexp"
 	"sort"
 	"strconv"
@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -51,13 +53,9 @@ type PropertyStore interface {
 	SetProperty(property, value, target string) error
 }
 
-// CommandExec invokes an external binary directly with argv (without a shell) and returns combined output.
-type CommandExec func(name string, args ...string) ([]byte, error)
-
 var (
 	validPropertyNameRe  = regexp.MustCompile(`^[a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+$`)
 	validPropertyValueRe = regexp.MustCompile(`^[a-zA-Z0-9_.:/@+ -]+$`)
-	validZFSTargetRe     = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.:/-]*(?:@[a-zA-Z0-9_][a-zA-Z0-9_.:-]*)?$`)
 )
 
 // ValidatePropertyName checks that property is a valid ZFS user property name without shell metacharacters.
@@ -80,32 +78,29 @@ func ValidatePropertyValue(value string) error {
 
 // ValidateZFSTarget checks that target is a legal ZFS dataset or snapshot name.
 func ValidateZFSTarget(target string) error {
-	if !validZFSTargetRe.MatchString(target) {
+	if !zfscmd.IsDatasetName(target) && !zfscmd.IsSnapshotName(target) {
 		return fmt.Errorf("invalid zfs target %q", target)
 	}
 
 	return nil
 }
 
-// ZFSProperties writes user properties by executing the zfs binary directly without a shell.
+// ZFSProperties writes user properties with the zfs binary, run directly without a shell.
 type ZFSProperties struct {
-	useSudo bool
-	execFn  CommandExec
+	zfs *zfscmd.Client
 }
 
-// NewZFSProperties creates a ZFS property store executing the zfs binary directly.
+// NewZFSProperties creates a ZFS property store that runs zfs on this host, through sudo when useSudo is set.
 func NewZFSProperties(useSudo bool) *ZFSProperties {
-	return NewZFSPropertiesWithExec(useSudo, func(name string, args ...string) ([]byte, error) {
-		return exec.Command(name, args...).CombinedOutput()
-	})
+	return NewZFSPropertiesWithRunner(runners.NewLocalStreamRunner(useSudo))
 }
 
-// NewZFSPropertiesWithExec creates a ZFS property store using the given direct command executor.
-func NewZFSPropertiesWithExec(useSudo bool, execFn CommandExec) *ZFSProperties {
-	return &ZFSProperties{useSudo: useSudo, execFn: execFn}
+// NewZFSPropertiesWithRunner creates a ZFS property store that runs zfs through runner.
+func NewZFSPropertiesWithRunner(runner runners.StreamRunner) *ZFSProperties {
+	return &ZFSProperties{zfs: zfscmd.New(runner)}
 }
 
-// SetProperty validates inputs and sets a ZFS user property on target directly via argv.
+// SetProperty validates inputs and sets a ZFS user property on target.
 func (z *ZFSProperties) SetProperty(property, value, target string) error {
 	if err := ValidatePropertyName(property); err != nil {
 		return err
@@ -119,17 +114,8 @@ func (z *ZFSProperties) SetProperty(property, value, target string) error {
 		return err
 	}
 
-	name := "zfs"
-	args := []string{"set", property + "=" + value, target}
-
-	if z.useSudo {
-		name = "sudo"
-		args = []string{"--non-interactive", "zfs", "set", property + "=" + value, target}
-	}
-
-	if out, err := z.execFn(name, args...); err != nil {
-		return fmt.Errorf("failed to set zfs property %s on %s: %w (output: %s)",
-			property, target, err, strings.TrimSpace(string(out)))
+	if err := z.zfs.Set(context.Background(), target, map[string]string{property: value}); err != nil {
+		return fmt.Errorf("failed to set zfs property %s on %s: %w", property, target, err)
 	}
 
 	return nil

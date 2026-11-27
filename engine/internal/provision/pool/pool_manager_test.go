@@ -6,10 +6,12 @@ package pool
 
 import (
 	"container/list"
+	"context"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/zfs"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/dbmarker"
@@ -70,9 +73,6 @@ func (m *mockFSManager) GetRepo() (*models.Repo, error)    { return nil, nil }
 func (m *mockFSManager) GetAllRepo() (*models.Repo, error) { return nil, nil }
 func (m *mockFSManager) SetRelation(_, _ string) error     { return nil }
 func (m *mockFSManager) Snapshot(_ string) error           { return nil }
-func (m *mockFSManager) Move(_, _, _ string) error         { return nil }
-func (m *mockFSManager) SetMountpoint(_, _ string) error   { return nil }
-func (m *mockFSManager) Rename(_, _ string) error          { return nil }
 func (m *mockFSManager) GetSnapshotProperties(_ string) (thinclones.SnapshotProperties, error) {
 	return thinclones.SnapshotProperties{}, nil
 }
@@ -86,7 +86,7 @@ func (m *mockFSManager) SetMessage(_, _ string) error                    { retur
 func (m *mockFSManager) Reset(_ string, _ thinclones.ResetOptions) error { return nil }
 func (m *mockFSManager) HasDependentEntity(_ string) ([]string, error)   { return nil, nil }
 func (m *mockFSManager) KeepRelation(_ string) error                     { return nil }
-func (m *mockFSManager) GetDatasetOrigins(_ string) []string             { return nil }
+func (m *mockFSManager) GetDatasetOrigins(_ string) ([]string, error)    { return nil, nil }
 func (m *mockFSManager) GetActiveDatasets(_ string) ([]string, error)    { return nil, nil }
 func (m *mockFSManager) SetProtectedTill(_, _ string) error              { return nil }
 func (m *mockFSManager) SetDeleteAt(_, _ string) error                   { return nil }
@@ -112,17 +112,19 @@ type zfsStubRunner struct {
 	poolNames []string
 }
 
-func (r *zfsStubRunner) Run(cmd string, _ ...bool) (string, error) {
-	if strings.HasPrefix(cmd, "zfs list -Ho name,mountpoint -t filesystem") {
-		var b strings.Builder
-		for _, name := range r.poolNames {
-			fmt.Fprintf(&b, "%s\t%s\n", name, path.Join(r.mountDir, name))
-		}
+func (r *zfsStubRunner) Run(string, ...bool) (string, error) {
+	return "", nil
+}
 
-		return b.String(), nil
+// RunStream answers the listing of filesystems with their mount points and prints nothing for any other command.
+func (r *zfsStubRunner) RunStream(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+	if slices.Contains(args, "name,mountpoint") {
+		for _, name := range r.poolNames {
+			_, _ = fmt.Fprintf(opts.Stdout, "%s\t%s\n", name, path.Join(r.mountDir, name))
+		}
 	}
 
-	return "", nil
+	return &runners.StreamResult{}, nil
 }
 
 // newReloadTestManager serves ZFS pools from a temporary mount directory. The pool mode is fixed

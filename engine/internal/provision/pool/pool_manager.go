@@ -46,7 +46,7 @@ type Manager struct {
 	fsManagerPool  map[string]FSManager
 	refreshingPool string
 
-	runner runners.Runner
+	runner runners.CommandRunner
 	// fsInfo reports the pool mode of a mount directory.
 	fsInfo func(path string) (string, error)
 	// lvmCheck reports whether a mount directory is backed by an LVM block device.
@@ -89,7 +89,7 @@ func WithLVMDetector(lvmCheck func(path string) bool) Option {
 }
 
 // NewPoolManager creates a new pool manager.
-func NewPoolManager(cfg *Config, runner runners.Runner, opts ...Option) *Manager {
+func NewPoolManager(cfg *Config, runner runners.CommandRunner, opts ...Option) *Manager {
 	pm := &Manager{
 		cfg:           cfg,
 		mu:            &sync.Mutex{},

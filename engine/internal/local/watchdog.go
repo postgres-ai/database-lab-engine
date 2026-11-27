@@ -7,6 +7,7 @@
 package local
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 )
 
 const (
@@ -26,7 +30,9 @@ const (
 	zfsOnlineState            = "ONLINE"
 	zfsMountedYes             = "yes"
 	mountPropagationShared    = "shared"
-	zfsListFieldCount         = 3
+	zfsNameColumn             = "name"
+	zfsMountedColumn          = "mounted"
+	envCommand                = "env"
 	colimaSSHBaseArgs         = 5
 )
 
@@ -38,11 +44,20 @@ type CommandRunner interface {
 // ExecRunner invokes commands using os/exec.
 type ExecRunner struct{}
 
-// Run executes the requested binary with arguments and returns combined output.
+// Run executes the requested binary with arguments. A successful command returns its standard output
+// alone, so warnings never end up in output that is parsed; a failed one returns the diagnostics as well.
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
+	var stdout, stderr bytes.Buffer
 
-	return cmd.CombinedOutput()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		return append(stdout.Bytes(), stderr.Bytes()...), err
+	}
+
+	return stdout.Bytes(), nil
 }
 
 // WatchdogConfig controls ZFS mount and sleep/wake health checks.
@@ -76,6 +91,7 @@ type HealthStatus struct {
 type Watchdog struct {
 	cfg    WatchdogConfig
 	runner CommandRunner
+	zfs    *zfscmd.Client
 	now    func() time.Time
 
 	mu        sync.Mutex
@@ -94,11 +110,38 @@ func NewWatchdog(cfg WatchdogConfig, runner CommandRunner, now func() time.Time)
 		now = time.Now
 	}
 
-	return &Watchdog{
+	w := &Watchdog{
 		cfg:    cfg,
 		runner: runner,
 		now:    now,
 	}
+	w.zfs = zfscmd.New(hostCommands{watchdog: w})
+
+	return w
+}
+
+// hostCommands runs zfs and zpool where the pool lives: on this host or inside the Colima VM.
+type hostCommands struct {
+	watchdog *Watchdog
+}
+
+// RunStream runs the command with the requested environment and passes its standard output on.
+func (h hostCommands) RunStream(
+	ctx context.Context,
+	name string,
+	args []string,
+	opts runners.StreamOptions,
+) (*runners.StreamResult, error) {
+	out, err := h.watchdog.execWithEnv(ctx, opts.Env, name, args...)
+	if err != nil {
+		return &runners.StreamResult{Stderr: strings.TrimSpace(string(out))}, err
+	}
+
+	if opts.Stdout != nil {
+		_, _ = opts.Stdout.Write(out)
+	}
+
+	return &runners.StreamResult{}, nil
 }
 
 func normalizeWatchdogConfig(cfg WatchdogConfig) WatchdogConfig {
@@ -282,12 +325,11 @@ func (w *Watchdog) detectSleepJump(now time.Time) bool {
 }
 
 func (w *Watchdog) checkPoolOnline(ctx context.Context) (bool, error) {
-	out, err := w.execHostOrVM(ctx, "zpool", "list", "-H", "-o", "health", w.cfg.PoolName)
+	health, err := w.zfs.PoolHealth(ctx, w.cfg.PoolName)
 	if err != nil {
 		return false, fmt.Errorf("pool %s unavailable: %w", w.cfg.PoolName, err)
 	}
 
-	health := strings.TrimSpace(string(out))
 	if health != zfsOnlineState {
 		return false, fmt.Errorf("pool %s state is %q, expected %s", w.cfg.PoolName, health, zfsOnlineState)
 	}
@@ -296,20 +338,23 @@ func (w *Watchdog) checkPoolOnline(ctx context.Context) (bool, error) {
 }
 
 func (w *Watchdog) checkDatasetsMounted(ctx context.Context) (bool, error) {
-	out, err := w.execHostOrVM(ctx, "zfs", "list", "-H", "-o", "name,mounted,mountpoint", "-r", w.cfg.PoolName)
+	records, err := w.zfs.List(ctx, zfscmd.ListOptions{
+		Scope:   zfscmd.Scope{Targets: []string{w.cfg.PoolName}, Recursive: true},
+		Columns: []string{zfsNameColumn, zfsMountedColumn},
+	})
 	if err != nil {
 		return false, fmt.Errorf("failed to list datasets for %s: %w", w.cfg.PoolName, err)
 	}
 
-	mountedMap := make(map[string]bool)
+	mountedMap := make(map[string]bool, len(records))
 
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < zfsListFieldCount {
-			continue
+	for _, record := range records {
+		row := record.Reader()
+		mountedMap[row.Raw(zfsNameColumn)] = row.Raw(zfsMountedColumn) == zfsMountedYes
+
+		if err := row.Err(); err != nil {
+			return false, err
 		}
-
-		mountedMap[fields[0]] = fields[1] == zfsMountedYes
 	}
 
 	var unmounted []string
@@ -360,15 +405,11 @@ func (w *Watchdog) ensureLoopDevice(ctx context.Context) (bool, error) {
 }
 
 func (w *Watchdog) importPool(ctx context.Context) error {
-	_, err := w.execHostOrVM(ctx, "zpool", "import", "-f", "-N", w.cfg.PoolName)
-
-	return err
+	return w.zfs.PoolImport(ctx, w.cfg.PoolName)
 }
 
 func (w *Watchdog) mountAllDatasets(ctx context.Context) error {
-	_, err := w.execHostOrVM(ctx, "zfs", "mount", "-a")
-
-	return err
+	return w.zfs.MountAll(ctx)
 }
 
 func (w *Watchdog) repairRShared(ctx context.Context) error {
@@ -379,27 +420,30 @@ func (w *Watchdog) repairRShared(ctx context.Context) error {
 }
 
 func (w *Watchdog) execHostOrVM(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return w.execWithEnv(ctx, nil, name, args...)
+}
+
+// execWithEnv runs a command on this host or inside the Colima VM, through sudo when configured,
+// with env ("NAME=value" entries) added to its environment. The entries are set outside sudo,
+// the same way the engine sets them, so they also reach a command that runs over ssh.
+func (w *Watchdog) execWithEnv(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+	command := make([]string, 0, len(env)+len(args)+colimaSSHBaseArgs)
+
 	if w.cfg.UseColima {
-		cmdArgs := make([]string, 0, len(args)+colimaSSHBaseArgs)
-		cmdArgs = append(cmdArgs, "ssh", "--profile", w.cfg.ColimaProfile, "--")
+		command = append(command, "colima", "ssh", "--profile", w.cfg.ColimaProfile, "--")
+	}
 
-		if w.cfg.UseSudo {
-			cmdArgs = append(cmdArgs, "sudo")
-		}
-
-		cmdArgs = append(cmdArgs, name)
-		cmdArgs = append(cmdArgs, args...)
-
-		return w.runner.Run(ctx, "colima", cmdArgs...)
+	if len(env) > 0 {
+		command = append(command, envCommand)
+		command = append(command, env...)
 	}
 
 	if w.cfg.UseSudo {
-		cmdArgs := make([]string, 0, len(args)+1)
-		cmdArgs = append(cmdArgs, name)
-		cmdArgs = append(cmdArgs, args...)
-
-		return w.runner.Run(ctx, "sudo", cmdArgs...)
+		command = append(command, "sudo")
 	}
 
-	return w.runner.Run(ctx, name, args...)
+	command = append(command, name)
+	command = append(command, args...)
+
+	return w.runner.Run(ctx, command[0], command[1:]...)
 }

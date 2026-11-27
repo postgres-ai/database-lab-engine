@@ -254,6 +254,20 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) ([]byte
 	return f.handler(name, args)
 }
 
+func TestExecRunnerOutput(t *testing.T) {
+	t.Run("success returns standard output alone", func(t *testing.T) {
+		out, err := ExecRunner{}.Run(context.Background(), "sh", "-c", "echo out; echo warn >&2")
+		require.NoError(t, err)
+		assert.Equal(t, "out\n", string(out))
+	})
+
+	t.Run("failure returns the diagnostics as well", func(t *testing.T) {
+		out, err := ExecRunner{}.Run(context.Background(), "sh", "-c", "echo out; echo warn >&2; exit 1")
+		require.Error(t, err)
+		assert.Equal(t, "out\nwarn\n", string(out))
+	})
+}
+
 func TestWatchdogHealthyAndSleepWakeRecovery(t *testing.T) {
 	poolImported := false
 	datasetsMounted := false
@@ -265,19 +279,19 @@ func TestWatchdogHealthyAndSleepWakeRecovery(t *testing.T) {
 			cmd := strings.Join(append([]string{name}, args...), " ")
 
 			switch {
-			case strings.Contains(cmd, "zpool list -H -o health"):
+			case strings.Contains(cmd, "zpool get -H -p -o name,property,value,source health dblab_pool"):
 				if !poolImported {
-					return nil, errors.New("no such pool")
+					return []byte("cannot open 'dblab_pool': no such pool"), errors.New("exit status 1")
 				}
-				return []byte("ONLINE\n"), nil
-			case strings.Contains(cmd, "zfs list -H -o name,mounted,mountpoint"):
+				return []byte("dblab_pool\thealth\tONLINE\t-\n"), nil
+			case strings.Contains(cmd, "zfs list -H -p -r -o name,mounted dblab_pool"):
 				if !poolImported {
-					return nil, errors.New("no such pool")
+					return []byte("cannot open 'dblab_pool': dataset does not exist"), errors.New("exit status 1")
 				}
 				if !datasetsMounted {
-					return []byte("dblab_pool/dataset_1\tno\t/var/lib/dblab/dblab_pool/dataset_1\n"), nil
+					return []byte("dblab_pool\tyes\ndblab_pool/dataset_1\tno\n"), nil
 				}
-				return []byte("dblab_pool/dataset_1\tyes\t/var/lib/dblab/dblab_pool/dataset_1\n"), nil
+				return []byte("dblab_pool\tyes\ndblab_pool/dataset_1\tyes\n"), nil
 			case strings.Contains(cmd, "findmnt -no PROPAGATION"):
 				if !rsharedSet {
 					return []byte("private\n"), nil
@@ -328,7 +342,10 @@ func TestWatchdogHealthyAndSleepWakeRecovery(t *testing.T) {
 	assert.True(t, status.MountsValid)
 	assert.True(t, status.RSharedValid)
 	assert.GreaterOrEqual(t, len(status.ActionsTaken), 4)
-	assert.True(t, strings.HasPrefix(runner.calls[0], "colima ssh --profile dblab -- sudo "))
+	assert.True(t, strings.HasPrefix(runner.calls[0], "colima ssh --profile dblab -- env LC_ALL=C sudo zpool get "), runner.calls[0])
+	assert.Contains(t, runner.calls, "colima ssh --profile dblab -- sudo findmnt -no PROPAGATION /var/lib/dblab")
+	assert.Contains(t, runner.calls, "colima ssh --profile dblab -- env LC_ALL=C sudo zpool import -f -N dblab_pool")
+	assert.Contains(t, runner.calls, "colima ssh --profile dblab -- env LC_ALL=C sudo zfs mount -a")
 
 	// Simulate macOS sleep/wake jump of 5 minutes where mounts dropped.
 	nowVal = nowVal.Add(5 * time.Minute)

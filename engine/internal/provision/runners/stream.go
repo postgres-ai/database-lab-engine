@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -34,9 +35,11 @@ type ProgressFunc func(bytesTransferred int64)
 
 // StreamOptions configures I/O pipes and callbacks for a streaming command.
 type StreamOptions struct {
-	Stdin            io.Reader
-	Stdout           io.Writer
-	Stderr           io.Writer
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+	// Env holds "NAME=value" entries added to the environment the command inherits.
+	Env              []string
 	OnProgress       ProgressFunc
 	ProgressInterval int64
 	LogsEnabled      bool
@@ -52,6 +55,12 @@ type StreamResult struct {
 // StreamRunner executes commands with streaming stdin/stdout pipes instead of buffering output in RAM.
 type StreamRunner interface {
 	RunStream(ctx context.Context, name string, args []string, opts StreamOptions) (*StreamResult, error)
+}
+
+// CommandRunner runs both shell command lines and argument vectors.
+type CommandRunner interface {
+	Runner
+	StreamRunner
 }
 
 // LocalStreamRunner implements StreamRunner using local OS processes via exec.CommandContext.
@@ -106,6 +115,10 @@ func (r *LocalStreamRunner) RunStream(
 
 	cmd := exec.CommandContext(ctx, execName, execArgs...)
 	cmd.WaitDelay = streamWaitDelay
+
+	if len(opts.Env) > 0 {
+		cmd.Env = append(os.Environ(), opts.Env...)
+	}
 
 	var (
 		inCounter  *countingReader
@@ -170,6 +183,11 @@ func (r *LocalStreamRunner) RunStream(
 	}
 
 	return res, nil
+}
+
+// RunStream executes name with args directly, without a shell, using the sudo setting of the runner.
+func (r *LocalRunner) RunStream(ctx context.Context, name string, args []string, opts StreamOptions) (*StreamResult, error) {
+	return NewLocalStreamRunner(r.UseSudo).RunStream(ctx, name, args, opts)
 }
 
 func formatStreamCommand(name string, args []string) string {

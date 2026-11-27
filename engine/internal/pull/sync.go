@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
@@ -385,7 +386,7 @@ func (s *Syncer) streamToLocalReceive(
 	force bool,
 	onProgress runners.ProgressFunc,
 ) (int64, error) {
-	recvArgs, err := BuildReceiveArgs(targetDataset, force)
+	receiveOptions, err := BuildReceiveOptions(targetDataset, force)
 	if err != nil {
 		return 0, err
 	}
@@ -436,11 +437,9 @@ func (s *Syncer) streamToLocalReceive(
 		)
 	}
 
-	res, err := s.StreamRunner.RunStream(ctx, "zfs", recvArgs, runners.StreamOptions{
-		Stdin:            resp.Body,
-		OnProgress:       onProgress,
-		ProgressInterval: s.ProgressInterval,
-	})
+	progress := zfscmd.Progress{OnProgress: onProgress, Interval: s.ProgressInterval}
+
+	res, err := zfscmd.New(s.StreamRunner).Receive(ctx, receiveOptions, resp.Body, progress)
 	if err != nil {
 		var bytesIn int64
 		if res != nil {
