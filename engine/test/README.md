@@ -1,7 +1,7 @@
 # End-to-end test scripts
 
 Each script provisions a ZFS pool, starts `dblab-server` from a built image, drives it through the
-CLI, and cleans up after itself. They run on the `dle-e2e` shell runners in the `e2e` stage of
+CLI or the HTTP API, and cleans up after itself. They run on the `dle-e2e` shell runners in the `e2e` stage of
 `engine/.gitlab-ci.yml` — on merge requests, on `master`, and on `v*` tags, which must pass the full
 matrix before any publish job runs.
 
@@ -16,6 +16,7 @@ on one host destroy each other, so the `dle-e2e` runner on each host is configur
 | `4.physical_basebackup.sh` | physical restore via `pg_basebackup` | `.bash-test-base` |
 | `6.clone_upgrade.sh` | clone major-version upgrade | `.bash-test-base` |
 | `7.gitlab_42_compat.sh` | DBLab 4.2 API/CLI compatibility checks on DBLab 5 | `.bash-test-base` |
+| `8.v5_migration_loop.sh` | DBLab 5 Slice 1: checkpoints/rewind, diff, verify-migration, Joe, SIGKILL mid-rewind and racing a checkpoint create; PostgreSQL 17 and 18 only, reports a skip for other versions | `.bash-test-base` |
 
 The helpers are shared: `_prerequisites.ubuntu.sh` installs Docker, ZFS and the CLI tools,
 `_zfs.file.sh` creates a file-backed pool, and `_cleanup.sh` tears containers, datasets and source
