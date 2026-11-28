@@ -296,8 +296,10 @@ func (p *Provisioner) HasPendingRewind(session *resources.Session, clone *models
 }
 
 // RecoverRewind brings back a clone whose rewind was interrupted by an engine crash or a failed
-// restart. The pending-rewind marker is cleared only after the clone container is confirmed
-// healthy: if starting the container fails, the marker stays on disk so filterRunningClones and
+// restart. Even when Docker still reports the clone container as running, Postgres inside it may
+// already be stopped or mid-shutdown from stopPostgresFast before the crash, so a running
+// container is stopped cleanly and restarted before clearing the pending-rewind marker. If
+// starting the container fails, the marker stays on disk so filterRunningClones and
 // cleanupInvalidClones never destroy the clone dataset.
 func (p *Provisioner) RecoverRewind(ctx context.Context, session *resources.Session, clone *models.Clone) error {
 	fsm, err := p.getFSManagerForRewind(session.Pool)
@@ -308,7 +310,12 @@ func (p *Provisioner) RecoverRewind(ctx context.Context, session *resources.Sess
 	pool := fsm.Pool()
 
 	if p.isCloneRunningForRewind(ctx, clone.ID) {
-		return clearPendingRewindFile(pool, clone)
+		dataDir := pool.ClonePath(clone.Branch, clone.ID, clone.Revision)
+
+		if err := p.stopPostgresForRewind(ctx, clone.ID, dataDir); err != nil {
+			// best-effort: postgres may already be stopped inside the container before the crash
+			log.Dbg("best-effort Postgres stop during rewind recovery:", clone.ID, err)
+		}
 	}
 
 	port := strconv.FormatUint(uint64(session.Port), 10)

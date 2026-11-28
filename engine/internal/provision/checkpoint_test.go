@@ -476,14 +476,22 @@ func TestRewindRecoveryKeepsCloneAlive(t *testing.T) {
 	session := &resources.Session{Pool: "dblab_pool", Port: 6001}
 	clone := &models.Clone{ID: "c1", Branch: "main", Revision: 0}
 
-	t.Run("already running clone clears marker without restarting", func(t *testing.T) {
-		var started bool
+	t.Run("running container with stopped or stopping postgres is restarted before clearing marker", func(t *testing.T) {
+		var calls []string
 
 		zf := &fakeZFSRunner{}
 		ops := &checkpointOps{
 			isCloneRunning: func(_ context.Context, _ string) bool { return true },
-			startContainer: func(_ runners.Runner, _ *resources.AppConfig) error {
-				started = true
+			stopPostgres: func(_ context.Context, containerName, _ string) error {
+				calls = append(calls, "stop_pg:"+containerName)
+				return nil
+			},
+			stopContainer: func(_ runners.Runner, _ *resources.Pool, name, port string) error {
+				calls = append(calls, "stop:"+name+":"+port)
+				return nil
+			},
+			startContainer: func(_ runners.Runner, c *resources.AppConfig) error {
+				calls = append(calls, "start:"+c.CloneName)
 				return nil
 			},
 		}
@@ -492,7 +500,35 @@ func TestRewindRecoveryKeepsCloneAlive(t *testing.T) {
 		require.NoError(t, p.MarkPendingRewind(session, clone, "before"))
 
 		require.NoError(t, p.RecoverRewind(context.Background(), session, clone))
-		assert.False(t, started)
+		assert.Equal(t, []string{"stop_pg:c1", "stop:c1:6001", "start:c1"}, calls)
+		assert.False(t, p.HasPendingRewind(session, clone))
+	})
+
+	t.Run("running container where postgres already exited still removes and restarts container", func(t *testing.T) {
+		var calls []string
+
+		zf := &fakeZFSRunner{}
+		ops := &checkpointOps{
+			isCloneRunning: func(_ context.Context, _ string) bool { return true },
+			stopPostgres: func(_ context.Context, containerName, _ string) error {
+				calls = append(calls, "stop_pg:"+containerName)
+				return errors.New("pg_ctl: PID file does not exist")
+			},
+			stopContainer: func(_ runners.Runner, _ *resources.Pool, name, port string) error {
+				calls = append(calls, "stop:"+name+":"+port)
+				return nil
+			},
+			startContainer: func(_ runners.Runner, c *resources.AppConfig) error {
+				calls = append(calls, "start:"+c.CloneName)
+				return nil
+			},
+		}
+
+		p, _ := newCheckpointTestProvisioner(t, zfs.PoolMode, zf, ops)
+		require.NoError(t, p.MarkPendingRewind(session, clone, "before"))
+
+		require.NoError(t, p.RecoverRewind(context.Background(), session, clone))
+		assert.Equal(t, []string{"stop_pg:c1", "stop:c1:6001", "start:c1"}, calls)
 		assert.False(t, p.HasPendingRewind(session, clone))
 	})
 
