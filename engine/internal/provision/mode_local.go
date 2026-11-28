@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -293,6 +294,10 @@ func (p *Provisioner) startSession(fsm pool.FSManager, clone *models.Clone, snap
 		log.Warn("Failed to clean up logs directory:", err.Error())
 	}
 
+	if err := stripReceivedAutoConf(fsm, snapshotID, appConfig.DataDir()); err != nil {
+		return nil, errors.Wrap(err, "failed to sanitize received snapshot configuration")
+	}
+
 	if err = postgres.Start(p.runner, appConfig); err != nil {
 		return nil, errors.Wrap(err, "failed to start a container")
 	}
@@ -394,6 +399,10 @@ func (p *Provisioner) ResetSession(session *resources.Session, clone *models.Clo
 		log.Warn("Failed to clean up logs directory:", err.Error())
 	}
 
+	if err = stripReceivedAutoConf(newFSManager, snapshot.ID, appConfig.DataDir()); err != nil {
+		return nil, errors.Wrap(err, "failed to sanitize received snapshot configuration")
+	}
+
 	if err = postgres.Start(p.runner, appConfig); err != nil {
 		return nil, errors.Wrap(err, "failed to start container")
 	}
@@ -403,6 +412,37 @@ func (p *Provisioner) ResetSession(session *resources.Session, clone *models.Clo
 	}
 
 	return models.NewSnapshot(*snapshot), nil
+}
+
+const pgAutoConfFileName = "postgresql.auto.conf"
+
+type receivedSnapshotChecker interface {
+	IsReceivedSnapshot(snapshotID string) (bool, error)
+}
+
+// stripReceivedAutoConf removes postgresql.auto.conf from a freshly created clone data directory
+// only when the origin snapshot was received via pull/push (dle:received=true). Physical-mode
+// snapshots and user ALTER SYSTEM changes on existing clones are left untouched.
+func stripReceivedAutoConf(fsm pool.FSManager, snapshotID, dataDir string) error {
+	checker, ok := fsm.(receivedSnapshotChecker)
+	if !ok || snapshotID == "" || dataDir == "" {
+		return nil
+	}
+
+	received, err := checker.IsReceivedSnapshot(snapshotID)
+	if err != nil {
+		return fmt.Errorf("check dle:received on snapshot %q: %w", snapshotID, err)
+	}
+
+	if !received {
+		return nil
+	}
+
+	if err := os.Remove(filepath.Join(dataDir, pgAutoConfFileName)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove inherited %s from received snapshot clone: %w", pgAutoConfFileName, err)
+	}
+
+	return nil
 }
 
 // ListProtection aggregates locally-set protection properties of all snapshots across

@@ -89,6 +89,19 @@ func (c *Client) Set(ctx context.Context, target string, properties map[string]s
 	return c.exec(ctx, append(append([]string{"set"}, assignments...), target))
 }
 
+// Inherit clears the local value of property on target, so the value of the parent applies again.
+func (c *Client) Inherit(ctx context.Context, target, property string) error {
+	if err := checkNames("dataset", target); err != nil {
+		return err
+	}
+
+	if err := checkPropertyNames(property); err != nil {
+		return err
+	}
+
+	return c.exec(ctx, []string{"inherit", property, target})
+}
+
 // DestroyScope says what a destroy removes besides its target.
 type DestroyScope int
 

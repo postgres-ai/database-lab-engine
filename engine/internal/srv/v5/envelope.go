@@ -261,7 +261,7 @@ func codeForStatus(status int) Code {
 		return CodeNotFound
 	case http.StatusMethodNotAllowed:
 		return CodeMethodNotAllowed
-	case http.StatusConflict:
+	case http.StatusConflict, http.StatusLocked:
 		return CodeConflict
 	case http.StatusRequestEntityTooLarge:
 		return CodePayloadTooLarge

@@ -3,8 +3,10 @@ package provision
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +19,7 @@ import (
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
@@ -74,12 +77,75 @@ func TestPortAllocation(t *testing.T) {
 	assert.EqualError(t, err, "port 1 is out of bounds of the port pool")
 }
 
+func TestStripReceivedAutoConf(t *testing.T) {
+	t.Run("removes postgresql.auto.conf for received snapshots", func(t *testing.T) {
+		dir := t.TempDir()
+		autoConf := path.Join(dir, pgAutoConfFileName)
+		require.NoError(t, os.WriteFile(autoConf, []byte("archive_command = 'evil'\n"), 0o600))
+
+		fsm := mockFSManager{
+			isReceived: func(snapshotID string) (bool, error) {
+				assert.Equal(t, "pool/dataset_1@snap_1", snapshotID)
+				return true, nil
+			},
+		}
+
+		require.NoError(t, stripReceivedAutoConf(fsm, "pool/dataset_1@snap_1", dir))
+		_, err := os.Stat(autoConf)
+		assert.True(t, os.IsNotExist(err), "postgresql.auto.conf must be removed for received snapshot clones")
+	})
+
+	t.Run("preserves postgresql.auto.conf for local physical snapshots", func(t *testing.T) {
+		dir := t.TempDir()
+		autoConf := path.Join(dir, pgAutoConfFileName)
+		require.NoError(t, os.WriteFile(autoConf, []byte("shared_buffers = '256MB'\n"), 0o600))
+
+		fsm := mockFSManager{
+			isReceived: func(_ string) (bool, error) { return false, nil },
+		}
+
+		require.NoError(t, stripReceivedAutoConf(fsm, "pool/dataset_1@local_1", dir))
+		content, err := os.ReadFile(autoConf)
+		require.NoError(t, err)
+		assert.Contains(t, string(content), "shared_buffers")
+	})
+
+	t.Run("succeeds when postgresql.auto.conf does not exist", func(t *testing.T) {
+		dir := t.TempDir()
+		fsm := mockFSManager{
+			isReceived: func(_ string) (bool, error) { return true, nil },
+		}
+
+		require.NoError(t, stripReceivedAutoConf(fsm, "pool/dataset_1@snap_2", dir))
+	})
+
+	t.Run("fails closed when dle:received lookup errors", func(t *testing.T) {
+		dir := t.TempDir()
+		fsm := mockFSManager{
+			isReceived: func(_ string) (bool, error) { return false, errors.New("zfs unavailable") },
+		}
+
+		err := stripReceivedAutoConf(fsm, "pool/dataset_1@snap_3", dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "check dle:received")
+	})
+}
+
 type mockFSManager struct {
 	pool        *resources.Pool
 	cloneList   []string
 	datasets    []thinclones.CloneDataset
 	destroyed   *[]thinclones.CloneDataset
 	createClone func() error
+	isReceived  func(snapshotID string) (bool, error)
+}
+
+func (m mockFSManager) IsReceivedSnapshot(snapshotID string) (bool, error) {
+	if m.isReceived != nil {
+		return m.isReceived(snapshotID)
+	}
+
+	return false, nil
 }
 
 func (m mockFSManager) CreateClone(_, _, _ string, _ int) error {
@@ -726,4 +792,77 @@ func TestAppConfigKeepsItsDatabaseSnapshot(t *testing.T) {
 
 	assert.Equal(t, "postgres", appConfig.DB.Username, "a reload must not rewrite a config handed to a running clone")
 	assert.Equal(t, "reloaded", p.DBConfig().Username)
+}
+
+// scriptedRunner records every command and answers it from a function.
+type scriptedRunner struct {
+	cmds   []string
+	answer func(cmd string) (string, error)
+}
+
+func (r *scriptedRunner) Run(cmd string, _ ...bool) (string, error) {
+	r.cmds = append(r.cmds, cmd)
+
+	return r.answer(cmd)
+}
+
+func (r *scriptedRunner) RunStream(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+	out, err := r.Run(name + " " + strings.Join(args, " "))
+	if err != nil {
+		return &runners.StreamResult{Stderr: out}, err
+	}
+
+	_, _ = io.WriteString(opts.Stdout, out)
+
+	return &runners.StreamResult{}, nil
+}
+
+func TestResetSessionRevertsWhenTheReceivedCheckFails(t *testing.T) {
+	const (
+		poolName     = "dblab_pool"
+		snapshot     = poolName + "@snapshot_20261127"
+		cloneDataset = poolName + "/branch/main/c1"
+		snapshotRow  = snapshot + "\t1024\t-\t1.00\t-\tsnapshot\t-\t1764000000\t1024\t1024\t-\t-\t-\t20261127000000\tmain\t-\n"
+	)
+
+	mountDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(path.Join(mountDir, poolName, "data"), 0755))
+
+	cloneExists := true
+
+	runner := &scriptedRunner{}
+	runner.answer = func(cmd string) (string, error) {
+		switch {
+		case strings.HasPrefix(cmd, "zfs list") && strings.Contains(cmd, "-t filesystem -o name,mountpoint"):
+			return poolName + "\t" + path.Join(mountDir, poolName) + "\n", nil
+		case strings.HasPrefix(cmd, "zfs list") && strings.Contains(cmd, "-t snapshot"):
+			return snapshotRow, nil
+		case strings.HasPrefix(cmd, "zfs list -H -p -o name "+cloneDataset) && !cloneExists:
+			return "cannot open '" + cloneDataset + "/r0': dataset does not exist", errors.New("exit status 1")
+		case strings.HasPrefix(cmd, "zfs destroy -r "+cloneDataset):
+			cloneExists = false
+		case strings.HasPrefix(cmd, "zfs clone "):
+			cloneExists = true
+		case strings.Contains(cmd, "dle:receive_pending"):
+			return "permission denied", errors.New("exit status 1")
+		}
+
+		return "", nil
+	}
+
+	poolConfig := &pool.Config{MountDir: mountDir, DataSubDir: "data", SocketSubDir: "sockets", ObserverSubDir: "observer", PreSnapshotSuffix: "_pre"}
+	pm := pool.NewPoolManager(poolConfig, runner, pool.WithFSInfo(func(string) (string, error) { return "zfs", nil }))
+	require.NoError(t, pm.ReloadPools())
+	pm.First().Pool().SetStatus(resources.ActivePool)
+
+	p := &Provisioner{config: Config{DockerImage: "postgres:17"}, runner: runner, pm: pm}
+
+	session := &resources.Session{Pool: poolName, Port: 6001}
+	clone := &models.Clone{ID: "c1", Branch: "main", DB: models.Database{Port: "6001"}}
+
+	_, err := p.ResetSession(session, clone, snapshot)
+	require.ErrorContains(t, err, "failed to sanitize received snapshot configuration")
+	assert.Contains(t, runner.cmds, "zfs clone -p -o mountpoint="+pm.First().Pool().CloneLocation("main", "c1", 0)+" "+snapshot+" "+cloneDataset+"/r0")
+	assert.False(t, cloneExists, "the clone created from the snapshot is removed again")
+	assert.NotContains(t, strings.Join(runner.cmds, "\n"), "docker run", "postgres does not start on a clone that was not sanitized")
 }

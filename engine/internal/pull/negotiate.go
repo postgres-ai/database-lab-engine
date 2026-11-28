@@ -31,9 +31,17 @@ const (
 	localSource            = "local"
 	creationTimestampBase  = 10
 	creationTimestampWidth = 64
+
+	createTXGColumn   = "createtxg"
+	ownSnapshotsDepth = 1
+	txgBase           = 10
+	txgWidth          = 64
 )
 
-var snapshotColumns = []string{guidColumn, nameColumn, creationColumn}
+var (
+	snapshotColumns    = []string{guidColumn, nameColumn, creationColumn}
+	ownSnapshotColumns = []string{nameColumn, createTXGColumn}
+)
 
 // snapshotsUnder selects every snapshot below dataset.
 func snapshotsUnder(dataset string) zfscmd.Scope {
@@ -360,4 +368,27 @@ func BuildReceiveOptions(targetDataset string, force bool) (zfscmd.ReceiveOption
 		Force:             force,
 		ExcludeProperties: untrustedReceiveProperties,
 	}, nil
+}
+
+// AbortReceive discards any pending partial resumable receive state on targetDataset via
+// `zfs receive -A <targetDataset>`. Missing datasets or datasets without partial receive state
+// are treated as an idempotent no-op.
+func AbortReceive(ctx context.Context, runner runners.StreamRunner, targetDataset string) error {
+	if !IsChildDatasetName(targetDataset) {
+		return fmt.Errorf(
+			"invalid target dataset %q: must be a child dataset (e.g. <pool>/dataset_1), never a pool root",
+			targetDataset,
+		)
+	}
+
+	err := zfscmd.New(runner).AbortReceive(ctx, targetDataset)
+	if err != nil {
+		if errors.Is(err, zfscmd.ErrNotFound) || errors.Is(err, zfscmd.ErrNoResumableReceive) {
+			return nil
+		}
+
+		return fmt.Errorf("failed to abort partial receive on %s: %w", targetDataset, err)
+	}
+
+	return nil
 }

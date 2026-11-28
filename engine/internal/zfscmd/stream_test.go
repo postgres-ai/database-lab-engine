@@ -175,3 +175,37 @@ func TestRejectReplicationStream(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_AbortReceive(t *testing.T) {
+	t.Run("runs zfs receive -A on target dataset", func(t *testing.T) {
+		runner := &fakeRunner{}
+		require.NoError(t, New(runner).AbortReceive(context.Background(), "pool/ds"))
+		assert.Equal(t, []string{"receive", "-A", "pool/ds"}, runner.lastArgs(t))
+		assert.Equal(t, []string{"LC_ALL=C"}, runner.calls[0].opts.Env)
+	})
+
+	t.Run("rejects empty and option-prefixed targets before invoking zfs", func(t *testing.T) {
+		runner := &fakeRunner{}
+		require.Error(t, New(runner).AbortReceive(context.Background(), ""))
+		require.Error(t, New(runner).AbortReceive(context.Background(), "-F"))
+		assert.Empty(t, runner.calls)
+	})
+
+	t.Run("classifies missing resumable receive state", func(t *testing.T) {
+		runner := &fakeRunner{
+			err:    errors.New("exit status 1"),
+			stderr: "cannot abort receive: 'pool/ds' does not have any resumable receive state",
+		}
+		err := New(runner).AbortReceive(context.Background(), "pool/ds")
+		require.ErrorIs(t, err, ErrNoResumableReceive)
+	})
+
+	t.Run("classifies missing dataset", func(t *testing.T) {
+		runner := &fakeRunner{
+			err:    errors.New("exit status 1"),
+			stderr: "cannot open 'pool/ds': dataset does not exist",
+		}
+		err := New(runner).AbortReceive(context.Background(), "pool/ds")
+		require.ErrorIs(t, err, ErrNotFound)
+	})
+}

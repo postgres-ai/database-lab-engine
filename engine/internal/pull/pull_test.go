@@ -6,16 +6,21 @@ package pull
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc64"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -828,14 +833,13 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 			lastProgress  int64
 		)
 
-		fake := &fakeStreamRunner{}
-		fake.handler = func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-			if isZFSList(args, "snapshot") {
-				fake.record(name, args, nil)
-				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool/dataset_1@snap_20261126_01\t1700000100\n")
-				return &runners.StreamResult{}, nil
-			}
+		snaps := &fakeSnapshots{
+			rows:     []LocalSnapshot{{GUID: "9001", Name: "local_pool/dataset_1@snap_20261126_01", Creation: 1700000100}},
+			arriving: [][]LocalSnapshot{{{GUID: "9002", Name: "local_pool/dataset_1@snap_20261126_02", Creation: 1700000200}}},
+		}
 
+		fake := &fakeStreamRunner{}
+		fake.handler = snaps.wrap(func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 			if isZFSGet(args, "dle:branch") {
 				fake.record(name, args, nil)
 				_, _ = io.WriteString(opts.Stdout, zfsGetRow("local_pool/dataset_1@snap_20261126_01", "dle:branch", "main"))
@@ -869,7 +873,7 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 
 			fake.record(name, args, nil)
 			return &runners.StreamResult{}, nil
-		}
+		})
 
 		// Passing bare pool root "local_pool" to NewSyncer must auto-resolve to child dataset "local_pool/dataset_1".
 		syncer := NewSyncer(store, fake, baseCompatibleEnv(), "local_pool")
@@ -893,6 +897,7 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 		assert.Equal(t, streamPayload, receivedBytes)
 		assert.GreaterOrEqual(t, progressCalls, 1)
 		assert.Equal(t, int64(len(streamPayload)), lastProgress)
+		assert.Equal(t, []string{"local_pool/dataset_1@snap_20261126_02"}, snaps.received)
 
 		// Verify zfs set calls:
 		// 1) local parent is verified local_pool/dataset_1@snap_20261126_01 (NOT foreign_snap_00!),
@@ -925,15 +930,15 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 	})
 
 	t.Run("rejects non-fast-forward branch update unless Force is true", func(t *testing.T) {
-		fake := &fakeStreamRunner{}
-		fake.handler = func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-			fake.record(name, args, nil)
+		// Local branch head has GUID 8888 which is NOT in remote AvailableSnapshots (diverged!).
+		snaps := &fakeSnapshots{
+			rows:     []LocalSnapshot{{GUID: "8888", Name: "local_pool/dataset_1@diverged_local", Creation: 1700000150}},
+			arriving: [][]LocalSnapshot{{{GUID: "9002", Name: "local_pool/dataset_1@snap_20261126_02", Creation: 1700000200}}},
+		}
 
-			if isZFSList(args, "snapshot") {
-				// Local branch head has GUID 8888 which is NOT in remote AvailableSnapshots (diverged!).
-				_, _ = io.WriteString(opts.Stdout, "8888\tlocal_pool/dataset_1@diverged_local\t1700000150\n")
-				return &runners.StreamResult{}, nil
-			}
+		fake := &fakeStreamRunner{}
+		fake.handler = snaps.wrap(func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			fake.record(name, args, nil)
 
 			if isZFSGet(args, "dle:branch") {
 				_, _ = io.WriteString(opts.Stdout, zfsGetRow("local_pool/dataset_1@diverged_local", "dle:branch", "main"))
@@ -951,7 +956,7 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 			}
 
 			return &runners.StreamResult{}, nil
-		}
+		})
 
 		syncer := NewSyncer(store, fake, baseCompatibleEnv(), "local_pool/dataset_1")
 
@@ -990,15 +995,15 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 		})
 		require.NoError(t, err)
 
+		snaps := &fakeSnapshots{
+			rows:     []LocalSnapshot{{GUID: "9001", Name: "local_pool/dataset_1@snap_20261126_01", Creation: 1700000100}},
+			arriving: [][]LocalSnapshot{{{GUID: "9002", Name: "local_pool/dataset_1@snap_20261126_02", Creation: 1700000200}}},
+		}
+
 		attempt := 0
 		fake := &fakeStreamRunner{}
-		fake.handler = func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+		fake.handler = snaps.wrap(func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 			fake.record(name, args, nil)
-
-			if isZFSList(args, "snapshot") {
-				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool/dataset_1@snap_20261126_01\t1700000100\n")
-				return &runners.StreamResult{}, nil
-			}
 
 			if isZFSGet(args, "receive_resume_token") {
 				if attempt == 0 {
@@ -1025,7 +1030,7 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 			}
 
 			return &runners.StreamResult{}, nil
-		}
+		})
 
 		syncer := NewSyncer(store, fake, baseCompatibleEnv(), "local_pool/dataset_1")
 
@@ -1048,10 +1053,156 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, models.PullModeResume, resumedRes.Mode)
 		assert.True(t, resumedRes.Resumed)
+		assert.Equal(t, "local_pool/dataset_1@snap_20261126_02", resumedRes.LocalSnapshot)
+		assert.Equal(t, []string{"local_pool/dataset_1@snap_20261126_02"}, snaps.received)
 
 		mu.Lock()
 		assert.Contains(t, streamQueries[len(streamQueries)-1], "resume_token="+resumeToken)
 		mu.Unlock()
+	})
+}
+
+func TestSyncer_Pull_MarksReceivedSnapshots(t *testing.T) {
+	const target = "local_pool/dataset_1"
+
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/pull/manifest/main" {
+			_ = json.NewEncoder(w).Encode(baseCompatibleManifest())
+			return
+		}
+
+		_, _ = io.WriteString(w, "STREAM-PAYLOAD")
+	}))
+	defer remoteSrv.Close()
+
+	store := NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
+	store.AllowLoopback = true
+	_, err := store.AddRemote(models.RemoteConfig{Name: "cloud", URL: remoteSrv.URL})
+	require.NoError(t, err)
+
+	base := LocalSnapshot{GUID: "9001", Name: target + "@snap_20261126_01", Creation: 1700000100}
+	mid1 := LocalSnapshot{GUID: "9101", Name: target + "@mid_01", Creation: 1700000120}
+	mid2 := LocalSnapshot{GUID: "9102", Name: target + "@mid_02", Creation: 1700000140}
+	odd := LocalSnapshot{GUID: "9103", Name: target + "@mid%03", Creation: 1700000160}
+	head := LocalSnapshot{GUID: "9002", Name: target + "@snap_20261126_02", Creation: 1700000200}
+	commit := LocalSnapshot{GUID: "7001", Name: target + "/branch/main/clone1/r0@commit_01", Creation: 1700000110}
+	sameGUID := LocalSnapshot{GUID: mid1.GUID, Name: target + "/branch/main/clone1/r0@mid_01", Creation: 1700000110}
+
+	// failure describes what the fake zfs refuses during one pull.
+	type failure struct {
+		mark    string
+		receive bool
+	}
+
+	pullWith := func(t *testing.T, snaps *fakeSnapshots, fail failure, req models.PullRequest) (*models.PullResult, error) {
+		t.Helper()
+
+		fake := &fakeStreamRunner{}
+		fake.handler = snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			if args[0] == "set" && fail.mark != "" && zfsTarget(args) == fail.mark {
+				return &runners.StreamResult{Stderr: "permission denied"}, errors.New("exit status 1")
+			}
+
+			if args[0] == "receive" && fail.receive {
+				return &runners.StreamResult{Stderr: "checksum mismatch"}, errors.New("exit status 1")
+			}
+
+			if args[0] == "receive" {
+				data, err := io.ReadAll(opts.Stdin)
+				return &runners.StreamResult{BytesIn: int64(len(data))}, err
+			}
+
+			return &runners.StreamResult{}, nil
+		})
+
+		req.Remote, req.Branch = "cloud", "main"
+
+		return NewSyncer(store, fake, baseCompatibleEnv(), target).Pull(context.Background(), req, nil)
+	}
+
+	testCases := []struct {
+		name        string
+		snaps       *fakeSnapshots
+		fail        failure
+		received    []string
+		pending     string
+		snapshot    string
+		errContains string
+	}{
+		{name: "every snapshot of the target is marked and the snapshots below it are left alone",
+			snaps:    &fakeSnapshots{rows: []LocalSnapshot{base, commit}, arriving: [][]LocalSnapshot{{mid1, mid2, head}}},
+			received: []string{mid1.Name, mid2.Name, head.Name}, snapshot: head.Name},
+		{name: "a snapshot with a name the engine would not choose is marked",
+			snaps:    &fakeSnapshots{rows: []LocalSnapshot{base}, arriving: [][]LocalSnapshot{{mid1, odd, head}}},
+			received: []string{mid1.Name, odd.Name, head.Name}, snapshot: head.Name},
+		{name: "a snapshot whose guid exists below the target is marked",
+			snaps:    &fakeSnapshots{rows: []LocalSnapshot{base, sameGUID}, arriving: [][]LocalSnapshot{{mid1, head}}},
+			received: []string{mid1.Name, head.Name}, snapshot: head.Name},
+		{name: "everything a receive into a new dataset creates is marked",
+			snaps:    &fakeSnapshots{absent: true, arriving: [][]LocalSnapshot{{mid1, head}}},
+			received: []string{mid1.Name, head.Name}, snapshot: head.Name},
+		{name: "a snapshot that cannot be marked fails the pull after the others are marked",
+			snaps: &fakeSnapshots{rows: []LocalSnapshot{base, commit}, arriving: [][]LocalSnapshot{{mid1, mid2, head}}},
+			fail:  failure{mark: mid2.Name}, received: []string{mid1.Name, head.Name}, pending: "1",
+			errContains: "failed to mark received snapshot " + mid2.Name},
+		{name: "the snapshots a failed receive completed are marked",
+			snaps: &fakeSnapshots{rows: []LocalSnapshot{base}, interrupted: []LocalSnapshot{mid1}},
+			fail:  failure{receive: true}, received: []string{mid1.Name}, errContains: "zfs receive failed"},
+		{name: "a failed receive whose snapshot cannot be marked keeps the receive pending",
+			snaps: &fakeSnapshots{rows: []LocalSnapshot{base}, interrupted: []LocalSnapshot{mid1}},
+			fail:  failure{receive: true, mark: mid1.Name}, pending: "1", errContains: "failed to mark received snapshot " + mid1.Name},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := pullWith(t, tc.snaps, tc.fail, models.PullRequest{})
+
+			assert.Equal(t, tc.received, tc.snaps.received)
+			assert.Equal(t, tc.pending, tc.snaps.pendingOf(target))
+
+			if tc.errContains != "" {
+				require.ErrorContains(t, err, tc.errContains)
+				assert.Nil(t, res)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.snapshot, res.LocalSnapshot)
+		})
+	}
+
+	t.Run("a pull that has nothing to transfer finishes the marking a failed one left", func(t *testing.T) {
+		snaps := &fakeSnapshots{rows: []LocalSnapshot{base, commit}, arriving: [][]LocalSnapshot{{mid1, mid2, head}}}
+
+		_, err := pullWith(t, snaps, failure{mark: mid2.Name}, models.PullRequest{})
+		require.ErrorContains(t, err, "failed to mark received snapshot "+mid2.Name)
+		require.Equal(t, "1", snaps.pendingOf(target))
+
+		_, err = pullWith(t, snaps, failure{mark: mid2.Name}, models.PullRequest{})
+		require.ErrorContains(t, err, "failed to finish marking the snapshots received into "+target)
+		require.Equal(t, "1", snaps.pendingOf(target))
+
+		res, err := pullWith(t, snaps, failure{}, models.PullRequest{})
+		require.NoError(t, err)
+		assert.Equal(t, models.PullModeNoop, res.Mode)
+		assert.ElementsMatch(t, []string{mid1.Name, mid2.Name, head.Name}, snaps.received)
+		assert.Empty(t, snaps.pendingOf(target))
+	})
+
+	t.Run("a receive the engine did not live to mark is finished by the next pull", func(t *testing.T) {
+		snaps := &fakeSnapshots{rows: []LocalSnapshot{base, commit, mid1, head}, pending: map[string]string{target: "1"}}
+
+		res, err := pullWith(t, snaps, failure{}, models.PullRequest{DryRun: true})
+		require.NoError(t, err)
+		assert.Equal(t, models.PullModeNoop, res.Mode)
+		assert.Empty(t, snaps.received, "a dry run changes nothing")
+
+		res, err = pullWith(t, snaps, failure{}, models.PullRequest{})
+		require.NoError(t, err)
+		assert.Equal(t, models.PullModeNoop, res.Mode)
+		assert.Equal(t, []string{mid1.Name, head.Name}, snaps.received)
+		assert.Empty(t, snaps.pendingOf(target))
 	})
 }
 
@@ -1117,6 +1268,130 @@ func TestPull_DialTimeIPGuardAndSanitizedHTTPErrors(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "403")
 		assert.NotContains(t, err.Error(), secretBody)
+	})
+}
+
+func TestSyncer_Pull_ResponseTimeout(t *testing.T) {
+	const timeout = 10 * time.Second
+
+	setResponseTimeout := func(t *testing.T, d time.Duration) {
+		t.Helper()
+
+		saved := responseTimeout
+		responseTimeout = d
+
+		t.Cleanup(func() { responseTimeout = saved })
+	}
+
+	newStore := func(t *testing.T, handler http.HandlerFunc) *RemoteStore {
+		t.Helper()
+
+		remoteSrv := httptest.NewServer(handler)
+		t.Cleanup(remoteSrv.Close)
+
+		store := NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
+		store.AllowLoopback = true
+		_, err := store.AddRemote(models.RemoteConfig{Name: "cloud", URL: remoteSrv.URL})
+		require.NoError(t, err)
+
+		return store
+	}
+
+	t.Run("a remote that never answers the manifest request releases the target", func(t *testing.T) {
+		const target = "silent_pool/dataset_1"
+
+		setResponseTimeout(t, time.Second)
+
+		asked, stop := make(chan struct{}, 1), make(chan struct{})
+
+		store := newStore(t, func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case asked <- struct{}{}:
+			default:
+			}
+
+			select {
+			case <-r.Context().Done():
+			case <-stop:
+			}
+		})
+		t.Cleanup(func() { close(stop) })
+
+		done := make(chan error, 1)
+
+		go func() {
+			_, err := NewSyncer(store, &fakeStreamRunner{}, baseCompatibleEnv(), target).Pull(context.Background(),
+				models.PullRequest{Remote: "cloud", Branch: "main"}, nil)
+			done <- err
+		}()
+
+		select {
+		case <-asked:
+		case <-time.After(timeout):
+			require.FailNow(t, "the manifest was not requested")
+		}
+
+		_, err := LockReceive(target, LockHolderPushReceive)
+		require.EqualError(t, err, "receive in progress on "+target+": held by "+LockHolderPull, "the manifest is awaited under the lock")
+
+		select {
+		case err = <-done:
+		case <-time.After(timeout):
+			require.FailNow(t, "the pull did not give up on the manifest")
+		}
+
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorContains(t, err, "failed to fetch remote manifest")
+
+		release, err := LockReceive(target, LockHolderPushReceive)
+		require.NoError(t, err, "the target is free once the pull gave up")
+		release()
+	})
+
+	t.Run("a stream that lasts longer than the timeout is not cut", func(t *testing.T) {
+		const (
+			target   = "slow_pool/dataset_1"
+			deadline = 100 * time.Millisecond
+		)
+
+		setResponseTimeout(t, deadline)
+
+		store := newStore(t, func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/pull/manifest/") {
+				_ = json.NewEncoder(w).Encode(baseCompatibleManifest())
+				return
+			}
+
+			_, _ = io.WriteString(w, "SLOW-")
+			w.(http.Flusher).Flush()
+			time.Sleep(3 * deadline)
+			_, _ = io.WriteString(w, "STREAM")
+		})
+
+		base := LocalSnapshot{GUID: "9001", Name: target + "@snap_20261126_01"}
+		head := LocalSnapshot{GUID: "9002", Name: target + "@snap_20261126_02"}
+		snaps := &fakeSnapshots{rows: []LocalSnapshot{base}, arriving: [][]LocalSnapshot{{head}}}
+
+		var streamed []byte
+
+		fake := &fakeStreamRunner{}
+		fake.handler = snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			if args[0] != "receive" {
+				return &runners.StreamResult{}, nil
+			}
+
+			data, err := io.ReadAll(opts.Stdin)
+			streamed = data
+
+			return &runners.StreamResult{BytesIn: int64(len(data))}, err
+		})
+
+		req := models.PullRequest{Remote: "cloud", Branch: "main"}
+
+		res, err := NewSyncer(store, fake, baseCompatibleEnv(), target).Pull(context.Background(), req, nil)
+		require.NoError(t, err)
+		assert.Equal(t, head.Name, res.LocalSnapshot)
+		assert.Equal(t, "SLOW-STREAM", string(streamed))
 	})
 }
 
@@ -1261,15 +1536,212 @@ func zfsGetPairs(target, pairs string) string {
 	return b.String()
 }
 
+// zfsHandler answers one command of a fake zfs.
+type zfsHandler func(ctx context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error)
+
+// fakeSnapshots holds the snapshots a fake zfs has, in the order they were created: the position of a
+// snapshot is its createtxg. A receive that succeeds adds the next batch of arriving, a receive that fails
+// adds interrupted, and a set on a snapshot that is not there fails, as it does with zfs. With absent the
+// dataset does not exist until a receive creates it. pending is dle:receive_pending set on a dataset itself,
+// inherited is the value a dataset has from a parent, and received collects the snapshots that were marked
+// with dle:received.
+type fakeSnapshots struct {
+	mu          sync.Mutex
+	rows        []LocalSnapshot
+	arriving    [][]LocalSnapshot
+	interrupted []LocalSnapshot
+	absent      bool
+	pending     map[string]string
+	inherited   map[string]string
+	received    []string
+}
+
+// wrap puts the snapshot listing, the receive bookkeeping, the pending property and the set check in front of next.
+func (s *fakeSnapshots) wrap(next zfsHandler) zfsHandler {
+	return func(ctx context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+		target := zfsTarget(args)
+		missing := &runners.StreamResult{Stderr: "cannot open '" + target + "': dataset does not exist"}
+
+		if s.isAbsent() && (args[0] == "list" || args[0] == "get" || args[0] == "set") {
+			return missing, errors.New("exit status 1")
+		}
+
+		if isZFSList(args, "snapshot") {
+			_, _ = io.WriteString(opts.Stdout, s.listing(args))
+
+			return &runners.StreamResult{}, nil
+		}
+
+		if isZFSGet(args, ReceivePendingPropKey) {
+			_, _ = io.WriteString(opts.Stdout, s.pendingRow(target, isLocalOnly(args)))
+
+			return &runners.StreamResult{}, nil
+		}
+
+		if args[0] == "set" && strings.Contains(target, "@") && !s.has(target) {
+			return missing, errors.New("exit status 1")
+		}
+
+		res, err := next(ctx, name, args, opts)
+		if err != nil {
+			if args[0] == "receive" {
+				s.add(s.interrupted)
+			}
+
+			return res, err
+		}
+
+		s.apply(args)
+
+		return res, nil
+	}
+}
+
+// apply records the effect of a command that succeeded.
+func (s *fakeSnapshots) apply(args []string) {
+	target := zfsTarget(args)
+
+	switch {
+	case args[0] == "receive" && !slices.Contains(args, "-A"):
+		s.receive()
+	case args[0] == "set" && args[1] == ReceivedPropKey+"=true":
+		s.markReceived(target)
+	case args[0] == "set" && strings.HasPrefix(args[1], ReceivePendingPropKey+"="):
+		s.setPending(target, strings.TrimPrefix(args[1], ReceivePendingPropKey+"="))
+	case args[0] == "inherit" && args[1] == ReceivePendingPropKey:
+		s.setPending(target, "")
+	}
+}
+
+// listing answers a snapshot listing with the requested columns: of the dataset itself with a depth,
+// of everything below it otherwise.
+func (s *fakeSnapshots) listing(args []string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	dataset := zfsTarget(args)
+	columns := strings.Split(args[slices.Index(args, "-o")+1], ",")
+
+	var b strings.Builder
+
+	for i, snap := range s.rows {
+		own := strings.HasPrefix(snap.Name, dataset+"@")
+		if !own && (slices.Contains(args, "-d") || !strings.HasPrefix(snap.Name, dataset+"/")) {
+			continue
+		}
+
+		values := map[string]string{"guid": snap.GUID, "name": snap.Name, "creation": strconv.FormatInt(snap.Creation, 10), "createtxg": strconv.Itoa(i + 1)}
+		fields := make([]string, 0, len(columns))
+
+		for _, column := range columns {
+			fields = append(fields, values[column])
+		}
+
+		b.WriteString(strings.Join(fields, "\t") + "\n")
+	}
+
+	return b.String()
+}
+
+func (s *fakeSnapshots) isAbsent() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.absent
+}
+
+// isLocalOnly reports whether a "get" is limited to the values set on the dataset itself.
+func isLocalOnly(args []string) bool {
+	i := slices.Index(args, "-s")
+
+	return i >= 0 && i+1 < len(args) && args[i+1] == "local"
+}
+
+// pendingRow answers a get of dle:receive_pending: the value set on the dataset, or else the one it
+// inherits, which a get limited to local values does not print.
+func (s *fakeSnapshots) pendingRow(dataset string, localOnly bool) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.pending[dataset] != "" {
+		return zfsGetRow(dataset, ReceivePendingPropKey, s.pending[dataset])
+	}
+
+	if s.inherited[dataset] == "" || localOnly {
+		return ""
+	}
+
+	parent, _, _ := strings.Cut(dataset, "/")
+
+	return dataset + "\t" + ReceivePendingPropKey + "\t" + s.inherited[dataset] + "\tinherited from " + parent + "\n"
+}
+
+func (s *fakeSnapshots) setPending(dataset, value string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.pending == nil {
+		s.pending = make(map[string]string)
+	}
+
+	s.pending[dataset] = value
+}
+
+func (s *fakeSnapshots) pendingOf(dataset string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.pending[dataset]
+}
+
+func (s *fakeSnapshots) has(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return slices.ContainsFunc(s.rows, func(snap LocalSnapshot) bool { return snap.Name == name })
+}
+
+func (s *fakeSnapshots) markReceived(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !slices.Contains(s.received, name) {
+		s.received = append(s.received, name)
+	}
+}
+
+func (s *fakeSnapshots) add(snaps []LocalSnapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.rows = append(s.rows, snaps...)
+	s.absent = false
+}
+
+func (s *fakeSnapshots) receive() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.absent = false
+
+	if len(s.arriving) == 0 {
+		return
+	}
+
+	s.rows = append(s.rows, s.arriving[0]...)
+	s.arriving = s.arriving[1:]
+}
+
 // withUnsetGetDefault runs a fake command and, like zfs, answers a "zfs get" of one dataset with
 // a row per property even when nothing is set: a get the fake left unanswered reads as unset.
+// A get limited to some sources prints no row for a property that has no value from them.
 func withUnsetGetDefault(
 	name string,
 	args []string,
 	opts runners.StreamOptions,
 	run func(runners.StreamOptions) (*runners.StreamResult, error),
 ) (*runners.StreamResult, error) {
-	if name != "zfs" || len(args) < 3 || args[0] != "get" || slices.Contains(args, "-r") || opts.Stdout == nil {
+	if name != "zfs" || len(args) < 3 || args[0] != "get" || slices.Contains(args, "-r") || slices.Contains(args, "-s") || opts.Stdout == nil {
 		return run(opts)
 	}
 
@@ -1370,6 +1842,9 @@ func TestZFSFailures_OnlyTheExpectedDiagnosticsAreTolerated(t *testing.T) {
 
 		return err
 	}
+	abortReceive := func(r runners.StreamRunner) error {
+		return AbortReceive(ctx, r, dataset)
+	}
 
 	tests := []struct {
 		name   string
@@ -1383,6 +1858,12 @@ func TestZFSFailures_OnlyTheExpectedDiagnosticsAreTolerated(t *testing.T) {
 		{name: "snapshots of a missing dataset", stderr: missing, call: listSnapshots},
 		{name: "resume token of a missing dataset", stderr: missing, call: resumeToken},
 		{name: "branch heads of a missing dataset", stderr: missing, call: branchHeads},
+		{name: "abort receive on missing dataset", stderr: missing, call: abortReceive},
+		{
+			name:   "abort receive with no resumable state",
+			stderr: "cannot abort receive: 'pool/ds' does not have any resumable receive state",
+			call:   abortReceive,
+		},
 	}
 
 	for _, tc := range tests {
@@ -1392,4 +1873,441 @@ func TestZFSFailures_OnlyTheExpectedDiagnosticsAreTolerated(t *testing.T) {
 			require.Error(t, tc.call(failingZFS("")))
 		})
 	}
+}
+
+func buildNativeResumeTokenForTest(t *testing.T, endian byte, info ResumeTokenInfo) string {
+	t.Helper()
+
+	var bo binary.ByteOrder = binary.LittleEndian
+	if endian == nvBigEndian {
+		bo = binary.BigEndian
+	}
+
+	var nvl bytes.Buffer
+	nvl.Write([]byte{nvEncodeNative, endian, 0, 0})
+	_ = binary.Write(&nvl, bo, uint32(0))
+	_ = binary.Write(&nvl, bo, uint32(1))
+
+	writeNativeString := func(name, val string) {
+		nameBytes := append([]byte(name), 0)
+		valBytes := append([]byte(val), 0)
+		valStart := alignNative(nvNativePairHeaderLen + len(nameBytes))
+		totalSize := alignNative(valStart + len(valBytes))
+
+		pair := make([]byte, totalSize)
+		bo.PutUint32(pair[0:4], uint32(totalSize))
+		bo.PutUint16(pair[4:6], uint16(len(nameBytes)))
+		bo.PutUint16(pair[6:8], 0)
+		bo.PutUint32(pair[8:12], 1)
+		bo.PutUint32(pair[12:16], nvDataTypeString)
+		copy(pair[16:], nameBytes)
+		copy(pair[valStart:], valBytes)
+		nvl.Write(pair)
+	}
+
+	writeNativeUint64 := func(name, rawVal string) {
+		v, err := strconv.ParseUint(rawVal, decimalBase, uint64BitSize)
+		require.NoError(t, err)
+
+		nameBytes := append([]byte(name), 0)
+		valStart := alignNative(nvNativePairHeaderLen + len(nameBytes))
+		totalSize := alignNative(valStart + nvUint64ByteWidth)
+
+		pair := make([]byte, totalSize)
+		bo.PutUint32(pair[0:4], uint32(totalSize))
+		bo.PutUint16(pair[4:6], uint16(len(nameBytes)))
+		bo.PutUint16(pair[6:8], 0)
+		bo.PutUint32(pair[8:12], 1)
+		bo.PutUint32(pair[12:16], nvDataTypeUint64)
+		copy(pair[16:], nameBytes)
+		bo.PutUint64(pair[valStart:valStart+nvUint64ByteWidth], v)
+		nvl.Write(pair)
+	}
+
+	writeNativeString("toname", info.ToName)
+
+	if info.ToGUID != "" {
+		writeNativeUint64("toguid", info.ToGUID)
+	}
+
+	if info.FromGUID != "" {
+		writeNativeUint64("fromguid", info.FromGUID)
+	}
+
+	_ = binary.Write(&nvl, bo, uint32(0))
+
+	return wrapNVListAsResumeToken(t, nvl.Bytes())
+}
+
+func wrapNVListAsResumeToken(t *testing.T, raw []byte) string {
+	t.Helper()
+
+	var compressed bytes.Buffer
+	zw := zlib.NewWriter(&compressed)
+	_, err := zw.Write(raw)
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+
+	cksum := crc64.Checksum(compressed.Bytes(), crc64.MakeTable(crc64.ISO))
+
+	return fmt.Sprintf("1-%x-%x-%s", cksum, len(raw), hex.EncodeToString(compressed.Bytes()))
+}
+
+func TestDecodeResumeToken_NativeLittleAndBigEndian(t *testing.T) {
+	t.Run("real OpenZFS 2.2.2 little-endian native token", func(t *testing.T) {
+		const realOpenZFSToken = "1-10e3a181f8-f8-789c636064000310a500c4ec50360710e72765a5269730303441d560c8a7a515a7968064dce0f26c48f2499525a9c5403ae2893c56fd25f9e9a599290c0cc653a745f5b56d5fe38124cf0996cf4bcc4d65604849ca494c8a4fcec92f4dd14f2a4acc4bced0cf4dcccc7328ce4b2c28cec82f892f28cdc9893734c84d42b8939b01e1afe4fcdc82a2d4e2e2fc6c063800008b88284c"
+
+		info, err := DecodeResumeToken(realOpenZFSToken)
+		require.NoError(t, err)
+		assert.Equal(t, "dblab_cloud/branch/main@snapshot_pull_10mb", info.ToName)
+		assert.Equal(t, "12445564041224951091", info.ToGUID)
+	})
+
+	t.Run("little-endian and big-endian native tokens with fromguid", func(t *testing.T) {
+		want := ResumeTokenInfo{
+			ToName:   "cloud_pool/dataset_1@snap_20261127_02",
+			ToGUID:   "12345678901234567890",
+			FromGUID: "9876543210987654321",
+		}
+
+		for _, tc := range []struct {
+			name   string
+			endian byte
+		}{
+			{name: "little-endian", endian: nvLittleEndian},
+			{name: "big-endian", endian: nvBigEndian},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tok := buildNativeResumeTokenForTest(t, tc.endian, want)
+				got, err := DecodeResumeToken(tok)
+				require.NoError(t, err)
+				assert.Equal(t, want, got)
+			})
+		}
+	})
+
+	t.Run("rejects corrupt native tokens", func(t *testing.T) {
+		corruptCases := []struct {
+			name string
+			raw  []byte
+		}{
+			{name: "truncated header", raw: []byte{0, 1, 0}},
+			{name: "unsupported endian", raw: []byte{0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}},
+			{name: "nvp_size smaller than header", raw: []byte{0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0}},
+			{name: "nvp_size past buffer end", raw: []byte{0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 200, 0, 0, 0}},
+			{
+				name: "name_sz overflows pair",
+				raw: []byte{
+					0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+					0, 0, 0, 24, 0, 99, 0, 0, 0, 0, 0, 1, 0, 0, 0, 9,
+					0, 0, 0, 0, 0, 0, 0, 0,
+				},
+			},
+		}
+
+		for _, tc := range corruptCases {
+			t.Run(tc.name, func(t *testing.T) {
+				tok := wrapNVListAsResumeToken(t, tc.raw)
+				_, err := DecodeResumeToken(tok)
+				require.Error(t, err)
+			})
+		}
+	})
+}
+
+func TestSyncer_Pull_ForcedAbortOrdering(t *testing.T) {
+	manifest := models.SnapshotManifest{
+		GUID:             "2002",
+		SnapshotName:     "remote_pool/dataset_1@snap_02",
+		Branch:           "main",
+		Arch:             "arm64",
+		PGMajor:          18,
+		GlibcVersion:     "2.39",
+		CollationVersion: "2.39",
+		ZFSFeatures:      []string{"lz4_compress"},
+		AvailableSnapshots: []models.SnapshotEntry{
+			{GUID: "2002", SnapshotName: "remote_pool/dataset_1@snap_02", Creation: 200},
+		},
+	}
+
+	matchingTok, err := EncodeResumeToken(ResumeTokenInfo{
+		ToName: "remote_pool/dataset_1@snap_02",
+		ToGUID: "2002",
+	})
+	require.NoError(t, err)
+
+	mismatchedTok, err := EncodeResumeToken(ResumeTokenInfo{
+		ToName: "remote_pool/dataset_1@snap_01",
+		ToGUID: "1001",
+	})
+	require.NoError(t, err)
+
+	corruptTok := "1-deadbeef-10-deadbeef"
+
+	newRemoteServer := func(t *testing.T, m models.SnapshotManifest) *httptest.Server {
+		t.Helper()
+
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/pull/manifest/") {
+				_ = json.NewEncoder(w).Encode(m)
+				return
+			}
+
+			if r.URL.Path == "/pull/stream" {
+				_, _ = io.WriteString(w, "STREAM-PAYLOAD")
+				return
+			}
+
+			w.WriteHeader(http.StatusNotFound)
+		}))
+	}
+
+	newSyncer := func(t *testing.T, serverURL string, runner *fakeStreamRunner) *Syncer {
+		t.Helper()
+
+		store := NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
+		store.AllowLoopback = true
+		_, addErr := store.AddRemote(models.RemoteConfig{Name: "origin", URL: serverURL})
+		require.NoError(t, addErr)
+
+		syncer := NewSyncer(store, runner, LocalEnv{
+			Arch:             "arm64",
+			PGMajor:          18,
+			GlibcVersion:     "2.39",
+			CollationVersion: "2.39",
+			ZFSFeatures:      []string{"lz4_compress"},
+		}, "local_pool/dataset_1")
+		syncer.AllowLoopback = true
+
+		return syncer
+	}
+
+	t.Run("force with mismatched toguid runs receive -A before receive", func(t *testing.T) {
+		srv := newRemoteServer(t, manifest)
+		defer srv.Close()
+
+		var ops []string
+
+		snaps := &fakeSnapshots{arriving: [][]LocalSnapshot{{{GUID: "2002", Name: "local_pool/dataset_1@snap_02", Creation: 200}}}}
+
+		runner := &fakeStreamRunner{
+			handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if isZFSGet(args, "receive_resume_token") {
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", mismatchedTok))
+					return &runners.StreamResult{}, nil
+				}
+
+				if len(args) >= 2 && args[0] == "receive" && args[1] == "-A" {
+					ops = append(ops, "abort")
+					return &runners.StreamResult{}, nil
+				}
+
+				if len(args) >= 1 && args[0] == "receive" {
+					ops = append(ops, "receive")
+					data, _ := io.ReadAll(opts.Stdin)
+					return &runners.StreamResult{BytesIn: int64(len(data))}, nil
+				}
+
+				return &runners.StreamResult{}, nil
+			}),
+		}
+
+		res, pullErr := newSyncer(t, srv.URL, runner).Pull(context.Background(), models.PullRequest{
+			Remote: "origin",
+			Branch: "main",
+			Force:  true,
+		}, nil)
+		require.NoError(t, pullErr)
+		assert.Equal(t, models.PullModeFull, res.Mode)
+		assert.Equal(t, []string{"abort", "receive"}, ops)
+	})
+
+	t.Run("force dry-run never runs receive -A", func(t *testing.T) {
+		srv := newRemoteServer(t, manifest)
+		defer srv.Close()
+
+		var sawAbort bool
+
+		runner := &fakeStreamRunner{
+			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if isZFSGet(args, "receive_resume_token") {
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", mismatchedTok))
+					return &runners.StreamResult{}, nil
+				}
+
+				if len(args) >= 2 && args[0] == "receive" && args[1] == "-A" {
+					sawAbort = true
+				}
+
+				return &runners.StreamResult{}, nil
+			},
+		}
+
+		res, pullErr := newSyncer(t, srv.URL, runner).Pull(context.Background(), models.PullRequest{
+			Remote: "origin",
+			Branch: "main",
+			Force:  true,
+			DryRun: true,
+		}, nil)
+		require.NoError(t, pullErr)
+		assert.Equal(t, models.PullModeFull, res.Mode)
+		assert.False(t, sawAbort, "forced dry-run must never run zfs receive -A")
+	})
+
+	t.Run("incompatible remote with force never runs receive -A", func(t *testing.T) {
+		incompat := manifest
+		incompat.PGMajor = 17
+		srv := newRemoteServer(t, incompat)
+		defer srv.Close()
+
+		var sawAbort bool
+
+		runner := &fakeStreamRunner{
+			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if isZFSGet(args, "receive_resume_token") {
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", mismatchedTok))
+					return &runners.StreamResult{}, nil
+				}
+
+				if len(args) >= 2 && args[0] == "receive" && args[1] == "-A" {
+					sawAbort = true
+				}
+
+				return &runners.StreamResult{}, nil
+			},
+		}
+
+		_, pullErr := newSyncer(t, srv.URL, runner).Pull(context.Background(), models.PullRequest{
+			Remote: "origin",
+			Branch: "main",
+			Force:  true,
+		}, nil)
+		require.Error(t, pullErr)
+		assert.False(t, sawAbort, "incompatible forced pull must never run zfs receive -A")
+	})
+
+	t.Run("force with matching toguid resumes without running receive -A", func(t *testing.T) {
+		srv := newRemoteServer(t, manifest)
+		defer srv.Close()
+
+		var sawAbort bool
+
+		snaps := &fakeSnapshots{arriving: [][]LocalSnapshot{{{GUID: "2002", Name: "local_pool/dataset_1@snap_02", Creation: 200}}}}
+
+		runner := &fakeStreamRunner{
+			handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if isZFSGet(args, "receive_resume_token") {
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", matchingTok))
+					return &runners.StreamResult{}, nil
+				}
+
+				if len(args) >= 2 && args[0] == "receive" && args[1] == "-A" {
+					sawAbort = true
+				}
+
+				if len(args) >= 1 && args[0] == "receive" {
+					data, _ := io.ReadAll(opts.Stdin)
+					return &runners.StreamResult{BytesIn: int64(len(data))}, nil
+				}
+
+				return &runners.StreamResult{}, nil
+			}),
+		}
+
+		res, pullErr := newSyncer(t, srv.URL, runner).Pull(context.Background(), models.PullRequest{
+			Remote: "origin",
+			Branch: "main",
+			Force:  true,
+		}, nil)
+		require.NoError(t, pullErr)
+		assert.Equal(t, models.PullModeResume, res.Mode)
+		assert.False(t, sawAbort)
+		assert.Equal(t, "local_pool/dataset_1@snap_02", res.LocalSnapshot)
+		assert.Equal(t, []string{"local_pool/dataset_1@snap_02"}, snaps.received)
+	})
+
+	t.Run("force with corrupt token runs receive -A and propagates abort errors", func(t *testing.T) {
+		srv := newRemoteServer(t, manifest)
+		defer srv.Close()
+
+		var sawReceive bool
+
+		runner := &fakeStreamRunner{
+			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if isZFSGet(args, "receive_resume_token") {
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", corruptTok))
+					return &runners.StreamResult{}, nil
+				}
+
+				if len(args) >= 2 && args[0] == "receive" && args[1] == "-A" {
+					return &runners.StreamResult{Stderr: "permission denied"}, errors.New("exit status 1")
+				}
+
+				if len(args) >= 1 && args[0] == "receive" {
+					sawReceive = true
+				}
+
+				return &runners.StreamResult{}, nil
+			},
+		}
+
+		_, pullErr := newSyncer(t, srv.URL, runner).Pull(context.Background(), models.PullRequest{
+			Remote: "origin",
+			Branch: "main",
+			Force:  true,
+		}, nil)
+		require.Error(t, pullErr)
+		assert.Contains(t, pullErr.Error(), "abort partial receive")
+		assert.False(t, sawReceive)
+	})
+
+	t.Run("without force mismatched token resumes and never runs receive -A", func(t *testing.T) {
+		srv := newRemoteServer(t, manifest)
+		defer srv.Close()
+
+		var sawAbort bool
+
+		snaps := &fakeSnapshots{arriving: [][]LocalSnapshot{{{GUID: "1001", Name: "local_pool/dataset_1@snap_01", Creation: 100}}}}
+
+		runner := &fakeStreamRunner{
+			handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if isZFSGet(args, "receive_resume_token") {
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", mismatchedTok))
+					return &runners.StreamResult{}, nil
+				}
+
+				if len(args) >= 2 && args[0] == "receive" && args[1] == "-A" {
+					sawAbort = true
+				}
+
+				if len(args) >= 1 && args[0] == "receive" {
+					data, _ := io.ReadAll(opts.Stdin)
+					return &runners.StreamResult{BytesIn: int64(len(data))}, nil
+				}
+
+				return &runners.StreamResult{}, nil
+			}),
+		}
+
+		res, pullErr := newSyncer(t, srv.URL, runner).Pull(context.Background(), models.PullRequest{
+			Remote: "origin",
+			Branch: "main",
+			Force:  false,
+		}, nil)
+		require.ErrorIs(t, pullErr, ErrResumeEndedBeforeHead)
+		require.NotNil(t, res)
+		assert.Equal(t, models.PullModeResume, res.Mode)
+		assert.False(t, sawAbort)
+		assert.Equal(t, "local_pool/dataset_1@snap_01", res.LocalSnapshot, "the resumed stream ends at the snapshot of its token")
+		assert.Equal(t, []string{"local_pool/dataset_1@snap_01"}, snaps.received)
+		assert.Zero(t, res.PropertiesApplied, "the manifest describes the branch head, which did not arrive")
+		assert.Empty(t, res.HoldTag)
+	})
+
+	t.Run("SanitizeReceivedProperties stamps dle:received=true", func(t *testing.T) {
+		remote := map[string]string{"dle:message": "hello", ReceivePendingPropKey: "0"}
+		props := SanitizeReceivedProperties(remote, "main", "", "20261127000000")
+		assert.Equal(t, "true", props[ReceivedPropKey])
+		assert.NotContains(t, props, ReceivePendingPropKey)
+	})
 }

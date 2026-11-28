@@ -860,6 +860,8 @@ func TestTranslateError(t *testing.T) {
 			code: CodeBadRequest, message: "bad id"},
 		{name: "source code differs from the status", status: http.StatusConflict, body: `{"code":"BAD_REQUEST","message":"busy"}`,
 			code: CodeConflict, message: "busy", details: map[string]any{"sourceCode": "BAD_REQUEST"}},
+		{name: "locked is a conflict", status: http.StatusLocked, body: `{"code":"RECEIVE_IN_PROGRESS","message":"busy"}`,
+			code: CodeConflict, message: "busy", details: map[string]any{"sourceCode": "RECEIVE_IN_PROGRESS"}},
 		{name: "empty body uses the status text", status: http.StatusForbidden, body: ``, code: CodePolicyDenied, message: "Forbidden"},
 		{name: "html body is dropped", status: http.StatusBadGateway, body: `<html>nginx</html>`, code: CodeInternal, message: "Bad Gateway"},
 		{name: "long text body is dropped", status: http.StatusInternalServerError, body: strings.Repeat("a", maxLegacyMessageBytes+1),

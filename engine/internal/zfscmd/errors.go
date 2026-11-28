@@ -22,6 +22,9 @@ var (
 
 	// ErrBookmarkExists reports an attempt to create a bookmark whose name is taken.
 	ErrBookmarkExists = errors.New("zfs bookmark already exists")
+
+	// ErrNoResumableReceive reports a receive -A on a dataset with no partial resumable receive state.
+	ErrNoResumableReceive = errors.New("zfs dataset has no resumable receive state")
 )
 
 // failureKinds maps fragments of zfs diagnostics to the failure they describe. The first match wins,
@@ -34,6 +37,8 @@ var failureKinds = []struct {
 	{fragment: "no such tag", kind: ErrHoldNotFound},
 	{fragment: "redaction bookmark", kind: nil},
 	{fragment: "bookmark exists", kind: ErrBookmarkExists},
+	{fragment: "does not have any resumable receive state", kind: ErrNoResumableReceive},
+	{fragment: "does not have resumable receive state", kind: ErrNoResumableReceive},
 	{fragment: "dataset does not exist", kind: ErrNotFound},
 	{fragment: "no such pool", kind: ErrNotFound},
 	{fragment: "could not find any snapshots to destroy", kind: ErrNotFound},

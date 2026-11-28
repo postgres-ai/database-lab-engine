@@ -150,15 +150,45 @@ type PushReceiveResult struct {
 	Compatibility     CompatibilityReport `json:"compatibility"`
 }
 
-// PushReceiveError is the structured error returned when a streaming ZFS receive fails partially
-// after persisting a receive_resume_token, enabling callers to resume with `zfs send -t <token>`.
+// PullCodeResumeEndedBeforeHead is the code of the response to a pull or a push receive whose resumed
+// stream delivered a snapshot older than the branch head: the delivered snapshot is kept, the branch is
+// not advanced, and repeating the pull or the push sends the rest.
+const PullCodeResumeEndedBeforeHead = "RESUME_ENDED_BEFORE_HEAD"
+
+// PullCodeReceiveInProgress is the code of the response to a pull, a push receive or an abort-receive for
+// a target dataset that another request is receiving into: nothing was changed, and the request is to be
+// repeated when that receive has finished.
+const PullCodeReceiveInProgress = "RECEIVE_IN_PROGRESS"
+
+// PushReceiveError is the structured error returned when a streaming ZFS receive ends short of the
+// pushed snapshot. With a ResumeToken the receive was interrupted after persisting a
+// receive_resume_token, and callers resume with `zfs send -t <token>`. With the code
+// PullCodeResumeEndedBeforeHead a resumed stream completed at Snapshot, an older snapshot than the
+// branch head, and callers push again without a token.
 type PushReceiveError struct {
 	Code          string `json:"code"`
 	Message       string `json:"message"`
 	Branch        string `json:"branch,omitempty"`
 	Dataset       string `json:"dataset,omitempty"`
+	Snapshot      string `json:"snapshot,omitempty"`
 	BytesReceived int64  `json:"bytes_received"`
-	ResumeToken   string `json:"resume_token"`
+	ResumeToken   string `json:"resume_token,omitempty"`
+}
+
+// PullIncompleteError is the structured error returned when a pull ends short of the branch head and
+// repeating it delivers the rest. Result describes what the pull did deliver.
+type PullIncompleteError struct {
+	Code    string      `json:"code"`
+	Message string      `json:"message"`
+	Result  *PullResult `json:"result,omitempty"`
+}
+
+// PushIncompleteError is the structured error returned when a push ends short of the pushed snapshot and
+// repeating it delivers the rest. Result describes what the push did deliver.
+type PushIncompleteError struct {
+	Code    string      `json:"code"`
+	Message string      `json:"message"`
+	Result  *PushResult `json:"result,omitempty"`
 }
 
 // PushRequest requests pushing a local branch snapshot to a configured remote over ZFS send/receive.

@@ -79,8 +79,9 @@ Open: all of Rule 4 lands with the masking and governance modules. Until then, m
 
 `zfs receive` parses a binary stream in the kernel, and a received dataset holds a Postgres data directory with files that Postgres acts on, such as `postgresql.auto.conf` with an `archive_command`, so a stream from a laptop is untrusted input for both.
 
-- An engine receives a stream only from a remote that an administrator added, over an authenticated HTTPS connection that this engine opened.
-- There is no push endpoint: changes travel from a laptop to the Cloud as SQL migrations in Git, and CI applies them on a branch.
+- An engine receives a stream only from a remote that an administrator added, over an authenticated HTTPS connection (plain HTTP is allowed only for loopback in tests), or via admin-authenticated push endpoints (`POST /pull/receive`, `POST /pull/abort-receive`) guarded by pool containment, replication-stream rejection, and active-write forced-receive checks.
+- Every snapshot a receive adds, intermediate snapshots included, is stamped with `dle:received=true`. Until that is done the target dataset carries `dle:receive_pending`, and a snapshot created on it after the receive started is treated as received as well, including one the engine takes there in the meantime. Creating or resetting a clone from a received snapshot removes `postgresql.auto.conf` before PostgreSQL starts, without affecting physical-mode snapshots or user `ALTER SYSTEM` changes on existing clones.
+- Inbound push request headers are never trusted as masked provenance (`masked = false`); when `requireMaskedForPull` is enabled, inbound pushes are rejected until local masking or signed provenance verification is wired.
 - Before any data moves, both sides compare architecture, PostgreSQL major, glibc and collation versions, ZFS features and masking provenance. A mismatch is `INCOMPATIBLE`, exit code 2.
 - The serving side sends only snapshots that Rule 4 allows.
 
