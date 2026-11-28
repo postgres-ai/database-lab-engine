@@ -39,6 +39,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	v5 "gitlab.com/postgres-ai/database-lab/v3/internal/srv/v5"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/ws"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/supabase"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/telemetry"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/validator"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/webhooks"
@@ -92,6 +93,7 @@ type Server struct {
 	cdcTracker           *logicalcdc.StatusTracker
 	supabaseCtrlMu       sync.RWMutex
 	supabaseController   *supabaseController
+	supabaseStateRoot    string
 	pullServiceMu        sync.RWMutex
 	pullService          *PullService
 	v5API                *v5.API
@@ -155,6 +157,7 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 			logicalcdc.SlotGuardConfig{},
 			logicalcdc.DDLCaptureModeEventTrigger,
 		),
+		supabaseStateRoot: supabase.DefaultStateRoot,
 	}
 
 	collector, err := metrics.NewCollector(m, cloning, retrievalSvc, pm, engineProps, dockerClient, startedAt)
@@ -179,6 +182,10 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 				server.runSyncHealthPoller(metricsCtx, metricsCollectionInterval)
 			})
 		}
+	}
+
+	if server.Cloning != nil {
+		server.Cloning.SetOnCloneRestarted(server.reapplySupabaseCloneIsolation)
 	}
 
 	return server

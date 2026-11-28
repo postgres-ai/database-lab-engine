@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -652,6 +653,21 @@ func TestSupabaseHTTPHandlers_PIIIsolationAndGovernance(t *testing.T) {
 		}, nil
 	})
 
+	_, err = rt.EnsureRunning(context.Background(), supabase.ContainerSpec{
+		Service: "postgres",
+		Name:    "pii-unmasked",
+		Image:   "postgres:18",
+		Network: "bridge",
+	})
+	require.NoError(t, err)
+	_, err = rt.EnsureRunning(context.Background(), supabase.ContainerSpec{
+		Service: "postgres",
+		Name:    "pii-mode",
+		Image:   "postgres:18",
+		Network: "bridge",
+	})
+	require.NoError(t, err)
+
 	// 1. Unmasked branch without PII isolation -> 403 Forbidden with governance decision.
 	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/pii-unmasked/stack", `{"profile":"api"}`, true)
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
@@ -918,8 +934,170 @@ func TestDestroyClone_CleansUpSupabaseStack(t *testing.T) {
 	_, err = orch.Status(context.Background(), "orphan-check")
 	require.NoError(t, err)
 
-	s.cleanupSupabaseStackForClone(context.Background(), "orphan-check")
+	s.cleanupSupabaseStackForClone("orphan-check")
 
 	_, err = orch.Status(context.Background(), "orphan-check")
 	assert.ErrorIs(t, err, supabase.ErrStackNotFound)
+}
+
+func TestSupabaseCloneCallbacksLoadControllerOnDemand(t *testing.T) {
+	ctx := context.Background()
+
+	const stateFile = "supabase-kong/pii-isolation-state.json"
+
+	writeState := func(t *testing.T, path string) {
+		t.Helper()
+
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte("{}"), 0o600))
+	}
+
+	testCases := []struct {
+		name      string
+		rootState bool
+		userState bool
+		wantCtrl  bool
+		event     func(s *Server) error
+	}{
+		{name: "reapply without persisted isolation creates nothing", event: func(s *Server) error {
+			return s.reapplySupabaseCloneIsolation(ctx, "unknown-clone")
+		}},
+		{name: "cleanup without persisted isolation creates nothing", event: func(s *Server) error {
+			s.cleanupSupabaseStackForClone("unknown-clone")
+			return nil
+		}},
+		{name: "reapply creates the controller that loads persisted isolation", userState: true, wantCtrl: true, event: func(s *Server) error {
+			return s.reapplySupabaseCloneIsolation(ctx, "unknown-clone")
+		}},
+		{name: "cleanup creates the controller that loads persisted isolation", userState: true, wantCtrl: true, event: func(s *Server) error {
+			s.cleanupSupabaseStackForClone("unknown-clone")
+			return nil
+		}},
+		{name: "isolation persisted under the state root creates the controller", rootState: true, wantCtrl: true, event: func(s *Server) error {
+			return s.reapplySupabaseCloneIsolation(ctx, "unknown-clone")
+		}},
+		{name: "empty clone id creates nothing", userState: true, event: func(s *Server) error {
+			return s.reapplySupabaseCloneIsolation(ctx, " ")
+		}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateRoot, cacheDir := t.TempDir(), t.TempDir()
+			t.Setenv("XDG_CACHE_HOME", cacheDir)
+
+			if tc.rootState {
+				writeState(t, filepath.Join(stateRoot, stateFile))
+			}
+
+			if tc.userState {
+				writeState(t, filepath.Join(cacheDir, "dblab", stateFile))
+			}
+
+			s := &Server{supabaseStateRoot: stateRoot}
+			t.Cleanup(s.clearSupabaseController)
+
+			require.NoError(t, tc.event(s))
+			assert.Equal(t, tc.wantCtrl, s.supabaseController != nil)
+
+			if tc.wantCtrl {
+				assert.DirExists(t, filepath.Join(stateRoot, "supabase-storage"))
+				return
+			}
+
+			for _, dir := range []string{stateRoot, cacheDir} {
+				entries, err := os.ReadDir(dir)
+				require.NoError(t, err)
+				assert.Equal(t, tc.userState && dir == cacheDir, len(entries) > 0)
+			}
+		})
+	}
+}
+
+func TestSupabaseTeardownFailedOnCloneDestroyNeverIsolatesNewClone(t *testing.T) {
+	const cloneID = "dblab_clone_6102"
+
+	ctx := context.Background()
+	rt := supabase.NewMemoryRuntime()
+	kongDir := t.TempDir()
+	internalNet := supabase.InternalNetworkName(supabase.SanitizeBranchName(cloneID))
+
+	startClone := func() {
+		_, err := rt.EnsureRunning(ctx, supabase.ContainerSpec{Service: "postgres", Name: cloneID, Image: "postgres:18", Network: "bridge"})
+		require.NoError(t, err)
+	}
+
+	cloneNetworks := func() []string {
+		info, found, err := rt.Inspect(ctx, cloneID)
+		require.NoError(t, err)
+		require.True(t, found)
+
+		return info.Networks
+	}
+
+	newOrchestrator := func() *supabase.Orchestrator {
+		return supabase.NewOrchestrator(rt, supabase.WithKongConfigDir(kongDir), supabase.WithStorageBaseDir(t.TempDir()),
+			supabase.WithSQLExecutor(nil))
+	}
+
+	startClone()
+
+	_, err := newOrchestrator().UpWithOptions(ctx, cloneID, models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI, PIIIsolated: true},
+		supabase.StartOptions{CloneContainerName: cloneID})
+	require.NoError(t, err)
+	require.Equal(t, []string{internalNet}, cloneNetworks())
+
+	s := &Server{}
+	s.setSupabaseController(newOrchestrator(), nil)
+	t.Cleanup(s.clearSupabaseController)
+
+	const companion = "dblab-sb-dblab-clone-6102-postgrest"
+
+	require.Contains(t, rt.ContainerNames(), companion)
+	rt.FailOnRemove[companion] = errors.New("docker rm failed")
+
+	s.cleanupSupabaseStackForClone(cloneID)
+	require.Contains(t, rt.ContainerNames(), companion)
+
+	require.NoError(t, rt.StopAndRemove(ctx, cloneID))
+	startClone()
+
+	require.NoError(t, s.reapplySupabaseCloneIsolation(ctx, cloneID))
+	assert.Equal(t, []string{"bridge"}, cloneNetworks())
+
+	delete(rt.FailOnRemove, companion)
+
+	require.NoError(t, s.reapplySupabaseCloneIsolation(ctx, cloneID))
+	assert.Equal(t, []string{cloneID}, rt.ContainerNames())
+	assert.Equal(t, []string{"bridge"}, cloneNetworks())
+	assert.False(t, rt.HasNetwork(internalNet))
+	assert.NoFileExists(t, filepath.Join(kongDir, "pii-isolation-state.json"))
+}
+
+func TestReapplySupabaseCloneIsolationReturnsFailure(t *testing.T) {
+	const clone = "dblab_clone_6101"
+
+	ctx := context.Background()
+	rt := supabase.NewMemoryRuntime()
+
+	_, err := rt.EnsureRunning(ctx, supabase.ContainerSpec{Service: "postgres", Name: clone, Image: "postgres:18", Network: "bridge"})
+	require.NoError(t, err)
+
+	orch := supabase.NewOrchestrator(rt, supabase.WithKongConfigDir(t.TempDir()), supabase.WithStorageBaseDir(t.TempDir()),
+		supabase.WithSQLExecutor(nil))
+	_, err = orch.UpWithOptions(ctx, "isolated", models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI, PIIIsolated: true},
+		supabase.StartOptions{CloneContainerName: clone})
+	require.NoError(t, err)
+
+	s := &Server{}
+	s.setSupabaseController(orch, nil)
+	t.Cleanup(s.clearSupabaseController)
+
+	require.NoError(t, s.reapplySupabaseCloneIsolation(ctx, clone))
+
+	rt.FailOnConnect[clone] = errors.New("docker unreachable")
+
+	err = s.reapplySupabaseCloneIsolation(ctx, clone)
+	require.ErrorContains(t, err, "failed to re-apply supabase PII isolation")
+	assert.ErrorContains(t, err, "docker unreachable")
 }

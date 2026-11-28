@@ -579,3 +579,45 @@ func TestRewindStartupRecoveryAndFilterProtection(t *testing.T) {
 		assert.False(t, keptStopped, "ordinary stopped clone is filtered out")
 	})
 }
+
+func TestRewindSurfacesFailedRestartCallback(t *testing.T) {
+	failing := func(context.Context, string) error { return errors.New("isolation failed") }
+	incomplete := cloneMessageRestartIncomplete + " Cause: isolation failed"
+	recoveredIncomplete := models.Status{Code: models.StatusWarning, Message: cloneMessageRewindRecovered + " " + incomplete}
+
+	t.Run("rewind leaves the running clone in warning", func(t *testing.T) {
+		prov := &fakeCheckpointProv{checkPGMajor: "16"}
+		b := newCheckpointBase(t, prov, models.StatusOK)
+		b.SetOnCloneRestarted(failing)
+
+		resp, err := b.RewindCheckpoint(context.Background(), "c1", "before")
+		require.NoError(t, err)
+
+		assert.Equal(t, models.Status{Code: models.StatusWarning, Message: incomplete}, resp.Status)
+		assert.Equal(t, resp.Status, cloneStatus(b, "c1"))
+	})
+
+	t.Run("startup recovery adds the failure to the recovered warning", func(t *testing.T) {
+		prov := &fakeCheckpointProv{}
+		prov.setPending("c1", true)
+		b := newCheckpointBase(t, prov, models.StatusOK)
+		b.SetOnCloneRestarted(failing)
+
+		b.RecoverInterruptedRewinds(context.Background())
+
+		assert.Equal(t, recoveredIncomplete, cloneStatus(b, "c1"))
+	})
+
+	t.Run("startup recovery without a callback is delivered on registration", func(t *testing.T) {
+		prov := &fakeCheckpointProv{}
+		prov.setPending("c1", true)
+		b := newCheckpointBase(t, prov, models.StatusOK)
+
+		b.RecoverInterruptedRewinds(context.Background())
+		require.Equal(t, cloneMessageRewindRecovered, cloneStatus(b, "c1").Message)
+
+		b.SetOnCloneRestarted(failing)
+
+		assert.Equal(t, recoveredIncomplete, cloneStatus(b, "c1"))
+	})
+}

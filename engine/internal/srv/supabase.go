@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gorilla/mux"
 
@@ -26,6 +27,10 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
+
+// supabaseCleanupTimeout bounds the teardown of the Supabase stack of a destroyed clone: a full
+// stack is several containers, each given a graceful stop.
+const supabaseCleanupTimeout = 5 * time.Minute
 
 var (
 	errCloneNotFound      = errors.New("clone not found")
@@ -52,25 +57,55 @@ func (s *Server) supabaseCtrl() *supabaseController {
 		return ctrl
 	}
 
+	ctrl, created := s.initSupabaseCtrl()
+
+	// registered outside supabaseCtrlMu: registration may deliver pending restarts to the
+	// callback, which comes back here for the controller.
+	if created && s.Cloning != nil {
+		s.Cloning.SetOnCloneRestarted(s.reapplySupabaseCloneIsolation)
+	}
+
+	return ctrl
+}
+
+// initSupabaseCtrl creates the controller unless another caller already has, and reports whether
+// it did.
+func (s *Server) initSupabaseCtrl() (*supabaseController, bool) {
 	s.supabaseCtrlMu.Lock()
 	defer s.supabaseCtrlMu.Unlock()
 
 	if s.supabaseController != nil {
-		return s.supabaseController
+		return s.supabaseController, false
 	}
 
-	var opts []supabase.OrchestratorOption
+	opts := []supabase.OrchestratorOption{supabase.WithStateRoot(s.supabaseStateRoot)}
 	if s.Config != nil && s.Config.Port > 0 {
 		opts = append(opts, supabase.WithEnginePort(int(s.Config.Port)))
 	}
 
-	ctrl = &supabaseController{
+	ctrl := &supabaseController{
 		orchestrator:  supabase.NewOrchestrator(supabase.NewDockerRuntime(s.docker), opts...),
 		mailpitClient: supabase.NewMailpitClient(nil),
 	}
 	s.supabaseController = ctrl
 
-	return ctrl
+	return ctrl, true
+}
+
+// supabaseCtrlForCloneEvent returns the controller a clone restart or removal has to be reported
+// to, or nil when there is nothing to report it to: no controller has been built and no isolation
+// state persisted by a previous engine run waits to be loaded. Only that state makes it build the
+// controller, so an instance that does not use Supabase gets neither it nor its state directories.
+func (s *Server) supabaseCtrlForCloneEvent() *supabaseController {
+	s.supabaseCtrlMu.RLock()
+	ctrl := s.supabaseController
+	s.supabaseCtrlMu.RUnlock()
+
+	if ctrl != nil || !supabase.PersistedIsolationStateExists(s.supabaseStateRoot) {
+		return ctrl
+	}
+
+	return s.supabaseCtrl()
 }
 
 // setSupabaseController overrides the per-server Supabase orchestrator and Mailpit client (used in tests).
@@ -85,6 +120,10 @@ func (s *Server) setSupabaseController(orch *supabase.Orchestrator, mailpit *sup
 		mailpitClient: mailpit,
 	}
 	s.supabaseCtrlMu.Unlock()
+
+	if s.Cloning != nil {
+		s.Cloning.SetOnCloneRestarted(s.reapplySupabaseCloneIsolation)
+	}
 }
 
 // setSupabaseCloneGetter overrides clone lookup for tests that simulate s.Cloning.GetClone.
@@ -475,19 +514,47 @@ func (s *Server) deleteSupabaseStack(w http.ResponseWriter, r *http.Request) {
 }
 
 // cleanupSupabaseStackForClone tears down any running Supabase sidecar stack associated
-// with a destroyed clone so stacks are never orphaned when a clone is deleted first.
-func (s *Server) cleanupSupabaseStackForClone(ctx context.Context, cloneID string) {
-	s.supabaseCtrlMu.Lock()
-	ctrl := s.supabaseController
-	s.supabaseCtrlMu.Unlock()
-
-	if ctrl == nil || ctrl.orchestrator == nil || strings.TrimSpace(cloneID) == "" {
+// with a destroyed clone so stacks are never orphaned when a clone is deleted first. Isolation
+// persisted by a previous engine run is known only to an orchestrator that has loaded it, so the
+// controller is created on demand when such state exists. The teardown has its own time bound and
+// belongs to no request: a caller that goes away must not leave it half done.
+func (s *Server) cleanupSupabaseStackForClone(cloneID string) {
+	if strings.TrimSpace(cloneID) == "" {
 		return
 	}
+
+	ctrl := s.supabaseCtrlForCloneEvent()
+	if ctrl == nil || ctrl.orchestrator == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), supabaseCleanupTimeout)
+	defer cancel()
 
 	if err := ctrl.orchestrator.Down(ctx, cloneID); err != nil && !errors.Is(err, supabase.ErrStackNotFound) {
 		log.Err("failed to clean up supabase stack for destroyed clone:", cloneID, err)
 	}
+}
+
+// reapplySupabaseCloneIsolation re-applies PII network isolation and clears cached sinksApplied
+// whenever a clone container is recreated (reset, checkpoint rewind, verify-migration, upgrade).
+// When a previous engine run persisted isolation state, the controller is created on demand so
+// that the state is loaded and re-applied.
+func (s *Server) reapplySupabaseCloneIsolation(ctx context.Context, cloneID string) error {
+	if strings.TrimSpace(cloneID) == "" {
+		return nil
+	}
+
+	ctrl := s.supabaseCtrlForCloneEvent()
+	if ctrl == nil || ctrl.orchestrator == nil {
+		return nil
+	}
+
+	if err := ctrl.orchestrator.ReapplyCloneIsolation(ctx, cloneID); err != nil {
+		return fmt.Errorf("failed to re-apply supabase PII isolation: %w", err)
+	}
+
+	return nil
 }
 
 // resetSupabaseBranchSinks clears the cached sinksApplied state for a reset clone so
@@ -505,7 +572,7 @@ func (s *Server) resetSupabaseBranchSinks(cloneID string) {
 }
 
 // hasNonIsolatedSupabaseStack reports whether branchOrCloneID currently has a running Supabase
-// sidecar stack that is NOT PII network-isolated.
+// sidecar stack that is NOT effectively PII network-isolated at the live container layer.
 func (s *Server) hasNonIsolatedSupabaseStack(ctx context.Context, branchOrCloneID string) bool {
 	s.supabaseCtrlMu.Lock()
 	ctrl := s.supabaseController
@@ -515,12 +582,7 @@ func (s *Server) hasNonIsolatedSupabaseStack(ctx context.Context, branchOrCloneI
 		return false
 	}
 
-	status, err := ctrl.orchestrator.Status(ctx, branchOrCloneID)
-	if err != nil || status == nil {
-		return false
-	}
-
-	return !status.NetworkIsolated
+	return !ctrl.orchestrator.IsCloneEffectivelyIsolated(ctx, branchOrCloneID)
 }
 
 func (s *Server) impersonateSupabaseAuth(w http.ResponseWriter, r *http.Request) {

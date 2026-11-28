@@ -58,7 +58,7 @@ During the 2026-11-26 product sync, we cut storage complexity that added mainten
 
 DBLab 5 supports Vercel-style preview environments where each feature branch or pull request gets an isolated preview application paired with a thin clone (and optional Supabase stack):
 
-- **Zero-egress Docker network (`internal: true`)**: the preview application container and its clone database attach to an internal-only Docker network with no external route. Neither the app nor database extensions can reach production APIs, external webhooks, or user mailboxes.
+- **Zero-egress Docker network (`internal: true`)**: the preview application container and its clone database attach to a per-branch internal-only Docker network with no external route, and all non-internal networks (such as `bridge`) are detached from the clone container while internal engine networks (`dle_network_*`) remain attached. While isolated, the clone's host TCP port is unbound and companions reach Postgres over the internal DNS alias; isolation is persisted across restarts and re-applied automatically on clone reset, checkpoint rewind, and upgrade. Neither the app nor database extensions can reach production APIs, external webhooks, or user mailboxes.
 - **Service sinks**: when a Supabase stack runs for a branch, GoTrue delivers email to the local inbox sink, while `pg_net` requests and database webhooks are blocked or captured.
 - **Production-boundary masking**: when `requireMaskedForAgents` or `requireMaskedForPull` is enabled in governance policy, clones and pulls require stamped masked provenance (`masked = true` and an approved `masking_policy_sha`).
 

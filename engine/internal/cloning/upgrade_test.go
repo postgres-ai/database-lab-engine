@@ -5,6 +5,7 @@
 package cloning
 
 import (
+	"context"
 	"testing"
 
 	"github.com/pkg/errors"
@@ -333,4 +334,44 @@ func TestSettlePanickedUpgrade(t *testing.T) {
 
 		assert.Equal(t, models.StatusUpgrading, clone.Status.Code)
 	})
+}
+
+func TestRestartedUpgradeStatus(t *testing.T) {
+	upgraded := models.Status{Code: models.StatusOK, Message: "Clone has been upgraded to PostgreSQL 17."}
+	rolledBack := models.Status{Code: models.StatusWarning, Message: "Upgrade failed."}
+	fatal := models.Status{Code: models.StatusFatal, Message: "no pool"}
+	cause := errors.New("isolation failed")
+	incomplete := cloneMessageRestartIncomplete + " Cause: isolation failed"
+
+	testCases := []struct {
+		name        string
+		status      models.Status
+		callbackErr error
+		wantCalled  bool
+		want        models.Status
+	}{
+		{name: "successful callback keeps the status", status: upgraded, wantCalled: true, want: upgraded},
+		{name: "failed callback turns ok into a warning", status: upgraded, callbackErr: cause, wantCalled: true,
+			want: models.Status{Code: models.StatusWarning, Message: incomplete}},
+		{name: "failed callback keeps the upgrade warning", status: rolledBack, callbackErr: cause, wantCalled: true,
+			want: models.Status{Code: models.StatusWarning, Message: "Upgrade failed. " + incomplete}},
+		{name: "clone that is not running is not reported", status: fatal, callbackErr: cause, want: fatal},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &Base{clones: map[string]*CloneWrapper{"c1": {Clone: &models.Clone{ID: "c1"}}}}
+			called := false
+
+			base.SetOnCloneRestarted(func(context.Context, string) error {
+				called = true
+				return tc.callbackErr
+			})
+
+			got := base.restartedUpgradeStatus("c1", tc.status)
+
+			assert.Equal(t, tc.wantCalled, called)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }

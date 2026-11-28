@@ -216,7 +216,7 @@ func (s *Server) newGovernanceAPI() *governanceAPI {
 	if s.Cloning != nil {
 		s.Cloning.SetOnCloneDestroyed(func(cloneID string) {
 			g.onCloneDestroyed(cloneID)
-			s.cleanupSupabaseStackForClone(context.Background(), cloneID)
+			s.cleanupSupabaseStackForClone(cloneID)
 		})
 	}
 

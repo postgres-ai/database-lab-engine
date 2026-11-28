@@ -385,7 +385,7 @@ func (c *Base) applyUpgradeResult(w *CloneWrapper, result provision.UpgradeResul
 	}
 
 	c.applyUpgradeVersion(w, result)
-	c.finishUpgrade(cloneID, upgradeStatus(result))
+	c.finishUpgrade(cloneID, c.restartedUpgradeStatus(cloneID, upgradeStatus(result)))
 
 	if result.Outcome != provision.UpgradeSucceeded {
 		log.Msg(fmt.Sprintf("Clone %s was not upgraded (%s): %s", cloneID, result.Outcome, result.Cause))
@@ -409,6 +409,21 @@ func (c *Base) applyUpgradeResult(w *CloneWrapper, result provision.UpgradeResul
 		PreviousVersion: result.PreviousVersion,
 		NewVersion:      result.Version,
 	})
+}
+
+// restartedUpgradeStatus reports the restarted container and folds a failure into the upgrade
+// status. A FATAL status means the clone is not running, so there is no restart to report.
+func (c *Base) restartedUpgradeStatus(cloneID string, status models.Status) models.Status {
+	if status.Code == models.StatusFatal {
+		return status
+	}
+
+	err := c.notifyCloneRestarted(context.Background(), cloneID)
+	if err != nil {
+		log.Errf("failed to restore the state of upgraded clone %s: %v", cloneID, err)
+	}
+
+	return restartedCloneStatus(status, err)
 }
 
 func (c *Base) finishUpgrade(cloneID string, status models.Status) {
