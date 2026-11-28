@@ -1552,6 +1552,8 @@ func TestSupabasePIIIsolation_NonCollidingLoopbackKongPorts(t *testing.T) {
 func TestSupabasePIIIsolation_CloneContainerNetworkAttachAndDetach(t *testing.T) {
 	ctx := context.Background()
 	rt := NewMemoryRuntime()
+	_, err := rt.EnsureRunning(ctx, ContainerSpec{Service: "postgres", Name: "dblab_clone_6011", Image: "postgres:18", Network: "bridge"})
+	require.NoError(t, err)
 	orch := NewOrchestrator(rt, WithKongConfigDir(t.TempDir()), WithStorageBaseDir(t.TempDir()))
 
 	// 1. UpWithOptions connects the branch's real Postgres clone container to dblab-pii-<slug>-internal
@@ -1646,6 +1648,11 @@ func TestSupabasePIIIsolation_StudioPortsFailClosedRollbackReloadAndSinks(t *tes
 			WithSQLExecutor(sqlExec),
 		)
 
+		_, err := rt.EnsureRunning(ctx, ContainerSpec{Service: "postgres", Name: "clone-a", Image: "postgres:18", Network: "bridge"})
+		require.NoError(t, err)
+		_, err = rt.EnsureRunning(ctx, ContainerSpec{Service: "postgres", Name: "clone-b", Image: "postgres:18", Network: "bridge"})
+		require.NoError(t, err)
+
 		st1, err := orch.UpWithOptions(ctx, "pii-full-a", models.SupabaseBranchRequest{
 			Profile:     models.SupabaseProfileFull,
 			PIIIsolated: true,
@@ -1704,10 +1711,12 @@ func TestSupabasePIIIsolation_StudioPortsFailClosedRollbackReloadAndSinks(t *tes
 	t.Run("cleans up internal network, clone attachment, isolated kong file, and ports on mid-startup error", func(t *testing.T) {
 		kongDir := t.TempDir()
 		rt := NewMemoryRuntime()
+		_, err := rt.EnsureRunning(ctx, ContainerSpec{Service: "postgres", Name: "clone-fail", Image: "postgres:18", Network: "bridge"})
+		require.NoError(t, err)
 		rt.FailOnStart["auth"] = errors.New("boom")
 
 		orch := NewOrchestrator(rt, WithKongConfigDir(kongDir), WithStorageBaseDir(t.TempDir()))
-		_, err := orch.UpWithOptions(ctx, "fail-mid", models.SupabaseBranchRequest{
+		_, err = orch.UpWithOptions(ctx, "fail-mid", models.SupabaseBranchRequest{
 			Profile:     models.SupabaseProfileFull,
 			PIIIsolated: true,
 		}, StartOptions{CloneContainerName: "clone-fail"})
@@ -1722,9 +1731,12 @@ func TestSupabasePIIIsolation_StudioPortsFailClosedRollbackReloadAndSinks(t *tes
 		assert.Empty(t, orch.AllocatedPorts(), "allocated ports must be released on mid-startup failure")
 	})
 
-	t.Run("exposes cloneEgressWarning when clone stays attached to external bridge and marks sinksApplied accurately", func(t *testing.T) {
+	t.Run("detaches clone from external networks in PII-isolated mode, keeps internal nets, persists across restart, and fails closed", func(t *testing.T) {
 		rt := NewMemoryRuntime()
-		// Simulate an existing Postgres clone container already on the default Docker bridge.
+		kongDir := t.TempDir()
+		require.NoError(t, rt.EnsureInternalNetwork(ctx, "dle_network_main"))
+
+		// Simulate an existing Postgres clone container on external bridge + internal engine network.
 		_, err := rt.EnsureRunning(ctx, ContainerSpec{
 			Service: "postgres",
 			Name:    "dblab_clone_6099",
@@ -1732,15 +1744,27 @@ func TestSupabasePIIIsolation_StudioPortsFailClosedRollbackReloadAndSinks(t *tes
 			Network: "bridge",
 		})
 		require.NoError(t, err)
+		require.NoError(t, rt.ConnectContainerToNetwork(ctx, "dblab_clone_6099", "dle_network_main", nil))
 
-		failingSQL := sqlExecFunc(func(_ context.Context, _, _ string) error {
-			return errors.New("connection refused")
+		var sinkBeforeDetach bool
+		recordingSQL := sqlExecFunc(func(c context.Context, _, _ string) error {
+			info, found, iErr := rt.Inspect(c, "dblab_clone_6099")
+			if iErr == nil && found {
+				for _, n := range info.Networks {
+					if n == "bridge" {
+						sinkBeforeDetach = true
+					}
+				}
+			}
+
+			return nil
 		})
+
 		orch := NewOrchestrator(
 			rt,
-			WithKongConfigDir(t.TempDir()),
+			WithKongConfigDir(kongDir),
 			WithStorageBaseDir(t.TempDir()),
-			WithSQLExecutor(failingSQL),
+			WithSQLExecutor(recordingSQL),
 		)
 
 		status, err := orch.UpWithOptions(ctx, "dual-homed-clone", models.SupabaseBranchRequest{
@@ -1749,9 +1773,114 @@ func TestSupabasePIIIsolation_StudioPortsFailClosedRollbackReloadAndSinks(t *tes
 			DBConnStr:   "postgres://postgres:pw@127.0.0.1:6099/postgres?sslmode=disable",
 		}, StartOptions{CloneContainerName: "dblab_clone_6099"})
 		require.NoError(t, err)
-		assert.False(t, status.SinksApplied, "sinksApplied must remain false when auto-apply SQL fails")
-		assert.Contains(t, status.CloneEgressWarning, "bridge")
-		assert.Contains(t, status.CloneEgressWarning, "safe database egress sinks have not been applied")
+		assert.True(t, sinkBeforeDetach, "safe sink SQL must run while clone is still reachable before detach")
+		assert.True(t, status.SinksApplied)
+		assert.Empty(t, status.CloneEgressWarning, "clone must have zero non-internal networks after detach")
+		assert.True(t, orch.IsCloneEffectivelyIsolated(ctx, "dual-homed-clone"))
+
+		// Internal engine network stays attached while external bridge is detached.
+		info, found, inspectErr := rt.Inspect(ctx, "dblab_clone_6099")
+		require.NoError(t, inspectErr)
+		require.True(t, found)
+		assert.Equal(t, []string{InternalNetworkName("dual-homed-clone"), "dle_network_main"}, info.Networks)
+
+		// Up -> Up preserves detached networks; simulating a clone container recreation (back on bridge)
+		// breaks live isolation until ReapplyCloneIsolation runs.
+		_, err = orch.UpWithOptions(ctx, "dual-homed-clone", models.SupabaseBranchRequest{
+			Profile:     models.SupabaseProfileAPI,
+			PIIIsolated: true,
+			DBConnStr:   "postgres://postgres:pw@127.0.0.1:6099/postgres?sslmode=disable",
+		}, StartOptions{CloneContainerName: "dblab_clone_6099"})
+		require.NoError(t, err)
+
+		require.NoError(t, rt.StopAndRemove(ctx, "dblab_clone_6099"))
+		_, err = rt.EnsureRunning(ctx, ContainerSpec{
+			Service: "postgres",
+			Name:    "dblab_clone_6099",
+			Image:   "postgres:18",
+			Network: "bridge",
+		})
+		require.NoError(t, err)
+		require.NoError(t, rt.ConnectContainerToNetwork(ctx, "dblab_clone_6099", "dle_network_main", nil))
+
+		assert.False(t, orch.IsCloneEffectivelyIsolated(ctx, "dual-homed-clone"), "recreated clone on bridge must not report isolated")
+		driftedStatus, err := orch.Status(ctx, "dual-homed-clone")
+		require.NoError(t, err)
+		assert.Contains(t, driftedStatus.CloneEgressWarning, "bridge")
+
+		require.NoError(t, orch.ReapplyCloneIsolation(ctx, "dblab_clone_6099"))
+		assert.True(t, orch.IsCloneEffectivelyIsolated(ctx, "dual-homed-clone"))
+		reappliedInfo, found, inspectErr := rt.Inspect(ctx, "dblab_clone_6099")
+		require.NoError(t, inspectErr)
+		require.True(t, found)
+		assert.Equal(t, []string{InternalNetworkName("dual-homed-clone"), "dle_network_main"}, reappliedInfo.Networks)
+		reappliedSt, err := orch.Status(ctx, "dual-homed-clone")
+		require.NoError(t, err)
+		assert.False(t, reappliedSt.SinksApplied, "ReapplyCloneIsolation must reset sinksApplied after clone recreation")
+
+		// Simulate engine restart: fresh Orchestrator loading persisted state must still restore bridge on Down.
+		restartedOrch := NewOrchestrator(rt, WithKongConfigDir(kongDir), WithStorageBaseDir(t.TempDir()))
+		require.NoError(t, restartedOrch.Down(ctx, "dual-homed-clone"))
+		afterDown, found, inspectErr := rt.Inspect(ctx, "dblab_clone_6099")
+		require.NoError(t, inspectErr)
+		require.True(t, found)
+		assert.Equal(t, []string{"bridge", "dle_network_main"}, afterDown.Networks)
+	})
+
+	t.Run("fails closed on inspect error, missing clone, silent disconnect no-op, and restores aliases on partial rollback", func(t *testing.T) {
+		rt := NewMemoryRuntime()
+		orch := NewOrchestrator(rt, WithKongConfigDir(t.TempDir()), WithStorageBaseDir(t.TempDir()))
+
+		// 1. Missing clone container -> refused.
+		_, err := orch.UpWithOptions(ctx, "missing-clone", models.SupabaseBranchRequest{
+			Profile:     models.SupabaseProfileAPI,
+			PIIIsolated: true,
+		}, StartOptions{CloneContainerName: "does-not-exist"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found")
+		assert.False(t, rt.HasNetwork(InternalNetworkName("missing-clone")))
+
+		// 2. Inspect error -> refused with rollback.
+		_, err = rt.EnsureRunning(ctx, ContainerSpec{Service: "postgres", Name: "clone-insp-err", Image: "postgres:18", Network: "bridge"})
+		require.NoError(t, err)
+		rt.FailOnInspect["clone-insp-err"] = errors.New("docker inspect timeout")
+		_, err = orch.UpWithOptions(ctx, "insp-err", models.SupabaseBranchRequest{
+			Profile:     models.SupabaseProfileAPI,
+			PIIIsolated: true,
+		}, StartOptions{CloneContainerName: "clone-insp-err"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inspect clone container")
+		assert.False(t, rt.HasNetwork(InternalNetworkName("insp-err")))
+		delete(rt.FailOnInspect, "clone-insp-err")
+
+		// 3. Disconnect returns nil while network stays attached -> post-detach check refuses & rolls back.
+		rt.IgnoreDisconnect["bridge"] = true
+		_, err = orch.UpWithOptions(ctx, "silent-noop", models.SupabaseBranchRequest{
+			Profile:     models.SupabaseProfileAPI,
+			PIIIsolated: true,
+		}, StartOptions{CloneContainerName: "clone-insp-err"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "remains attached to non-internal network")
+		assert.False(t, rt.HasNetwork(InternalNetworkName("silent-noop")))
+		delete(rt.IgnoreDisconnect, "bridge")
+
+		// 4. Disconnect succeeds on 1st network (preserving alias) and fails on 2nd network -> rollback restores 1st with alias.
+		_, err = rt.EnsureRunning(ctx, ContainerSpec{Service: "postgres", Name: "clone-partial", Image: "postgres:18", Network: "a-ext-net"})
+		require.NoError(t, err)
+		require.NoError(t, rt.ConnectContainerToNetwork(ctx, "clone-partial", "a-ext-net", []string{"orig-alias"}))
+		require.NoError(t, rt.ConnectContainerToNetwork(ctx, "clone-partial", "z-ext-net", nil))
+		rt.FailOnDisconnect["z-ext-net"] = errors.New("disconnect refused")
+
+		_, err = orch.UpWithOptions(ctx, "partial-rollback", models.SupabaseBranchRequest{
+			Profile:     models.SupabaseProfileAPI,
+			PIIIsolated: true,
+		}, StartOptions{CloneContainerName: "clone-partial"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "z-ext-net")
+
+		rolledAliases, attached := rt.NetworkAliasesFor("a-ext-net", "clone-partial")
+		assert.True(t, attached, "rollback must reconnect first detached network")
+		assert.Equal(t, []string{"orig-alias"}, rolledAliases, "rollback must preserve original network aliases")
 	})
 
 	t.Run("reloads shared Kong after writeMergedKongConfigLocked updates kong.yml", func(t *testing.T) {
@@ -1772,6 +1901,8 @@ func TestSupabasePIIIsolation_StudioPortsFailClosedRollbackReloadAndSinks(t *tes
 
 	t.Run("reloads isolated per-branch Kong when updating an existing PII-isolated stack", func(t *testing.T) {
 		rt := NewMemoryRuntime()
+		_, err := rt.EnsureRunning(ctx, ContainerSpec{Service: "postgres", Name: "dblab_clone_6001", Image: "postgres:18", Network: "bridge"})
+		require.NoError(t, err)
 		orch := NewOrchestrator(rt, WithKongConfigDir(t.TempDir()), WithStorageBaseDir(t.TempDir()))
 
 		status1, err := orch.UpWithOptions(ctx, "pii-reload", models.SupabaseBranchRequest{
@@ -1862,5 +1993,944 @@ func TestSupabasePIIIsolation_StudioPortsFailClosedRollbackReloadAndSinks(t *tes
 		}
 
 		assert.True(t, foundPgrst)
+	})
+}
+
+func TestSupabasePIIIsolation_DownAfterRestartRemovesCompanions(t *testing.T) {
+	const (
+		branchID = "restart-down"
+		clone    = "dblab_clone_6100"
+	)
+
+	ctx := context.Background()
+	internalNet := InternalNetworkName(branchID)
+
+	setup := func(t *testing.T) (*MemoryRuntime, *Orchestrator, []string) {
+		t.Helper()
+
+		rt := NewMemoryRuntime()
+		kongDir := t.TempDir()
+
+		_, err := rt.EnsureRunning(ctx, ContainerSpec{Service: "postgres", Name: clone, Image: "postgres:18", Network: "bridge"})
+		require.NoError(t, err)
+
+		orch := NewOrchestrator(rt, WithKongConfigDir(kongDir), WithStorageBaseDir(t.TempDir()), WithSQLExecutor(nil))
+		_, err = orch.UpWithOptions(ctx, branchID, models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI, PIIIsolated: true},
+			StartOptions{CloneContainerName: clone})
+		require.NoError(t, err)
+
+		var companions []string
+
+		for _, name := range rt.ContainerNames() {
+			if name != clone {
+				companions = append(companions, name)
+			}
+		}
+
+		require.NotEmpty(t, companions)
+
+		return rt, NewOrchestrator(rt, WithKongConfigDir(kongDir), WithStorageBaseDir(t.TempDir())), companions
+	}
+
+	t.Run("removes companions and the internal network and restores the clone", func(t *testing.T) {
+		rt, restarted, _ := setup(t)
+
+		require.NoError(t, restarted.Down(ctx, branchID))
+
+		assert.Equal(t, []string{clone}, rt.ContainerNames())
+		assert.False(t, rt.HasNetwork(internalNet))
+
+		info, found, err := rt.Inspect(ctx, clone)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, []string{"bridge"}, info.Networks)
+
+		assert.ErrorIs(t, restarted.Down(ctx, branchID), ErrStackNotFound)
+	})
+
+	t.Run("returns a network removal error and keeps the record for a retry", func(t *testing.T) {
+		rt, restarted, _ := setup(t)
+		rt.FailOnRemoveNet[internalNet] = errors.New("network has active endpoints")
+
+		err := restarted.Down(ctx, branchID)
+		require.ErrorContains(t, err, "network has active endpoints")
+		assert.True(t, rt.HasNetwork(internalNet))
+
+		delete(rt.FailOnRemoveNet, internalNet)
+
+		require.NoError(t, restarted.Down(ctx, branchID))
+		assert.False(t, rt.HasNetwork(internalNet))
+	})
+
+	t.Run("keeps the network and the record while a companion cannot be removed", func(t *testing.T) {
+		rt, restarted, companions := setup(t)
+		rt.FailOnRemove[companions[0]] = errors.New("container is busy")
+
+		err := restarted.Down(ctx, branchID)
+		require.ErrorContains(t, err, "container is busy")
+		assert.True(t, rt.HasNetwork(internalNet))
+		assert.Contains(t, rt.ContainerNames(), companions[0])
+
+		delete(rt.FailOnRemove, companions[0])
+
+		require.NoError(t, restarted.Down(ctx, branchID))
+		assert.Equal(t, []string{clone}, rt.ContainerNames())
+		assert.False(t, rt.HasNetwork(internalNet))
+	})
+
+	t.Run("reapplying isolation after a restart keeps the companion list", func(t *testing.T) {
+		rt, restarted, _ := setup(t)
+
+		require.NoError(t, restarted.ReapplyCloneIsolation(ctx, clone))
+		require.NoError(t, restarted.Down(ctx, branchID))
+
+		assert.Equal(t, []string{clone}, rt.ContainerNames())
+	})
+}
+
+func TestSupabasePIIIsolation_PersistedTeardown(t *testing.T) {
+	const (
+		branchID = "restart-teardown"
+		clone    = "dblab_clone_6200"
+	)
+
+	ctx := context.Background()
+	internalNet := InternalNetworkName(branchID)
+	fullStack := models.SupabaseBranchRequest{
+		Profile: models.SupabaseProfileFull, PIIIsolated: true, AppContainerImage: "ghcr.io/acme/pii-app:v1",
+	}
+
+	type env struct {
+		rt         *MemoryRuntime
+		kongDir    string
+		storageDir string
+		companions []string
+	}
+
+	startClone := func(t *testing.T, rt *MemoryRuntime) {
+		t.Helper()
+
+		_, err := rt.EnsureRunning(ctx, ContainerSpec{Service: "postgres", Name: clone, Image: "postgres:18", Network: "bridge"})
+		require.NoError(t, err)
+	}
+
+	cloneNetworks := func(t *testing.T, rt *MemoryRuntime) []string {
+		t.Helper()
+
+		info, found, err := rt.Inspect(ctx, clone)
+		require.NoError(t, err)
+		require.True(t, found)
+
+		return info.Networks
+	}
+
+	restart := func(e env) *Orchestrator {
+		return NewOrchestrator(e.rt, WithKongConfigDir(e.kongDir), WithStorageBaseDir(e.storageDir), WithSQLExecutor(nil))
+	}
+
+	setup := func(t *testing.T, req models.SupabaseBranchRequest) env {
+		t.Helper()
+
+		e := env{rt: NewMemoryRuntime(), kongDir: t.TempDir(), storageDir: t.TempDir()}
+		startClone(t, e.rt)
+
+		_, err := restart(e).UpWithOptions(ctx, branchID, req, StartOptions{CloneContainerName: clone})
+		require.NoError(t, err)
+
+		for _, name := range e.rt.ContainerNames() {
+			if name != clone {
+				e.companions = append(e.companions, name)
+			}
+		}
+
+		require.NotEmpty(t, e.companions)
+
+		return e
+	}
+
+	rewriteRecord := func(t *testing.T, e env, change func(rec *persistedIsolationRecord)) {
+		t.Helper()
+
+		statePath := filepath.Join(e.kongDir, isolationStateFilename)
+		raw, err := os.ReadFile(statePath)
+		require.NoError(t, err)
+
+		records := map[string]persistedIsolationRecord{}
+		require.NoError(t, json.Unmarshal(raw, &records))
+
+		rec := records[branchID]
+		change(&rec)
+		records[branchID] = rec
+
+		raw, err = json.Marshal(records)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(statePath, raw, isolationStateFilePerm))
+	}
+
+	t.Run("a record without container names removes the companions derived from its network", func(t *testing.T) {
+		e := setup(t, fullStack)
+		rewriteRecord(t, e, func(rec *persistedIsolationRecord) {
+			rec.Containers = nil
+			rec.Slug = ""
+		})
+
+		require.NoError(t, restart(e).Down(ctx, branchID))
+
+		assert.Equal(t, []string{clone}, e.rt.ContainerNames())
+		assert.False(t, e.rt.HasNetwork(internalNet))
+		assert.Equal(t, []string{"bridge"}, cloneNetworks(t, e.rt))
+	})
+
+	t.Run("a record that cannot name its companions fails and is kept", func(t *testing.T) {
+		e := setup(t, fullStack)
+		rewriteRecord(t, e, func(rec *persistedIsolationRecord) {
+			rec.Containers = nil
+			rec.Slug = ""
+			rec.InternalNetwork = ""
+		})
+
+		restarted := restart(e)
+
+		err := restarted.Down(ctx, branchID)
+		require.ErrorContains(t, err, "dblab-sb-"+branchID+"-*")
+		assert.Subset(t, e.rt.ContainerNames(), e.companions)
+		assert.NotErrorIs(t, restarted.Down(ctx, branchID), ErrStackNotFound)
+	})
+
+	t.Run("the clone stays isolated while a companion cannot be removed", func(t *testing.T) {
+		e := setup(t, fullStack)
+		e.rt.FailOnRemove[e.companions[0]] = errors.New("container is busy")
+
+		restarted := restart(e)
+
+		require.ErrorContains(t, restarted.Down(ctx, branchID), "container is busy")
+		assert.Equal(t, []string{internalNet}, cloneNetworks(t, e.rt))
+		assert.True(t, e.rt.HasNetwork(internalNet))
+
+		delete(e.rt.FailOnRemove, e.companions[0])
+
+		require.NoError(t, restarted.Down(ctx, branchID))
+		assert.Equal(t, []string{"bridge"}, cloneNetworks(t, e.rt))
+		assert.Equal(t, []string{clone}, e.rt.ContainerNames())
+	})
+
+	t.Run("a failed network restore keeps the record and a missing clone does not", func(t *testing.T) {
+		e := setup(t, fullStack)
+		e.rt.FailOnConnect[clone] = errors.New("docker unreachable")
+
+		restarted := restart(e)
+
+		require.ErrorContains(t, restarted.Down(ctx, branchID), "docker unreachable")
+		assert.True(t, e.rt.HasNetwork(internalNet))
+		assert.Equal(t, []string{internalNet}, cloneNetworks(t, e.rt))
+
+		require.NoError(t, e.rt.StopAndRemove(ctx, clone))
+		require.NoError(t, restarted.Down(ctx, branchID))
+		assert.False(t, e.rt.HasNetwork(internalNet))
+		assert.Empty(t, e.rt.ConnectedContainers("bridge"))
+		assert.ErrorIs(t, restarted.Down(ctx, branchID), ErrStackNotFound)
+	})
+
+	t.Run("removes the branch kong config, the storage overlay and the emptied state file", func(t *testing.T) {
+		e := setup(t, fullStack)
+		kongFile := filepath.Join(e.kongDir, "kong-"+branchID+".yml")
+		overlay := filepath.Join(e.storageDir, branchID)
+
+		require.FileExists(t, kongFile)
+		require.NoError(t, os.MkdirAll(overlay, overlayDirPerm))
+
+		require.NoError(t, restart(e).Down(ctx, branchID))
+
+		assert.NoFileExists(t, kongFile)
+		assert.NoDirExists(t, overlay)
+		assert.NoFileExists(t, filepath.Join(e.kongDir, isolationStateFilename))
+	})
+
+	t.Run("a record being torn down never isolates a new clone with the same name", func(t *testing.T) {
+		e := setup(t, fullStack)
+		e.rt.FailOnRemove[e.companions[0]] = errors.New("container is busy")
+
+		require.Error(t, restart(e).Down(ctx, branchID))
+		require.NoError(t, e.rt.StopAndRemove(ctx, clone))
+		startClone(t, e.rt)
+
+		restarted := restart(e)
+
+		require.NoError(t, restarted.ReapplyCloneIsolation(ctx, clone))
+		assert.Equal(t, []string{"bridge"}, cloneNetworks(t, e.rt))
+		assert.Contains(t, e.rt.ContainerNames(), e.companions[0])
+
+		_, err := restarted.UpWithOptions(ctx, branchID, fullStack, StartOptions{CloneContainerName: clone})
+		require.ErrorContains(t, err, "finish the pending teardown")
+		assert.Equal(t, []string{"bridge"}, cloneNetworks(t, e.rt))
+
+		delete(e.rt.FailOnRemove, e.companions[0])
+
+		require.NoError(t, restarted.ReapplyCloneIsolation(ctx, clone))
+		assert.Equal(t, []string{clone}, e.rt.ContainerNames())
+		assert.Equal(t, []string{"bridge"}, cloneNetworks(t, e.rt))
+		assert.False(t, e.rt.HasNetwork(internalNet))
+		assert.ErrorIs(t, restarted.Down(ctx, branchID), ErrStackNotFound)
+	})
+
+	t.Run("up finishes the stale teardown and inherits nothing from its record", func(t *testing.T) {
+		e := setup(t, fullStack)
+		e.rt.FailOnRemove[e.companions[0]] = errors.New("container is busy")
+
+		restarted := restart(e)
+
+		require.Error(t, restarted.Down(ctx, branchID))
+		require.NoError(t, e.rt.StopAndRemove(ctx, clone))
+
+		_, err := e.rt.EnsureRunning(ctx, ContainerSpec{Service: "postgres", Name: clone, Image: "postgres:18", Network: "custom"})
+		require.NoError(t, err)
+
+		delete(e.rt.FailOnRemove, e.companions[0])
+
+		_, err = restarted.UpWithOptions(ctx, branchID, fullStack, StartOptions{CloneContainerName: clone})
+		require.NoError(t, err)
+		assert.Equal(t, []string{internalNet}, cloneNetworks(t, e.rt))
+
+		require.NoError(t, restarted.Down(ctx, branchID))
+		assert.Equal(t, []string{"custom"}, cloneNetworks(t, e.rt))
+	})
+
+	t.Run("teardowns loaded from disk are retried on the first request for any clone", func(t *testing.T) {
+		e := setup(t, fullStack)
+		e.rt.FailOnRemove[e.companions[0]] = errors.New("container is busy")
+
+		require.Error(t, restart(e).Down(ctx, branchID))
+		require.NoError(t, e.rt.StopAndRemove(ctx, clone))
+		delete(e.rt.FailOnRemove, e.companions[0])
+
+		require.NoError(t, restart(e).ReapplyCloneIsolation(ctx, "unrelated-clone"))
+		assert.Empty(t, e.rt.ContainerNames())
+		assert.False(t, e.rt.HasNetwork(internalNet))
+		assert.NoFileExists(t, filepath.Join(e.kongDir, isolationStateFilename))
+	})
+
+	t.Run("a new branch does not take the slug of a persisted record", func(t *testing.T) {
+		e := setup(t, models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI, PIIIsolated: true})
+
+		status, err := restart(e).Up(ctx, "restart.teardown", models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI, PIIIsolated: true})
+		require.NoError(t, err)
+		assert.NotEqual(t, internalNet, status.InternalNetwork)
+		assert.Subset(t, e.rt.ContainerNames(), e.companions)
+	})
+}
+
+// hookedRuntime runs a test callback before each container removal and, like docker, does nothing
+// for a context that is done.
+type hookedRuntime struct {
+	*MemoryRuntime
+	beforeRemove func(name string)
+}
+
+func (h *hookedRuntime) StopAndRemove(ctx context.Context, name string) error {
+	h.beforeRemove(name)
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	return h.MemoryRuntime.StopAndRemove(ctx, name)
+}
+
+func (h *hookedRuntime) EnsureInternalNetwork(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	return h.MemoryRuntime.EnsureInternalNetwork(ctx, name)
+}
+
+type isolationEnv struct {
+	rt         *MemoryRuntime
+	kongDir    string
+	storageDir string
+}
+
+func newIsolationEnv(t *testing.T) isolationEnv {
+	t.Helper()
+
+	return isolationEnv{rt: NewMemoryRuntime(), kongDir: t.TempDir(), storageDir: t.TempDir()}
+}
+
+func (e isolationEnv) orchestrator(rt ContainerRuntime) *Orchestrator {
+	return NewOrchestrator(rt, WithKongConfigDir(e.kongDir), WithStorageBaseDir(e.storageDir), WithSQLExecutor(nil))
+}
+
+func (e isolationEnv) startClone(t *testing.T, clone string) {
+	t.Helper()
+
+	_, err := e.rt.EnsureRunning(context.Background(), ContainerSpec{Service: "postgres", Name: clone, Image: "postgres:18", Network: "bridge"})
+	require.NoError(t, err)
+}
+
+func (e isolationEnv) restartClone(t *testing.T, clone string) {
+	t.Helper()
+
+	require.NoError(t, e.rt.StopAndRemove(context.Background(), clone))
+	e.startClone(t, clone)
+}
+
+func (e isolationEnv) isolate(t *testing.T, orch *Orchestrator, branchID, clone string) error {
+	t.Helper()
+
+	_, err := orch.UpWithOptions(context.Background(), branchID,
+		models.SupabaseBranchRequest{Profile: models.SupabaseProfileAPI, PIIIsolated: true}, StartOptions{CloneContainerName: clone})
+
+	return err
+}
+
+func (e isolationEnv) cloneNetworks(t *testing.T, clone string) []string {
+	t.Helper()
+
+	info, found, err := e.rt.Inspect(context.Background(), clone)
+	require.NoError(t, err)
+	require.True(t, found)
+
+	return info.Networks
+}
+
+func (e isolationEnv) companions(branchID string) []string {
+	var names []string
+
+	for _, name := range e.rt.ContainerNames() {
+		if strings.HasPrefix(name, branchContainerPrefix(branchID)+"-") {
+			names = append(names, name)
+		}
+	}
+
+	return names
+}
+
+func (e isolationEnv) statePath() string {
+	return filepath.Join(e.kongDir, isolationStateFilename)
+}
+
+// blockStateWrites makes every rewrite of the state file fail and returns the function that lets
+// them through again.
+func (e isolationEnv) blockStateWrites(t *testing.T) func() {
+	t.Helper()
+
+	obstacle := e.statePath() + ".tmp"
+	require.NoError(t, os.Mkdir(obstacle, 0o700))
+
+	return func() { require.NoError(t, os.Remove(obstacle)) }
+}
+
+func TestSupabasePIIIsolation_PendingTeardownRetries(t *testing.T) {
+	const (
+		branchID = "gone-branch"
+		clone    = "dblab_clone_6300"
+	)
+
+	ctx := context.Background()
+	internalNet := InternalNetworkName(branchID)
+
+	testCases := []struct {
+		name    string
+		request func(t *testing.T, orch *Orchestrator)
+	}{
+		{name: "down of another branch", request: func(t *testing.T, orch *Orchestrator) {
+			require.ErrorIs(t, orch.Down(ctx, "another"), ErrStackNotFound)
+		}},
+		{name: "up of another branch", request: func(t *testing.T, orch *Orchestrator) {
+			_, err := orch.Up(ctx, "another", models.SupabaseBranchRequest{Profile: models.SupabaseProfileDB})
+			require.NoError(t, err)
+		}},
+		{name: "restart of another clone", request: func(t *testing.T, orch *Orchestrator) {
+			require.NoError(t, orch.ReapplyCloneIsolation(ctx, "another-clone"))
+		}},
+	}
+
+	for _, tc := range testCases {
+		t.Run("a teardown that failed while the engine runs is finished by "+tc.name, func(t *testing.T) {
+			e := newIsolationEnv(t)
+			e.startClone(t, clone)
+
+			require.NoError(t, e.isolate(t, e.orchestrator(e.rt), branchID, clone))
+
+			orch := e.orchestrator(e.rt)
+			companions := e.companions(branchID)
+			require.NotEmpty(t, companions)
+
+			e.rt.FailOnRemove[companions[0]] = errors.New("container is busy")
+			require.ErrorContains(t, orch.Down(ctx, branchID), "container is busy")
+			require.NoError(t, e.rt.StopAndRemove(ctx, clone))
+
+			tc.request(t, orch)
+			assert.NotEmpty(t, e.companions(branchID))
+
+			delete(e.rt.FailOnRemove, companions[0])
+
+			tc.request(t, orch)
+			assert.Empty(t, e.companions(branchID))
+			assert.False(t, e.rt.HasNetwork(internalNet))
+			assert.NoFileExists(t, e.statePath())
+		})
+	}
+
+	t.Run("a teardown that fails is not run again within the same request", func(t *testing.T) {
+		e := newIsolationEnv(t)
+		e.startClone(t, clone)
+
+		removals := map[string]int{}
+		rt := &hookedRuntime{MemoryRuntime: e.rt, beforeRemove: func(name string) { removals[name]++ }}
+
+		require.NoError(t, e.isolate(t, e.orchestrator(e.rt), branchID, clone))
+
+		orch := e.orchestrator(rt)
+		busy := e.companions(branchID)[0]
+		e.rt.FailOnRemove[busy] = errors.New("container is busy")
+
+		require.Error(t, orch.Down(ctx, branchID))
+		assert.Equal(t, 1, removals[busy])
+
+		require.Error(t, orch.Down(ctx, branchID))
+		assert.Equal(t, 2, removals[busy])
+
+		_, err := orch.UpWithOptions(ctx, branchID, models.SupabaseBranchRequest{Profile: models.SupabaseProfileDB}, StartOptions{})
+		require.ErrorContains(t, err, "finish the pending teardown")
+		assert.Equal(t, 3, removals[busy])
+
+		require.ErrorContains(t, e.isolate(t, orch, "next-branch", clone), `finish the pending teardown of branch "`+branchID+`"`)
+		assert.Equal(t, 4, removals[busy])
+	})
+
+	t.Run("teardowns are not retried once the request context is done", func(t *testing.T) {
+		e := newIsolationEnv(t)
+		e.startClone(t, clone)
+
+		require.NoError(t, e.isolate(t, e.orchestrator(e.rt), branchID, clone))
+
+		orch := e.orchestrator(e.rt)
+		busy := e.companions(branchID)[0]
+		e.rt.FailOnRemove[busy] = errors.New("container is busy")
+		require.Error(t, orch.Down(ctx, branchID))
+		delete(e.rt.FailOnRemove, busy)
+
+		done, cancel := context.WithCancel(ctx)
+		cancel()
+
+		require.ErrorIs(t, orch.Down(done, "another"), ErrStackNotFound)
+		assert.Equal(t, []string{busy}, e.companions(branchID))
+
+		require.ErrorIs(t, orch.Down(ctx, "another"), ErrStackNotFound)
+		assert.Empty(t, e.companions(branchID))
+		assert.False(t, e.rt.HasNetwork(internalNet))
+	})
+
+	t.Run("a restarted clone is isolated before the teardowns of other branches spend the deadline", func(t *testing.T) {
+		const (
+			liveBranch = "live-branch"
+			liveClone  = "dblab_clone_6301"
+		)
+
+		e := newIsolationEnv(t)
+		e.startClone(t, clone)
+		e.startClone(t, liveClone)
+
+		orch := e.orchestrator(e.rt)
+		require.NoError(t, e.isolate(t, orch, branchID, clone))
+		require.NoError(t, e.isolate(t, orch, liveBranch, liveClone))
+
+		busy := e.companions(branchID)[0]
+		e.rt.FailOnRemove[busy] = errors.New("container is busy")
+		require.Error(t, e.orchestrator(e.rt).Down(ctx, branchID))
+		delete(e.rt.FailOnRemove, busy)
+
+		e.restartClone(t, liveClone)
+
+		deadline, spend := context.WithCancel(ctx)
+		defer spend()
+
+		restarted := e.orchestrator(&hookedRuntime{MemoryRuntime: e.rt, beforeRemove: func(name string) {
+			if name == busy {
+				spend()
+			}
+		}})
+
+		require.NoError(t, restarted.ReapplyCloneIsolation(deadline, liveClone))
+		assert.Equal(t, []string{InternalNetworkName(liveBranch)}, e.cloneNetworks(t, liveClone))
+		assert.Contains(t, e.rt.ContainerNames(), busy)
+
+		require.NoError(t, restarted.ReapplyCloneIsolation(ctx, liveClone))
+		assert.Empty(t, e.companions(branchID))
+		assert.False(t, e.rt.HasNetwork(internalNet))
+	})
+
+	t.Run("up refuses a clone that an unfinished teardown of another branch still names", func(t *testing.T) {
+		const nextBranch = "next-branch"
+
+		e := newIsolationEnv(t)
+		e.startClone(t, clone)
+
+		require.NoError(t, e.isolate(t, e.orchestrator(e.rt), branchID, clone))
+
+		orch := e.orchestrator(e.rt)
+		busy := e.companions(branchID)[0]
+		e.rt.FailOnRemove[busy] = errors.New("container is busy")
+		require.Error(t, orch.Down(ctx, branchID))
+
+		require.ErrorContains(t, e.isolate(t, orch, nextBranch, clone), `finish the pending teardown of branch "`+branchID+`"`)
+		assert.Empty(t, e.companions(nextBranch))
+
+		delete(e.rt.FailOnRemove, busy)
+
+		require.NoError(t, e.isolate(t, orch, nextBranch, clone))
+		require.ErrorIs(t, orch.Down(ctx, "another"), ErrStackNotFound)
+		assert.Equal(t, []string{InternalNetworkName(nextBranch)}, e.cloneNetworks(t, clone))
+	})
+}
+
+func TestSupabasePIIIsolation_PersistedTeardownOfChangedClone(t *testing.T) {
+	const (
+		branchID = "changed-clone"
+		clone    = "dblab_clone_6400"
+	)
+
+	ctx := context.Background()
+	internalNet := InternalNetworkName(branchID)
+
+	setup := func(t *testing.T) (isolationEnv, *Orchestrator) {
+		t.Helper()
+
+		e := newIsolationEnv(t)
+		e.startClone(t, clone)
+		require.NoError(t, e.isolate(t, e.orchestrator(e.rt), branchID, clone))
+
+		return e, e.orchestrator(e.rt)
+	}
+
+	t.Run("a clone removed while its networks are restored does not fail the teardown", func(t *testing.T) {
+		e, restarted := setup(t)
+		e.rt.VanishOnConnect[clone] = true
+
+		require.NoError(t, restarted.Down(ctx, branchID))
+		assert.Empty(t, e.rt.ContainerNames())
+		assert.False(t, e.rt.HasNetwork(internalNet))
+		assert.ErrorIs(t, restarted.Down(ctx, branchID), ErrStackNotFound)
+	})
+
+	t.Run("a restore that fails for a clone that still exists keeps the record", func(t *testing.T) {
+		e, restarted := setup(t)
+		e.rt.FailOnDisconnect[clone] = errors.New("docker unreachable")
+
+		require.ErrorContains(t, restarted.Down(ctx, branchID), "docker unreachable")
+		assert.True(t, e.rt.HasNetwork(internalNet))
+		assert.NotErrorIs(t, restarted.Down(ctx, branchID), ErrStackNotFound)
+	})
+
+	t.Run("a container that is not on the internal network is left alone", func(t *testing.T) {
+		e, restarted := setup(t)
+
+		busy := e.companions(branchID)[0]
+		e.rt.FailOnRemove[busy] = errors.New("container is busy")
+		require.Error(t, restarted.Down(ctx, branchID))
+		delete(e.rt.FailOnRemove, busy)
+
+		require.NoError(t, e.rt.StopAndRemove(ctx, clone))
+
+		_, err := e.rt.EnsureRunning(ctx, ContainerSpec{Service: "postgres", Name: clone, Image: "postgres:18", Network: "custom"})
+		require.NoError(t, err)
+
+		require.NoError(t, restarted.Down(ctx, branchID))
+		assert.Equal(t, []string{"custom"}, e.cloneNetworks(t, clone))
+		assert.Empty(t, e.rt.ConnectedContainers("bridge"))
+		assert.False(t, e.rt.HasNetwork(internalNet))
+	})
+
+	t.Run("a branch file that cannot be removed keeps the record", func(t *testing.T) {
+		e, restarted := setup(t)
+		kongFile := filepath.Join(e.kongDir, "kong-"+branchID+".yml")
+
+		require.NoError(t, os.Remove(kongFile))
+		require.NoError(t, os.MkdirAll(filepath.Join(kongFile, "occupied"), 0o700))
+
+		require.ErrorContains(t, restarted.Down(ctx, branchID), "remove branch kong config")
+		assert.FileExists(t, e.statePath())
+
+		require.NoError(t, os.RemoveAll(kongFile))
+
+		require.NoError(t, restarted.Down(ctx, branchID))
+		assert.ErrorIs(t, restarted.Down(ctx, branchID), ErrStackNotFound)
+	})
+}
+
+func TestSupabasePIIIsolation_StateThatCannotBeSaved(t *testing.T) {
+	const (
+		branchID = "unsaved-state"
+		clone    = "dblab_clone_6500"
+	)
+
+	ctx := context.Background()
+	internalNet := InternalNetworkName(branchID)
+
+	readRecords := func(t *testing.T, e isolationEnv) map[string]persistedIsolationRecord {
+		t.Helper()
+
+		raw, err := os.ReadFile(e.statePath())
+		require.NoError(t, err)
+
+		records := map[string]persistedIsolationRecord{}
+		require.NoError(t, json.Unmarshal(raw, &records))
+
+		return records
+	}
+
+	t.Run("up fails and leaves no stack behind", func(t *testing.T) {
+		e := newIsolationEnv(t)
+		e.startClone(t, clone)
+		require.NoError(t, e.rt.EnsureNetwork(ctx, "custom"))
+		require.NoError(t, e.rt.ConnectContainerToNetwork(ctx, clone, "custom", []string{"pg"}))
+		e.blockStateWrites(t)
+
+		orch := e.orchestrator(e.rt)
+
+		require.ErrorContains(t, e.isolate(t, orch, branchID, clone), "persist the pii isolation")
+		assert.Equal(t, []string{clone}, e.rt.ContainerNames())
+		assert.Equal(t, []string{"bridge", "custom"}, e.cloneNetworks(t, clone))
+		aliases, attached := e.rt.NetworkAliasesFor("custom", clone)
+		assert.True(t, attached)
+		assert.Equal(t, []string{"pg"}, aliases)
+		assert.False(t, e.rt.HasNetwork(internalNet))
+		assert.NoFileExists(t, filepath.Join(e.kongDir, "kong-"+branchID+".yml"))
+		assert.NoFileExists(t, e.statePath())
+
+		_, err := orch.Status(ctx, branchID)
+		assert.ErrorIs(t, err, ErrStackNotFound)
+		assert.ErrorIs(t, orch.Down(ctx, branchID), ErrStackNotFound)
+	})
+
+	upAgain := []struct {
+		name    string
+		profile models.SupabaseProfile
+		restart bool
+	}{
+		{name: "a repeated up of a registered stack", profile: models.SupabaseProfileAPI},
+		{name: "a profile switch of a registered stack", profile: models.SupabaseProfileFull},
+		{name: "an up after a restart of a stack known from its record", profile: models.SupabaseProfileAPI, restart: true},
+	}
+
+	for _, tc := range upAgain {
+		t.Run(tc.name+" that cannot save leaves the stack as it was", func(t *testing.T) {
+			e := newIsolationEnv(t)
+			e.startClone(t, clone)
+
+			orch := e.orchestrator(e.rt)
+			require.NoError(t, e.isolate(t, orch, branchID, clone))
+
+			if tc.restart {
+				orch = e.orchestrator(e.rt)
+			}
+
+			companions := e.companions(branchID)
+			saved, err := os.ReadFile(e.statePath())
+			require.NoError(t, err)
+
+			unblock := e.blockStateWrites(t)
+
+			_, err = orch.UpWithOptions(ctx, branchID, models.SupabaseBranchRequest{Profile: tc.profile, PIIIsolated: true},
+				StartOptions{CloneContainerName: clone})
+			require.ErrorContains(t, err, "persist the pii isolation")
+			assert.Equal(t, companions, e.companions(branchID))
+			assert.Equal(t, []string{internalNet}, e.cloneNetworks(t, clone))
+			assert.True(t, e.rt.HasNetwork(internalNet))
+			assert.FileExists(t, filepath.Join(e.kongDir, "kong-"+branchID+".yml"))
+
+			onDisk, err := os.ReadFile(e.statePath())
+			require.NoError(t, err)
+			assert.Equal(t, saved, onDisk)
+
+			if !tc.restart {
+				status, err := orch.Status(ctx, branchID)
+				require.NoError(t, err)
+				assert.Equal(t, "running", status.State)
+			}
+
+			unblock()
+
+			require.NoError(t, orch.Down(ctx, branchID))
+			assert.Empty(t, e.companions(branchID))
+			assert.Equal(t, []string{"bridge"}, e.cloneNetworks(t, clone))
+			assert.False(t, e.rt.HasNetwork(internalNet))
+		})
+	}
+
+	t.Run("down after a restart removes nothing until the teardown mark is on disk", func(t *testing.T) {
+		e := newIsolationEnv(t)
+		e.startClone(t, clone)
+		require.NoError(t, e.isolate(t, e.orchestrator(e.rt), branchID, clone))
+
+		companions := e.companions(branchID)
+		restarted := e.orchestrator(e.rt)
+		unblock := e.blockStateWrites(t)
+
+		for range 2 {
+			require.ErrorContains(t, restarted.Down(ctx, branchID), "record the teardown")
+			assert.Equal(t, companions, e.companions(branchID))
+			assert.Equal(t, []string{internalNet}, e.cloneNetworks(t, clone))
+			assert.False(t, readRecords(t, e)[branchID].TearingDown)
+		}
+
+		e.restartClone(t, clone)
+		require.NoError(t, restarted.ReapplyCloneIsolation(ctx, clone))
+		assert.Equal(t, []string{"bridge"}, e.cloneNetworks(t, clone))
+
+		unblock()
+
+		require.NoError(t, restarted.Down(ctx, branchID))
+		assert.Empty(t, e.companions(branchID))
+		assert.False(t, e.rt.HasNetwork(internalNet))
+		assert.NoFileExists(t, e.statePath())
+	})
+
+	t.Run("a restarted clone is isolated and the failed save is not an error", func(t *testing.T) {
+		e := newIsolationEnv(t)
+		e.startClone(t, clone)
+
+		orch := e.orchestrator(e.rt)
+		require.NoError(t, e.isolate(t, orch, branchID, clone))
+
+		e.blockStateWrites(t)
+		e.restartClone(t, clone)
+
+		require.NoError(t, orch.ReapplyCloneIsolation(ctx, clone))
+		assert.Equal(t, []string{internalNet}, e.cloneNetworks(t, clone))
+	})
+
+	t.Run("a removed stack whose record cannot be dropped stays a pending teardown", func(t *testing.T) {
+		const (
+			keptBranch = "kept-branch"
+			keptClone  = "dblab_clone_6501"
+		)
+
+		e := newIsolationEnv(t)
+		e.startClone(t, clone)
+		e.startClone(t, keptClone)
+
+		var unblock func()
+
+		orch := e.orchestrator(&hookedRuntime{MemoryRuntime: e.rt, beforeRemove: func(string) {
+			if unblock == nil {
+				unblock = e.blockStateWrites(t)
+			}
+		}})
+		require.NoError(t, e.isolate(t, orch, branchID, clone))
+		require.NoError(t, e.isolate(t, orch, keptBranch, keptClone))
+
+		require.ErrorContains(t, orch.Down(ctx, branchID), "drop the isolation record")
+		assert.Empty(t, e.companions(branchID))
+		assert.True(t, readRecords(t, e)[branchID].TearingDown)
+
+		e.restartClone(t, clone)
+
+		restarted := e.orchestrator(e.rt)
+		require.NoError(t, restarted.ReapplyCloneIsolation(ctx, clone))
+		assert.Equal(t, []string{"bridge"}, e.cloneNetworks(t, clone))
+
+		unblock()
+
+		require.ErrorIs(t, restarted.Down(ctx, "another"), ErrStackNotFound)
+		assert.NotContains(t, readRecords(t, e), branchID)
+		assert.Contains(t, readRecords(t, e), keptBranch)
+		assert.ErrorIs(t, restarted.Down(ctx, branchID), ErrStackNotFound)
+	})
+
+	t.Run("a save that fails for one stack does not hold up a teardown whose mark is on disk", func(t *testing.T) {
+		const (
+			nextBranch = "next-branch"
+			nextClone  = "dblab_clone_6502"
+		)
+
+		e := newIsolationEnv(t)
+		e.startClone(t, clone)
+		e.startClone(t, nextClone)
+		require.NoError(t, e.isolate(t, e.orchestrator(e.rt), branchID, clone))
+
+		orch := e.orchestrator(e.rt)
+		busy := e.companions(branchID)[0]
+		e.rt.FailOnRemove[busy] = errors.New("container is busy")
+		require.Error(t, orch.Down(ctx, branchID))
+		delete(e.rt.FailOnRemove, busy)
+
+		e.blockStateWrites(t)
+
+		require.ErrorContains(t, e.isolate(t, orch, nextBranch, nextClone), "persist the pii isolation")
+		assert.Empty(t, e.companions(branchID))
+		assert.Equal(t, []string{"bridge"}, e.cloneNetworks(t, clone))
+		assert.False(t, e.rt.HasNetwork(internalNet))
+		assert.NoFileExists(t, e.statePath())
+	})
+
+	t.Run("down records the teardown on disk before it removes anything", func(t *testing.T) {
+		e := newIsolationEnv(t)
+		e.startClone(t, clone)
+
+		var (
+			firstRemoved string
+			markedFirst  bool
+		)
+
+		orch := e.orchestrator(&hookedRuntime{MemoryRuntime: e.rt, beforeRemove: func(name string) {
+			if firstRemoved == "" {
+				firstRemoved = name
+				markedFirst = readRecords(t, e)[branchID].TearingDown
+				e.rt.FailOnRemove[name] = errors.New("engine stopped")
+			}
+		}})
+		require.NoError(t, e.isolate(t, orch, branchID, clone))
+
+		require.ErrorContains(t, orch.Down(ctx, branchID), "engine stopped")
+		assert.True(t, markedFirst)
+		assert.True(t, readRecords(t, e)[branchID].TearingDown)
+
+		e.restartClone(t, clone)
+
+		restarted := e.orchestrator(e.rt)
+		require.NoError(t, restarted.ReapplyCloneIsolation(ctx, clone))
+		assert.Equal(t, []string{"bridge"}, e.cloneNetworks(t, clone))
+		assert.Equal(t, []string{firstRemoved}, e.companions(branchID))
+
+		delete(e.rt.FailOnRemove, firstRemoved)
+
+		require.ErrorIs(t, restarted.Down(ctx, "another"), ErrStackNotFound)
+		assert.Empty(t, e.companions(branchID))
+		assert.Equal(t, []string{"bridge"}, e.cloneNetworks(t, clone))
+		assert.False(t, e.rt.HasNetwork(internalNet))
+		assert.NoFileExists(t, e.statePath())
+	})
+
+	t.Run("down removes nothing while the teardown mark cannot be saved", func(t *testing.T) {
+		e := newIsolationEnv(t)
+		e.startClone(t, clone)
+
+		orch := e.orchestrator(e.rt)
+		require.NoError(t, e.isolate(t, orch, branchID, clone))
+
+		companions := e.companions(branchID)
+		unblock := e.blockStateWrites(t)
+
+		require.ErrorContains(t, orch.Down(ctx, branchID), "record the teardown")
+		assert.Equal(t, companions, e.companions(branchID))
+		assert.Equal(t, []string{internalNet}, e.cloneNetworks(t, clone))
+		assert.FileExists(t, filepath.Join(e.kongDir, "kong-"+branchID+".yml"))
+		assert.False(t, readRecords(t, e)[branchID].TearingDown)
+
+		unblock()
+
+		require.ErrorIs(t, orch.Down(ctx, "another"), ErrStackNotFound)
+		assert.Equal(t, companions, e.companions(branchID))
+
+		status, err := orch.Status(ctx, branchID)
+		require.NoError(t, err)
+		assert.Equal(t, "running", status.State)
+
+		require.NoError(t, orch.Down(ctx, branchID))
+		assert.Empty(t, e.companions(branchID))
+		assert.Equal(t, []string{"bridge"}, e.cloneNetworks(t, clone))
+		assert.NoFileExists(t, e.statePath())
 	})
 }

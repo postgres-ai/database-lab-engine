@@ -402,7 +402,7 @@ func (s *Server) destroySnapshotByID(snapshotID string, force bool) error {
 		}
 
 		s.getGovernance().onCloneDestroyed(cloneID)
-		s.cleanupSupabaseStackForClone(context.Background(), cloneID)
+		s.cleanupSupabaseStackForClone(cloneID)
 	}
 
 	if !force {
@@ -927,7 +927,7 @@ func (s *Server) destroyClone(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.getGovernance().onCloneDestroyed(cloneID)
-	s.cleanupSupabaseStackForClone(r.Context(), cloneID)
+	s.cleanupSupabaseStackForClone(cloneID)
 
 	s.tm.SendEvent(context.Background(), telemetry.CloneDestroyedEvent, telemetry.CloneDestroyed{
 		ID: util.HashID(cloneID),

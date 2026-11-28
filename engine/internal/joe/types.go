@@ -157,11 +157,10 @@ type ResetResponse struct {
 
 // FormatResponse holds formatted text, summary metrics, and buffers-first plan tree.
 type FormatResponse struct {
-	PlanText     string        `json:"plan_text"`
-	StatsText    string        `json:"stats_text,omitempty"`
-	Summary      PlanSummary   `json:"summary"`
-	Tree         *PlanTreeNode `json:"tree"`
-	FallbackUsed bool          `json:"fallback_used,omitempty"`
+	PlanText  string        `json:"plan_text"`
+	StatsText string        `json:"stats_text,omitempty"`
+	Summary   PlanSummary   `json:"summary"`
+	Tree      *PlanTreeNode `json:"tree"`
 }
 
 // PlanSummary summarizes timing and buffer usage for an explain plan.

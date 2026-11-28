@@ -769,7 +769,7 @@ func BuildStackSpecWithOptions(
 		},
 	}
 
-	branchPrefix := fmt.Sprintf("dblab-sb-%s", slug)
+	branchPrefix := branchContainerPrefix(slug)
 	routePrefix := fmt.Sprintf("/b/%s", slug)
 
 	baseLabels := func(service string, shared bool) map[string]string {
@@ -1085,6 +1085,15 @@ func BuildStackSpecWithOptions(
 	return spec, nil
 }
 
+// branchContainerPrefix returns the name prefix shared by the containers a branch owns.
+func branchContainerPrefix(slug string) string {
+	return fmt.Sprintf("dblab-sb-%s", slug)
+}
+
+func previewAppContainerName(branchPrefix string) string {
+	return branchPrefix + "-" + ServicePreviewApp
+}
+
 func buildPreviewAppContainerSpec(
 	branchID, branchPrefix, network, dbConnStr, supabaseURL, image string,
 	userEnv map[string]string,
@@ -1102,7 +1111,7 @@ func buildPreviewAppContainerSpec(
 		memMB = MemLimitPreviewAppDefaultMB
 	}
 
-	appName := branchPrefix + "-" + ServicePreviewApp
+	appName := previewAppContainerName(branchPrefix)
 
 	env := make(map[string]string, len(userEnv)+previewAppInjectedEnvCount)
 	for k, v := range userEnv {

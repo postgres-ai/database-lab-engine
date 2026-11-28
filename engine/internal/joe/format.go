@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"strings"
 
-	"gitlab.com/postgres-ai/database-lab/v3/joe/pkg/pgexplain"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -19,26 +18,21 @@ const (
 	jsonArrayWrapOverhead = 2
 )
 
-// FormatPlanJSON parses raw Postgres explain (format json) output, renders human-readable plan
-// text using pgexplain (with a safe generic fallback when JSON structure varies), computes
-// summary metrics, and builds a buffers-first plan tree.
+// FormatPlanJSON parses raw Postgres explain (format json) output using a pure Apache-2.0
+// parser/renderer (with zero AGPL dependencies), computes summary metrics, and builds a
+// buffers-first plan tree.
 func FormatPlanJSON(raw []byte) (*FormatResponse, error) {
 	normalized, err := normalizeExplainJSONBytes(raw)
 	if err != nil {
 		return nil, err
 	}
 
-	ex, pgErr := pgexplain.NewExplain(string(normalized))
-	if pgErr == nil && ex != nil && ex.Plan.NodeType != "" {
-		return buildFromPGExplain(ex), nil
+	resp, parseErr := buildNativeFormat(normalized)
+	if parseErr != nil {
+		return nil, models.New(models.ErrCodeBadRequest, fmt.Sprintf("failed to parse explain json: %v", parseErr))
 	}
 
-	fallbackResp, fbErr := buildFallbackFormat(normalized)
-	if fbErr != nil {
-		return nil, models.New(models.ErrCodeBadRequest, fmt.Sprintf("failed to parse explain json: %v", fbErr))
-	}
-
-	return fallbackResp, nil
+	return resp, nil
 }
 
 // normalizeExplainJSONBytes accepts a JSON array, single explain object, or JSON-encoded string
@@ -82,49 +76,6 @@ func normalizeExplainJSONBytes(raw []byte) ([]byte, error) {
 	return trimmed, nil
 }
 
-func buildFromPGExplain(ex *pgexplain.Explain) *FormatResponse {
-	tree := buildTreeFromPGPlan(&ex.Plan)
-	summary := summaryFromPGExplain(ex, &tree)
-
-	return &FormatResponse{
-		PlanText:  ex.RenderPlanText(),
-		StatsText: strings.TrimSpace(ex.RenderStats()),
-		Summary:   summary,
-		Tree:      &tree,
-	}
-}
-
-func summaryFromPGExplain(ex *pgexplain.Explain, root *PlanTreeNode) PlanSummary {
-	summary := PlanSummary{
-		ExecutionTimeMS:     ex.ExecutionTime,
-		PlanningTimeMS:      ex.PlanningTime,
-		TotalTimeMS:         ex.PlanningTime + ex.ExecutionTime,
-		SharedHitBlocks:     ex.SharedHitBlocks,
-		SharedReadBlocks:    ex.SharedReadBlocks,
-		SharedDirtiedBlocks: ex.SharedDirtiedBlocks,
-		SharedWrittenBlocks: ex.SharedWrittenBlocks,
-		TempReadBlocks:      ex.TempReadBlocks,
-		TempWrittenBlocks:   ex.TempWrittenBlocks,
-		LocalHitBlocks:      ex.LocalHitBlocks,
-		LocalReadBlocks:     ex.LocalReadBlocks,
-		LocalDirtiedBlocks:  ex.LocalDirtiedBlocks,
-		LocalWrittenBlocks:  ex.LocalWrittenBlocks,
-		ActualRows:          ex.ActualRows,
-		TotalCost:           ex.Plan.TotalCost,
-		ContainsSeqScan:     ex.ContainsSeqScan,
-	}
-
-	// If root buffers are all zero (e.g., synthetic test plans that set buffers only on leaf nodes),
-	// fall back to summing child subtree totals.
-	if summary.totalBlocks() == 0 && root != nil {
-		addChildLeafBuffers(&summary, root)
-	}
-
-	summary.TotalBufferBlocks = summary.totalBlocks()
-
-	return summary
-}
-
 func (s *PlanSummary) totalBlocks() uint64 {
 	return s.SharedHitBlocks + s.SharedReadBlocks + s.SharedDirtiedBlocks + s.SharedWrittenBlocks +
 		s.LocalHitBlocks + s.LocalReadBlocks + s.LocalDirtiedBlocks + s.LocalWrittenBlocks +
@@ -154,82 +105,47 @@ func addChildLeafBuffers(summary *PlanSummary, node *PlanTreeNode) {
 	}
 }
 
-func buildTreeFromPGPlan(plan *pgexplain.Plan) PlanTreeNode {
-	children := make([]PlanTreeNode, 0, len(plan.Plans))
+func formatBufferSummaryStats(summary PlanSummary, ioReadMS, ioWriteMS *float64) string {
+	var b strings.Builder
 
-	var (
-		childSharedSum uint64
-		childTempSum   uint64
-		childTimeSum   float64
-	)
+	fmt.Fprintf(&b, "Time: %.3f ms (planning: %.3f ms, execution: %.3f ms)\n",
+		summary.TotalTimeMS, summary.PlanningTimeMS, summary.ExecutionTimeMS)
+	fmt.Fprintf(&b, "Shared buffers: hit=%d read=%d dirtied=%d written=%d",
+		summary.SharedHitBlocks, summary.SharedReadBlocks,
+		summary.SharedDirtiedBlocks, summary.SharedWrittenBlocks)
 
-	for i := range plan.Plans {
-		child := buildTreeFromPGPlan(&plan.Plans[i])
-		childSharedSum += child.Buffers.TotalShared
-		childTempSum += child.Buffers.TotalTemp
-		childTimeSum += child.ActualTimeMS
-		children = append(children, child)
+	if summary.TempReadBlocks > 0 || summary.TempWrittenBlocks > 0 {
+		fmt.Fprintf(&b, "\nTemp buffers: read=%d written=%d", summary.TempReadBlocks, summary.TempWrittenBlocks)
 	}
 
-	totalShared := plan.SharedHitBlocks + plan.SharedReadBlocks + plan.SharedDirtiedBlocks + plan.SharedWrittenBlocks
-	totalTemp := plan.TempReadBlocks + plan.TempWrittenBlocks
-
-	exclusiveShared := uint64(0)
-	if totalShared > childSharedSum {
-		exclusiveShared = totalShared - childSharedSum
+	if summary.LocalHitBlocks > 0 || summary.LocalReadBlocks > 0 ||
+		summary.LocalDirtiedBlocks > 0 || summary.LocalWrittenBlocks > 0 {
+		fmt.Fprintf(&b, "\nLocal buffers: hit=%d read=%d dirtied=%d written=%d",
+			summary.LocalHitBlocks, summary.LocalReadBlocks,
+			summary.LocalDirtiedBlocks, summary.LocalWrittenBlocks)
 	}
 
-	exclusiveTemp := uint64(0)
-	if totalTemp > childTempSum {
-		exclusiveTemp = totalTemp - childTempSum
+	if hasPositiveIOTiming(ioReadMS, ioWriteMS) {
+		readVal := 0.0
+		if ioReadMS != nil {
+			readVal = *ioReadMS
+		}
+
+		writeVal := 0.0
+		if ioWriteMS != nil {
+			writeVal = *ioWriteMS
+		}
+
+		fmt.Fprintf(&b, "\nI/O Timings: read=%.3f ms, write=%.3f ms", readVal, writeVal)
 	}
 
-	loops := plan.ActualLoops
-	if loops == 0 {
-		loops = 1
+	return b.String()
+}
+
+func hasPositiveIOTiming(readMS, writeMS *float64) bool {
+	if readMS != nil && *readMS > 0 {
+		return true
 	}
 
-	actualTime := plan.ActualTotalTime * float64(loops)
-	exclusiveTime := actualTime - childTimeSum
-
-	if exclusiveTime < 0 {
-		exclusiveTime = 0
-	}
-
-	return PlanTreeNode{
-		NodeType:     string(plan.NodeType),
-		RelationName: plan.RelationName,
-		IndexName:    plan.IndexName,
-		Alias:        plan.Alias,
-		SubplanName:  plan.SubplanName,
-		Buffers: BufferMetrics{
-			SharedHit:       plan.SharedHitBlocks,
-			SharedRead:      plan.SharedReadBlocks,
-			SharedDirtied:   plan.SharedDirtiedBlocks,
-			SharedWritten:   plan.SharedWrittenBlocks,
-			LocalHit:        plan.LocalHitBlocks,
-			LocalRead:       plan.LocalReadBlocks,
-			LocalDirtied:    plan.LocalDirtiedBlocks,
-			LocalWritten:    plan.LocalWrittenBlocks,
-			TempRead:        plan.TempReadBlocks,
-			TempWritten:     plan.TempWrittenBlocks,
-			TotalShared:     totalShared,
-			ExclusiveShared: exclusiveShared,
-			TotalTemp:       totalTemp,
-			ExclusiveTemp:   exclusiveTemp,
-		},
-		ActualTimeMS:        actualTime,
-		ExclusiveTimeMS:     exclusiveTime,
-		ActualRows:          plan.ActualRows,
-		PlanRows:            plan.PlanRows,
-		ActualLoops:         plan.ActualLoops,
-		StartupCost:         plan.StartupCost,
-		TotalCost:           plan.TotalCost,
-		Filter:              plan.Filter,
-		IndexCond:           plan.IndexCondition,
-		RowsRemovedByFilter: plan.RowsRemovedByFilter,
-		IOReadTimeMS:        plan.IOReadTime,
-		IOWriteTimeMS:       plan.IOWriteTime,
-		Children:            children,
-	}
+	return writeMS != nil && *writeMS > 0
 }

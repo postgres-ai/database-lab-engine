@@ -119,10 +119,13 @@ func (c *Base) RecoverInterruptedRewinds(ctx context.Context) {
 			continue
 		}
 
-		c.setCloneStatus(w.Clone.ID, models.Status{
-			Code:    models.StatusWarning,
-			Message: cloneMessageRewindRecovered,
-		})
+		restartErr := c.notifyCloneRestarted(ctx, w.Clone.ID)
+		if restartErr != nil {
+			log.Errf("failed to restore the state of recovered clone %s: %v", w.Clone.ID, restartErr)
+		}
+
+		recovered := models.Status{Code: models.StatusWarning, Message: cloneMessageRewindRecovered}
+		c.setCloneStatus(w.Clone.ID, restartedCloneStatus(recovered, restartErr))
 		c.SaveClonesState()
 	}
 }
@@ -460,7 +463,12 @@ func (c *Base) RewindCheckpoint(ctx context.Context, cloneID, name string) (*mod
 		return nil, fmt.Errorf("failed to rewind clone: %w", err)
 	}
 
-	status := models.Status{Code: models.StatusOK, Message: models.CloneMessageOK}
+	restartErr := c.notifyCloneRestarted(ctx, cloneID)
+	if restartErr != nil {
+		log.Errf("failed to restore the state of rewound clone %s: %v", cloneID, restartErr)
+	}
+
+	status := restartedCloneStatus(models.Status{Code: models.StatusOK, Message: models.CloneMessageOK}, restartErr)
 	c.setCloneStatus(cloneID, status)
 	c.SaveClonesState()
 

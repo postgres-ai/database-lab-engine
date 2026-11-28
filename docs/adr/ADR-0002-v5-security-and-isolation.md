@@ -62,7 +62,7 @@ A clone holds real users, with masked but working rows in `auth.users`, so a tes
 - In a Supabase stack, GoTrue sends mail to the inbox of the stack. There is no relay to the outside.
 - `pg_net` and database webhooks are blocked or captured by default.
 - A stack has its own JWT secret and keys. A token minted with `auth-as` is valid for that stack only and expires.
-- The engine does not build a general egress filter for clone containers, because an IP allow-list breaks on CDN addresses and sandboxes for application code already exist. We cover the side effects DBLab itself creates.
+- In `piiIsolated` mode, the engine attaches the branch clone container to a per-branch `internal: true` Docker network and detaches all non-internal networks (such as `bridge`), keeping internal engine networks (`dle_network_*`, `internal: true`) attached. While isolated, the clone has no external egress and its published host TCP port is unbound (engine health checks and superuser Joe reach it over its Unix socket, and companion containers reach it over the internal Docker DNS alias). The engine persists the detached networks so `Down` reconnects them after a restart, and re-applies isolation automatically whenever a clone container is recreated by reset, checkpoint rewind, or upgrade. Outside `piiIsolated` mode, the engine does not build a general IP egress filter for clone containers.
 
 Open: all of Rule 3 lands with the Supabase companion module.
 

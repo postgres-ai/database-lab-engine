@@ -6,6 +6,7 @@ package cloning
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -675,4 +676,140 @@ func TestGetSocketConnStr(t *testing.T) {
 			assert.Equal(t, "postgres", cfg.Database)
 		})
 	}
+}
+
+func TestRestartedCloneStatus(t *testing.T) {
+	cause := errors.New("network detach failed")
+	ok := models.Status{Code: models.StatusOK, Message: models.CloneMessageOK}
+	warning := models.Status{Code: models.StatusWarning, Message: "Rewind was interrupted."}
+	fatal := models.Status{Code: models.StatusFatal, Message: "container is gone"}
+	incomplete := cloneMessageRestartIncomplete + " Cause: network detach failed"
+
+	testCases := []struct {
+		name   string
+		status models.Status
+		err    error
+		want   models.Status
+	}{
+		{name: "no error keeps the status", status: ok, want: ok},
+		{name: "ok turns into a warning", status: ok, err: cause, want: models.Status{Code: models.StatusWarning, Message: incomplete}},
+		{name: "warning keeps its message", status: warning, err: cause,
+			want: models.Status{Code: models.StatusWarning, Message: "Rewind was interrupted. " + incomplete}},
+		{name: "fatal clone is not running and stays fatal", status: fatal, err: cause, want: fatal},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, restartedCloneStatus(tc.status, tc.err))
+		})
+	}
+}
+
+func TestSetOnCloneRestartedDeliversPendingRestarts(t *testing.T) {
+	newBase := func() *Base {
+		return &Base{clones: map[string]*CloneWrapper{
+			"c1": {Clone: &models.Clone{ID: "c1", Status: models.Status{Code: models.StatusOK, Message: models.CloneMessageOK}}},
+			"c2": {Clone: &models.Clone{ID: "c2", Status: models.Status{Code: models.StatusWarning, Message: "Recovered."}}},
+		}}
+	}
+
+	t.Run("restarts reported before registration are delivered once", func(t *testing.T) {
+		base := newBase()
+		require.NoError(t, base.notifyCloneRestarted(context.Background(), "c1"))
+		require.NoError(t, base.notifyCloneRestarted(context.Background(), "c1"))
+		require.NoError(t, base.notifyCloneRestarted(context.Background(), "c2"))
+
+		var delivered []string
+
+		callback := func(_ context.Context, cloneID string) error {
+			delivered = append(delivered, cloneID)
+			return nil
+		}
+
+		base.SetOnCloneRestarted(callback)
+		base.SetOnCloneRestarted(callback)
+		base.SetOnCloneRestarted(callback)
+
+		assert.Equal(t, []string{"c1", "c2"}, delivered)
+		assert.Equal(t, models.StatusOK, base.clones["c1"].Clone.Status.Code)
+	})
+
+	t.Run("a registered callback is called directly and its error is returned", func(t *testing.T) {
+		base := newBase()
+		cause := errors.New("isolation failed")
+		base.SetOnCloneRestarted(func(context.Context, string) error { return cause })
+
+		assert.ErrorIs(t, base.notifyCloneRestarted(context.Background(), "c1"), cause)
+		assert.Empty(t, base.pendingRestarts)
+	})
+
+	t.Run("a failed pending delivery leaves the running clone in warning", func(t *testing.T) {
+		base := newBase()
+		require.NoError(t, base.notifyCloneRestarted(context.Background(), "c1"))
+		require.NoError(t, base.notifyCloneRestarted(context.Background(), "c2"))
+
+		base.SetOnCloneRestarted(func(context.Context, string) error { return errors.New("isolation failed") })
+
+		incomplete := cloneMessageRestartIncomplete + " Cause: isolation failed"
+		assert.Equal(t, models.Status{Code: models.StatusWarning, Message: incomplete}, base.clones["c1"].Clone.Status)
+		assert.Equal(t, models.Status{Code: models.StatusWarning, Message: "Recovered. " + incomplete}, base.clones["c2"].Clone.Status)
+	})
+
+	t.Run("a pending delivery is bounded and running out of time leaves the clone in warning", func(t *testing.T) {
+		base := newBase()
+		require.NoError(t, base.notifyCloneRestarted(context.Background(), "c1"))
+
+		var (
+			deadline time.Time
+			bounded  bool
+		)
+
+		base.SetOnCloneRestarted(func(ctx context.Context, _ string) error {
+			deadline, bounded = ctx.Deadline()
+
+			return context.DeadlineExceeded
+		})
+
+		require.True(t, bounded)
+		assert.WithinDuration(t, time.Now().Add(pendingRestartTimeout), deadline, pendingRestartTimeout/2)
+
+		incomplete := cloneMessageRestartIncomplete + " Cause: context deadline exceeded"
+		assert.Equal(t, models.Status{Code: models.StatusWarning, Message: incomplete}, base.clones["c1"].Clone.Status)
+	})
+
+	t.Run("a clone dropped from the registry since is skipped", func(t *testing.T) {
+		base := newBase()
+		require.NoError(t, base.notifyCloneRestarted(context.Background(), "c1"))
+		delete(base.clones, "c1")
+
+		called := false
+
+		base.SetOnCloneRestarted(func(context.Context, string) error {
+			called = true
+			return nil
+		})
+
+		assert.False(t, called)
+	})
+
+	t.Run("the callback may register itself again", func(t *testing.T) {
+		base := newBase()
+		require.NoError(t, base.notifyCloneRestarted(context.Background(), "c1"))
+
+		calls := 0
+
+		var callback CloneRestartedFunc
+
+		callback = func(context.Context, string) error {
+			calls++
+
+			base.SetOnCloneRestarted(callback)
+
+			return nil
+		}
+
+		base.SetOnCloneRestarted(callback)
+
+		assert.Equal(t, 1, calls)
+	})
 }

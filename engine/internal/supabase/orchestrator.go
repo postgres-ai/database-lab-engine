@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,9 +34,12 @@ const (
 	kongConfigDirPerm              = 0o755
 	kongConfigFilePerm             = 0o644
 	kongConfigFileName             = "kong.yml"
-	defaultVarLibDBLabDir          = "/var/lib/dblab"
+	kongStateSubdir                = "supabase-kong"
 	extraContainerLabelSlots       = 3
 	containerStateRunning          = "running"
+
+	// DefaultStateRoot is the directory an engine keeps its Supabase state under when it exists.
+	DefaultStateRoot = "/var/lib/dblab"
 
 	// DefaultMaxActiveStacks caps the number of concurrent active Supabase companion stacks.
 	DefaultMaxActiveStacks = 32
@@ -52,13 +56,14 @@ var (
 
 // ContainerInfo reports minimal runtime inspection state for a managed companion container.
 type ContainerInfo struct {
-	ID       string
-	Name     string
-	State    string
-	Running  bool
-	Image    string
-	Networks []string
-	Labels   map[string]string
+	ID             string
+	Name           string
+	State          string
+	Running        bool
+	Image          string
+	Networks       []string
+	NetworkAliases map[string][]string
+	Labels         map[string]string
 }
 
 // ContainerRuntime abstracts container and network operations so the orchestrator
@@ -151,6 +156,20 @@ func (d *DockerRuntime) EnsureNetwork(ctx context.Context, name string) error {
 // EnsureInternalNetwork creates a zero-egress Docker bridge network (internal: true) if it does not exist.
 func (d *DockerRuntime) EnsureInternalNetwork(ctx context.Context, name string) error {
 	return d.ensureNetwork(ctx, name, true)
+}
+
+// IsNetworkInternal reports whether the Docker network is configured with internal=true.
+func (d *DockerRuntime) IsNetworkInternal(ctx context.Context, name string) (bool, error) {
+	if d == nil || d.cli == nil {
+		return false, errDockerClientNotInit
+	}
+
+	inspected, err := d.cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
+	if err != nil {
+		return false, fmt.Errorf("inspect docker network %q: %w", name, err)
+	}
+
+	return inspected.Network.Internal, nil
 }
 
 func (d *DockerRuntime) ensureNetwork(ctx context.Context, name string, internal bool) error {
@@ -546,24 +565,35 @@ func (d *DockerRuntime) Inspect(ctx context.Context, name string) (ContainerInfo
 		}
 	}
 
-	var nets []string
+	var (
+		nets       []string
+		netAliases map[string][]string
+	)
+
 	if res.Container.NetworkSettings != nil && len(res.Container.NetworkSettings.Networks) > 0 {
 		nets = make([]string, 0, len(res.Container.NetworkSettings.Networks))
-		for netName := range res.Container.NetworkSettings.Networks {
+		netAliases = make(map[string][]string, len(res.Container.NetworkSettings.Networks))
+
+		for netName, ep := range res.Container.NetworkSettings.Networks {
 			nets = append(nets, netName)
+
+			if ep != nil && len(ep.Aliases) > 0 {
+				netAliases[netName] = append([]string(nil), ep.Aliases...)
+			}
 		}
 
 		sort.Strings(nets)
 	}
 
 	return ContainerInfo{
-		ID:       res.Container.ID,
-		Name:     name,
-		State:    state,
-		Running:  running,
-		Image:    img,
-		Networks: nets,
-		Labels:   labels,
+		ID:             res.Container.ID,
+		Name:           name,
+		State:          state,
+		Running:        running,
+		Image:          img,
+		Networks:       nets,
+		NetworkAliases: netAliases,
+		Labels:         labels,
 	}, true, nil
 }
 
@@ -580,6 +610,14 @@ type MemoryRuntime struct {
 	FailOnStart        map[string]error
 	FailOnRemove       map[string]error
 	FailOnConnect      map[string]error
+	FailOnDisconnect   map[string]error
+	FailOnInspect      map[string]error
+	FailOnRemoveNet    map[string]error
+	IgnoreDisconnect   map[string]bool
+	// VanishOnConnect names containers that disappear between an inspection and the next attempt
+	// to connect them to a network: the attempt removes the container and fails as docker does
+	// for a missing one.
+	VanishOnConnect map[string]bool
 }
 
 type memoryContainer struct {
@@ -599,6 +637,11 @@ func NewMemoryRuntime() *MemoryRuntime {
 		FailOnStart:        make(map[string]error),
 		FailOnRemove:       make(map[string]error),
 		FailOnConnect:      make(map[string]error),
+		FailOnDisconnect:   make(map[string]error),
+		FailOnInspect:      make(map[string]error),
+		FailOnRemoveNet:    make(map[string]error),
+		IgnoreDisconnect:   make(map[string]bool),
+		VanishOnConnect:    make(map[string]bool),
 	}
 }
 
@@ -665,6 +708,14 @@ func (m *MemoryRuntime) IsInternalNetwork(name string) bool {
 	return m.internalNetworks[name]
 }
 
+// IsNetworkInternal implements networkInspector for MemoryRuntime.
+func (m *MemoryRuntime) IsNetworkInternal(_ context.Context, name string) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return m.internalNetworks[name], nil
+}
+
 // ConnectContainerToNetwork records an attached container and its DNS aliases on networkName.
 func (m *MemoryRuntime) ConnectContainerToNetwork(
 	_ context.Context,
@@ -680,6 +731,13 @@ func (m *MemoryRuntime) ConnectContainerToNetwork(
 
 	if err := m.FailOnConnect[containerName]; err != nil {
 		return err
+	}
+
+	if m.VanishOnConnect[containerName] {
+		delete(m.VanishOnConnect, containerName)
+		delete(m.containers, containerName)
+
+		return fmt.Errorf("connect container %q to network %q: %w", containerName, networkName, cerrdefs.ErrNotFound)
 	}
 
 	if m.networkAttachments[networkName] == nil {
@@ -714,6 +772,18 @@ func (m *MemoryRuntime) DisconnectContainerFromNetwork(_ context.Context, contai
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if err := m.FailOnDisconnect[containerName]; err != nil {
+		return err
+	}
+
+	if err := m.FailOnDisconnect[networkName]; err != nil {
+		return err
+	}
+
+	if m.IgnoreDisconnect[networkName] || m.IgnoreDisconnect[containerName] {
+		return nil
+	}
+
 	if attached, ok := m.networkAttachments[networkName]; ok {
 		delete(attached, containerName)
 
@@ -742,6 +812,10 @@ func (m *MemoryRuntime) DisconnectContainerFromNetwork(_ context.Context, contai
 func (m *MemoryRuntime) RemoveNetwork(_ context.Context, name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if err := m.FailOnRemoveNet[name]; err != nil {
+		return err
+	}
 
 	delete(m.networks, name)
 	delete(m.internalNetworks, name)
@@ -872,12 +946,35 @@ func (m *MemoryRuntime) Inspect(_ context.Context, name string) (ContainerInfo, 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	if err := m.FailOnInspect[name]; err != nil {
+		return ContainerInfo{}, false, err
+	}
+
 	c, ok := m.containers[name]
 	if !ok {
 		return ContainerInfo{}, false, nil
 	}
 
-	return c.info, true, nil
+	info := c.info
+	info.Networks = append([]string(nil), c.info.Networks...)
+
+	if len(info.Networks) > 0 {
+		aliases := make(map[string][]string, len(info.Networks))
+
+		for _, netName := range info.Networks {
+			if att, ok := m.networkAttachments[netName]; ok {
+				if al := att[name]; len(al) > 0 {
+					aliases[netName] = append([]string(nil), al...)
+				}
+			}
+		}
+
+		if len(aliases) > 0 {
+			info.NetworkAliases = aliases
+		}
+	}
+
+	return info, true, nil
 }
 
 // ContainerNames returns a sorted slice of currently active container names.
@@ -932,6 +1029,7 @@ type managedStack struct {
 	cloneContainerName     string
 	attachedCloneContainer string
 	attachedCloneNetwork   string
+	detachedCloneNetworks  []detachedNetworkRecord
 	jwtSecret              string
 	anonKey                string
 	serviceKey             string
@@ -948,6 +1046,16 @@ func WithStorageBaseDir(dir string) OrchestratorOption {
 	return func(o *Orchestrator) {
 		if strings.TrimSpace(dir) != "" {
 			o.storageBaseDir = dir
+		}
+	}
+}
+
+// WithStateRoot configures the directory the default storage and Kong state directories are
+// created under when it exists. Without it they live in the user cache directory.
+func WithStateRoot(dir string) OrchestratorOption {
+	return func(o *Orchestrator) {
+		if strings.TrimSpace(dir) != "" {
+			o.stateRoot = dir
 		}
 	}
 }
@@ -1024,6 +1132,7 @@ type Orchestrator struct {
 	runtime            ContainerRuntime
 	sqlExecutor        SQLExecutor
 	defaultKongURL     string
+	stateRoot          string
 	storageBaseDir     string
 	kongConfigDir      string
 	apiKeyTTL          time.Duration
@@ -1032,24 +1141,29 @@ type Orchestrator struct {
 	storageProxyConfig models.StorageProxyConfig
 	storageProxyOpts   []StorageProxyOption
 
-	mu             sync.RWMutex
-	stacks         map[string]*managedStack
-	allocatedPorts map[int]string
-	kongConfigFile string
-	mergedKongYAML string
+	mu                 sync.RWMutex
+	stacks             map[string]*managedStack
+	persistedIsolation map[string]persistedIsolationRecord
+	// isolationStateUnsaved is set while the state file lags behind persistedIsolation because
+	// the last write failed.
+	isolationStateUnsaved bool
+	allocatedPorts        map[int]string
+	kongConfigFile        string
+	mergedKongYAML        string
 }
 
 // NewOrchestrator creates a new Supabase stack orchestrator.
 func NewOrchestrator(runtime ContainerRuntime, opts ...OrchestratorOption) *Orchestrator {
 	o := &Orchestrator{
-		runtime:         runtime,
-		sqlExecutor:     PGXExecutor{},
-		defaultKongURL:  DefaultKongBaseURL,
-		apiKeyTTL:       DefaultAPIKeyTTL,
-		enginePort:      DefaultEnginePort,
-		maxActiveStacks: DefaultMaxActiveStacks,
-		stacks:          make(map[string]*managedStack),
-		allocatedPorts:  make(map[int]string),
+		runtime:            runtime,
+		sqlExecutor:        PGXExecutor{},
+		defaultKongURL:     DefaultKongBaseURL,
+		apiKeyTTL:          DefaultAPIKeyTTL,
+		enginePort:         DefaultEnginePort,
+		maxActiveStacks:    DefaultMaxActiveStacks,
+		stacks:             make(map[string]*managedStack),
+		persistedIsolation: make(map[string]persistedIsolationRecord),
+		allocatedPorts:     make(map[int]string),
 	}
 
 	for _, opt := range opts {
@@ -1057,37 +1171,46 @@ func NewOrchestrator(runtime ContainerRuntime, opts ...OrchestratorOption) *Orch
 	}
 
 	if strings.TrimSpace(o.storageBaseDir) == "" {
-		o.storageBaseDir = defaultSupabaseStateDir("supabase-storage", overlayDirPerm)
+		o.storageBaseDir = defaultSupabaseStateDir(o.stateRoot, "supabase-storage", overlayDirPerm)
 	}
 
 	if strings.TrimSpace(o.kongConfigDir) == "" {
-		o.kongConfigDir = defaultSupabaseStateDir("supabase-kong", kongConfigDirPerm)
+		o.kongConfigDir = defaultSupabaseStateDir(o.stateRoot, kongStateSubdir, kongConfigDirPerm)
 	}
+
+	o.loadPersistedIsolationLocked()
 
 	return o
 }
 
-func defaultSupabaseStateDir(subdir string, perm os.FileMode) string {
-	if info, err := os.Stat(defaultVarLibDBLabDir); err == nil && info.IsDir() {
-		candidate := filepath.Join(defaultVarLibDBLabDir, subdir)
-		if err := os.MkdirAll(candidate, perm); err == nil {
-			if perm == kongConfigDirPerm {
-				_ = os.Chmod(candidate, perm)
-			}
+// defaultStateDirCandidates lists, in order of preference, the persistent locations of a state
+// directory: under root when that directory exists, then in the user cache directory. It creates
+// nothing.
+func defaultStateDirCandidates(root, subdir string) []string {
+	var candidates []string
 
-			return candidate
-		}
+	if info, err := os.Stat(root); root != "" && err == nil && info.IsDir() {
+		candidates = append(candidates, filepath.Join(root, subdir))
 	}
 
 	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
-		candidate := filepath.Join(cacheDir, "dblab", subdir)
-		if err := os.MkdirAll(candidate, perm); err == nil {
-			if perm == kongConfigDirPerm {
-				_ = os.Chmod(candidate, perm)
-			}
+		candidates = append(candidates, filepath.Join(cacheDir, "dblab", subdir))
+	}
 
-			return candidate
+	return candidates
+}
+
+func defaultSupabaseStateDir(root, subdir string, perm os.FileMode) string {
+	for _, candidate := range defaultStateDirCandidates(root, subdir) {
+		if err := os.MkdirAll(candidate, perm); err != nil {
+			continue
 		}
+
+		if perm == kongConfigDirPerm {
+			_ = os.Chmod(candidate, perm)
+		}
+
+		return candidate
 	}
 
 	if tmpDir, err := os.MkdirTemp("", "dblab-"+subdir+"-"); err == nil {
@@ -1111,7 +1234,9 @@ func (o *Orchestrator) Up(
 }
 
 // UpWithOptions starts or reconciles a per-branch Supabase companion stack with server-controlled
-// runtime options such as the branch Postgres clone container name.
+// runtime options such as the branch Postgres clone container name. An Up that fails takes back
+// only what it added: containers, the internal network and the clone attachment of a stack that
+// existed before the call stay, and so do its registration and its isolation record.
 func (o *Orchestrator) UpWithOptions(
 	ctx context.Context,
 	branchID string,
@@ -1167,6 +1292,15 @@ func (o *Orchestrator) UpWithOptions(
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
+	ownTeardowns := []string{branchID}
+
+	defer func() { o.retryOtherTeardownsLocked(ctx, ownTeardowns) }()
+
+	// a stack never inherits a record its previous owner is being torn down with.
+	if err := o.finishTeardownsLocked(ctx, ownTeardowns); err != nil {
+		return nil, err
+	}
+
 	existing, exists := o.stacks[branchID]
 	if !exists && o.maxActiveStacks > 0 && len(o.stacks) >= o.maxActiveStacks {
 		return nil, fmt.Errorf("%w (%d)", ErrMaxActiveStacksReached, o.maxActiveStacks)
@@ -1220,6 +1354,17 @@ func (o *Orchestrator) UpWithOptions(
 		cloneContainer = existing.cloneContainerName
 	}
 
+	// an unfinished teardown that names the same clone container would put the clone back onto its
+	// external networks if it ran after the clone has been isolated for this stack.
+	cloneTeardowns := o.pendingTeardownsLocked(func(_ string, rec persistedIsolationRecord) bool {
+		return cloneContainer != "" && rec.CloneContainer == cloneContainer
+	})
+	ownTeardowns = append(ownTeardowns, cloneTeardowns...)
+
+	if err := o.finishTeardownsLocked(ctx, cloneTeardowns); err != nil {
+		return nil, err
+	}
+
 	profile, err := models.ParseSupabaseProfile(string(req.Profile))
 	if err != nil {
 		return nil, err
@@ -1260,17 +1405,28 @@ func (o *Orchestrator) UpWithOptions(
 		return nil, err
 	}
 
+	prev := o.stackBeforeUpLocked(branchID)
+	isNewInternalNet := prev.internalNet != spec.InternalNetwork
+
 	attachedClone := ""
 	attachedCloneNet := ""
 	newlyAttachedClone := false
+	detachedExternalNets := []detachedNetworkRecord(nil)
+	preDetachedSinksApplied := false
 	createdInternalNet := ""
 	writtenIsolatedKongFile := ""
 	startedThisCall := make([]ContainerSpec, 0, len(spec.Containers))
 
 	rollback := func() {
 		for _, s := range startedThisCall {
-			if !s.Shared {
+			if !s.Shared && !slices.Contains(prev.containers, s.Name) {
 				_ = o.runtime.StopAndRemove(ctx, s.Name)
+			}
+		}
+
+		if len(detachedExternalNets) > 0 && attachedClone != "" {
+			if irt, ok := o.runtime.(InternalNetworkRuntime); ok {
+				_ = reconnectDetachedNetworks(ctx, irt, attachedClone, detachedExternalNets, true)
 			}
 		}
 
@@ -1286,7 +1442,7 @@ func (o *Orchestrator) UpWithOptions(
 			}
 		}
 
-		if writtenIsolatedKongFile != "" && (!exists || existing.spec == nil || !existing.spec.NetworkIsolated) {
+		if writtenIsolatedKongFile != "" && isNewInternalNet {
 			_ = os.Remove(writtenIsolatedKongFile)
 		}
 
@@ -1316,8 +1472,6 @@ func (o *Orchestrator) UpWithOptions(
 	}
 
 	if spec.NetworkIsolated {
-		isNewInternalNet := !exists || existing.spec == nil || existing.spec.InternalNetwork != spec.InternalNetwork
-
 		if irt, ok := o.runtime.(InternalNetworkRuntime); ok {
 			if err := irt.EnsureInternalNetwork(ctx, spec.InternalNetwork); err != nil {
 				rollback()
@@ -1330,6 +1484,16 @@ func (o *Orchestrator) UpWithOptions(
 			}
 
 			if cloneContainer != "" {
+				// Apply safe DB egress sinks before detaching external networks so loopback TCP
+				// DSNs remain reachable while installing webhook/pg_net guards.
+				if (!exists || !existing.sinksApplied) && o.sqlExecutor != nil {
+					if rawDSN := strings.TrimSpace(req.DBConnStr); rawDSN != "" {
+						if execErr := o.sqlExecutor.ExecSQL(ctx, rawDSN, BuildSafeSinkSQL()); execErr == nil {
+							preDetachedSinksApplied = true
+						}
+					}
+				}
+
 				aliases := []string{CloneNetworkAlias(slug)}
 				if err := irt.ConnectContainerToNetwork(ctx, cloneContainer, spec.InternalNetwork, aliases); err != nil {
 					rollback()
@@ -1339,9 +1503,16 @@ func (o *Orchestrator) UpWithOptions(
 
 				attachedClone = cloneContainer
 				attachedCloneNet = spec.InternalNetwork
-				newlyAttachedClone = !exists ||
-					existing.attachedCloneContainer != cloneContainer ||
-					existing.attachedCloneNetwork != spec.InternalNetwork
+				newlyAttachedClone = prev.clone != cloneContainer || prev.cloneNet != spec.InternalNetwork
+
+				detached, detachErr := o.detachCloneExternalNetworks(ctx, irt, cloneContainer, spec.InternalNetwork)
+				detachedExternalNets = detached
+
+				if detachErr != nil {
+					rollback()
+
+					return nil, detachErr
+				}
 			}
 		} else if err := o.runtime.EnsureNetwork(ctx, spec.InternalNetwork); err != nil {
 			rollback()
@@ -1371,9 +1542,7 @@ func (o *Orchestrator) UpWithOptions(
 
 				attachedClone = cloneContainer
 				attachedCloneNet = spec.Network
-				newlyAttachedClone = !exists ||
-					existing.attachedCloneContainer != cloneContainer ||
-					existing.attachedCloneNetwork != spec.Network
+				newlyAttachedClone = prev.clone != cloneContainer || prev.cloneNet != spec.Network
 			}
 		}
 	}
@@ -1519,13 +1688,37 @@ func (o *Orchestrator) UpWithOptions(
 
 	o.restoreBranchPortsLocked(branchID, finalPorts)
 
-	sinksApplied := prevSinksApplied
+	sinksApplied := prevSinksApplied || preDetachedSinksApplied
 	if spec.NetworkIsolated && !sinksApplied && o.sqlExecutor != nil {
 		if rawDSN := strings.TrimSpace(req.DBConnStr); rawDSN != "" {
 			if execErr := o.sqlExecutor.ExecSQL(ctx, rawDSN, BuildSafeSinkSQL()); execErr == nil {
 				sinksApplied = true
 			}
 		}
+	}
+
+	if spec.NetworkIsolated {
+		var prevDetached []detachedNetworkRecord
+
+		switch {
+		case exists && existing.attachedCloneContainer == attachedClone:
+			prevDetached = existing.detachedCloneNetworks
+		default:
+			if persisted, ok := o.persistedIsolation[branchID]; ok && persisted.CloneContainer == attachedClone {
+				prevDetached = persisted.DetachedNetworks
+			}
+		}
+
+		merged := mergeDetachedNetworks(prevDetached, detachedExternalNets)
+
+		// isolation that is not on disk would not be re-applied or torn down after an engine restart.
+		if err := o.persistStackIsolationLocked(branchID, attachedClone, spec, merged); err != nil {
+			rollback()
+
+			return nil, err
+		}
+
+		detachedExternalNets = merged
 	}
 
 	storedReq := req
@@ -1538,6 +1731,7 @@ func (o *Orchestrator) UpWithOptions(
 		cloneContainerName:     cloneContainer,
 		attachedCloneContainer: attachedClone,
 		attachedCloneNetwork:   attachedCloneNet,
+		detachedCloneNetworks:  detachedExternalNets,
 		jwtSecret:              jwtSecret,
 		anonKey:                anonKey,
 		serviceKey:             serviceKey,
@@ -1550,15 +1744,75 @@ func (o *Orchestrator) UpWithOptions(
 	return o.buildStatusLocked(ctx, managed), nil
 }
 
+// stackBeforeUp is what the stack of a branch had when an Up began. The zero value is a new stack.
+type stackBeforeUp struct {
+	internalNet string
+	clone       string
+	cloneNet    string
+	containers  []string
+}
+
+// stackBeforeUpLocked describes the registered stack of branchID or, when none is registered, as
+// after an engine restart, the one its live isolation record describes.
+func (o *Orchestrator) stackBeforeUpLocked(branchID string) stackBeforeUp {
+	if existing, ok := o.stacks[branchID]; ok && existing.spec != nil {
+		prev := stackBeforeUp{
+			internalNet: existing.spec.InternalNetwork,
+			clone:       existing.attachedCloneContainer,
+			cloneNet:    existing.attachedCloneNetwork,
+		}
+
+		for _, c := range existing.spec.Containers {
+			prev.containers = append(prev.containers, c.Name)
+		}
+
+		return prev
+	}
+
+	rec, ok := o.persistedIsolation[branchID]
+	if !ok || rec.TearingDown {
+		return stackBeforeUp{}
+	}
+
+	// a record that cannot name its companions leaves them to the rollback, as for a new stack.
+	containers, _ := rec.companionNames()
+
+	return stackBeforeUp{
+		internalNet: rec.InternalNetwork,
+		clone:       rec.CloneContainer,
+		cloneNet:    rec.InternalNetwork,
+		containers:  containers,
+	}
+}
+
 // Down stops and removes all containers owned by the branch stack.
 // Shared containers (Kong, Studio) are stopped only when no other branch references them.
+// The isolation record of a stack is marked as being torn down on disk before anything is
+// removed; when the mark cannot be written nothing is removed and the stack stays registered.
+// A Down that fails part-way keeps the marked record, so a later request finishes the teardown.
 func (o *Orchestrator) Down(ctx context.Context, branchID string) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
+	defer o.retryOtherTeardownsLocked(ctx, []string{branchID})
+
 	managed, ok := o.stacks[branchID]
 	if !ok {
+		if persisted, hasPersisted := o.persistedIsolation[branchID]; hasPersisted {
+			return o.downPersistedIsolationLocked(ctx, branchID, persisted)
+		}
+
 		return fmt.Errorf("%w: %s", ErrStackNotFound, branchID)
+	}
+
+	// without the mark on disk, an engine that stops during the removal would keep a live record
+	// that isolates, after a restart, a new clone reusing the name.
+	if rec, isolated := o.persistedIsolation[branchID]; isolated && (!rec.TearingDown || o.isolationStateUnsaved) {
+		rec.TearingDown = true
+
+		if err := o.saveIsolationRecordLocked(branchID, rec); err != nil {
+			return fmt.Errorf("record the teardown of branch %q, nothing is removed: %w", branchID, err)
+		}
 	}
 
 	var cleanupErr error
@@ -1592,6 +1846,12 @@ func (o *Orchestrator) Down(ctx context.Context, branchID string) error {
 					err,
 				)
 			}
+
+			if recErr := reconnectDetachedNetworks(
+				ctx, irt, managed.attachedCloneContainer, managed.detachedCloneNetworks, false,
+			); recErr != nil && cleanupErr == nil {
+				cleanupErr = recErr
+			}
 		}
 	}
 
@@ -1613,6 +1873,10 @@ func (o *Orchestrator) Down(ctx context.Context, branchID string) error {
 	o.releaseBranchPortsLocked(branchID)
 	delete(o.stacks, branchID)
 
+	if cleanupErr == nil {
+		cleanupErr = o.dropIsolationRecordLocked(branchID)
+	}
+
 	if o.isSharedContainerReferencedLocked(SharedKongContainerName, "") {
 		if _, err := o.writeMergedKongConfigLocked("", nil); err == nil {
 			o.reloadSharedKongLocked(ctx)
@@ -1620,6 +1884,175 @@ func (o *Orchestrator) Down(ctx context.Context, branchID string) error {
 	}
 
 	return cleanupErr
+}
+
+// downPersistedIsolationLocked tears down an isolated stack known only from the persisted record,
+// as after an engine restart. The record is marked as being torn down before anything is removed
+// and is kept until every step has succeeded, so that a repeated Down can finish the cleanup. The
+// clone leaves the internal network only after the last companion is gone.
+func (o *Orchestrator) downPersistedIsolationLocked(
+	ctx context.Context,
+	branchID string,
+	rec persistedIsolationRecord,
+) error {
+	// the mark has to be on disk first: without it a record whose stack is partly removed would
+	// isolate, after an engine restart, a new clone that reuses the name.
+	if !rec.TearingDown || o.isolationStateUnsaved {
+		rec.TearingDown = true
+		o.persistedIsolation[branchID] = rec
+
+		if err := o.savePersistedIsolationLocked(); err != nil {
+			return fmt.Errorf("record the teardown of branch %q, nothing is removed: %w", branchID, err)
+		}
+	}
+
+	companions, err := rec.companionNames()
+	if err != nil {
+		return err
+	}
+
+	var removeErr error
+
+	// companions go first: docker refuses to remove a network that still has endpoints.
+	for _, name := range companions {
+		if err := o.runtime.StopAndRemove(ctx, name); err != nil && removeErr == nil {
+			removeErr = fmt.Errorf("remove container %q: %w", name, err)
+		}
+	}
+
+	if removeErr != nil {
+		return removeErr
+	}
+
+	if err := o.restorePersistedCloneNetworks(ctx, rec); err != nil {
+		return err
+	}
+
+	if nr, ok := o.runtime.(networkRemover); ok && rec.InternalNetwork != "" {
+		if err := nr.RemoveNetwork(ctx, rec.InternalNetwork); err != nil {
+			return fmt.Errorf("remove internal network %q: %w", rec.InternalNetwork, err)
+		}
+	}
+
+	if err := o.removeBranchFiles(rec.branchSlug()); err != nil {
+		return err
+	}
+
+	return o.dropIsolationRecordLocked(branchID)
+}
+
+// dropIsolationRecordLocked removes the isolation record of a branch whose stack is gone. When the
+// state file cannot be rewritten the record stays as a pending teardown and the error is
+// returned: the file still holds it, and a later request finishes the removal.
+func (o *Orchestrator) dropIsolationRecordLocked(branchID string) error {
+	rec, ok := o.persistedIsolation[branchID]
+	if !ok {
+		return nil
+	}
+
+	delete(o.persistedIsolation, branchID)
+
+	if err := o.savePersistedIsolationLocked(); err != nil {
+		rec.TearingDown = true
+		o.persistedIsolation[branchID] = rec
+
+		return fmt.Errorf("drop the isolation record of branch %q: %w", branchID, err)
+	}
+
+	return nil
+}
+
+// persistStackIsolationLocked records the isolation of a stack that has a clone attached, so that
+// it survives an engine restart. A record that cannot be written is not kept in memory either.
+func (o *Orchestrator) persistStackIsolationLocked(
+	branchID, attachedClone string,
+	spec *StackSpec,
+	detached []detachedNetworkRecord,
+) error {
+	if attachedClone == "" {
+		return nil
+	}
+
+	err := o.saveIsolationRecordLocked(branchID, persistedIsolationRecord{
+		BranchID:         branchID,
+		CloneContainer:   attachedClone,
+		InternalNetwork:  spec.InternalNetwork,
+		CloneAlias:       CloneNetworkAlias(spec.SanitizedBranch),
+		DetachedNetworks: detached,
+		Containers:       ownedContainerNames(spec),
+		Slug:             spec.SanitizedBranch,
+	})
+	if err != nil {
+		return fmt.Errorf("persist the pii isolation of branch %q: %w", branchID, err)
+	}
+
+	return nil
+}
+
+// removeBranchFiles deletes the per-branch Kong config of an isolated stack and the branch storage
+// overlay, so that a later stack with the same slug starts from neither. A file that does not
+// exist is not an error.
+func (o *Orchestrator) removeBranchFiles(slug string) error {
+	if slug == "" {
+		return nil
+	}
+
+	kongConfig := o.isolatedKongConfigPath(slug)
+	if err := os.Remove(kongConfig); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove branch kong config %q: %w", kongConfig, err)
+	}
+
+	if o.storageBaseDir == "" {
+		return nil
+	}
+
+	overlay := filepath.Join(o.storageBaseDir, slug)
+	if err := os.RemoveAll(overlay); err != nil {
+		return fmt.Errorf("remove branch storage overlay %q: %w", overlay, err)
+	}
+
+	return nil
+}
+
+// restorePersistedCloneNetworks puts the clone container back onto the networks isolation
+// detached it from and then takes it off the internal network. A clone that is gone, also when it
+// goes while being restored, or a container that is not on the internal network (a new clone that
+// reuses the name), is left as is.
+func (o *Orchestrator) restorePersistedCloneNetworks(ctx context.Context, rec persistedIsolationRecord) error {
+	irt, ok := o.runtime.(InternalNetworkRuntime)
+	if !ok || rec.CloneContainer == "" || rec.InternalNetwork == "" {
+		return nil
+	}
+
+	info, found, err := o.runtime.Inspect(ctx, rec.CloneContainer)
+	if err != nil {
+		return fmt.Errorf("inspect clone container %q: %w", rec.CloneContainer, err)
+	}
+
+	if !found || !slices.Contains(info.Networks, rec.InternalNetwork) {
+		return nil
+	}
+
+	if err := reconnectDetachedNetworks(ctx, irt, rec.CloneContainer, rec.DetachedNetworks, false); err != nil {
+		return o.errUnlessContainerGone(ctx, rec.CloneContainer, err)
+	}
+
+	if err := irt.DisconnectContainerFromNetwork(ctx, rec.CloneContainer, rec.InternalNetwork); err != nil {
+		return o.errUnlessContainerGone(ctx, rec.CloneContainer,
+			fmt.Errorf("disconnect clone container %q from %q: %w", rec.CloneContainer, rec.InternalNetwork, err))
+	}
+
+	return nil
+}
+
+// errUnlessContainerGone returns err unless an inspection shows that the container no longer
+// exists. An inspection that fails itself proves nothing and keeps err.
+func (o *Orchestrator) errUnlessContainerGone(ctx context.Context, name string, err error) error {
+	if _, found, inspectErr := o.runtime.Inspect(ctx, name); inspectErr == nil && !found {
+		return nil
+	}
+
+	return err
 }
 
 // Status inspects live container states and returns the current Supabase stack status for a branch.
@@ -1847,6 +2280,12 @@ func (o *Orchestrator) resolveBranchSlugLocked(branchID string) string {
 
 	used := make(map[string]string, len(o.stacks))
 
+	for id, rec := range o.persistedIsolation {
+		if slug := rec.branchSlug(); slug != "" {
+			used[slug] = id
+		}
+	}
+
 	for id, st := range o.stacks {
 		if st.spec != nil && st.spec.SanitizedBranch != "" {
 			used[st.spec.SanitizedBranch] = id
@@ -1985,7 +2424,7 @@ func (o *Orchestrator) reloadKongContainerLocked(ctx context.Context, containerN
 func (o *Orchestrator) isolatedKongConfigPath(slug string) string {
 	dir := strings.TrimSpace(o.kongConfigDir)
 	if dir == "" {
-		dir = defaultSupabaseStateDir("supabase-kong", kongConfigDirPerm)
+		dir = defaultSupabaseStateDir(o.stateRoot, kongStateSubdir, kongConfigDirPerm)
 	}
 
 	return filepath.Join(dir, fmt.Sprintf("kong-%s.yml", slug))
@@ -2015,7 +2454,7 @@ func (o *Orchestrator) writeMergedKongConfigLocked(pendingBranchID string, pendi
 
 	dir := strings.TrimSpace(o.kongConfigDir)
 	if dir == "" {
-		dir = defaultSupabaseStateDir("supabase-kong", kongConfigDirPerm)
+		dir = defaultSupabaseStateDir(o.stateRoot, kongStateSubdir, kongConfigDirPerm)
 	}
 
 	if err := os.MkdirAll(dir, kongConfigDirPerm); err != nil {
@@ -2045,7 +2484,7 @@ func (o *Orchestrator) writeIsolatedKongConfigLocked(spec *StackSpec) (string, e
 
 	dir := strings.TrimSpace(o.kongConfigDir)
 	if dir == "" {
-		dir = defaultSupabaseStateDir("supabase-kong", kongConfigDirPerm)
+		dir = defaultSupabaseStateDir(o.stateRoot, kongStateSubdir, kongConfigDirPerm)
 	}
 
 	if err := os.MkdirAll(dir, kongConfigDirPerm); err != nil {
@@ -2133,27 +2572,24 @@ func (o *Orchestrator) buildStatusLocked(ctx context.Context, m *managedStack) *
 	cloneEgressWarning := ""
 
 	if m.spec.NetworkIsolated && m.attachedCloneContainer != "" {
-		if info, exists, err := o.runtime.Inspect(ctx, m.attachedCloneContainer); err == nil && exists {
-			var externalNets []string
+		externalNets, inspectErr := o.cloneExternalNetworks(ctx, m.attachedCloneContainer, m.spec.InternalNetwork)
 
-			for _, n := range info.Networks {
-				if n != "" && n != m.spec.InternalNetwork {
-					externalNets = append(externalNets, n)
-				}
-			}
-
-			if len(externalNets) > 0 {
-				sort.Strings(externalNets)
-
-				cloneEgressWarning = fmt.Sprintf(
-					"clone container %q remains attached to non-internal network(s) [%s]; "+
-						"clone-side outbound egress is not fully blocked at the network layer",
-					m.attachedCloneContainer,
-					strings.Join(externalNets, ", "),
-				)
-				if !m.sinksApplied {
-					cloneEgressWarning += "; safe database egress sinks have not been applied"
-				}
+		switch {
+		case inspectErr != nil:
+			cloneEgressWarning = fmt.Sprintf(
+				"unable to verify clone container %q network isolation: %v",
+				m.attachedCloneContainer,
+				inspectErr,
+			)
+		case len(externalNets) > 0:
+			cloneEgressWarning = fmt.Sprintf(
+				"clone container %q remains attached to non-internal network(s) [%s]; "+
+					"clone-side outbound egress is not fully blocked at the network layer",
+				m.attachedCloneContainer,
+				strings.Join(externalNets, ", "),
+			)
+			if !m.sinksApplied {
+				cloneEgressWarning += "; safe database egress sinks have not been applied"
 			}
 		}
 	}

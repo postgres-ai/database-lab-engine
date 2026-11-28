@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	stderrors "errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,7 +40,13 @@ const (
 	leaseCheckDuration    = 5 * time.Minute
 	defaultWarningMinutes = 24 * 60 // 24 hours
 
+	// pendingRestartTimeout bounds one delivery of a restart reported before a callback was
+	// registered. Deliveries run while the server is being built, where nothing else cancels them.
+	pendingRestartTimeout = time.Minute
+
 	clonePanicMessage = "The operation failed unexpectedly. See the engine log."
+
+	cloneMessageRestartIncomplete = "The clone was restarted, but its post-restart setup failed."
 )
 
 // Config contains a cloning configuration.
@@ -59,6 +66,8 @@ type Base struct {
 	cloneMutex       sync.RWMutex
 	clones           map[string]*CloneWrapper
 	onCloneDestroyed func(cloneID string)
+	onCloneRestarted CloneRestartedFunc
+	pendingRestarts  []string
 	snapshotBox      SnapshotBox
 	provision        *provision.Provisioner
 	tm               *telemetry.Agent
@@ -787,10 +796,13 @@ func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) 
 		c.decrementCloneNumber(originalSnapshotID)
 		c.IncrementCloneNumber(snapshot.ID)
 
-		if err := c.UpdateCloneStatus(cloneID, models.Status{
-			Code:    models.StatusOK,
-			Message: models.CloneMessageOK,
-		}); err != nil {
+		restartErr := c.notifyCloneRestarted(context.Background(), cloneID)
+		if restartErr != nil {
+			log.Errf("failed to restore the state of reset clone %s: %v", cloneID, restartErr)
+		}
+
+		status := restartedCloneStatus(models.Status{Code: models.StatusOK, Message: models.CloneMessageOK}, restartErr)
+		if err := c.UpdateCloneStatus(cloneID, status); err != nil {
 			log.Errf("failed to update clone status: %v", err)
 		}
 
@@ -997,6 +1009,91 @@ func (c *Base) SetOnCloneDestroyed(fn func(cloneID string)) {
 	c.cloneMutex.Lock()
 	c.onCloneDestroyed = fn
 	c.cloneMutex.Unlock()
+}
+
+// CloneRestartedFunc is called after a clone container has been recreated. A returned error means
+// the clone is running without something the callback had to restore.
+type CloneRestartedFunc func(ctx context.Context, cloneID string) error
+
+// SetOnCloneRestarted registers a callback invoked synchronously whenever a clone container is
+// recreated (reset, checkpoint rewind, rewind recovery, or upgrade) before marking it ready.
+// Restarts reported while no callback was registered, as on the startup recovery paths, are
+// delivered to the first callback registered, once, each within pendingRestartTimeout.
+func (c *Base) SetOnCloneRestarted(fn CloneRestartedFunc) {
+	c.cloneMutex.Lock()
+	c.onCloneRestarted = fn
+
+	var pending []string
+
+	if fn != nil {
+		pending = c.pendingRestarts
+		c.pendingRestarts = nil
+	}
+	c.cloneMutex.Unlock()
+
+	for _, cloneID := range pending {
+		c.deliverPendingRestart(fn, cloneID)
+	}
+}
+
+// deliverPendingRestart reports a restart that happened before the callback was registered. The
+// clone may have been dropped from the registry since; then there is nothing left to restore. A
+// delivery that runs out of time counts as failed.
+func (c *Base) deliverPendingRestart(fn CloneRestartedFunc, cloneID string) {
+	w, ok := c.findWrapper(cloneID)
+	if !ok {
+		return
+	}
+
+	c.cloneMutex.RLock()
+	current := w.Clone.Status
+	c.cloneMutex.RUnlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), pendingRestartTimeout)
+	defer cancel()
+
+	err := fn(ctx, cloneID)
+	if err == nil {
+		return
+	}
+
+	log.Errf("failed to restore the state of restarted clone %s: %v", cloneID, err)
+	c.setCloneStatus(cloneID, restartedCloneStatus(current, err))
+	c.SaveClonesState()
+}
+
+// notifyCloneRestarted reports a recreated clone container to the registered callback, or keeps
+// the clone ID until a callback is registered.
+func (c *Base) notifyCloneRestarted(ctx context.Context, cloneID string) error {
+	c.cloneMutex.Lock()
+	cb := c.onCloneRestarted
+
+	if cb == nil && !slices.Contains(c.pendingRestarts, cloneID) {
+		c.pendingRestarts = append(c.pendingRestarts, cloneID)
+	}
+	c.cloneMutex.Unlock()
+
+	if cb == nil {
+		return nil
+	}
+
+	return cb(ctx, cloneID)
+}
+
+// restartedCloneStatus folds a failed restart callback into the status of a clone that is running.
+// The result is a warning, never FATAL: a FATAL clone loses its dataset on the next engine start.
+// A clone that is already FATAL is not running and keeps its status.
+func restartedCloneStatus(status models.Status, err error) models.Status {
+	if err == nil || status.Code == models.StatusFatal {
+		return status
+	}
+
+	message := fmt.Sprintf("%s Cause: %v", cloneMessageRestartIncomplete, err)
+	if status.Code == models.StatusWarning && status.Message != "" {
+		message = status.Message + " " + message
+	}
+
+	return models.Status{Code: models.StatusWarning, Message: message}
 }
 
 // deleteClone removes the clone by ID.
