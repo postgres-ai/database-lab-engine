@@ -2124,6 +2124,14 @@ paths:
     post:
       operationId: syncPull
       summary: Pull a branch incrementally from a configured remote
+      description: >-
+        A resumed transfer that ends at a snapshot older than the branch head keeps that snapshot, leaves the
+        branch unchanged and fails with HTTP 502: `error.details.sourceCode` is `RESUME_ENDED_BEFORE_HEAD` and
+        `error.details.result` describes what was delivered. Repeat the request to receive the rest. One target
+        dataset takes one receive at a time: while another pull, push receive, abort-receive or push plan with a
+        resume token works on the target, the request changes nothing and fails with HTTP 423, `error.code`
+        `CONFLICT` and `error.details.sourceCode` `RECEIVE_IN_PROGRESS`; `error.message` names the operation that
+        holds the target. A dry run is never refused for that reason.
       tags:
       - pull
       x-dblab-feature: pull
@@ -2144,6 +2152,14 @@ paths:
     post:
       operationId: pushPull
       summary: Push a local branch snapshot to a configured remote over ZFS send/receive
+      description: >-
+        The outcome the remote reports for its receive is passed on. A resumed stream that the remote completed at
+        a snapshot older than the pushed one fails with HTTP 502: `error.details.sourceCode` is
+        `RESUME_ENDED_BEFORE_HEAD` and `error.details.result` describes the push, with the delivered snapshot in
+        `remote_snapshot` and no resume token. Push again without a token to send the rest. A remote target that
+        is busy with another receive fails with HTTP 423, `error.code` `CONFLICT` and `error.details.sourceCode`
+        `RECEIVE_IN_PROGRESS`, a resumed push included: nothing was sent, repeat the push when that receive has
+        finished.
       tags:
       - pull
       x-dblab-feature: pull
@@ -2164,6 +2180,11 @@ paths:
     post:
       operationId: planPushReceive
       summary: Dry-run compatibility and governance check before pushing a ZFS snapshot stream
+      description: >-
+        A plan with a resume token compares it with the pending receive state of the target. While a pull, push
+        receive, abort-receive or another such plan works on the target, it fails with HTTP 423, `error.code` `CONFLICT` and
+        `error.details.sourceCode` `RECEIVE_IN_PROGRESS`, and `error.message` names the operation that holds the
+        target. A plan without a resume token is never refused for that reason.
       tags:
       - pull
       x-dblab-feature: pull
@@ -2184,6 +2205,17 @@ paths:
     post:
       operationId: receivePushStream
       summary: Receive a ZFS snapshot stream pushed from another engine (supports resumable receive and dry-run)
+      description: >-
+        An interrupted receive fails with HTTP 502 and `error.details.resume_token` to continue from. A resumed
+        stream that ends at a snapshot older than the pushed one keeps that snapshot, leaves the branch unchanged
+        and fails with HTTP 502: `error.details.sourceCode` is `RESUME_ENDED_BEFORE_HEAD`, `error.details.snapshot`
+        names the delivered snapshot and no resume token is returned. Push again without a token to send the rest.
+        One target dataset takes one receive at a time: while another pull, push receive, abort-receive or push plan
+        with a resume token works on the target, the request changes nothing and fails with HTTP 423, `error.code`
+        `CONFLICT` and `error.details.sourceCode` `RECEIVE_IN_PROGRESS`; `error.message` names the operation that
+        holds the target. The busy target is reported before the resume token is checked, so a resumed push that is
+        retried while its first attempt is still receiving gets 423, not 403. A dry run is refused for that reason
+        only when it carries a resume token.
       tags:
       - pull
       x-dblab-feature: pull
@@ -2202,6 +2234,33 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/PushReceive'
+        default:
+          $ref: '#/components/responses/Error'
+  /pull/abort-receive:
+    post:
+      operationId: abortPullReceive
+      summary: Abort a partial resumable ZFS receive state (`zfs receive -A`) on a target dataset
+      description: >-
+        While a pull, a push receive, another abort-receive or a push plan with a resume token works on the target,
+        nothing is aborted and the request fails with HTTP 423, `error.code` `CONFLICT` and
+        `error.details.sourceCode` `RECEIVE_IN_PROGRESS`; `error.message` names the operation that holds the target.
+        A receive holds the target until its stream ends: a stalled stream is ended by closing the connection of
+        the request that holds the target (the `/pull/sync` call, or the `/pull/receive` call of the pushing
+        engine), or by restarting the engine.
+      tags:
+      - pull
+      x-dblab-feature: pull
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AbortReceiveRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/AbortReceive'
         default:
           $ref: '#/components/responses/Error'
   /clone/{id}/upgrade/skip-release:
@@ -3439,6 +3498,22 @@ components:
               properties:
                 data:
                   $ref: '#/components/schemas/PushReceiveResult'
+    AbortReceive:
+      description: Partial receive aborted (or no partial receive state present)
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/AbortReceiveResult'
     CloudPlanConfig:
       description: OK
       headers:
@@ -3563,7 +3638,9 @@ components:
         '
     ErrorCode:
       type: string
-      description: 'Stable error code. Each code has one HTTP status and one exit code.
+      description: 'Stable error code. Each code has one exit code and, except `CONFLICT`, one HTTP status:
+        `CONFLICT` comes with 409, and with 423 when the target dataset of a pull operation is busy with another
+        receive (`error.details.sourceCode` `RECEIVE_IN_PROGRESS`).
 
 
         | code | HTTP | exit |
@@ -3582,7 +3659,7 @@ components:
 
         | `METHOD_NOT_ALLOWED` | 405 | 2 |
 
-        | `CONFLICT` | 409 | 2 |
+        | `CONFLICT` | 409, 423 | 2 |
 
         | `PAYLOAD_TOO_LARGE` | 413 | 2 |
 
@@ -6257,6 +6334,14 @@ components:
           type: string
         branch:
           type: string
+        target_dataset:
+          type: string
+          description: Target child dataset under a configured storage pool (defaults to `<pool>/dataset_1` for bare pools or the configured pool dataset).
+        force:
+          type: boolean
+          description: Allow non-fast-forward updates and run `zfs receive -A` to clear a mismatched partial receive state before streaming (never runs during dry-run or while retrieval writes to the pool). Refused when the target lies in the branch area of a pool (`<pool>/branch`).
+        dry_run:
+          type: boolean
         requireMasked:
           type: boolean
       additionalProperties: true
@@ -6275,6 +6360,7 @@ components:
           type: boolean
         target_dataset:
           type: string
+          description: Target child dataset on the receiving engine under one of its configured storage pools.
         snapshot:
           type: string
         base_guid:
@@ -6283,6 +6369,7 @@ components:
           type: boolean
         force:
           type: boolean
+          description: Pass `-F` to `zfs receive` and run `zfs receive -A` to clear stale partial receive state before a fresh push (refused while retrieval writes to the pool, and always when the target lies in the branch area of a pool, `<pool>/branch`).
         skip_intermediaries:
           type: boolean
       additionalProperties: true
@@ -6297,8 +6384,10 @@ components:
           type: string
         targetDataset:
           type: string
+          description: Target child dataset under a configured storage pool.
         force:
           type: boolean
+          description: Whether the subsequent push will pass `-F` and abort stale partial receive state before streaming.
         manifest:
           type: object
           additionalProperties: true
@@ -6306,6 +6395,24 @@ components:
     PushReceiveResult:
       type: object
       additionalProperties: true
+    AbortReceiveRequest:
+      type: object
+      description: Optional target dataset whose partial resumable ZFS receive state should be discarded. An empty body defaults to the configured receive dataset.
+      properties:
+        target_dataset:
+          type: string
+          description: Child dataset under a configured storage pool to run `zfs receive -A` against.
+      additionalProperties: false
+    AbortReceiveResult:
+      type: object
+      required:
+      - aborted
+      - target_dataset
+      properties:
+        aborted:
+          type: boolean
+        target_dataset:
+          type: string
     CloudPlanConfigRequest:
       type: object
       description: Cloud profile parameters for multi-cloud and NVMe deployment planning.

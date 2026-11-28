@@ -29,19 +29,27 @@ const (
 	resumeTokenParts                = 4
 	resumeTokenVersion              = "1"
 
-	nvEncodeXDR       = 1
-	nvHeaderLen       = 4
-	nvListHeaderLen   = 8
-	nvPairHeaderLen   = 8
-	nvPairFieldLen    = 4
-	nvAlignBytes      = 4
-	nvDataTypeUint64  = 8
-	nvDataTypeString  = 9
-	nvUint64ByteWidth = 8
-	hexBase           = 16
-	uint64BitSize     = 64
-	decimalBase       = 10
-	hexPairModulus    = 2
+	nvEncodeNative        = 0
+	nvEncodeXDR           = 1
+	nvBigEndian           = 0
+	nvLittleEndian        = 1
+	nvHeaderLen           = 4
+	nvListHeaderLen       = 8
+	nvPairHeaderLen       = 8
+	nvPairFieldLen        = 4
+	nvNativePairHeaderLen = 16
+	nvNativeNameSzOffset  = 4
+	nvNativeNameSzEnd     = 6
+	nvNativeTypeOffset    = 12
+	nvNativeAlignBytes    = 8
+	nvAlignBytes          = 4
+	nvDataTypeUint64      = 8
+	nvDataTypeString      = 9
+	nvUint64ByteWidth     = 8
+	hexBase               = 16
+	uint64BitSize         = 64
+	decimalBase           = 10
+	hexPairModulus        = 2
 )
 
 var (
@@ -77,8 +85,8 @@ func IsValidResumeToken(token string) bool {
 	return len(parts[3])%hexPairModulus == 0
 }
 
-// DecodeResumeToken decodes an OpenZFS version-1 receive_resume_token (zlib-compressed XDR nvlist)
-// and extracts its target snapshot name and GUIDs without invoking zfs.
+// DecodeResumeToken decodes an OpenZFS version-1 receive_resume_token (zlib-compressed native
+// or XDR nvlist) and extracts its target snapshot name and GUIDs without invoking zfs.
 func DecodeResumeToken(token string) (ResumeTokenInfo, error) {
 	if !IsValidResumeToken(token) {
 		return ResumeTokenInfo{}, fmt.Errorf("invalid receive_resume_token format")
@@ -115,7 +123,7 @@ func DecodeResumeToken(token string) (ResumeTokenInfo, error) {
 		return ResumeTokenInfo{}, fmt.Errorf("resume token payload exceeds maximum allowed size")
 	}
 
-	info, err := parseXDRNVList(raw)
+	info, err := parseNVList(raw)
 	if err != nil {
 		return ResumeTokenInfo{}, err
 	}
@@ -283,6 +291,113 @@ func EncodeResumeToken(info ResumeTokenInfo) (string, error) {
 		len(raw),
 		hex.EncodeToString(compressed.Bytes()),
 	), nil
+}
+
+func parseNVList(raw []byte) (ResumeTokenInfo, error) {
+	if len(raw) < nvHeaderLen+nvListHeaderLen {
+		return ResumeTokenInfo{}, fmt.Errorf("resume token nvlist is truncated")
+	}
+
+	switch raw[0] {
+	case nvEncodeXDR:
+		return parseXDRNVList(raw)
+
+	case nvEncodeNative:
+		return parseNativeNVList(raw)
+
+	default:
+		return ResumeTokenInfo{}, fmt.Errorf("unsupported resume token nvlist encoding %d", raw[0])
+	}
+}
+
+// parseNativeNVList parses an OpenZFS NV_ENCODE_NATIVE (encoding=0) nvlist payload in either
+// big-endian (endian=0) or little-endian (endian=1) byte order.
+// Layout per nvpair_t: int32 nvp_size, int16 nvp_name_sz, int16 nvp_reserve,
+// int32 nvp_value_elem, int32 nvp_type, followed by NUL-terminated name padded to 8-byte alignment
+// and the typed value.
+func parseNativeNVList(raw []byte) (ResumeTokenInfo, error) {
+	var bo binary.ByteOrder
+
+	switch raw[1] {
+	case nvBigEndian:
+		bo = binary.BigEndian
+
+	case nvLittleEndian:
+		bo = binary.LittleEndian
+
+	default:
+		return ResumeTokenInfo{}, fmt.Errorf("unsupported resume token native endian %d", raw[1])
+	}
+
+	offset := nvHeaderLen + nvListHeaderLen
+
+	var info ResumeTokenInfo
+
+	for offset+nvPairFieldLen <= len(raw) {
+		nvpSize := int(bo.Uint32(raw[offset : offset+nvPairFieldLen]))
+		if nvpSize == 0 {
+			break
+		}
+
+		if nvpSize < nvNativePairHeaderLen || offset+nvpSize > len(raw) {
+			return ResumeTokenInfo{}, fmt.Errorf("corrupt native resume token nvpair size %d", nvpSize)
+		}
+
+		pairEnd := offset + nvpSize
+		nameSz := int(bo.Uint16(raw[offset+nvNativeNameSzOffset : offset+nvNativeNameSzEnd]))
+		dataType := bo.Uint32(raw[offset+nvNativeTypeOffset : offset+nvNativePairHeaderLen])
+
+		nameStart := offset + nvNativePairHeaderLen
+		nameEnd := nameStart + nameSz
+
+		if nameSz <= 0 || nameEnd > pairEnd {
+			return ResumeTokenInfo{}, fmt.Errorf("corrupt native resume token nvpair name size %d", nameSz)
+		}
+
+		name := strings.TrimRight(string(raw[nameStart:nameEnd]), "\x00")
+		valStart := offset + alignNative(nvNativePairHeaderLen+nameSz)
+
+		if valStart > pairEnd {
+			return ResumeTokenInfo{}, fmt.Errorf("corrupt native resume token nvpair value offset")
+		}
+
+		switch {
+		case name == "toname" && dataType == nvDataTypeString:
+			valBytes := raw[valStart:pairEnd]
+			if nul := bytes.IndexByte(valBytes, 0); nul >= 0 {
+				valBytes = valBytes[:nul]
+			}
+
+			info.ToName = string(valBytes)
+
+		case name == "toguid" && dataType == nvDataTypeUint64:
+			if valStart+nvUint64ByteWidth > pairEnd {
+				return ResumeTokenInfo{}, fmt.Errorf("corrupt native resume token toguid")
+			}
+
+			info.ToGUID = strconv.FormatUint(bo.Uint64(raw[valStart:valStart+nvUint64ByteWidth]), decimalBase)
+
+		case name == "fromguid" && dataType == nvDataTypeUint64:
+			if valStart+nvUint64ByteWidth > pairEnd {
+				return ResumeTokenInfo{}, fmt.Errorf("corrupt native resume token fromguid")
+			}
+
+			info.FromGUID = strconv.FormatUint(bo.Uint64(raw[valStart:valStart+nvUint64ByteWidth]), decimalBase)
+		}
+
+		offset = pairEnd
+	}
+
+	return info, nil
+}
+
+func alignNative(n int) int {
+	rem := n % nvNativeAlignBytes
+	if rem == 0 {
+		return n
+	}
+
+	return n + (nvNativeAlignBytes - rem)
 }
 
 func parseXDRNVList(raw []byte) (ResumeTokenInfo, error) {

@@ -160,3 +160,12 @@ func (c *Client) Receive(ctx context.Context, opts ReceiveOptions, in io.Reader,
 		ProgressInterval: progress.Interval,
 	})
 }
+
+// AbortReceive discards a partial resumable receive state on target via `zfs receive -A <target>`.
+func (c *Client) AbortReceive(ctx context.Context, target string) error {
+	if err := checkNames("dataset", target); err != nil {
+		return err
+	}
+
+	return c.exec(ctx, []string{"receive", "-A", target})
+}

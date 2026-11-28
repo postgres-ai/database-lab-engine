@@ -94,6 +94,7 @@ func TestClient_WriteCommands(t *testing.T) {
 			want: []string{"set", "dle:a=$(id)", "dle:b=two words", "pool/ds@s"}},
 		{name: "set empty value", run: func(c *Client) error { return c.Set(ctx, "pool/ds", map[string]string{"dle:a": ""}) },
 			want: []string{"set", "dle:a=", "pool/ds"}},
+		{name: "inherit", run: func(c *Client) error { return c.Inherit(ctx, "pool/ds", "dle:a") }, want: []string{"inherit", "dle:a", "pool/ds"}},
 		{name: "destroy", run: func(c *Client) error { return c.Destroy(ctx, "pool/ds@s", DestroyTarget) }, want: []string{"destroy", "pool/ds@s"}},
 		{name: "destroy children", run: func(c *Client) error { return c.Destroy(ctx, "pool/ds", DestroyChildren) },
 			want: []string{"destroy", "-r", "pool/ds"}},

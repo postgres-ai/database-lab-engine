@@ -39,6 +39,14 @@ const (
 	usedColumn       = "used"
 	creationColumn   = "creation"
 
+	// receivedProperty marks a snapshot accepted via pull or push receive, and receivePendingProperty holds,
+	// on a dataset whose received snapshots are not all marked yet, the createtxg above which they lie.
+	receivedProperty       = "dle:received"
+	receivePendingProperty = "dle:receive_pending"
+	createTXGProperty      = "createtxg"
+	txgBase                = 10
+	txgBitSize             = 64
+
 	// cloneMarker is the part of a dataset name that keeps its snapshots out of retention cleanup.
 	cloneMarker = "clone"
 	// physicalSnapshotSuffix ends the names of the snapshots that retention cleanup removes in physical mode.
@@ -267,6 +275,79 @@ func (m *Manager) CreateClone(branchName, cloneName, snapshotID string, revision
 	}
 
 	return nil
+}
+
+// IsReceivedSnapshot reports whether snapshotID was accepted via pull or push receive: it carries
+// dle:received=true, or its dataset has a receive whose marking is not finished and the snapshot is
+// above the createtxg recorded for it. A snapshot the engine itself takes on that dataset in the
+// meantime is above it as well and counts as received.
+func (m *Manager) IsReceivedSnapshot(snapshotID string) (bool, error) {
+	// the pending receive is read first: its marker is cleared only after dle:received is set.
+	pending, err := m.isAboveReceivePending(snapshotID)
+	if err != nil || pending {
+		return pending, err
+	}
+
+	val, err := m.zfs.GetValue(context.Background(), snapshotID, receivedProperty)
+	if err != nil {
+		if errors.Is(err, zfscmd.ErrNotFound) {
+			return false, nil
+		}
+
+		return false, err
+	}
+
+	return strings.EqualFold(strings.TrimSpace(val), "true"), nil
+}
+
+// isAboveReceivePending reports whether the dataset of snapshotID carries dle:receive_pending of its
+// own, and snapshotID was created after the transaction group it holds. A value inherited from a parent
+// dataset says nothing about this dataset.
+func (m *Manager) isAboveReceivePending(snapshotID string) (bool, error) {
+	dataset, _, ok := strings.Cut(snapshotID, "@")
+	if !ok {
+		return false, nil
+	}
+
+	ctx := context.Background()
+
+	properties, err := m.zfs.Get(ctx, zfscmd.GetOptions{
+		Scope:      zfscmd.Scope{Targets: []string{dataset}},
+		Properties: []string{receivePendingProperty},
+		Sources:    []string{localSource},
+	})
+	if errors.Is(err, zfscmd.ErrNotFound) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("failed to read %s of %s: %w", receivePendingProperty, dataset, err)
+	}
+
+	if len(properties) == 0 || properties[0].Value() == "" {
+		return false, nil
+	}
+
+	pendingTXG, err := strconv.ParseUint(properties[0].Value(), txgBase, txgBitSize)
+	if err != nil {
+		return false, fmt.Errorf("unexpected %s value %q on %s", receivePendingProperty, properties[0].Value(), dataset)
+	}
+
+	created, err := m.zfs.GetValue(ctx, snapshotID, createTXGProperty)
+	if errors.Is(err, zfscmd.ErrNotFound) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("failed to read %s of %s: %w", createTXGProperty, snapshotID, err)
+	}
+
+	createTXG, err := strconv.ParseUint(created, txgBase, txgBitSize)
+	if err != nil {
+		return false, fmt.Errorf("unexpected %s value %q of %s", createTXGProperty, created, snapshotID)
+	}
+
+	return createTXG > pendingTXG, nil
 }
 
 // EnsureDataOwnership makes dataDir and its contents owned by the engine OS user, walking the tree

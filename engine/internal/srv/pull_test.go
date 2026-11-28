@@ -9,14 +9,17 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -725,12 +728,13 @@ func TestPullRoutes_SyncEndpoint(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	snaps := &fakeSnapshots{
+		rows:     []pull.LocalSnapshot{{GUID: "9001", Name: "local_pool/dataset_1@snap_01", Creation: 1700000100}},
+		arriving: [][]pull.LocalSnapshot{{{GUID: "9002", Name: "local_pool/dataset_1@snap_02", Creation: 1700000200}}},
+	}
+
 	localStub := &stubStreamRunner{
-		handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-			if isZFSList(args, "snapshot") {
-				_, _ = io.WriteString(opts.Stdout, "9001\tlocal_pool/dataset_1@snap_01\t1700000100\n")
-				return &runners.StreamResult{}, nil
-			}
+		handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 			if isZFSGet(args, "dle:branch") {
 				_, _ = io.WriteString(opts.Stdout, zfsGetRow("local_pool/dataset_1@snap_01", "dle:branch", "main"))
 				return &runners.StreamResult{}, nil
@@ -744,7 +748,7 @@ func TestPullRoutes_SyncEndpoint(t *testing.T) {
 				return &runners.StreamResult{BytesIn: int64(len(data))}, err
 			}
 			return &runners.StreamResult{}, nil
-		},
+		}),
 	}
 
 	localEnv := pull.LocalEnv{
@@ -784,6 +788,111 @@ func TestPullRoutes_SyncEndpoint(t *testing.T) {
 	assert.Equal(t, "local_pool/dataset_1@snap_02", res.LocalSnapshot)
 	assert.Equal(t, int64(len("INCREMENTAL-ZFS-BYTES")), res.BytesTransferred)
 	assert.Equal(t, "dle_pull_cloud", res.HoldTag)
+}
+
+func TestPullRoutes_SyncResumeEndedBeforeHead(t *testing.T) {
+	const target = "local_pool/dataset_1"
+
+	manifest := testPullManifest()
+
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/pull/manifest/") {
+			_ = json.NewEncoder(w).Encode(manifest)
+			return
+		}
+
+		_, _ = io.WriteString(w, "RESUMED-STREAM")
+	}))
+	defer remote.Close()
+
+	remotes := pull.NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
+	remotes.AllowLoopback = true
+	_, err := remotes.AddRemote(models.RemoteConfig{Name: "cloud", URL: remote.URL})
+	require.NoError(t, err)
+
+	consumedTok, err := pull.EncodeResumeToken(pull.ResumeTokenInfo{ToName: "cloud_pool/dataset_1@snap_01", ToGUID: "9001"})
+	require.NoError(t, err)
+
+	localEnv := pull.LocalEnv{Arch: "arm64", PGMajor: 18, PGMinor: 1, GlibcVersion: "2.39", CollationVersion: "2.39", ZFSFeatures: []string{"lz4_compress"}}
+
+	body, err := json.Marshal(models.PullRequest{Remote: "cloud", Branch: "main"})
+	require.NoError(t, err)
+
+	// outcome is what both API versions say about the pull, read from where each of them puts it.
+	type outcome struct {
+		code, message, localSnapshot string
+		resumed                      bool
+	}
+
+	testCases := []struct {
+		name string
+		path string
+		read func(t *testing.T, raw []byte) outcome
+	}{
+		{name: "4.x route", path: "/pull/sync", read: func(t *testing.T, raw []byte) outcome {
+			var resp models.PullIncompleteError
+			require.NoError(t, json.Unmarshal(raw, &resp))
+			require.NotNil(t, resp.Result)
+
+			return outcome{code: resp.Code, message: resp.Message, localSnapshot: resp.Result.LocalSnapshot, resumed: resp.Result.Resumed}
+		}},
+		{name: "v5 route", path: "/api/v5/pull/sync", read: func(t *testing.T, raw []byte) outcome {
+			var env struct {
+				OK       bool `json:"ok"`
+				ExitCode int  `json:"exitCode"`
+				Error    struct {
+					Message string `json:"message"`
+					Details struct {
+						SourceCode string            `json:"sourceCode"`
+						Result     models.PullResult `json:"result"`
+					} `json:"details"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &env))
+			assert.False(t, env.OK)
+			assert.Equal(t, 1, env.ExitCode)
+
+			details := env.Error.Details
+
+			return outcome{code: details.SourceCode, message: env.Error.Message, localSnapshot: details.Result.LocalSnapshot, resumed: details.Result.Resumed}
+		}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			snaps := &fakeSnapshots{arriving: [][]pull.LocalSnapshot{{{GUID: "9001", Name: target + "@snap_01", Creation: 1700000100}}}}
+
+			stub := &stubStreamRunner{
+				handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+					if isZFSGet(args, "receive_resume_token") {
+						_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", consumedTok))
+					}
+
+					return &runners.StreamResult{}, nil
+				}),
+			}
+
+			srv := newTestPullServer(t, "local-secret")
+			srv.SetPullService(&PullService{StreamRunner: stub, Remotes: remotes, Syncer: pull.NewSyncer(remotes, stub, localEnv, target), LocalEnv: localEnv})
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(body))
+			req.Header.Set("Verification-Token", "local-secret")
+			req.Header.Set("Content-Type", "application/json")
+			srv.newRouter().ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+
+			got := tc.read(t, rec.Body.Bytes())
+			assert.Equal(t, models.PullCodeResumeEndedBeforeHead, got.code)
+			assert.Contains(t, got.message, "pull again")
+			assert.Equal(t, target+"@snap_01", got.localSnapshot)
+			assert.True(t, got.resumed)
+			assert.NotContains(t, rec.Body.String(), "resume_token")
+			assert.NotContains(t, rec.Body.String(), consumedTok)
+			assert.Equal(t, []string{target + "@snap_01"}, snaps.received)
+		})
+	}
 }
 
 func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
@@ -880,8 +989,13 @@ func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
 		var receivedPayload string
 		var appliedSets []string
 
+		snaps := &fakeSnapshots{
+			rows:     []pull.LocalSnapshot{{GUID: "100", Name: "cloud_pool/dataset_1@snap_prev"}},
+			arriving: [][]pull.LocalSnapshot{{{GUID: "101", Name: "cloud_pool/dataset_1@snap_pushed"}}},
+		}
+
 		stub := &stubStreamRunner{
-			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 				if len(args) >= 1 && args[0] == "receive" {
 					data, err := io.ReadAll(opts.Stdin)
 					receivedPayload = string(data)
@@ -895,7 +1009,7 @@ func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
 					appliedSets = append(appliedSets, args[1]+" "+args[2])
 				}
 				return &runners.StreamResult{}, nil
-			},
+			}),
 		}
 
 		_, router := newPushServer(t, stub)
@@ -1117,17 +1231,85 @@ func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
 		assert.Contains(t, errResp.Message, "receive_resume_token")
 	})
 
+	t.Run("a resumed receive that does not reach the pushed snapshot never returns the token it consumed", func(t *testing.T) {
+		const target = "cloud_pool/dataset_1"
+
+		consumedTok, err := pull.EncodeResumeToken(pull.ResumeTokenInfo{ToName: "local_pool/dataset_1@mid_01", ToGUID: "401"})
+		require.NoError(t, err)
+
+		testCases := []struct {
+			name     string
+			arriving pull.LocalSnapshot
+			status   int
+			code     string
+			snapshot string
+			message  string
+		}{
+			{name: "the stream ended at an older snapshot", arriving: pull.LocalSnapshot{GUID: "401", Name: target + "@mid_01"},
+				status: http.StatusBadGateway, code: models.PullCodeResumeEndedBeforeHead, snapshot: target + "@mid_01", message: "push again"},
+			{name: "the stream brought another snapshot", arriving: pull.LocalSnapshot{GUID: "402", Name: target + "@other"},
+				status: http.StatusBadRequest, code: string(models.ErrCodeBadRequest), message: "did not add snapshot"},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				snaps := &fakeSnapshots{arriving: [][]pull.LocalSnapshot{{tc.arriving}}}
+
+				stub := &stubStreamRunner{
+					handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+						if isZFSGet(args, "receive_resume_token") {
+							_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", consumedTok))
+						}
+
+						return &runners.StreamResult{}, nil
+					}),
+				}
+
+				_, router := newPushServer(t, stub)
+
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(
+					http.MethodPost,
+					"/pull/receive?branch=agent-feature&target_dataset="+target+"&resume_token="+consumedTok,
+					strings.NewReader("RESUMED-STREAM"),
+				)
+				req.Header.Set("Verification-Token", "admin-secret")
+				req.Header.Set(pull.HeaderArch, "arm64")
+				req.Header.Set(pull.HeaderPGMajor, "18")
+				req.Header.Set(pull.HeaderGlibcVersion, "2.39")
+				req.Header.Set(pull.HeaderCollationVersion, "2.39")
+				req.Header.Set(pull.HeaderMaskedOnly, "true")
+				req.Header.Set(pull.HeaderMaskingPolicySHA, testPullPolicySHA)
+				req.Header.Set(pull.HeaderSnapshotName, "local_pool/dataset_1@agent_01")
+
+				router.ServeHTTP(rec, req)
+				require.Equal(t, tc.status, rec.Code, rec.Body.String())
+
+				var errResp models.PushReceiveError
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &errResp))
+				assert.Equal(t, tc.code, errResp.Code)
+				assert.Equal(t, tc.snapshot, errResp.Snapshot)
+				assert.Contains(t, errResp.Message, tc.message)
+				assert.NotContains(t, rec.Body.String(), "resume_token")
+				assert.NotContains(t, rec.Body.String(), consumedTok)
+				assert.Equal(t, []string{tc.arriving.Name}, snaps.received)
+			})
+		}
+	})
+
 	t.Run("POST /api/v5/pull/receive accepts application/octet-stream without 415", func(t *testing.T) {
 		var receivedPayload string
+		snaps := &fakeSnapshots{arriving: [][]pull.LocalSnapshot{{{GUID: "101", Name: "cloud_pool/dataset_1@snap_v5"}}}}
+
 		stub := &stubStreamRunner{
-			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 				if len(args) >= 1 && args[0] == "receive" {
 					data, err := io.ReadAll(opts.Stdin)
 					receivedPayload = string(data)
 					return &runners.StreamResult{BytesIn: int64(len(data))}, err
 				}
 				return &runners.StreamResult{}, nil
-			},
+			}),
 		}
 
 		_, router := newPushServer(t, stub)
@@ -1170,8 +1352,13 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 	// Build a real remote engine exposing POST /pull/push-plan + POST /pull/receive.
 	var remoteReceived string
 	var remoteAppliedSets []string
+	remoteSnaps := &fakeSnapshots{
+		rows:     []pull.LocalSnapshot{{GUID: "9001", Name: "cloud_pool/dataset_1@snap_01", Creation: 1700000100}},
+		arriving: [][]pull.LocalSnapshot{{{GUID: "9002", Name: "cloud_pool/dataset_1@snap_02", Creation: 1700000200}}},
+	}
+
 	remoteStub := &stubStreamRunner{
-		handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+		handler: remoteSnaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 			if len(args) >= 1 && args[0] == "receive" {
 				data, err := io.ReadAll(opts.Stdin)
 				remoteReceived = string(data)
@@ -1185,7 +1372,7 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 				remoteAppliedSets = append(remoteAppliedSets, args[1]+" "+args[2])
 			}
 			return &runners.StreamResult{}, nil
-		},
+		}),
 	}
 
 	remoteSrv := newTestPullServer(t, "cloud-secret")
@@ -1451,8 +1638,10 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 		})
 		require.NoError(t, err)
 
+		snaps := &fakeSnapshots{arriving: [][]pull.LocalSnapshot{{{GUID: "88888", Name: "cloud_pool/branch/main@snap1"}}}}
+
 		stub := &stubStreamRunner{
-			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 				if isZFSGet(args, "receive_resume_token") {
 					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", crossPoolTok))
 					return &runners.StreamResult{}, nil
@@ -1462,7 +1651,7 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 					return &runners.StreamResult{BytesIn: int64(len(data))}, readErr
 				}
 				return &runners.StreamResult{}, nil
-			},
+			}),
 		}
 
 		s := newTestPullServer(t, "admin-secret")
@@ -1478,37 +1667,52 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 			StreamRunner: stub,
 			PoolName:     "cloud_pool",
 			LocalEnv: pull.LocalEnv{
-				Arch:                     "arm64",
-				PGMajor:                  18,
-				PGMinor:                  1,
-				GlibcVersion:             "2.39",
-				CollationVersion:         "2.39",
-				ZFSFeatures:              []string{"lz4_compress"},
-				RequireMasked:            true,
-				AllowedMaskingPolicySHAs: []string{bareSHA},
+				Arch:             "arm64",
+				PGMajor:          18,
+				PGMinor:          1,
+				GlibcVersion:     "2.39",
+				CollationVersion: "2.39",
+				ZFSFeatures:      []string{"lz4_compress"},
 			},
 		})
 		router := s.newRouter()
 
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(
-			http.MethodPost,
-			"/pull/receive?branch=main&target_dataset=cloud_pool/branch/main&resume_token="+crossPoolTok,
-			strings.NewReader("CROSS-POOL-RESUME-STREAM"),
-		)
-		req.Header.Set("Verification-Token", "admin-secret")
-		req.Header.Set(pull.HeaderArch, "arm64")
-		req.Header.Set(pull.HeaderPGMajor, "18")
-		req.Header.Set(pull.HeaderPGMinor, "1")
-		req.Header.Set(pull.HeaderGlibcVersion, "2.39")
-		req.Header.Set(pull.HeaderCollationVersion, "2.39")
-		req.Header.Set(pull.HeaderZFSFeatures, "lz4_compress")
-		req.Header.Set(pull.HeaderMaskedOnly, "true")
-		req.Header.Set(pull.HeaderMaskingPolicySHA, "SHA256:"+strings.ToUpper(bareSHA))
-		req.Header.Set(pull.HeaderSnapshotName, "laptop_pool/branch/main@snap1")
-		req.Header.Set(pull.HeaderDataStateAt, "20261126120000")
+		newReceiveReq := func() *http.Request {
+			req := httptest.NewRequest(
+				http.MethodPost,
+				"/pull/receive?branch=main&target_dataset=cloud_pool/branch/main&resume_token="+crossPoolTok,
+				strings.NewReader("CROSS-POOL-RESUME-STREAM"),
+			)
+			req.Header.Set("Verification-Token", "admin-secret")
+			req.Header.Set(pull.HeaderArch, "arm64")
+			req.Header.Set(pull.HeaderPGMajor, "18")
+			req.Header.Set(pull.HeaderPGMinor, "1")
+			req.Header.Set(pull.HeaderGlibcVersion, "2.39")
+			req.Header.Set(pull.HeaderCollationVersion, "2.39")
+			req.Header.Set(pull.HeaderZFSFeatures, "lz4_compress")
+			req.Header.Set(pull.HeaderMaskedOnly, "true")
+			req.Header.Set(pull.HeaderMaskingPolicySHA, "SHA256:"+strings.ToUpper(bareSHA))
+			req.Header.Set(pull.HeaderSnapshotName, "laptop_pool/branch/main@snap1")
+			req.Header.Set(pull.HeaderDataStateAt, "20261126120000")
 
-		router.ServeHTTP(rec, req)
+			return req
+		}
+
+		// With requireMaskedForPull enabled, a self-declared inbound X-DLE-Masked-Only header
+		// must be rejected (403) because inbound push headers are never trusted as masked provenance.
+		recDenied := httptest.NewRecorder()
+		router.ServeHTTP(recDenied, newReceiveReq())
+		require.Equal(t, http.StatusForbidden, recDenied.Code, recDenied.Body.String())
+
+		// When requireMaskedForPull is disabled, the cross-pool resume succeeds and stamps
+		// governance provenance with Masked=false regardless of the inbound header.
+		_, err = s.getGovernance().policy.Set(models.QuotaPolicy{
+			RequireMaskedForPull: false,
+		})
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, newReceiveReq())
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 		var recvRes models.PushReceiveResult
@@ -1516,13 +1720,22 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 		assert.True(t, recvRes.Resumed)
 		assert.Equal(t, "cloud_pool/branch/main@snap1", recvRes.Snapshot)
 
-		// Verify governance provenance was stamped for the received snapshot.
 		prov, ok := s.getGovernance().stamper.Get(governance.KindSnapshot, "cloud_pool/branch/main@snap1")
 		require.True(t, ok, "governance provenance must be stamped after ReceiveStream succeeds")
-		assert.True(t, prov.Masked)
+		assert.False(t, prov.Masked, "self-declared inbound X-DLE-Masked-Only header must never set Masked=true")
 		assert.Equal(t, bareSHA, prov.MaskingPolicySHA)
 		assert.Equal(t, "main", prov.ParentBranch)
 		assert.Equal(t, "18.1", prov.PGVersion)
+
+		// Authoritative local masking stamp marks a snapshot Masked=true, is idempotent for the
+		// same SHA, and returns an error if the snapshot was already stamped with incompatible provenance.
+		require.NoError(t, s.getGovernance().stampLocalMaskedSnapshot("cloud_pool/local_masked@s1", "main", bareSHA))
+		require.NoError(t, s.getGovernance().stampLocalMaskedSnapshot("cloud_pool/local_masked@s1", "main", bareSHA))
+		localProv, ok := s.getGovernance().stamper.Get(governance.KindSnapshot, "cloud_pool/local_masked@s1")
+		require.True(t, ok)
+		assert.True(t, localProv.Masked)
+		assert.Equal(t, bareSHA, localProv.MaskingPolicySHA)
+		require.Error(t, s.getGovernance().stampLocalMaskedSnapshot("cloud_pool/branch/main@snap1", "main", bareSHA))
 	})
 }
 
@@ -1558,15 +1771,142 @@ func zfsGetPairs(target, pairs string) string {
 	return b.String()
 }
 
+// zfsHandler answers one command of a fake zfs.
+type zfsHandler func(ctx context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error)
+
+// fakeSnapshots holds the snapshots a fake zfs has, in the order they were created: the position of a
+// snapshot is its createtxg. A receive that succeeds adds the next batch of arriving, and a set on a
+// snapshot that is not there fails, as it does with zfs. pending is dle:receive_pending by dataset,
+// and received collects the snapshots that were marked with dle:received.
+type fakeSnapshots struct {
+	mu       sync.Mutex
+	rows     []pull.LocalSnapshot
+	arriving [][]pull.LocalSnapshot
+	pending  map[string]string
+	received []string
+}
+
+// wrap puts the snapshot listing, the receive bookkeeping, the pending property and the set check in front of next.
+func (s *fakeSnapshots) wrap(next zfsHandler) zfsHandler {
+	return func(ctx context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+		target := zfsTarget(args)
+
+		if isZFSList(args, "snapshot") {
+			_, _ = io.WriteString(opts.Stdout, s.listing(args))
+
+			return &runners.StreamResult{}, nil
+		}
+
+		if isZFSGet(args, pull.ReceivePendingPropKey) {
+			_, _ = io.WriteString(opts.Stdout, s.pendingRow(target))
+
+			return &runners.StreamResult{}, nil
+		}
+
+		if args[0] == "set" && strings.Contains(target, "@") && !s.has(target) {
+			return &runners.StreamResult{Stderr: "cannot open '" + target + "': dataset does not exist"}, errors.New("exit status 1")
+		}
+
+		res, err := next(ctx, name, args, opts)
+		if err == nil {
+			s.apply(args)
+		}
+
+		return res, err
+	}
+}
+
+// apply records the effect of a command that succeeded.
+func (s *fakeSnapshots) apply(args []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	target := zfsTarget(args)
+
+	if s.pending == nil {
+		s.pending = make(map[string]string)
+	}
+
+	switch {
+	case args[0] == "receive" && !slices.Contains(args, "-A") && len(s.arriving) > 0:
+		s.rows = append(s.rows, s.arriving[0]...)
+		s.arriving = s.arriving[1:]
+	case args[0] == "set" && args[1] == pull.ReceivedPropKey+"=true" && !slices.Contains(s.received, target):
+		s.received = append(s.received, target)
+	case args[0] == "set" && strings.HasPrefix(args[1], pull.ReceivePendingPropKey+"="):
+		s.pending[target] = strings.TrimPrefix(args[1], pull.ReceivePendingPropKey+"=")
+	case args[0] == "inherit" && args[1] == pull.ReceivePendingPropKey:
+		delete(s.pending, target)
+	}
+}
+
+// listing answers a snapshot listing with the requested columns: of the dataset itself with a depth,
+// of everything below it otherwise.
+func (s *fakeSnapshots) listing(args []string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	dataset := zfsTarget(args)
+	columns := strings.Split(args[slices.Index(args, "-o")+1], ",")
+
+	var b strings.Builder
+
+	for i, snap := range s.rows {
+		own := strings.HasPrefix(snap.Name, dataset+"@")
+		if !own && (slices.Contains(args, "-d") || !strings.HasPrefix(snap.Name, dataset+"/")) {
+			continue
+		}
+
+		values := map[string]string{"guid": snap.GUID, "name": snap.Name, "creation": strconv.FormatInt(snap.Creation, 10), "createtxg": strconv.Itoa(i + 1)}
+		fields := make([]string, 0, len(columns))
+
+		for _, column := range columns {
+			fields = append(fields, values[column])
+		}
+
+		b.WriteString(strings.Join(fields, "\t") + "\n")
+	}
+
+	return b.String()
+}
+
+// pendingRow answers a get of dle:receive_pending limited to local values: nothing when it is not set.
+func (s *fakeSnapshots) pendingRow(dataset string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.pending[dataset] == "" {
+		return ""
+	}
+
+	return zfsGetRow(dataset, pull.ReceivePendingPropKey, s.pending[dataset])
+}
+
+// state returns dle:receive_pending of dataset and the snapshots marked so far.
+func (s *fakeSnapshots) state(dataset string) (pending string, received []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.pending[dataset], slices.Clone(s.received)
+}
+
+func (s *fakeSnapshots) has(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return slices.ContainsFunc(s.rows, func(snap pull.LocalSnapshot) bool { return snap.Name == name })
+}
+
 // withUnsetGetDefault runs a fake command and, like zfs, answers a "zfs get" of one dataset with
 // a row per property even when nothing is set: a get the fake left unanswered reads as unset.
+// A get limited to some sources prints no row for a property that has no value from them.
 func withUnsetGetDefault(
 	name string,
 	args []string,
 	opts runners.StreamOptions,
 	run func(runners.StreamOptions) (*runners.StreamResult, error),
 ) (*runners.StreamResult, error) {
-	if name != "zfs" || len(args) < 3 || args[0] != "get" || slices.Contains(args, "-r") || opts.Stdout == nil {
+	if name != "zfs" || len(args) < 3 || args[0] != "get" || slices.Contains(args, "-r") || slices.Contains(args, "-s") || opts.Stdout == nil {
 		return run(opts)
 	}
 
@@ -1606,15 +1946,17 @@ func TestPullReceive_GuardsForcedAndReplicationStreams(t *testing.T) {
 	newServer := func(t *testing.T) (*Server, *stubStreamRunner, http.Handler) {
 		t.Helper()
 
+		snaps := &fakeSnapshots{arriving: [][]pull.LocalSnapshot{{{GUID: "101", Name: "cloud_pool/dataset_1@snap_pushed"}}}}
+
 		stub := &stubStreamRunner{
-			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 				if len(args) >= 1 && args[0] == "receive" {
 					data, readErr := io.ReadAll(opts.Stdin)
 					return &runners.StreamResult{BytesIn: int64(len(data))}, readErr
 				}
 
 				return &runners.StreamResult{}, nil
-			},
+			}),
 		}
 
 		s := newTestPullServer(t, "admin-secret")
@@ -1636,6 +1978,7 @@ func TestPullReceive_GuardsForcedAndReplicationStreams(t *testing.T) {
 		req.Header.Set(pull.HeaderPGMajor, "18")
 		req.Header.Set(pull.HeaderGlibcVersion, "2.39")
 		req.Header.Set(pull.HeaderCollationVersion, "2.39")
+		req.Header.Set(pull.HeaderSnapshotName, "laptop_pool/dataset_1@snap_pushed")
 
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
@@ -1648,7 +1991,7 @@ func TestPullReceive_GuardsForcedAndReplicationStreams(t *testing.T) {
 			s, stub, router := newServer(t)
 			s.Retrieval.State.SetStatus(status)
 
-			rec := receive(router, "target_dataset=cloud_pool/branch/main&force=true", []byte("stream"))
+			rec := receive(router, "target_dataset=cloud_pool/dataset_1&force=true", []byte("stream"))
 			require.Equal(t, http.StatusBadRequest, rec.Code, "%s: %s", status, rec.Body.String())
 			assert.Contains(t, rec.Body.String(), "refusing a forced receive")
 			assert.Zero(t, receivesOf(stub), status)
@@ -1659,7 +2002,7 @@ func TestPullReceive_GuardsForcedAndReplicationStreams(t *testing.T) {
 		s, stub, router := newServer(t)
 		s.Retrieval.State.SetStatus(models.Refreshing)
 
-		rec := receive(router, "target_dataset=cloud_pool/branch/main", []byte("stream"))
+		rec := receive(router, "target_dataset=cloud_pool/dataset_1", []byte("stream"))
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		assert.Equal(t, 1, receivesOf(stub))
 	})
@@ -1668,8 +2011,58 @@ func TestPullReceive_GuardsForcedAndReplicationStreams(t *testing.T) {
 		s, stub, router := newServer(t)
 		s.Retrieval.State.SetStatus(models.Finished)
 
-		rec := receive(router, "target_dataset=cloud_pool/branch/main&force=true", []byte("stream"))
+		rec := receive(router, "target_dataset=cloud_pool/dataset_1&force=true", []byte("stream"))
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Equal(t, 1, receivesOf(stub))
+	})
+
+	t.Run("a forced receive into the branch area is refused whatever retrieval does", func(t *testing.T) {
+		testCases := []struct {
+			name        string
+			target      string
+			noRetrieval bool
+			status      models.RetrievalStatus
+			code        int
+		}{
+			{name: "branch directory", target: "cloud_pool/branch", status: models.Finished, code: http.StatusBadRequest},
+			{name: "branch dataset", target: "cloud_pool/branch/main", status: models.Finished, code: http.StatusBadRequest},
+			{name: "clone dataset", target: "cloud_pool/branch/main/clone1", status: models.Finished, code: http.StatusBadRequest},
+			{name: "clone revision dataset", target: "cloud_pool/branch/dev/clone1/r0", status: models.Inactive, code: http.StatusBadRequest},
+			{name: "branch dataset without retrieval", target: "cloud_pool/branch/main", noRetrieval: true, code: http.StatusBadRequest},
+			{name: "branch dataset while refreshing", target: "cloud_pool/branch/main", status: models.Refreshing, code: http.StatusBadRequest},
+			{name: "dataset outside the branch area", target: "cloud_pool/dataset_1", status: models.Finished, code: http.StatusOK},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				s, stub, router := newServer(t)
+				s.Retrieval.State.SetStatus(tc.status)
+
+				if tc.noRetrieval {
+					s.Retrieval = nil
+				}
+
+				rec := receive(router, "target_dataset="+tc.target+"&force=true", []byte("stream"))
+				require.Equal(t, tc.code, rec.Code, rec.Body.String())
+
+				if tc.code == http.StatusOK {
+					assert.Equal(t, 1, receivesOf(stub))
+					return
+				}
+
+				assert.Contains(t, rec.Body.String(), "refusing a forced receive")
+				assert.Contains(t, rec.Body.String(), "branch area")
+				assert.Zero(t, receivesOf(stub))
+			})
+		}
+	})
+
+	t.Run("a receive into the branch area without force is not refused", func(t *testing.T) {
+		s, stub, router := newServer(t)
+		s.Retrieval.State.SetStatus(models.Finished)
+
+		rec := receive(router, "target_dataset=cloud_pool/branch/main", []byte("stream"))
+		assert.NotContains(t, rec.Body.String(), "refusing a forced receive")
 		assert.Equal(t, 1, receivesOf(stub))
 	})
 
@@ -1677,7 +2070,7 @@ func TestPullReceive_GuardsForcedAndReplicationStreams(t *testing.T) {
 		s, _, router := newServer(t)
 		s.Retrieval.State.SetStatus(models.Refreshing)
 
-		rec := receive(router, "target_dataset=cloud_pool/branch/main&force=true&dry_run=true", nil)
+		rec := receive(router, "target_dataset=cloud_pool/dataset_1&force=true&dry_run=true", nil)
 		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	})
 
@@ -1690,10 +2083,714 @@ func TestPullReceive_GuardsForcedAndReplicationStreams(t *testing.T) {
 		binary.LittleEndian.PutUint64(header[8:], 0x2F5bacbac)
 		binary.LittleEndian.PutUint64(header[16:], 0x2)
 
-		rec := receive(router, "target_dataset=cloud_pool/branch/main&force=true", append(header, "payload"...))
+		rec := receive(router, "target_dataset=cloud_pool/dataset_1&force=true", append(header, "payload"...))
 		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 		assert.Contains(t, rec.Body.String(), "replication streams")
 		assert.NotContains(t, rec.Body.String(), "resume")
 		assert.Zero(t, receivesOf(stub))
+	})
+}
+
+func TestPullRoutes_AbortReceiveAndPoolGuards(t *testing.T) {
+	t.Run("accepts empty body, JSON object, and explicit target_dataset", func(t *testing.T) {
+		var sawArgs [][]string
+
+		stub := &stubStreamRunner{
+			handler: func(_ context.Context, _ string, args []string, _ runners.StreamOptions) (*runners.StreamResult, error) {
+				if args[0] == "receive" {
+					sawArgs = append(sawArgs, append([]string(nil), args...))
+				}
+
+				return &runners.StreamResult{}, nil
+			},
+		}
+
+		s := newTestPullServer(t, "admin-secret")
+		s.SetPullService(&PullService{
+			StreamRunner: stub,
+			FSManager:    &fakePullFSManager{poolObj: resources.NewPool("cloud_pool/dataset_1")},
+			PoolName:     "cloud_pool/dataset_1",
+		})
+		router := s.newRouter()
+
+		// Empty body defaults to configured receive dataset.
+		recEmpty := httptest.NewRecorder()
+		reqEmpty := httptest.NewRequest(http.MethodPost, "/pull/abort-receive", http.NoBody)
+		reqEmpty.Header.Set("Verification-Token", "admin-secret")
+		router.ServeHTTP(recEmpty, reqEmpty)
+		require.Equal(t, http.StatusOK, recEmpty.Code, recEmpty.Body.String())
+
+		// Empty JSON object defaults to configured receive dataset.
+		recObj := httptest.NewRecorder()
+		reqObj := httptest.NewRequest(http.MethodPost, "/pull/abort-receive", strings.NewReader(`{}`))
+		reqObj.Header.Set("Verification-Token", "admin-secret")
+		router.ServeHTTP(recObj, reqObj)
+		require.Equal(t, http.StatusOK, recObj.Code, recObj.Body.String())
+
+		// Explicit target_dataset runs receive -A against that child dataset.
+		recExplicit := httptest.NewRecorder()
+		reqExplicit := httptest.NewRequest(
+			http.MethodPost,
+			"/pull/abort-receive",
+			strings.NewReader(`{"target_dataset":"cloud_pool/branch/feature"}`),
+		)
+		reqExplicit.Header.Set("Verification-Token", "admin-secret")
+		router.ServeHTTP(recExplicit, reqExplicit)
+		require.Equal(t, http.StatusOK, recExplicit.Code, recExplicit.Body.String())
+
+		require.Len(t, sawArgs, 3)
+		assert.Equal(t, []string{"receive", "-A", "cloud_pool/dataset_1"}, sawArgs[0])
+		assert.Equal(t, []string{"receive", "-A", "cloud_pool/dataset_1"}, sawArgs[1])
+		assert.Equal(t, []string{"receive", "-A", "cloud_pool/branch/feature"}, sawArgs[2])
+	})
+
+	t.Run("returns 500 when stream runner is nil or zfs receive -A fails", func(t *testing.T) {
+		sNil := newTestPullServer(t, "admin-secret")
+		sNil.SetPullService(&PullService{PoolName: "cloud_pool/dataset_1"})
+		recNil := httptest.NewRecorder()
+		reqNil := httptest.NewRequest(http.MethodPost, "/pull/abort-receive", http.NoBody)
+		reqNil.Header.Set("Verification-Token", "admin-secret")
+		sNil.newRouter().ServeHTTP(recNil, reqNil)
+		assert.Equal(t, http.StatusInternalServerError, recNil.Code)
+
+		stubErr := &stubStreamRunner{
+			handler: func(_ context.Context, _ string, _ []string, _ runners.StreamOptions) (*runners.StreamResult, error) {
+				return &runners.StreamResult{Stderr: "permission denied"}, io.ErrUnexpectedEOF
+			},
+		}
+		sErr := newTestPullServer(t, "admin-secret")
+		sErr.SetPullService(&PullService{StreamRunner: stubErr, PoolName: "cloud_pool/dataset_1"})
+		recErr := httptest.NewRecorder()
+		reqErr := httptest.NewRequest(http.MethodPost, "/pull/abort-receive", http.NoBody)
+		reqErr.Header.Set("Verification-Token", "admin-secret")
+		sErr.newRouter().ServeHTTP(recErr, reqErr)
+		assert.Equal(t, http.StatusInternalServerError, recErr.Code)
+	})
+
+	t.Run("finishes the marking of an earlier receive before aborting", func(t *testing.T) {
+		const target = "cloud_pool/dataset_1"
+
+		testCases := []struct {
+			name     string
+			markErr  bool
+			status   int
+			received []string
+			pending  string
+			aborts   int
+		}{
+			{name: "the snapshots left unmarked are marked", status: http.StatusOK, received: []string{target + "@snap_02"}, aborts: 1},
+			{name: "nothing is aborted while they cannot be marked", markErr: true, status: http.StatusInternalServerError, pending: "1"},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				snaps := &fakeSnapshots{
+					rows:    []pull.LocalSnapshot{{GUID: "1", Name: target + "@snap_01"}, {GUID: "2", Name: target + "@snap_02"}},
+					pending: map[string]string{target: "1"},
+				}
+				aborts := 0
+
+				stub := &stubStreamRunner{
+					handler: snaps.wrap(func(_ context.Context, _ string, args []string, _ runners.StreamOptions) (*runners.StreamResult, error) {
+						if args[0] == "set" && tc.markErr {
+							return &runners.StreamResult{Stderr: "permission denied"}, errors.New("exit status 1")
+						}
+
+						if args[0] == "receive" {
+							aborts++
+						}
+
+						return &runners.StreamResult{}, nil
+					}),
+				}
+
+				s := newTestPullServer(t, "admin-secret")
+				s.SetPullService(&PullService{StreamRunner: stub, PoolName: target})
+
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, "/pull/abort-receive", http.NoBody)
+				req.Header.Set("Verification-Token", "admin-secret")
+				s.newRouter().ServeHTTP(rec, req)
+
+				require.Equal(t, tc.status, rec.Code, rec.Body.String())
+				assert.Equal(t, tc.received, snaps.received)
+				assert.Equal(t, tc.pending, snaps.pending[target])
+				assert.Equal(t, tc.aborts, aborts)
+			})
+		}
+	})
+
+	t.Run("refuses abort-receive while retrieval writes to equal, parent, child, or bare pool", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			pool   string
+			target string
+		}{
+			{name: "equal child pool", pool: "cloud_pool/dataset_1", target: "cloud_pool/dataset_1"},
+			{name: "child of pool", pool: "cloud_pool/dataset_1", target: "cloud_pool/dataset_1/branch/main"},
+			{name: "parent of nested pool", pool: "cloud_pool/a/b", target: "cloud_pool/a"},
+			{name: "child of bare slash-less pool", pool: "dblab_pool", target: "dblab_pool/branch/main"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var called bool
+
+				stub := &stubStreamRunner{
+					handler: func(_ context.Context, _ string, _ []string, _ runners.StreamOptions) (*runners.StreamResult, error) {
+						called = true
+						return &runners.StreamResult{}, nil
+					},
+				}
+
+				s := newTestPullServer(t, "admin-secret")
+				s.Retrieval = &retrieval.Retrieval{}
+				s.Retrieval.State.SetStatus(models.Refreshing)
+				s.SetPullService(&PullService{StreamRunner: stub, PoolName: tc.pool})
+
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(
+					http.MethodPost,
+					"/pull/abort-receive",
+					strings.NewReader(`{"target_dataset":"`+tc.target+`"}`),
+				)
+				req.Header.Set("Verification-Token", "admin-secret")
+				s.newRouter().ServeHTTP(rec, req)
+
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+				assert.Contains(t, rec.Body.String(), "refusing a forced receive")
+				assert.False(t, called)
+			})
+		}
+	})
+
+	t.Run("validatePullTargetDataset, isEnginePoolDataset and isBranchAreaDataset table", func(t *testing.T) {
+		s := newTestPullServer(t, "admin-secret")
+		svc := &PullService{PoolName: "dblab_pool"}
+
+		assert.NoError(t, s.validatePullTargetDataset(svc, "dblab_pool/dataset_1"))
+		assert.NoError(t, s.validatePullTargetDataset(svc, "dblab_pool/branch/main"))
+		assert.Error(t, s.validatePullTargetDataset(svc, "dblab_pool"))
+		assert.Error(t, s.validatePullTargetDataset(svc, "other_pool/dataset_1"))
+
+		assert.True(t, s.isEnginePoolDataset(svc, "dblab_pool"))
+		assert.True(t, s.isEnginePoolDataset(svc, "dblab_pool/dataset_1"))
+		assert.True(t, s.isEnginePoolDataset(svc, "dblab_pool/branch/main"))
+		assert.False(t, s.isEnginePoolDataset(svc, "other_pool/dataset_1"))
+
+		assert.True(t, s.isBranchAreaDataset(svc, "dblab_pool/branch"))
+		assert.True(t, s.isBranchAreaDataset(svc, "dblab_pool/branch/main"))
+		assert.True(t, s.isBranchAreaDataset(svc, "dblab_pool/branch/main/clone1/r0"))
+		assert.False(t, s.isBranchAreaDataset(svc, "dblab_pool"))
+		assert.False(t, s.isBranchAreaDataset(svc, "dblab_pool/dataset_1"))
+		assert.False(t, s.isBranchAreaDataset(svc, "dblab_pool/branches"))
+		assert.False(t, s.isBranchAreaDataset(svc, "other_pool/branch/main"))
+
+		svcNested := &PullService{PoolName: "cloud_pool/a/b"}
+		assert.True(t, s.isBranchAreaDataset(svcNested, "cloud_pool/a/b/branch/main"))
+		assert.False(t, s.isBranchAreaDataset(svcNested, "cloud_pool/a/branch/main"))
+		assert.True(t, s.isEnginePoolDataset(svcNested, "cloud_pool/a/b"))
+		assert.True(t, s.isEnginePoolDataset(svcNested, "cloud_pool/a/b/child"))
+		assert.True(t, s.isEnginePoolDataset(svcNested, "cloud_pool/a"))
+		assert.False(t, s.isEnginePoolDataset(svcNested, "cloud_pool/other"))
+	})
+}
+
+// pullFailure is what a pull route says about a request it refused, read from where the 4.x body and
+// the v5 envelope put it.
+type pullFailure struct {
+	code, message, remoteSnapshot string
+}
+
+func readPullFailure(t *testing.T, raw []byte) pullFailure {
+	t.Helper()
+
+	var body struct {
+		Code    string             `json:"code"`
+		Message string             `json:"message"`
+		Result  *models.PushResult `json:"result"`
+		Error   *struct {
+			Message string `json:"message"`
+			Details struct {
+				SourceCode string             `json:"sourceCode"`
+				Result     *models.PushResult `json:"result"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+
+	require.NoError(t, json.Unmarshal(raw, &body), string(raw))
+
+	failure, result := pullFailure{code: body.Code, message: body.Message}, body.Result
+	if body.Error != nil {
+		failure, result = pullFailure{code: body.Error.Details.SourceCode, message: body.Error.Message}, body.Error.Details.Result
+	}
+
+	if result != nil {
+		failure.remoteSnapshot = result.RemoteSnapshot
+	}
+
+	return failure
+}
+
+func TestPullRoutes_ReceiveInFlight(t *testing.T) {
+	const (
+		target  = "busy_pool/dataset_1"
+		other   = "busy_pool/branch/feature"
+		timeout = 10 * time.Second
+	)
+
+	env := pull.LocalEnv{Arch: "arm64", PGMajor: 18, PGMinor: 1, GlibcVersion: "2.39", CollationVersion: "2.39", ZFSFeatures: []string{"lz4_compress"}}
+	mid := pull.LocalSnapshot{GUID: "401", Name: target + "@mid_01"}
+	head := pull.LocalSnapshot{GUID: "402", Name: target + "@agent_01"}
+	snaps := &fakeSnapshots{rows: []pull.LocalSnapshot{{GUID: "400", Name: target + "@snap_01"}}, arriving: [][]pull.LocalSnapshot{{mid, head}}}
+
+	started, resume := make(chan struct{}, 1), make(chan struct{})
+
+	var (
+		held       atomic.Bool
+		resumeOnce sync.Once
+	)
+
+	letGo := func() { resumeOnce.Do(func() { close(resume) }) }
+	t.Cleanup(letGo)
+
+	// only the first receive is kept open.
+	stub := &stubStreamRunner{
+		handler: snaps.wrap(func(_ context.Context, _ string, args []string, _ runners.StreamOptions) (*runners.StreamResult, error) {
+			if args[0] == "receive" && !slices.Contains(args, "-A") && held.CompareAndSwap(false, true) {
+				started <- struct{}{}
+
+				<-resume
+			}
+
+			return &runners.StreamResult{}, nil
+		}),
+	}
+
+	abortsOf := func(dataset string) int {
+		stub.mu.Lock()
+		defer stub.mu.Unlock()
+
+		return len(slices.DeleteFunc(slices.Clone(stub.calls), func(call []string) bool {
+			return !slices.Equal(call, []string{"zfs", "receive", "-A", dataset})
+		}))
+	}
+
+	remotes := pull.NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
+	remotes.AllowLoopback = true
+	_, err := remotes.AddRemote(models.RemoteConfig{Name: "cloud", URL: "http://127.0.0.1:1"})
+	require.NoError(t, err)
+
+	s := newTestPullServer(t, "admin-secret")
+	s.governancePolicyPath = filepath.Join(t.TempDir(), "governance_policy.json")
+	s.SetPullService(&PullService{StreamRunner: stub, PoolName: target, LocalEnv: env, Remotes: remotes, Syncer: pull.NewSyncer(remotes, stub, env, target)})
+	router := s.newRouter()
+
+	call := func(path, contentType, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Verification-Token", "admin-secret")
+		req.Header.Set("Content-Type", contentType)
+		req.Header.Set(pull.HeaderArch, "arm64")
+		req.Header.Set(pull.HeaderPGMajor, "18")
+		req.Header.Set(pull.HeaderGlibcVersion, "2.39")
+		req.Header.Set(pull.HeaderCollationVersion, "2.39")
+		req.Header.Set(pull.HeaderSnapshotName, "laptop_pool/dataset_1@agent_01")
+		router.ServeHTTP(rec, req)
+
+		return rec
+	}
+
+	const (
+		stream      = "application/octet-stream"
+		receivePath = "/pull/receive?branch=main&target_dataset=" + target
+	)
+
+	resumeToken, err := pull.EncodeResumeToken(pull.ResumeTokenInfo{ToName: "laptop_pool/dataset_1@agent_01", ToGUID: "402"})
+	require.NoError(t, err)
+
+	resumedPath := receivePath + "&resume_token=" + resumeToken
+	resumedPlan := `{"branch":"main","target_dataset":"` + target + `","resume_token":"` + resumeToken +
+		`","arch":"arm64","pg_major":18,"glibc_version":"2.39","collation_version":"2.39"}`
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+
+	go func() { done <- call(receivePath, stream, "FIRST-STREAM") }()
+
+	select {
+	case <-started:
+	case <-time.After(timeout):
+		require.FailNow(t, "the first receive did not start")
+	}
+
+	pending, _ := snaps.state(target)
+	require.Equal(t, "1", pending)
+
+	refused := []struct {
+		name, path, contentType, body string
+	}{
+		{name: "push receive", path: receivePath, contentType: stream, body: "SECOND-STREAM"},
+		{name: "push receive under v5", path: "/api/v5" + receivePath, contentType: stream, body: "SECOND-STREAM"},
+		{name: "resumed push receive", path: resumedPath, contentType: stream, body: "SECOND-STREAM"},
+		{name: "resumed push receive under v5", path: "/api/v5" + resumedPath, contentType: stream, body: "SECOND-STREAM"},
+		{name: "resumed push plan", path: "/pull/push-plan", contentType: "application/json", body: resumedPlan},
+		{name: "resumed push plan under v5", path: "/api/v5/pull/push-plan", contentType: "application/json", body: resumedPlan},
+		{name: "abort-receive", path: "/pull/abort-receive", contentType: "application/json", body: `{"target_dataset":"` + target + `"}`},
+		{name: "abort-receive of the default target", path: "/pull/abort-receive"},
+		{name: "abort-receive under v5", path: "/api/v5/pull/abort-receive", contentType: "application/json", body: `{}`},
+		{name: "pull", path: "/pull/sync", contentType: "application/json", body: `{"remote":"cloud","branch":"main"}`},
+		{name: "pull under v5", path: "/api/v5/pull/sync", contentType: "application/json", body: `{"remote":"cloud","branch":"main"}`},
+	}
+
+	for _, tc := range refused {
+		rec := call(tc.path, tc.contentType, tc.body)
+		require.Equal(t, http.StatusLocked, rec.Code, tc.name+": "+rec.Body.String())
+
+		failure := readPullFailure(t, rec.Body.Bytes())
+		assert.Equal(t, models.PullCodeReceiveInProgress, failure.code, tc.name)
+		assert.Equal(t, "receive in progress on "+target+": held by "+pull.LockHolderPushReceive, failure.message, tc.name)
+
+		pending, received := snaps.state(target)
+		assert.Equal(t, "1", pending, tc.name)
+		assert.Empty(t, received, tc.name)
+		assert.Zero(t, abortsOf(target), tc.name)
+	}
+
+	plan := call("/pull/push-plan", "application/json", `{"branch":"main","target_dataset":"`+target+`","arch":"arm64","pg_major":18,"glibc_version":"2.39","collation_version":"2.39"}`)
+	require.Equal(t, http.StatusOK, plan.Code, "a dry run is not refused: "+plan.Body.String())
+
+	abortOther := call("/pull/abort-receive", "application/json", `{"target_dataset":"`+other+`"}`)
+	require.Equal(t, http.StatusOK, abortOther.Code, "another target is not refused: "+abortOther.Body.String())
+	assert.Equal(t, 1, abortsOf(other))
+
+	letGo()
+
+	select {
+	case rec := <-done:
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	case <-time.After(timeout):
+		require.FailNow(t, "the first receive did not finish")
+	}
+
+	pending, received := snaps.state(target)
+	assert.Empty(t, pending)
+	assert.Equal(t, []string{mid.Name, head.Name}, received)
+
+	abort := call("/pull/abort-receive", "application/json", `{"target_dataset":"`+target+`"}`)
+	require.Equal(t, http.StatusOK, abort.Code, "the target is free again: "+abort.Body.String())
+}
+
+func TestPullRoutes_PullAndAbortHoldTheTarget(t *testing.T) {
+	const (
+		target      = "held_pool/dataset_1"
+		timeout     = 10 * time.Second
+		stream      = "application/octet-stream"
+		jsonType    = "application/json"
+		receivePath = "/pull/receive?branch=main&target_dataset=" + target
+		abortBody   = `{"target_dataset":"` + target + `"}`
+	)
+
+	env := pull.LocalEnv{Arch: "arm64", PGMajor: 18, PGMinor: 1, GlibcVersion: "2.39", CollationVersion: "2.39", ZFSFeatures: []string{"lz4_compress"}}
+	base := pull.LocalSnapshot{GUID: "601", Name: target + "@snap_01"}
+	head := pull.LocalSnapshot{GUID: "602", Name: target + "@snap_02"}
+
+	manifest := models.SnapshotManifest{
+		GUID: head.GUID, SnapshotName: "cloud_pool/dataset_1@snap_02", Branch: "main", Arch: "arm64", PGMajor: 18, PGMinor: 1,
+		GlibcVersion: "2.39", CollationVersion: "2.39", ZFSFeatures: []string{"lz4_compress"},
+		AvailableSnapshots: []models.SnapshotEntry{
+			{GUID: base.GUID, SnapshotName: "cloud_pool/dataset_1@snap_01"}, {GUID: head.GUID, SnapshotName: "cloud_pool/dataset_1@snap_02"},
+		},
+	}
+
+	resumeToken, err := pull.EncodeResumeToken(pull.ResumeTokenInfo{ToName: "laptop_pool/dataset_1@snap_02", ToGUID: head.GUID})
+	require.NoError(t, err)
+
+	type request struct{ name, path, contentType, body string }
+
+	pullTarget := request{name: "pull", path: "/pull/sync", contentType: jsonType, body: `{"remote":"cloud","branch":"main"}`}
+	abortTarget := request{name: "abort-receive", path: "/pull/abort-receive", contentType: jsonType, body: abortBody}
+	pushReceive := request{name: "push receive", path: receivePath, contentType: stream, body: "SECOND-STREAM"}
+	resumedPush := pushReceive
+	resumedPush.name, resumedPush.path = "resumed push receive", receivePath+"&resume_token="+resumeToken
+
+	// where names the point at which the holder is kept waiting.
+	const (
+		inReceive  = "zfs receive"
+		inManifest = "manifest"
+		inAbort    = "zfs receive -A"
+	)
+
+	testCases := []struct {
+		name     string
+		holder   request
+		where    string
+		label    string
+		pending  string
+		refused  []request
+		received []string
+	}{
+		{name: "a pull inside zfs receive", holder: pullTarget, where: inReceive, label: pull.LockHolderPull, pending: "1",
+			refused: []request{pushReceive, resumedPush, pullTarget, abortTarget}, received: []string{head.Name}},
+		{name: "a pull waiting for the manifest", holder: pullTarget, where: inManifest, label: pull.LockHolderPull,
+			refused: []request{pushReceive, resumedPush, pullTarget, abortTarget}, received: []string{head.Name}},
+		{name: "an abort-receive inside zfs receive -A", holder: abortTarget, where: inAbort, label: pull.LockHolderAbortReceive,
+			refused: []request{pullTarget, pushReceive, resumedPush}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			started, resume := make(chan struct{}, 1), make(chan struct{})
+
+			var (
+				held       atomic.Bool
+				resumeOnce sync.Once
+			)
+
+			// hold keeps the first request that reaches where waiting until the test lets it go.
+			hold := func(at string) {
+				if at == tc.where && held.CompareAndSwap(false, true) {
+					started <- struct{}{}
+
+					<-resume
+				}
+			}
+
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasPrefix(r.URL.Path, "/pull/manifest/") {
+					_, _ = io.WriteString(w, "PULL-STREAM")
+					return
+				}
+
+				hold(inManifest)
+
+				_ = json.NewEncoder(w).Encode(manifest)
+			}))
+			t.Cleanup(remote.Close)
+
+			letGo := func() { resumeOnce.Do(func() { close(resume) }) }
+			t.Cleanup(letGo)
+
+			snaps := &fakeSnapshots{rows: []pull.LocalSnapshot{base}, arriving: [][]pull.LocalSnapshot{{head}}}
+
+			stub := &stubStreamRunner{
+				handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+					if args[0] != "receive" {
+						return &runners.StreamResult{}, nil
+					}
+
+					if slices.Contains(args, "-A") {
+						hold(inAbort)
+
+						return &runners.StreamResult{}, nil
+					}
+
+					hold(inReceive)
+
+					data, err := io.ReadAll(opts.Stdin)
+
+					return &runners.StreamResult{BytesIn: int64(len(data))}, err
+				}),
+			}
+
+			receivesOf := func() int {
+				stub.mu.Lock()
+				defer stub.mu.Unlock()
+
+				return len(slices.DeleteFunc(slices.Clone(stub.calls), func(call []string) bool { return call[1] != "receive" }))
+			}
+
+			remotes := pull.NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
+			remotes.AllowLoopback = true
+			_, err := remotes.AddRemote(models.RemoteConfig{Name: "cloud", URL: remote.URL})
+			require.NoError(t, err)
+
+			s := newTestPullServer(t, "admin-secret")
+			s.governancePolicyPath = filepath.Join(t.TempDir(), "governance_policy.json")
+			s.SetPullService(&PullService{
+				StreamRunner: stub, PoolName: target, LocalEnv: env, Remotes: remotes, Syncer: pull.NewSyncer(remotes, stub, env, target),
+			})
+			router := s.newRouter()
+
+			call := func(req request) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				httpReq := httptest.NewRequest(http.MethodPost, req.path, strings.NewReader(req.body))
+				httpReq.Header.Set("Verification-Token", "admin-secret")
+				httpReq.Header.Set("Content-Type", req.contentType)
+				httpReq.Header.Set(pull.HeaderArch, "arm64")
+				httpReq.Header.Set(pull.HeaderPGMajor, "18")
+				httpReq.Header.Set(pull.HeaderGlibcVersion, "2.39")
+				httpReq.Header.Set(pull.HeaderCollationVersion, "2.39")
+				httpReq.Header.Set(pull.HeaderSnapshotName, "laptop_pool/dataset_1@snap_02")
+				router.ServeHTTP(rec, httpReq)
+
+				return rec
+			}
+
+			done := make(chan *httptest.ResponseRecorder, 1)
+
+			go func() { done <- call(tc.holder) }()
+
+			select {
+			case <-started:
+			case <-time.After(timeout):
+				require.FailNow(t, "the holder did not reach "+tc.where)
+			}
+
+			receives := receivesOf()
+
+			for _, req := range tc.refused {
+				rec := call(req)
+				require.Equal(t, http.StatusLocked, rec.Code, req.name+": "+rec.Body.String())
+
+				failure := readPullFailure(t, rec.Body.Bytes())
+				assert.Equal(t, models.PullCodeReceiveInProgress, failure.code, req.name)
+				assert.Equal(t, "receive in progress on "+target+": held by "+tc.label, failure.message, req.name)
+
+				pending, received := snaps.state(target)
+				assert.Equal(t, tc.pending, pending, req.name)
+				assert.Empty(t, received, req.name)
+				assert.Equal(t, receives, receivesOf(), req.name)
+			}
+
+			letGo()
+
+			select {
+			case rec := <-done:
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			case <-time.After(timeout):
+				require.FailNow(t, "the holder did not finish")
+			}
+
+			pending, received := snaps.state(target)
+			assert.Empty(t, pending)
+			assert.Equal(t, tc.received, received)
+
+			release, err := pull.LockReceive(target, pull.LockHolderPull)
+			require.NoError(t, err, "the target is free again")
+			release()
+		})
+	}
+}
+
+func TestPullRoutes_PushReportsRemoteReceiveOutcome(t *testing.T) {
+	const target = "outcome_pool/dataset_1"
+
+	env := pull.LocalEnv{Arch: "arm64", PGMajor: 18, PGMinor: 1, GlibcVersion: "2.39", CollationVersion: "2.39", ZFSFeatures: []string{"lz4_compress"}}
+
+	manifest := models.SnapshotManifest{
+		GUID: "9002", SnapshotName: "local_pool/dataset_1@snap_02", Branch: "agent-work", DataStateAt: "20261126160000",
+		Arch: "arm64", PGMajor: 18, PGMinor: 1, GlibcVersion: "2.39", CollationVersion: "2.39", ZFSFeatures: []string{"lz4_compress"},
+		AvailableSnapshots: []models.SnapshotEntry{{GUID: "9002", SnapshotName: "local_pool/dataset_1@snap_02", Creation: 1700000200}},
+	}
+
+	// pushTo sends a push of the local engine to the remote at remoteURL through the given route.
+	pushTo := func(t *testing.T, remoteURL, path, resumeToken string) *httptest.ResponseRecorder {
+		t.Helper()
+
+		remotes := pull.NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
+		remotes.AllowLoopback = true
+		t.Setenv("DBLAB_REMOTE_OUTCOME_TOKEN", "cloud-secret")
+		_, err := remotes.AddRemote(models.RemoteConfig{Name: "cloud", URL: remoteURL, TokenEnv: "DBLAB_REMOTE_OUTCOME_TOKEN"})
+		require.NoError(t, err)
+
+		localStub := &stubStreamRunner{
+			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if args[0] != "send" {
+					return &runners.StreamResult{}, nil
+				}
+
+				n, err := io.WriteString(opts.Stdout, "ZFS-STREAM")
+
+				return &runners.StreamResult{BytesOut: int64(n)}, err
+			},
+		}
+
+		local := newTestPullServer(t, "local-secret")
+		local.governancePolicyPath = filepath.Join(t.TempDir(), "local_gov.json")
+		local.SetPullService(&PullService{
+			StreamRunner: localStub, Remotes: remotes, Syncer: pull.NewSyncer(remotes, localStub, env, "local_pool/dataset_1"), LocalEnv: env,
+			PoolName:         "local_pool/dataset_1",
+			ManifestProvider: func(context.Context, string) (models.SnapshotManifest, error) { return manifest, nil },
+		})
+
+		body, err := json.Marshal(models.PushRequest{Remote: "cloud", Branch: "agent-work", TargetDataset: target, ResumeToken: resumeToken})
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		req.Header.Set("Verification-Token", "local-secret")
+		req.Header.Set("Content-Type", "application/json")
+		local.newRouter().ServeHTTP(rec, req)
+
+		return rec
+	}
+
+	routes := []string{"/pull/push", "/api/v5/pull/push"}
+
+	t.Run("a resumed stream that ended before the head is reported with the delivered snapshot", func(t *testing.T) {
+		ended := models.PushReceiveError{
+			Code:    models.PullCodeResumeEndedBeforeHead,
+			Message: pull.ErrResumeEndedBeforeHead.Error() + ": received " + target + "@mid_01 into " + target + "; push again to send the rest",
+			Branch:  "agent-work", Dataset: target, Snapshot: target + "@mid_01", BytesReceived: 10,
+		}
+
+		remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/pull/push-plan" {
+				_ = json.NewEncoder(w).Encode(models.PushReceiveResult{Branch: "agent-work", Dataset: target, DryRun: true, Compatible: true})
+				return
+			}
+
+			_, _ = io.Copy(io.Discard, r.Body)
+
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(ended)
+		}))
+		defer remote.Close()
+
+		for _, path := range routes {
+			rec := pushTo(t, remote.URL, path, "")
+			require.Equal(t, http.StatusBadGateway, rec.Code, path+": "+rec.Body.String())
+
+			failure := readPullFailure(t, rec.Body.Bytes())
+			assert.Equal(t, models.PullCodeResumeEndedBeforeHead, failure.code, path)
+			assert.Equal(t, ended.Message, failure.message, path)
+			assert.Equal(t, ended.Snapshot, failure.remoteSnapshot, path)
+			assert.NotContains(t, rec.Body.String(), "resume_token", path)
+		}
+	})
+
+	t.Run("a remote target with a receive in flight is reported as such", func(t *testing.T) {
+		remoteStub := &stubStreamRunner{}
+
+		remoteSrv := newTestPullServer(t, "cloud-secret")
+		remoteSrv.governancePolicyPath = filepath.Join(t.TempDir(), "remote_gov.json")
+		remoteSrv.SetPullService(&PullService{StreamRunner: remoteStub, PoolName: target, LocalEnv: env})
+
+		remote := httptest.NewServer(remoteSrv.newRouter())
+		defer remote.Close()
+
+		resumeToken, err := pull.EncodeResumeToken(pull.ResumeTokenInfo{ToName: manifest.SnapshotName, ToGUID: manifest.GUID})
+		require.NoError(t, err)
+
+		release, err := pull.LockReceive(target, pull.LockHolderPushReceive)
+		require.NoError(t, err)
+
+		defer release()
+
+		for _, path := range routes {
+			for _, token := range []string{"", resumeToken} {
+				rec := pushTo(t, remote.URL, path, token)
+				require.Equal(t, http.StatusLocked, rec.Code, path+": "+rec.Body.String())
+
+				failure := readPullFailure(t, rec.Body.Bytes())
+				assert.Equal(t, models.PullCodeReceiveInProgress, failure.code, path)
+				assert.Equal(t, "receive in progress on "+target+": held by "+pull.LockHolderPushReceive, failure.message, path)
+			}
+		}
+
+		remoteStub.mu.Lock()
+		defer remoteStub.mu.Unlock()
+
+		assert.False(t, slices.ContainsFunc(remoteStub.calls, func(call []string) bool { return call[1] == "receive" || call[1] == "set" }))
 	})
 }

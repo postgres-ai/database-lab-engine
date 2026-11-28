@@ -472,7 +472,11 @@ func (g *governanceAPI) stampSnapshot(snapshot *models.Snapshot) {
 	}
 }
 
-func (g *governanceAPI) stampReceivedSnapshot(snapshotID, branch string, manifest models.SnapshotManifest) {
+func (g *governanceAPI) stampReceivedSnapshot(
+	snapshotID, branch string,
+	manifest models.SnapshotManifest,
+	trustedMasked bool,
+) {
 	snapshotID = strings.TrimSpace(snapshotID)
 	if snapshotID == "" {
 		return
@@ -489,15 +493,19 @@ func (g *governanceAPI) stampReceivedSnapshot(snapshotID, branch string, manifes
 	}
 
 	normSHA := models.NormalizeMaskingPolicySHA(manifest.MaskingPolicySHA)
-	masked := manifest.MaskedOnly && models.IsValidMaskingPolicySHA(normSHA)
+	masked := trustedMasked && manifest.MaskedOnly && models.IsValidMaskingPolicySHA(normSHA)
 
 	var dataStateAt *models.LocalTime
 
 	if dsa := strings.TrimSpace(manifest.DataStateAt); dsa != "" {
 		if parsed, err := time.Parse("20060102150405", dsa); err == nil {
 			dataStateAt = models.NewLocalTime(parsed.UTC())
-		} else if parsed, err := time.Parse(time.RFC3339, dsa); err == nil {
-			dataStateAt = models.NewLocalTime(parsed.UTC())
+		}
+
+		if dataStateAt == nil {
+			if parsed, err := time.Parse(time.RFC3339, dsa); err == nil {
+				dataStateAt = models.NewLocalTime(parsed.UTC())
+			}
 		}
 	}
 
@@ -516,6 +524,43 @@ func (g *governanceAPI) stampReceivedSnapshot(snapshotID, branch string, manifes
 		!errors.Is(err, governance.ErrAlreadyStamped) {
 		log.Warn(fmt.Sprintf("failed to stamp received snapshot provenance for %s: %v", snapshotID, err))
 	}
+}
+
+// stampLocalMaskedSnapshot records authoritative masked provenance after a local masking run.
+// If the snapshot was already stamped with a different masking state or policy SHA, an error is returned.
+func (g *governanceAPI) stampLocalMaskedSnapshot(snapshotID, branch, policySHA string) error {
+	snapshotID = strings.TrimSpace(snapshotID)
+	if snapshotID == "" {
+		return errors.New("snapshot ID is required")
+	}
+
+	normSHA := models.NormalizeMaskingPolicySHA(policySHA)
+	if !models.IsValidMaskingPolicySHA(normSHA) {
+		return fmt.Errorf("invalid masking policy SHA %q", policySHA)
+	}
+
+	p := models.Provenance{
+		SnapshotID:       snapshotID,
+		Masked:           true,
+		MaskingPolicySHA: normSHA,
+		ParentBranch:     strings.TrimSpace(branch),
+	}
+
+	_, err := g.stamper.Stamp(governance.KindSnapshot, snapshotID, "", p)
+	if err == nil {
+		return nil
+	}
+
+	if errors.Is(err, governance.ErrAlreadyStamped) {
+		if existing, ok := g.stamper.Get(governance.KindSnapshot, snapshotID); ok &&
+			existing.Masked && existing.MaskingPolicySHA == normSHA {
+			return nil
+		}
+
+		return fmt.Errorf("snapshot %q already stamped with incompatible provenance: %w", snapshotID, err)
+	}
+
+	return err
 }
 
 // subcloneRequest mints one named subclone when Name is set, otherwise pre-creates db_1..db_Count.

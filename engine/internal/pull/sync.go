@@ -28,7 +28,13 @@ const (
 	maxErrorBodyBytes       = 16 * 1024
 	pullDialTimeout         = 30 * time.Second
 	pullKeepAlive           = 30 * time.Second
+	// defaultResponseTimeout is the longest a remote may take to answer a request that is not a data
+	// stream, body included. Building a manifest or a push plan takes seconds.
+	defaultResponseTimeout = 2 * time.Minute
 )
+
+// responseTimeout bounds every exchange with a remote except the data streams, which have no deadline.
+var responseTimeout = defaultResponseTimeout
 
 // ErrNonFastForward is returned when a pull would move a local branch head to a snapshot
 // whose remote history does not include the current local branch head without Force enabled.
@@ -159,11 +165,26 @@ func (s *Syncer) Pull(
 
 	token := ResolveToken(remote)
 
-	// Sweep expired pull holds/bookmarks best-effort before starting sync.
 	holdMgr := NewHoldManager(s.StreamRunner)
+
 	if !req.DryRun {
+		// the lock is held until Pull returns. The manifest fetch is bounded by responseTimeout; the stream
+		// has no deadline of its own, so a remote that stops sending without closing the connection keeps
+		// the target locked until the request ends or the engine restarts.
+		release, err := LockReceive(targetDataset, LockHolderPull)
+		if err != nil {
+			return nil, err
+		}
+
+		defer release()
+
+		// Sweep expired pull holds/bookmarks best-effort before starting sync.
 		if _, cleanErr := holdMgr.CleanupExpired(ctx, targetDataset, s.HoldTTL, time.Time{}); cleanErr != nil {
 			log.Warn(fmt.Sprintf("pull hold cleanup warning for %s: %v", targetDataset, cleanErr))
+		}
+
+		if err := CompletePendingReceive(ctx, s.StreamRunner, targetDataset); err != nil {
+			return nil, err
 		}
 	}
 
@@ -196,7 +217,26 @@ func (s *Syncer) Pull(
 		return nil, err
 	}
 
-	plan, err := NegotiatePlan(remote.Name, localSnaps, resumeToken, manifest, compat)
+	force := req.Force || s.ForceReceive
+	staleResume := false
+	effectiveResumeToken := resumeToken
+
+	if resumeToken != "" && force {
+		decoded, decErr := DecodeResumeToken(resumeToken)
+		if decErr != nil {
+			staleResume = true
+		}
+
+		if decErr == nil {
+			staleResume = resumeTokenMismatchesManifest(decoded, manifest)
+		}
+
+		if staleResume {
+			effectiveResumeToken = ""
+		}
+	}
+
+	plan, err := NegotiatePlan(remote.Name, localSnaps, effectiveResumeToken, manifest, compat)
 	if err != nil {
 		return &models.PullResult{
 			Remote:     remote.Name,
@@ -208,7 +248,6 @@ func (s *Syncer) Pull(
 	}
 
 	plan.SkipIntermediaries = req.SkipIntermediaries
-	force := req.Force || s.ForceReceive
 
 	if err := checkFastForward(req.Branch, prevBranchHead, localSnaps, manifest, force); err != nil {
 		return &models.PullResult{
@@ -247,8 +286,27 @@ func (s *Syncer) Pull(
 		}, nil
 	}
 
-	bytesTransferred, err := s.streamToLocalReceive(ctx, remote, token, effectiveEnv, plan, targetDataset, force, onProgress)
+	if staleResume {
+		if abortErr := AbortReceive(ctx, s.StreamRunner, targetDataset); abortErr != nil {
+			return nil, abortErr
+		}
+	}
+
+	window, err := openReceiveWindow(ctx, s.StreamRunner, targetDataset)
 	if err != nil {
+		return nil, err
+	}
+
+	bytesTransferred, err := s.streamToLocalReceive(ctx, remote, token, effectiveEnv, plan, targetDataset, force, onProgress)
+
+	// an interrupted stream leaves the snapshots it completed, and a resume sends only the one it stopped in.
+	added, markErr := window.close(ctx, s.StreamRunner)
+
+	if err != nil {
+		if markErr != nil {
+			err = fmt.Errorf("%w; %v", err, markErr)
+		}
+
 		// Inspect whether ZFS persisted a receive_resume_token for retry.
 		nextToken, tokenErr := GetReceiveResumeToken(context.Background(), s.StreamRunner, targetDataset)
 		if tokenErr == nil && nextToken != "" {
@@ -268,9 +326,42 @@ func (s *Syncer) Pull(
 		return nil, err
 	}
 
-	localSnapshot, err := deriveLocalSnapshotName(targetDataset, manifest.SnapshotName)
+	if markErr != nil {
+		return nil, markErr
+	}
+
+	if len(added) == 0 {
+		return nil, fmt.Errorf("zfs receive into %s finished but added no snapshot", targetDataset)
+	}
+
+	// a token that cannot be decoded names nothing, and the manifest snapshot is then expected.
+	var resumed ResumeTokenInfo
+	if plan.Mode == models.PullModeResume {
+		resumed, _ = DecodeResumeToken(plan.ResumeToken)
+	}
+
+	// a receive that finished consumed the token it resumed from.
+	plan.ResumeToken = ""
+
+	localSnapshot, err := receivedHead(targetDataset, manifest.SnapshotName, resumed, added)
 	if err != nil {
 		return nil, err
+	}
+
+	if !manifestDescribes(targetDataset, manifest.SnapshotName, localSnapshot) {
+		return &models.PullResult{
+			Remote:           remote.Name,
+			Branch:           req.Branch,
+			Mode:             plan.Mode,
+			BaseGUID:         plan.BaseGUID,
+			TargetGUID:       plan.TargetGUID,
+			LocalSnapshot:    localSnapshot,
+			BytesTransferred: bytesTransferred,
+			Resumed:          true,
+			DurationMS:       time.Since(startedAt).Milliseconds(),
+			Plan:             &plan,
+		}, fmt.Errorf("%w: received %s into %s, the branch head is %s; pull again to receive the rest",
+			ErrResumeEndedBeforeHead, localSnapshot, targetDataset, manifest.SnapshotName)
 	}
 
 	// Only link dle:parent when the base snapshot is verified to exist locally; never copy foreign parent/child IDs.
@@ -315,6 +406,14 @@ func (s *Syncer) Pull(
 	}, nil
 }
 
+func resumeTokenMismatchesManifest(decoded ResumeTokenInfo, manifest models.SnapshotManifest) bool {
+	if decoded.ToGUID != "" && manifest.GUID != "" {
+		return decoded.ToGUID != manifest.GUID
+	}
+
+	return decoded.ToName != manifest.SnapshotName
+}
+
 func (s *Syncer) allowLoopback() bool {
 	if s.AllowLoopback {
 		return true
@@ -341,6 +440,9 @@ func (s *Syncer) fetchManifest(
 	branch string,
 ) (models.SnapshotManifest, error) {
 	endpoint := fmt.Sprintf("%s/pull/manifest/%s", strings.TrimRight(remote.URL, "/"), url.PathEscape(branch))
+
+	ctx, cancel := context.WithTimeout(ctx, responseTimeout)
+	defer cancel()
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {

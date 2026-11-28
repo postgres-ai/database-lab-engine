@@ -431,6 +431,20 @@ func (r failingRunner) RunStream(ctx context.Context, name string, args []string
 	return r.recordingRunnerMock.RunStream(ctx, name, args, opts)
 }
 
+// settlingRunner answers the first command from the outputs it was given and every later one from settled,
+// as a zfs whose state another process changes between two reads.
+type settlingRunner struct {
+	*recordingRunnerMock
+	settled map[string]string
+}
+
+func (r settlingRunner) RunStream(ctx context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+	res, err := r.recordingRunnerMock.RunStream(ctx, name, args, opts)
+	r.outputs = r.settled
+
+	return res, err
+}
+
 func TestCloneAndSnapshotCommands(t *testing.T) {
 	const (
 		cloneRevision = "pool/branch/main/c1/r0"
@@ -468,6 +482,105 @@ func TestCloneAndSnapshotCommands(t *testing.T) {
 
 		require.Error(t, m.CreateClone("main", "c1", "pool@snapshot_1", 0))
 		assert.Empty(t, runner.cmds)
+	})
+
+	t.Run("IsReceivedSnapshot reads dle:received property", func(t *testing.T) {
+		const getCmd = "zfs get -H -p -o name,property,value,source dle:received pool/dataset_1@snap_1"
+
+		runner := newRecordingRunner()
+		runner.outputs[getCmd] = "pool/dataset_1@snap_1\tdle:received\ttrue\tlocal\n"
+		m := NewFSManager(runner, config)
+
+		got, err := m.IsReceivedSnapshot("pool/dataset_1@snap_1")
+		require.NoError(t, err)
+		assert.True(t, got)
+
+		runnerUnset := newRecordingRunner()
+		runnerUnset.outputs[getCmd] = "pool/dataset_1@snap_1\tdle:received\t-\t-\n"
+		mUnset := NewFSManager(runnerUnset, config)
+
+		got, err = mUnset.IsReceivedSnapshot("pool/dataset_1@snap_1")
+		require.NoError(t, err)
+		assert.False(t, got)
+
+		mMissing := NewFSManager(
+			failingRunner{recordingRunnerMock: newRecordingRunner(), failOn: getCmd, stderr: "cannot open 'pool/dataset_1@snap_1': dataset does not exist"},
+			config,
+		)
+		got, err = mMissing.IsReceivedSnapshot("pool/dataset_1@snap_1")
+		require.NoError(t, err)
+		assert.False(t, got)
+
+		mErr := NewFSManager(
+			failingRunner{recordingRunnerMock: newRecordingRunner(), failOn: getCmd, stderr: "permission denied"},
+			config,
+		)
+		_, err = mErr.IsReceivedSnapshot("pool/dataset_1@snap_1")
+		require.Error(t, err)
+	})
+
+	t.Run("IsReceivedSnapshot counts a snapshot above a pending receive of its dataset", func(t *testing.T) {
+		const (
+			snapshot     = "pool/dataset_1@snap_1"
+			getPrefix    = "zfs get -H -p -o name,property,value,source "
+			receivedCmd  = getPrefix + "dle:received " + snapshot
+			createTXGCmd = getPrefix + "createtxg " + snapshot
+			pendingCmd   = getPrefix + "-s local dle:receive_pending pool/dataset_1"
+			anySourceCmd = getPrefix + "dle:receive_pending pool/dataset_1"
+			pendingRow   = "pool/dataset_1\tdle:receive_pending\t10\tlocal\n"
+			inheritedRow = "pool/dataset_1\tdle:receive_pending\t0\tinherited from pool\n"
+			markedRow    = snapshot + "\tdle:received\ttrue\tlocal\n"
+		)
+
+		createdAt := func(txg string) string { return snapshot + "\tcreatetxg\t" + txg + "\t-\n" }
+
+		testCases := []struct {
+			name    string
+			outputs map[string]string
+			want    bool
+			wantErr bool
+		}{
+			{name: "unmarked snapshot above the pending value", outputs: map[string]string{pendingCmd: pendingRow, createTXGCmd: createdAt("11")}, want: true},
+			{name: "unmarked snapshot at the pending value", outputs: map[string]string{pendingCmd: pendingRow, createTXGCmd: createdAt("10")}},
+			{name: "unmarked snapshot below the pending value", outputs: map[string]string{pendingCmd: pendingRow, createTXGCmd: createdAt("9")}},
+			{name: "marked snapshot below the pending value",
+				outputs: map[string]string{pendingCmd: pendingRow, createTXGCmd: createdAt("9"), receivedCmd: markedRow}, want: true},
+			{name: "pending value inherited from a parent", outputs: map[string]string{anySourceCmd: inheritedRow, createTXGCmd: createdAt("11")}},
+			{name: "pending value that is not a number", wantErr: true,
+				outputs: map[string]string{pendingCmd: "pool/dataset_1\tdle:receive_pending\tsoon\tlocal\n", createTXGCmd: createdAt("11")}},
+			{name: "createtxg that is not a number", outputs: map[string]string{pendingCmd: pendingRow, createTXGCmd: createdAt("-")}, wantErr: true},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				runner := newRecordingRunner()
+				runner.outputs = tc.outputs
+
+				got, err := NewFSManager(runner, config).IsReceivedSnapshot(snapshot)
+				if tc.wantErr {
+					require.Error(t, err)
+					return
+				}
+
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, got)
+			})
+		}
+
+		failing := failingRunner{recordingRunnerMock: newRecordingRunner(), failOn: pendingCmd, stderr: "permission denied"}
+		_, err := NewFSManager(failing, config).IsReceivedSnapshot(snapshot)
+		require.Error(t, err)
+
+		t.Run("a marking that finishes between the two reads", func(t *testing.T) {
+			runner := newRecordingRunner()
+			runner.outputs = map[string]string{pendingCmd: pendingRow, createTXGCmd: createdAt("11")}
+			settling := settlingRunner{recordingRunnerMock: runner, settled: map[string]string{receivedCmd: markedRow, createTXGCmd: createdAt("11")}}
+
+			got, err := NewFSManager(settling, config).IsReceivedSnapshot(snapshot)
+			require.NoError(t, err)
+			assert.True(t, got)
+			assert.Equal(t, pendingCmd, runner.cmds[0])
+		})
 	})
 
 	t.Run("missing clone is not destroyed", func(t *testing.T) {

@@ -5,9 +5,12 @@
 package srv
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"path/filepath"
 	"runtime"
@@ -27,6 +30,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/branching"
 )
 
 const (
@@ -111,7 +115,7 @@ func (s *Server) getPullService() *PullService {
 		Remotes:             remotes,
 		Syncer:              pull.NewSyncer(remotes, streamRunner, localEnv, defaultDataset),
 		LocalEnv:            localEnv,
-		PoolName:            defaultDataset,
+		PoolName:            poolName,
 		HoldTTL:             pull.DefaultHoldTTL,
 		HoldCleanupInterval: defaultPullHoldCleanupInterval,
 	}
@@ -196,6 +200,7 @@ func (s *Server) registerPullRoutes(r *mux.Router, authMW *mw.Auth) {
 	pullR.HandleFunc("/push", s.pushPull).Methods(http.MethodPost)
 	pullR.HandleFunc("/push-plan", s.planPullPush).Methods(http.MethodPost)
 	pullR.HandleFunc("/receive", s.receivePullStream).Methods(http.MethodPost)
+	pullR.HandleFunc("/abort-receive", s.abortPullReceive).Methods(http.MethodPost)
 }
 
 // runPullHoldCleanup periodically sweeps expired dle_pull_* holds and bookmarks.
@@ -574,6 +579,19 @@ func (s *Server) syncPull(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if errors.Is(err, pull.ErrResumeEndedBeforeHead) {
+			resp := models.PullIncompleteError{Code: models.PullCodeResumeEndedBeforeHead, Message: err.Error(), Result: result}
+			_ = api.WriteJSON(w, http.StatusBadGateway, resp)
+
+			return
+		}
+
+		if errors.Is(err, pull.ErrReceiveInProgress) {
+			sendReceiveInProgress(w, err)
+
+			return
+		}
+
 		api.SendBadRequestError(w, r, err.Error())
 
 		return
@@ -705,6 +723,19 @@ func (s *Server) pushPull(w http.ResponseWriter, r *http.Request) {
 			}
 
 			_ = api.WriteJSON(w, http.StatusConflict, models.New(models.ErrCodeBadRequest, err.Error()))
+
+			return
+		}
+
+		if errors.Is(err, pull.ErrResumeEndedBeforeHead) {
+			resp := models.PushIncompleteError{Code: models.PullCodeResumeEndedBeforeHead, Message: err.Error(), Result: result}
+			_ = api.WriteJSON(w, http.StatusBadGateway, resp)
+
+			return
+		}
+
+		if errors.Is(err, pull.ErrReceiveInProgress) {
+			sendReceiveInProgress(w, err)
 
 			return
 		}
@@ -869,23 +900,11 @@ func (s *Server) executePushReceive(
 		}
 	}
 
+	// ReceiveStream compares the token with the pending one of the target under the receive lock.
 	resumeToken := strings.TrimSpace(req.ResumeToken)
-	if resumeToken != "" {
-		if !pull.IsValidResumeToken(resumeToken) {
-			api.SendBadRequestError(w, r, fmt.Sprintf("invalid resume_token %q", resumeToken))
-			return
-		}
-
-		if _, tokErr := pull.ValidateReceiveResumeToken(r.Context(), svc.StreamRunner, targetDataset, resumeToken); tokErr != nil {
-			if errors.Is(tokErr, pull.ErrResumeTokenUnauthorized) {
-				_ = api.WriteJSON(w, http.StatusForbidden, models.New(models.ErrCodeBadRequest, tokErr.Error()))
-				return
-			}
-
-			api.SendBadRequestError(w, r, tokErr.Error())
-
-			return
-		}
+	if resumeToken != "" && !pull.IsValidResumeToken(resumeToken) {
+		api.SendBadRequestError(w, r, fmt.Sprintf("invalid resume_token %q", resumeToken))
+		return
 	}
 
 	manifest := pushRequestToManifest(branch, req)
@@ -929,6 +948,26 @@ func (s *Server) executePushReceive(
 			return
 		}
 
+		if errors.Is(err, pull.ErrReceiveInProgress) {
+			sendReceiveInProgress(w, err)
+
+			return
+		}
+
+		if result != nil && errors.Is(err, pull.ErrResumeEndedBeforeHead) {
+			resp := models.PushReceiveError{
+				Code:          models.PullCodeResumeEndedBeforeHead,
+				Message:       err.Error(),
+				Branch:        result.Branch,
+				Dataset:       result.Dataset,
+				Snapshot:      result.Snapshot,
+				BytesReceived: result.BytesReceived,
+			}
+			_ = api.WriteJSON(w, http.StatusBadGateway, resp)
+
+			return
+		}
+
 		if result != nil && result.ResumeToken != "" {
 			resp := models.PushReceiveError{
 				Code:          string(models.ErrCodeBadRequest),
@@ -949,12 +988,100 @@ func (s *Server) executePushReceive(
 	}
 
 	if !dryRun && result != nil && result.Snapshot != "" {
-		s.getGovernance().stampReceivedSnapshot(result.Snapshot, branch, manifest)
+		// Inbound push headers are self-declared and never trusted as authoritative masked provenance.
+		s.getGovernance().stampReceivedSnapshot(result.Snapshot, branch, manifest, false)
 	}
 
 	if err := api.WriteJSON(w, http.StatusOK, result); err != nil {
 		api.SendError(w, r, err)
 	}
+}
+
+const maxAbortReceiveBodyBytes = 64 * 1024
+
+type abortPullReceiveRequest struct {
+	TargetDataset string `json:"target_dataset,omitempty"`
+}
+
+type abortPullReceiveResponse struct {
+	Aborted       bool   `json:"aborted"`
+	TargetDataset string `json:"target_dataset"`
+}
+
+func (s *Server) abortPullReceive(w http.ResponseWriter, r *http.Request) {
+	var req abortPullReceiveRequest
+
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, maxAbortReceiveBodyBytes+1))
+		if err != nil {
+			api.SendDecodeError(w, r, err)
+			return
+		}
+
+		if len(raw) > maxAbortReceiveBodyBytes {
+			api.SendBadRequestError(w, r, "request body too large")
+			return
+		}
+
+		if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
+			if err := json.Unmarshal(trimmed, &req); err != nil {
+				api.SendDecodeError(w, r, err)
+				return
+			}
+		}
+	}
+
+	svc := s.getPullService()
+	if svc.StreamRunner == nil {
+		api.SendError(w, r, errors.New("stream runner is not configured"))
+		return
+	}
+
+	targetDataset, err := s.resolvePushTargetDataset(svc, req.TargetDataset)
+	if err != nil {
+		api.SendBadRequestError(w, r, err.Error())
+		return
+	}
+
+	if err := s.checkPoolWriteActivity(r.Context(), svc, targetDataset); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
+	release, err := pull.LockReceive(targetDataset, pull.LockHolderAbortReceive)
+	if err != nil {
+		sendReceiveInProgress(w, err)
+
+		return
+	}
+
+	defer release()
+
+	if err := pull.CompletePendingReceive(r.Context(), svc.StreamRunner, targetDataset); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
+	if err := pull.AbortReceive(r.Context(), svc.StreamRunner, targetDataset); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
+	resp := abortPullReceiveResponse{
+		Aborted:       true,
+		TargetDataset: targetDataset,
+	}
+
+	if err := api.WriteJSON(w, http.StatusOK, resp); err != nil {
+		api.SendError(w, r, err)
+	}
+}
+
+// sendReceiveInProgress answers a request for a target dataset that another request is receiving into.
+// The status is not 409: a pushing engine reads that one as an incompatible snapshot.
+func sendReceiveInProgress(w http.ResponseWriter, err error) {
+	resp := models.Error{Code: models.ErrorCode(models.PullCodeReceiveInProgress), Message: err.Error()}
+	_ = api.WriteJSON(w, http.StatusLocked, resp)
 }
 
 func (s *Server) resolvePushTargetDataset(svc *PullService, requested string) (string, error) {
@@ -1029,10 +1156,13 @@ func (s *Server) evaluatePushGovernance(r *http.Request, manifest models.Snapsho
 	}
 
 	normSHA := models.NormalizeMaskingPolicySHA(manifest.MaskingPolicySHA)
+	// Inbound push headers are self-declared and never trusted as authoritative masked provenance,
+	// matching stampReceivedSnapshot(..., trustedMasked=false). When requireMaskedForPull is enabled,
+	// inbound pushes are refused until local masking or signed provenance verification is wired.
 	prov := models.Provenance{
 		SnapshotID:       manifest.SnapshotName,
 		ParentBranch:     manifest.Branch,
-		Masked:           manifest.MaskedOnly && models.IsValidMaskingPolicySHA(normSHA),
+		Masked:           false,
 		MaskingPolicySHA: normSHA,
 	}
 
@@ -1170,11 +1300,30 @@ func (s *Server) validatePullTargetDataset(svc *PullService, targetDataset strin
 	return nil
 }
 
-// checkForcedReceive refuses a forced receive into a pool the engine is writing to. zfs receive -F
-// first rolls the target back to its latest snapshot, which would cut the data directory from
-// under a running refresh or a sync instance.
+// checkForcedReceive refuses a forced receive that would discard data the engine serves. zfs receive -F
+// rolls the target back to the base of the stream and destroys what is newer. The branch area of a
+// pool holds the datasets of branches and clones, so a forced receive into it is refused whatever
+// retrieval is doing; any other dataset of a pool is refused while the engine writes to that pool.
 func (s *Server) checkForcedReceive(ctx context.Context, svc *PullService, targetDataset string, force bool) error {
-	if !force || s.Retrieval == nil || !s.isEnginePoolDataset(svc, targetDataset) {
+	if !force {
+		return nil
+	}
+
+	if s.isBranchAreaDataset(svc, targetDataset) {
+		return models.New(models.ErrCodeBadRequest, fmt.Sprintf(
+			"refusing a forced receive into %q: it lies in the branch area of a pool, where the engine keeps the datasets of "+
+				"branches and clones, and force rolls the dataset back; choose a target outside <pool>/%s or retry without force",
+			targetDataset, branching.BranchDir))
+	}
+
+	return s.checkPoolWriteActivity(ctx, svc, targetDataset)
+}
+
+// checkPoolWriteActivity refuses to touch the receive state of a pool dataset while the engine writes
+// to that pool: a rollback or an abort would cut the data directory from under a running refresh or
+// a sync instance.
+func (s *Server) checkPoolWriteActivity(ctx context.Context, svc *PullService, targetDataset string) error {
+	if s.Retrieval == nil || !s.isEnginePoolDataset(svc, targetDataset) {
 		return nil
 	}
 
@@ -1219,6 +1368,21 @@ func (s *Server) isEnginePoolDataset(svc *PullService, dataset string) bool {
 
 	for _, poolDataset := range s.enginePoolDatasets(svc) {
 		if target == poolDataset || strings.HasPrefix(target, poolDataset+"/") || strings.HasPrefix(poolDataset, target+"/") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isBranchAreaDataset reports whether dataset is the branch directory of a pool the engine serves or
+// lies inside it, which is where branch and clone datasets are created.
+func (s *Server) isBranchAreaDataset(svc *PullService, dataset string) bool {
+	target := strings.Trim(strings.TrimSpace(dataset), "/")
+
+	for _, poolDataset := range s.enginePoolDatasets(svc) {
+		branchArea := poolDataset + "/" + branching.BranchDir
+		if target == branchArea || strings.HasPrefix(target, branchArea+"/") {
 			return true
 		}
 	}

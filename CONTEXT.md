@@ -93,7 +93,7 @@ Another engine that this engine pulls snapshots from, addressed by name, as in G
 _Avoid_: upstream, peer, origin (as a type).
 
 **Pull & Push** (new in DBLab 5)
-Transfer branch snapshots incrementally and resumably between Cloud and local engines over `zfs send` and `zfs receive` (`POST /pull/sync`, `POST /pull/push`, `POST /pull/push-plan`, `POST /pull/receive`), enforcing compatibility and masking governance policy on both ends.
+Transfer branch snapshots incrementally and resumably between Cloud and local engines over `zfs send` and `zfs receive` (`POST /pull/sync`, `POST /pull/push`, `POST /pull/push-plan`, `POST /pull/receive`, `POST /pull/abort-receive`), enforcing compatibility and masking governance policy on both ends.
 _Avoid_: sync, replicate, fetch.
 
 ### Testing a change

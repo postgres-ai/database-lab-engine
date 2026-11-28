@@ -423,6 +423,9 @@ func (s *Syncer) callRemotePushPlan(
 
 	endpoint := fmt.Sprintf("%s/pull/push-plan", strings.TrimRight(remote.URL, "/"))
 
+	ctx, cancel := context.WithTimeout(ctx, responseTimeout)
+	defer cancel()
+
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create push-plan request: %w", err)
@@ -616,29 +619,68 @@ func parseRemotePushResponse(statusCode int, body []byte, opName string) (*model
 		return &res, nil
 
 	default:
-		var resumeErr models.PushReceiveError
-		if err := json.Unmarshal(body, &resumeErr); err == nil && strings.TrimSpace(resumeErr.ResumeToken) != "" {
-			partial := &models.PushReceiveResult{
-				Branch:        resumeErr.Branch,
-				Dataset:       resumeErr.Dataset,
-				BytesReceived: resumeErr.BytesReceived,
-				ResumeToken:   resumeErr.ResumeToken,
-				Compatible:    true,
-			}
+		return parseRemotePushFailure(statusCode, body, opName)
+	}
+}
 
-			msg := strings.TrimSpace(resumeErr.Message)
-			if msg == "" {
-				msg = fmt.Sprintf("remote %s interrupted (HTTP %d)", opName, statusCode)
-			}
+// parseRemotePushFailure turns an error response of a remote push endpoint into the outcome the caller
+// acts on: a resume token to continue from, a resumed stream that ended before the head, a target that
+// is busy with another receive, or a plain failure.
+func parseRemotePushFailure(statusCode int, body []byte, opName string) (*models.PushReceiveResult, error) {
+	// a body of another shape leaves every field empty and is a plain failure.
+	var remoteErr models.PushReceiveError
 
-			return partial, errors.New(msg)
+	_ = json.Unmarshal(body, &remoteErr)
+
+	msg := strings.TrimSpace(remoteErr.Message)
+
+	partial := &models.PushReceiveResult{
+		Branch:        remoteErr.Branch,
+		Dataset:       remoteErr.Dataset,
+		Snapshot:      remoteErr.Snapshot,
+		BytesReceived: remoteErr.BytesReceived,
+		ResumeToken:   strings.TrimSpace(remoteErr.ResumeToken),
+		Compatible:    true,
+	}
+
+	switch {
+	case remoteErr.Code == models.PullCodeResumeEndedBeforeHead:
+		partial.Resumed = true
+		partial.ResumeToken = ""
+
+		return partial, wrapRemoteError(ErrResumeEndedBeforeHead, msg)
+
+	case remoteErr.Code == models.PullCodeReceiveInProgress:
+		return nil, wrapRemoteError(ErrReceiveInProgress, msg)
+
+	case partial.ResumeToken != "":
+		if msg == "" {
+			msg = fmt.Sprintf("remote %s interrupted (HTTP %d)", opName, statusCode)
 		}
 
-		msg := extractRemoteErrorMessage(body, fmt.Sprintf("remote %s failed with HTTP %d (%s)",
-			opName, statusCode, http.StatusText(statusCode)))
-
-		return nil, errors.New(msg)
+		return partial, errors.New(msg)
 	}
+
+	if msg == "" {
+		msg = extractRemoteErrorMessage(body, fmt.Sprintf("remote %s failed with HTTP %d (%s)",
+			opName, statusCode, http.StatusText(statusCode)))
+	}
+
+	return nil, errors.New(msg)
+}
+
+// wrapRemoteError returns sentinel with the message of the remote. An engine that wrapped the same error
+// sends a message that starts with the text of the sentinel, which is then not repeated.
+func wrapRemoteError(sentinel error, remoteMessage string) error {
+	if rest, ok := strings.CutPrefix(remoteMessage, sentinel.Error()); ok {
+		return fmt.Errorf("%w%s", sentinel, rest)
+	}
+
+	if remoteMessage == "" {
+		return sentinel
+	}
+
+	return fmt.Errorf("%w: %s", sentinel, remoteMessage)
 }
 
 func extractRemoteErrorMessage(body []byte, fallback string) string {

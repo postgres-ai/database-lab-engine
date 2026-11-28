@@ -33,8 +33,13 @@ const (
 	pgMinorPropKey          = "dle:pg_minor"
 	glibcVersionPropKey     = "dle:glibc_version"
 	collationVersionPropKey = "dle:collation_version"
-	dataStateAtKey          = "dblab:datastateat"
-	zfsEmptyProperty        = zfscmd.Unset
+	// ReceivedPropKey marks snapshots accepted via pull/push receive so clone creation strips remote postgresql.auto.conf.
+	ReceivedPropKey = "dle:received"
+	// ReceivePendingPropKey is set on a dataset while the snapshots a receive adds to it are not all marked
+	// with ReceivedPropKey. Its value is the createtxg above which a snapshot of the dataset is a received one.
+	ReceivePendingPropKey = "dle:receive_pending"
+	dataStateAtKey        = "dblab:datastateat"
+	zfsEmptyProperty      = zfscmd.Unset
 )
 
 var (
@@ -122,6 +127,8 @@ func SanitizeReceivedProperties(
 	if localParent != "" && IsValidSnapshotName(localParent) {
 		out[parentPropKey] = localParent
 	}
+
+	out[ReceivedPropKey] = "true"
 
 	return MergeBranchProperty(out, branch)
 }

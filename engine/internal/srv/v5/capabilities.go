@@ -222,7 +222,7 @@ var catalog = []featureSpec{
 		requires: []Requirement{RequireZFS},
 		endpoints: []endpoint{get("/pull/manifest/{branch}"), get("/pull/stream"), get("/pull/remotes"),
 			post("/pull/remotes"), remove("/pull/remotes/{name}"), post("/pull/sync"),
-			post("/pull/push"), post("/pull/push-plan"), post("/pull/receive")}},
+			post("/pull/push"), post("/pull/push-plan"), post("/pull/receive"), post("/pull/abort-receive")}},
 	{id: "cloud", summary: "cloud deployment planning across providers, architectures and NVMe modes",
 		endpoints: []endpoint{post("/cloud/plan-config")}},
 	{id: "plan-history", summary: "record and query linked query execution plan history by fingerprint",
