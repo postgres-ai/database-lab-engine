@@ -17,6 +17,7 @@ on one host destroy each other, so the `dle-e2e` runner on each host is configur
 | `6.clone_upgrade.sh` | clone major-version upgrade | `.bash-test-base` |
 | `7.gitlab_42_compat.sh` | DBLab 4.2 API/CLI compatibility checks on DBLab 5 | `.bash-test-base` |
 | `8.v5_migration_loop.sh` | DBLab 5 Slice 1: checkpoints/rewind, diff, verify-migration, Joe, SIGKILL mid-rewind and racing a checkpoint create; PostgreSQL 17 and 18 only, reports a skip for other versions | `.bash-test-base` |
+| `9.v5_logical_cdc.sh` | continuous `pgoutput` CDC with unified masking, partitions, DDL, and restart recovery | `.bash-test-base` |
 
 The helpers are shared: `_prerequisites.ubuntu.sh` installs Docker, ZFS and the CLI tools,
 `_zfs.file.sh` creates a file-backed pool, and `_cleanup.sh` tears containers, datasets and source

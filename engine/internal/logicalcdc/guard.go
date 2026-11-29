@@ -18,11 +18,6 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
-// ErrReplicationPaused is returned when SlotGuard has paused logical replication
-// to prevent replication slot WAL retention from filling the source disk or when
-// the replication slot has been lost/invalidated.
-var ErrReplicationPaused = errors.New("logical replication paused by slot lag guard")
-
 const (
 	defaultLockTimeout    = 2 * time.Second
 	defaultMaxAttempts    = 5
@@ -276,14 +271,18 @@ func isColumnTOASTable(col models.ColumnSchema) bool {
 // SlotAction is the operational action emitted by SlotGuard.
 type SlotAction string
 
-// Supported slot guard operational actions.
+// Supported slot guard operational actions. None of them stops consumption: falling behind
+// is only reported, because a disconnected consumer cannot advance restart_lsn.
 const (
-	SlotActionOK    SlotAction = "ok"
-	SlotActionWarn  SlotAction = "warn"
-	SlotActionPause SlotAction = "pause"
+	SlotActionOK       SlotAction = "ok"
+	SlotActionWarn     SlotAction = "warn"
+	SlotActionCritical SlotAction = "critical"
 )
 
-// SlotGuardConfig configures replication slot lag monitoring and auto-pause thresholds (C2).
+// SlotGuardConfig configures replication slot lag thresholds (C2).
+// WarnPct is the lag share of the slot limit at which status turns "warning"; PausePct is
+// the share at which it turns "critical". PausePct keeps the name of the pause_lag_percent
+// start option; crossing it does not pause consumption.
 type SlotGuardConfig struct {
 	SlotName    string
 	WarnPct     float64 // default 60.0
@@ -307,7 +306,7 @@ type SlotLagSnapshot struct {
 // SlotGuardDecision reports the evaluation result for a SlotLagSnapshot.
 type SlotGuardDecision struct {
 	Action              SlotAction `json:"action"`
-	Paused              bool       `json:"paused"`
+	Critical            bool       `json:"critical"`
 	SlotLost            bool       `json:"slot_lost"`
 	LagBytes            int64      `json:"lag_bytes"`
 	EffectiveLimitBytes int64      `json:"effective_limit_bytes"`
@@ -315,14 +314,15 @@ type SlotGuardDecision struct {
 	Alert               string     `json:"alert,omitempty"`
 }
 
-// SlotGuard monitors logical replication slot lag vs max_slot_wal_keep_size and automatically
-// pauses replication before WAL accumulation can exhaust source disk space or when a slot is lost (C2).
+// SlotGuard monitors logical replication slot lag vs max_slot_wal_keep_size and reports
+// warning and critical lag before WAL accumulation can exhaust source disk space. It never
+// stops consumption on lag; a lost slot is reported so the consumer can stop for a resync (C2).
 type SlotGuard struct {
 	mu             sync.RWMutex
 	cfg            SlotGuardConfig
-	paused         bool
+	critical       bool
 	slotLost       bool
-	pauseReason    string
+	reason         string
 	lastRestartLSN string
 	lastLag        int64
 	lastLimit      int64
@@ -330,7 +330,7 @@ type SlotGuard struct {
 	lastAction     SlotAction
 }
 
-// NewSlotGuard creates a SlotGuard with safe defaults (warn at 60%, pause at 80%).
+// NewSlotGuard creates a SlotGuard with safe defaults (warning at 60%, critical at 80%).
 func NewSlotGuard(cfg SlotGuardConfig) *SlotGuard {
 	if cfg.WarnPct <= 0 {
 		cfg.WarnPct = defaultWarnPct
@@ -368,8 +368,8 @@ from pg_replication_slots
 where slot_name = '%s';`, escaped)
 }
 
-// Evaluate updates internal state from snap and returns whether replication should continue,
-// warn, or auto-pause to protect source disk or react to a lost/invalidated slot.
+// Evaluate updates internal state from snap and reports whether slot lag is ok, above the
+// warning threshold, above the critical threshold, or whether the slot is lost/invalidated.
 func (g *SlotGuard) Evaluate(snap SlotLagSnapshot) SlotGuardDecision {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -380,24 +380,24 @@ func (g *SlotGuard) Evaluate(snap SlotLagSnapshot) SlotGuardDecision {
 
 	if snap.SlotLost || restartLSN == "" || strings.EqualFold(restartLSN, "null") {
 		g.slotLost = true
-		g.paused = true
+		g.critical = true
 		g.lastRestartLSN = ""
 		g.lastLimit = limit
-		g.lastAction = SlotActionPause
-		g.pauseReason = fmt.Sprintf(
+		g.lastAction = SlotActionCritical
+		g.reason = fmt.Sprintf(
 			"CRITICAL: replication slot %q has NULL/empty restart_lsn (slot invalidated or lost); "+
-				"logical replication paused — slot recreation and full resync required",
+				"logical replication stopped — slot recreation and full resync required",
 			slotName,
 		)
 
 		return SlotGuardDecision{
-			Action:              SlotActionPause,
-			Paused:              true,
+			Action:              SlotActionCritical,
+			Critical:            true,
 			SlotLost:            true,
 			LagBytes:            g.lastLag,
 			EffectiveLimitBytes: limit,
 			LagPercent:          g.lastPct,
-			Alert:               g.pauseReason,
+			Alert:               g.reason,
 		}
 	}
 
@@ -426,71 +426,62 @@ func (g *SlotGuard) Evaluate(snap SlotLagSnapshot) SlotGuardDecision {
 	}
 
 	if limit > 0 && pct >= g.cfg.PausePct {
-		g.paused = true
-		g.pauseReason = fmt.Sprintf(
-			"replication slot %q lag reached %.2f%% (%d / %d bytes), exceeding pause threshold %.1f%%; "+
-				"paused to protect source disk",
+		g.critical = true
+		g.reason = fmt.Sprintf(
+			"replication slot %q lag reached %.2f%% (%d / %d bytes), exceeding critical threshold %.1f%%; "+
+				"consumption continues, the slot keeps retaining WAL on the source until the consumer catches up",
 			slotName, pct, lag, limit, g.cfg.PausePct,
 		)
-		g.lastAction = SlotActionPause
-		decision.Action = SlotActionPause
-		decision.Paused = true
-		decision.Alert = g.pauseReason
+		g.lastAction = SlotActionCritical
+		decision.Action = SlotActionCritical
+		decision.Critical = true
+		decision.Alert = g.reason
 
 		return decision
 	}
 
+	g.critical = false
+
 	if limit > 0 && pct >= g.cfg.WarnPct {
-		// Hysteresis: if already paused, stay paused until lag drops below WarnPct.
-		if g.paused {
-			g.lastAction = SlotActionPause
-			decision.Action = SlotActionPause
-			decision.Paused = true
-			decision.Alert = g.pauseReason
-
-			return decision
-		}
-
-		g.lastAction = SlotActionWarn
-		decision.Action = SlotActionWarn
-		decision.Alert = fmt.Sprintf(
+		g.reason = fmt.Sprintf(
 			"replication slot %q lag reached %.2f%% (%d / %d bytes), exceeding warning threshold %.1f%%",
 			slotName, pct, lag, limit, g.cfg.WarnPct,
 		)
+		g.lastAction = SlotActionWarn
+		decision.Action = SlotActionWarn
+		decision.Alert = g.reason
 
 		return decision
 	}
 
-	// Lag is safely below WarnPct; clear any prior pause.
-	g.paused = false
-	g.pauseReason = ""
+	g.reason = ""
 	g.lastAction = SlotActionOK
 
 	return decision
 }
 
-// IsPaused reports whether SlotGuard currently blocks CDC processing.
-func (g *SlotGuard) IsPaused() (bool, string) {
+// SlotLost reports whether the last sample showed the replication slot missing or invalidated,
+// with the reason to surface to the operator.
+func (g *SlotGuard) SlotLost() (bool, string) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
-	return g.paused, g.pauseReason
+	return g.slotLost, g.reason
 }
 
 // Status returns a models.CDCStatus snapshot populated with current slot lag metrics.
+// Paused stays false: slot lag never stops consumption.
 func (g *SlotGuard) Status() models.CDCStatus {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
-	state := "streaming"
+	state := cdcStateStreaming
 
 	switch {
-	case g.slotLost:
-		state = "critical"
-	case g.paused:
-		state = "paused"
+	case g.slotLost, g.critical:
+		state = cdcStateCritical
 	case g.lastAction == SlotActionWarn:
-		state = "warning"
+		state = cdcStateWarning
 	}
 
 	return models.CDCStatus{
@@ -501,8 +492,7 @@ func (g *SlotGuard) Status() models.CDCStatus {
 		LagBytes:            g.lastLag,
 		MaxSlotWALKeepBytes: g.lastLimit,
 		LagPercent:          g.lastPct,
-		Paused:              g.paused,
-		PauseReason:         g.pauseReason,
+		PauseReason:         g.reason,
 	}
 }
 

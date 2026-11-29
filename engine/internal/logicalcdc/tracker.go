@@ -5,6 +5,7 @@
 package logicalcdc
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -15,7 +16,7 @@ import (
 const MaxTrackerAlerts = 50
 
 // StatusTracker is a persistent, thread-safe CDC status and slot-guard tracker owned by the
-// server. It records slot lag samples, retains bounded pause/alert history, and optionally
+// server. It records slot lag samples, retains bounded lag/slot alert history, and optionally
 // integrates a live masking Pipeline so /cdc/status reflects real operational state.
 type StatusTracker struct {
 	mu              sync.RWMutex
@@ -68,7 +69,7 @@ func (t *StatusTracker) Guard() *SlotGuard {
 }
 
 // RecordSample evaluates a pg_replication_slots snapshot against the tracker's SlotGuard,
-// updates sample telemetry, and records any warning/pause/critical alerts in a bounded buffer.
+// updates sample telemetry, and records any warning/critical alerts in a bounded buffer.
 func (t *StatusTracker) RecordSample(snap SlotLagSnapshot) SlotGuardDecision {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -121,7 +122,6 @@ func (t *StatusTracker) Status() models.CDCStatus {
 			st.LagBytes = gst.LagBytes
 			st.MaxSlotWALKeepBytes = gst.MaxSlotWALKeepBytes
 			st.LagPercent = gst.LagPercent
-			st.Paused = gst.Paused
 			st.PauseReason = gst.PauseReason
 		}
 
@@ -145,11 +145,22 @@ func (t *StatusTracker) Status() models.CDCStatus {
 	st.SamplesRecorded = samples
 	st.LastSampleAt = lastSample
 
+	// the tracker's alerts come first; the pipeline adds those it derives from its masking state.
 	if len(alerts) > 0 {
-		st.Alerts = alerts
+		st.Alerts = append(alerts, st.Alerts...)
 	}
 
 	return st
+}
+
+// recordAlertOnceLocked records alert unless it is already listed: a condition seen again on a
+// retry, a reconnect or the next start is still one alert.
+func (t *StatusTracker) recordAlertOnceLocked(alert string) {
+	if slices.Contains(t.alerts, alert) {
+		return
+	}
+
+	t.recordAlertLocked(alert)
 }
 
 func (t *StatusTracker) recordAlertLocked(alert string) {

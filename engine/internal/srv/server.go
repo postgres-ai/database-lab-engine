@@ -91,6 +91,9 @@ type Server struct {
 	joeService           *joe.Service
 	cdcTrackerMu         sync.Mutex
 	cdcTracker           *logicalcdc.StatusTracker
+	cdcRunner            *logicalcdc.Runner
+	cdcStatePath         string
+	cdcStateMu           sync.Mutex
 	supabaseCtrlMu       sync.RWMutex
 	supabaseController   *supabaseController
 	supabaseStateRoot    string
@@ -127,6 +130,11 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 		log.Err("failed to register sync reliability prometheus metrics:", err)
 	}
 
+	cdcTracker := logicalcdc.NewStatusTracker(
+		logicalcdc.SlotGuardConfig{},
+		logicalcdc.DDLCaptureModeEventTrigger,
+	)
+
 	server := &Server{
 		Config:      cfg,
 		globalCfg:   *globalCfg,
@@ -141,22 +149,21 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 			tokenKeeper: tokenKeeper,
 			uiManager:   uiManager,
 		},
-		docker:          dockerClient,
-		pm:              pm,
-		tm:              tm,
-		billingSvc:      billingSvc,
-		filtering:       filtering,
-		startedAt:       &models.LocalTime{Time: startedAt},
-		reloadFn:        reloadConfigFn,
-		webhookCh:       webhookCh,
-		metricsRegistry: metricsRegistry,
-		imageRegistry:   probe.NewRegistry(),
-		syncMonitor:     syncMonitor,
-		joeService:      newJoeService(cloning, nil),
-		cdcTracker: logicalcdc.NewStatusTracker(
-			logicalcdc.SlotGuardConfig{},
-			logicalcdc.DDLCaptureModeEventTrigger,
-		),
+		docker:            dockerClient,
+		pm:                pm,
+		tm:                tm,
+		billingSvc:        billingSvc,
+		filtering:         filtering,
+		startedAt:         &models.LocalTime{Time: startedAt},
+		reloadFn:          reloadConfigFn,
+		webhookCh:         webhookCh,
+		metricsRegistry:   metricsRegistry,
+		imageRegistry:     probe.NewRegistry(),
+		syncMonitor:       syncMonitor,
+		joeService:        newJoeService(cloning, nil),
+		cdcTracker:        cdcTracker,
+		cdcRunner:         logicalcdc.NewRunner(cdcTracker),
+		cdcStatePath:      defaultCDCStatePath(),
 		supabaseStateRoot: supabase.DefaultStateRoot,
 	}
 
@@ -436,6 +443,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	goroutine.Loop(ctx, "auto-deletion sweeper", func() { s.runAutoDeletion(ctx) })
 	goroutine.Loop(ctx, "pull hold cleanup", func() { s.runPullHoldCleanup(ctx) })
+	goroutine.Go("logical CDC resume", s.resumeCDC)
 
 	return s.httpSrv.ListenAndServe()
 }
@@ -443,6 +451,13 @@ func (s *Server) Run(ctx context.Context) error {
 // Shutdown gracefully shuts down the server without interrupting any active connections.
 func (s *Server) Shutdown(ctx context.Context) error {
 	log.Msg("Server shutting down...")
+
+	// a shutdown is not a stop: the slot stays and the stored CDC state brings the pipeline back.
+	if s.cdcRunner != nil {
+		if _, err := s.cdcRunner.Stop(ctx, logicalcdc.TeardownOptions{}); err != nil {
+			log.Err("failed to stop logical CDC runner:", err)
+		}
+	}
 
 	if s.metricsCancel != nil {
 		s.metricsCancel()

@@ -61,6 +61,7 @@ var validTransforms = map[string]bool{
 	models.TransformExcludeTable:          true,
 	models.TransformUniqueGenerator:       true,
 	models.TransformCheckPreserving:       true,
+	models.TransformAutoObfuscate:         true,
 }
 
 // ParseConfigYAML strictly parses a declarative GitOps YAML masking configuration

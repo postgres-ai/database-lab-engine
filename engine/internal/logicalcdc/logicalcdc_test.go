@@ -236,7 +236,7 @@ func TestSlotGuard_LockTimeoutRetryAndReplicaIdentity(t *testing.T) {
 		assert.Equal(t, `alter table "public"."users" replica identity full;`, issues[0].RemediationSQL)
 	})
 
-	t.Run("slot guard warns and auto-pauses before disk fills", func(t *testing.T) {
+	t.Run("slot guard reports warning and critical lag without pausing", func(t *testing.T) {
 		guard := NewSlotGuard(SlotGuardConfig{
 			SlotName: "dblab_v5_slot",
 			WarnPct:  60,
@@ -254,7 +254,7 @@ func TestSlotGuard_LockTimeoutRetryAndReplicaIdentity(t *testing.T) {
 			MaxSlotWALKeepBytes: limit,
 		})
 		assert.Equal(t, SlotActionOK, d1.Action)
-		assert.False(t, d1.Paused)
+		assert.False(t, d1.Critical)
 		assert.False(t, d1.SlotLost)
 
 		// 65% -> Warn
@@ -266,10 +266,10 @@ func TestSlotGuard_LockTimeoutRetryAndReplicaIdentity(t *testing.T) {
 			MaxSlotWALKeepBytes: limit,
 		})
 		assert.Equal(t, SlotActionWarn, d2.Action)
-		assert.False(t, d2.Paused)
+		assert.False(t, d2.Critical)
 		assert.NotEmpty(t, d2.Alert)
 
-		// 85% -> Auto-Pause!
+		// 85% -> critical, reported only.
 		d3 := guard.Evaluate(SlotLagSnapshot{
 			SlotName:            "dblab_v5_slot",
 			Active:              true,
@@ -277,11 +277,15 @@ func TestSlotGuard_LockTimeoutRetryAndReplicaIdentity(t *testing.T) {
 			LagBytes:            85 * limit / 100,
 			MaxSlotWALKeepBytes: limit,
 		})
-		assert.Equal(t, SlotActionPause, d3.Action)
-		assert.True(t, d3.Paused)
-		assert.Contains(t, d3.Alert, "paused to protect source disk")
+		assert.Equal(t, SlotActionCritical, d3.Action)
+		assert.True(t, d3.Critical)
+		assert.Contains(t, d3.Alert, "consumption continues")
+		assert.Equal(t, "critical", guard.Status().State)
+		assert.False(t, guard.Status().Paused)
+		lost, _ := guard.SlotLost()
+		assert.False(t, lost)
 
-		// Hysteresis: dropping to 70% stays paused until below 60%.
+		// dropping to 70% reports the current band: warning.
 		d4 := guard.Evaluate(SlotLagSnapshot{
 			SlotName:            "dblab_v5_slot",
 			Active:              true,
@@ -289,9 +293,11 @@ func TestSlotGuard_LockTimeoutRetryAndReplicaIdentity(t *testing.T) {
 			LagBytes:            70 * limit / 100,
 			MaxSlotWALKeepBytes: limit,
 		})
-		assert.True(t, d4.Paused)
+		assert.Equal(t, SlotActionWarn, d4.Action)
+		assert.False(t, d4.Critical)
+		assert.Equal(t, "warning", guard.Status().State)
 
-		// Dropping to 40% clears pause.
+		// dropping to 40% clears the warning.
 		d5 := guard.Evaluate(SlotLagSnapshot{
 			SlotName:            "dblab_v5_slot",
 			Active:              true,
@@ -299,8 +305,9 @@ func TestSlotGuard_LockTimeoutRetryAndReplicaIdentity(t *testing.T) {
 			LagBytes:            40 * limit / 100,
 			MaxSlotWALKeepBytes: limit,
 		})
-		assert.False(t, d5.Paused)
+		assert.False(t, d5.Critical)
 		assert.Equal(t, SlotActionOK, d5.Action)
+		assert.Empty(t, guard.Status().PauseReason)
 
 		// Verify slot lag SQL query detects NULL restart_lsn as slot_lost without coalescing lag to 0.
 		q := BuildSlotLagQuery("dblab_v5_slot")
@@ -319,16 +326,20 @@ func TestSlotGuard_LockTimeoutRetryAndReplicaIdentity(t *testing.T) {
 			{SlotName: "dblab_lost_slot", Active: false, RestartLSN: "0/16B3748", SlotLost: true, LagBytes: 0, MaxSlotWALKeepBytes: 1000},
 		} {
 			d := guard.Evaluate(snap)
-			assert.Equal(t, SlotActionPause, d.Action)
-			assert.True(t, d.Paused)
+			assert.Equal(t, SlotActionCritical, d.Action)
+			assert.True(t, d.Critical)
 			assert.True(t, d.SlotLost)
 			assert.Contains(t, d.Alert, "CRITICAL")
 
 			st := guard.Status()
 			assert.Equal(t, "critical", st.State)
 			assert.True(t, st.SlotLost)
-			assert.True(t, st.Paused)
+			assert.False(t, st.Paused)
 			assert.Contains(t, st.PauseReason, "CRITICAL")
+
+			lost, reason := guard.SlotLost()
+			assert.True(t, lost)
+			assert.Contains(t, reason, "CRITICAL")
 		}
 	})
 }
@@ -414,22 +425,24 @@ func TestPipeline_InitialAndCDCMaskingConsistencyAndDrift(t *testing.T) {
 		require.Len(t, cdcUpdate.DriftResults, 1)
 		assert.Equal(t, masking.DriftActionAutoObfuscated, cdcUpdate.DriftResults[0].Action)
 
-		// 4. SlotGuard pause blocks further CDC events!
+		// 4. critical slot lag is reported and never blocks further cdc events.
 		guard.Evaluate(SlotLagSnapshot{
 			SlotName:            "dblab_slot",
 			RestartLSN:          "0/16B3748",
 			LagBytes:            900,
 			MaxSlotWALKeepBytes: 1000,
 		})
-		_, err = pipe.ProcessCDCEvent(CDCEvent{
+		delRes, err := pipe.ProcessCDCEvent(CDCEvent{
 			Operation: OpDelete,
 			Table:     "public.orders",
 			OldRow:    map[string]any{"id": int64(500), "user_id": int64(777)},
 		})
-		require.ErrorIs(t, err, ErrReplicationPaused)
+		require.NoError(t, err)
+		assert.Equal(t, initUser.MaskedNewRow["id"], delRes.MaskedOldRow["user_id"])
 
 		st := pipe.Status()
-		assert.True(t, st.Paused)
+		assert.Equal(t, "critical", st.State)
+		assert.False(t, st.Paused)
 		assert.Equal(t, DDLCaptureModeEventTrigger, st.DDLCaptureMode)
 		require.NotNil(t, st.Provenance)
 		assert.Len(t, st.Provenance.MaskingPolicySHA, 64)

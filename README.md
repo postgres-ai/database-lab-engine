@@ -51,7 +51,7 @@ The second is this list:
   - checkpoint and rewind, migration verdicts, schema and data diff
   - Joe inside `dblab-server`
   - Supabase stack with Auth impersonation and a mail sink
-  - masking policy and continuous logical sync
+  - masking policy and continuous logical sync ([runbook](docs/runbooks/continuous-logical-cdc.md))
   - PostgreSQL 19, exact minor version and glibc pinning
   - PostgreSQL 18 subclones
   - Cloud-to-local pull
@@ -195,7 +195,7 @@ Supabase's own branches are schema-only: an empty database plus migration replay
 In progress. Today you mask with a preprocessing script or with dump options in the retrieval config, and the engine does not record it.
 
 - One **masking policy**, a config file in Git, applied during the initial load and during continuous sync. Raw values of masked columns never reach a snapshot or a clone.
-- **Continuous logical sync** for sources without physical access (RDS, Aurora, Supabase, Cloud SQL): logical replication with DDL support and no C extension on the source. DBLab watches the replication slot and pauses before the slot can fill the disk of the source.
+- **Continuous logical sync** for sources without physical access (RDS, Aurora, Supabase, Cloud SQL): logical replication with DDL support and no C extension on the source. DBLab watches the replication slot and warns before the slot can fill the disk of the source, while it keeps consuming.
 - **Provenance** on every snapshot: the state of the source it corresponds to, the masking policy SHA, PostgreSQL and glibc versions. An admin can limit agents to masked snapshots.
 
 ### Production parity

@@ -19,6 +19,14 @@ import (
 // DDLMessagePrefix is the pg_logical_emit_message prefix used by the pure-SQL DDL event triggers.
 const DDLMessagePrefix = "dblab_ddl"
 
+// Kinds of DDLChange that DDL application and the masking state act on.
+const (
+	ddlKindAddTable        = "add_table"
+	ddlKindDropTable       = "drop_table"
+	ddlKindDropColumn      = "drop_column"
+	ddlKindAlterColumnType = "alter_column_type"
+)
+
 // DDL capture modes reported in CDCStatus.
 const (
 	DDLCaptureModeEventTrigger = "event_trigger"
@@ -56,7 +64,10 @@ type DDLEvent struct {
 // DDLChange describes a single schema delta detected by CatalogDiffFallback.
 type DDLChange struct {
 	Table          string            `json:"table"`
+	OriginalSchema string            `json:"original_schema,omitempty"`
+	OriginalTable  string            `json:"original_table,omitempty"`
 	Column         string            `json:"column,omitempty"`
+	ColumnDataType string            `json:"column_data_type,omitempty"`
 	Kind           string            `json:"kind"`
 	Classification DDLClassification `json:"classification"`
 	RequiresResync bool              `json:"requires_resync"`
@@ -66,8 +77,10 @@ type DDLChange struct {
 // NewColumnChange identifies a newly added column detected via catalog diff so the pipeline
 // can enforce C6 new-column drift policy.
 type NewColumnChange struct {
-	Table  string              `json:"table"`
-	Column models.ColumnSchema `json:"column"`
+	Table          string              `json:"table"`
+	OriginalSchema string              `json:"original_schema,omitempty"`
+	OriginalTable  string              `json:"original_table,omitempty"`
+	Column         models.ColumnSchema `json:"column"`
 }
 
 // CatalogDiffResult summarizes schema differences found by CatalogDiffFallback.
@@ -263,14 +276,21 @@ func CatalogDiffFallback(prevSchema, currSchema *models.DatabaseSchema) *Catalog
 		if !hadPrev && hasCurr {
 			res.Changes = append(res.Changes, DDLChange{
 				Table:          qn,
-				Kind:           "add_table",
+				OriginalSchema: currTbl.Schema,
+				OriginalTable:  currTbl.Name,
+				Kind:           ddlKindAddTable,
 				Classification: DDLClassSafe,
 				RequiresResync: false,
 				Detail:         fmt.Sprintf("new table %s added", qn),
 			})
 
 			for _, col := range currTbl.Columns {
-				res.NewColumns = append(res.NewColumns, NewColumnChange{Table: qn, Column: col})
+				res.NewColumns = append(res.NewColumns, NewColumnChange{
+					Table:          qn,
+					OriginalSchema: currTbl.Schema,
+					OriginalTable:  currTbl.Name,
+					Column:         col,
+				})
 			}
 
 			continue
@@ -279,7 +299,9 @@ func CatalogDiffFallback(prevSchema, currSchema *models.DatabaseSchema) *Catalog
 		if hadPrev && !hasCurr {
 			res.Changes = append(res.Changes, DDLChange{
 				Table:          qn,
-				Kind:           "drop_table",
+				OriginalSchema: prevTbl.Schema,
+				OriginalTable:  prevTbl.Name,
+				Kind:           ddlKindDropTable,
 				Classification: DDLClassBreaking,
 				RequiresResync: true,
 				Detail:         fmt.Sprintf("table %s dropped", qn),
@@ -363,11 +385,12 @@ func diffExistingTable(
 		})
 	}
 
-	diffTableColumns(qn, prevTbl.Columns, currTbl.Columns, res, resyncSet)
+	diffTableColumns(qn, currTbl.Schema, currTbl.Name, prevTbl.Columns, currTbl.Columns, res, resyncSet)
 }
 
 func diffTableColumns(
 	qn string,
+	origSchema, origTable string,
 	prevColList, currColList []models.ColumnSchema,
 	res *CatalogDiffResult,
 	resyncSet map[string]bool,
@@ -396,12 +419,20 @@ func diffTableColumns(
 		currCol, hasCol := currCols[colName]
 
 		if !hadCol && hasCol {
-			res.NewColumns = append(res.NewColumns, NewColumnChange{Table: qn, Column: currCol})
+			res.NewColumns = append(res.NewColumns, NewColumnChange{
+				Table:          qn,
+				OriginalSchema: origSchema,
+				OriginalTable:  origTable,
+				Column:         currCol,
+			})
 
 			if !currCol.Nullable && !currCol.HasDefault {
 				res.Changes = append(res.Changes, DDLChange{
 					Table:          qn,
-					Column:         colName,
+					OriginalSchema: origSchema,
+					OriginalTable:  origTable,
+					Column:         currCol.Name,
+					ColumnDataType: currCol.DataType,
 					Kind:           "add_column_not_null_no_default",
 					Classification: DDLClassBreaking,
 					RequiresResync: true,
@@ -416,7 +447,10 @@ func diffTableColumns(
 
 			res.Changes = append(res.Changes, DDLChange{
 				Table:          qn,
-				Column:         colName,
+				OriginalSchema: origSchema,
+				OriginalTable:  origTable,
+				Column:         currCol.Name,
+				ColumnDataType: currCol.DataType,
 				Kind:           "add_column",
 				Classification: DDLClassSafe,
 				RequiresResync: false,
@@ -429,8 +463,10 @@ func diffTableColumns(
 		if hadCol && !hasCol {
 			res.Changes = append(res.Changes, DDLChange{
 				Table:          qn,
-				Column:         colName,
-				Kind:           "drop_column",
+				OriginalSchema: origSchema,
+				OriginalTable:  origTable,
+				Column:         prevCol.Name,
+				Kind:           ddlKindDropColumn,
 				Classification: DDLClassBreaking,
 				RequiresResync: true,
 				Detail:         fmt.Sprintf("column %s.%s dropped; table resync required", qn, colName),
@@ -443,8 +479,11 @@ func diffTableColumns(
 		if !strings.EqualFold(strings.TrimSpace(prevCol.DataType), strings.TrimSpace(currCol.DataType)) {
 			res.Changes = append(res.Changes, DDLChange{
 				Table:          qn,
-				Column:         colName,
-				Kind:           "alter_column_type",
+				OriginalSchema: origSchema,
+				OriginalTable:  origTable,
+				Column:         currCol.Name,
+				ColumnDataType: currCol.DataType,
+				Kind:           ddlKindAlterColumnType,
 				Classification: DDLClassBreaking,
 				RequiresResync: true,
 				Detail: fmt.Sprintf(

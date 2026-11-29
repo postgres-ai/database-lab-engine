@@ -780,6 +780,7 @@ publish-binary-client-rc:
         echo "ERROR: this job must run the v5 migration loop, but no V5_MIGRATION_LOOP_RESULT: executed was reported" >&2
         exit 1
       fi
+    - bash engine/test/9.v5_logical_cdc.sh
   after_script:
     - bash engine/test/_cleanup.sh
   # A dedicated shell runner per host with `limit = 1`. The scripts own the host while they run - one

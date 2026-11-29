@@ -208,7 +208,7 @@ rules:
 		assert.False(t, st1.SlotLost)
 		assert.NotNil(t, st1.LastSampleAt)
 
-		// Sample 2: lag exceeds pause threshold -> paused + alert persisted.
+		// sample 2: lag exceeds the critical threshold -> critical + alert persisted, never paused.
 		s.RecordCDCSlotSample(logicalcdc.SlotLagSnapshot{
 			SlotName:            "dblab_v5_slot",
 			Active:              true,
@@ -217,8 +217,10 @@ rules:
 			MaxSlotWALKeepBytes: 1000,
 		})
 		st2 := fetchStatus()
-		assert.Equal(t, "paused", st2.State)
-		assert.True(t, st2.Paused)
+		assert.Equal(t, "critical", st2.State)
+		assert.False(t, st2.Paused)
+		assert.False(t, st2.SlotLost)
+		assert.Contains(t, st2.PauseReason, "critical threshold")
 		assert.Equal(t, 2, st2.SamplesRecorded)
 		assert.NotEmpty(t, st2.Alerts)
 		assert.Equal(t, logicalcdc.DDLCaptureModeEventTrigger, st2.DDLCaptureMode)
@@ -234,7 +236,7 @@ rules:
 		st3 := fetchStatus()
 		assert.Equal(t, "critical", st3.State)
 		assert.True(t, st3.SlotLost)
-		assert.True(t, st3.Paused)
+		assert.False(t, st3.Paused)
 		assert.Equal(t, 3, st3.SamplesRecorded)
 		assert.GreaterOrEqual(t, len(st3.Alerts), 2)
 	})
