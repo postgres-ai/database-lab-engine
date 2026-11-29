@@ -129,6 +129,13 @@ func (r *Retrieval) GetRetrievalMode() models.RetrievalMode {
 	return r.State.Mode()
 }
 
+// HasSnapshotJobs reports whether the engine is configured to take snapshots of pool data itself.
+func (r *Retrieval) HasSnapshotJobs() bool {
+	cfg := r.Config()
+
+	return cfg != nil && slices.ContainsFunc(cfg.Jobs, func(name string) bool { return getJobGroup(name) == snapshotJobs })
+}
+
 // GetRetrievalStatus returns the current retrieval status.
 func (r *Retrieval) GetRetrievalStatus() models.RetrievalStatus {
 	return r.State.Status()

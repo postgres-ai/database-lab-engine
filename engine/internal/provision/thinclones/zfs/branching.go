@@ -353,6 +353,28 @@ func (m *Manager) Snapshot(snapshotName string) error {
 	return nil
 }
 
+// SnapshotBranch takes the first snapshot of a branch cloned from originSnapshotID. A zfs clone does
+// not keep the properties of its origin, so the snapshot of a branch of a received snapshot is created
+// with dle:received, and clones of the branch drop the remote postgresql.auto.conf as well.
+func (m *Manager) SnapshotBranch(snapshotName, originSnapshotID string) error {
+	received, err := m.IsReceivedSnapshot(originSnapshotID)
+	if err != nil {
+		return fmt.Errorf("failed to check whether snapshot %s was received: %w", originSnapshotID, err)
+	}
+
+	var properties map[string]string
+
+	if received {
+		properties = map[string]string{receivedProperty: "true"}
+	}
+
+	if err := m.zfs.Snapshot(context.Background(), snapshotName, properties); err != nil {
+		return fmt.Errorf("zfs snapshot error: %w", err)
+	}
+
+	return nil
+}
+
 // ListBranches lists data pool branches.
 func (m *Manager) ListBranches() (map[string]string, error) {
 	return m.listBranches()

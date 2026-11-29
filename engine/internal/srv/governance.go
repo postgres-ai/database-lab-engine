@@ -395,6 +395,12 @@ func (g *governanceAPI) evaluatePull(
 	return governance.Evaluate(g.policy.Get(), policyReq, g.usage())
 }
 
+// pullRequiresMasked reports whether the policy lets this request pull masked data only.
+func (g *governanceAPI) pullRequiresMasked(r *http.Request) bool {
+	// with no snapshot to judge, a pull is denied by the masking rules and by nothing else.
+	return !g.evaluatePull(r, "").Allowed
+}
+
 func (g *governanceAPI) evaluatePreviewIsolation(branchID, snapshotID string, piiIsolated bool) governance.Decision {
 	policy := g.policy.Get()
 	if !policy.RequireNetworkIsolationForPII {

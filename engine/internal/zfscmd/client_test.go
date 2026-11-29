@@ -27,20 +27,35 @@ type fakeRunner struct {
 	stdout string
 	stderr string
 	err    error
+	reads  bool     // the command reads its input
+	inputs [][]byte // what each command read
 }
 
 func (f *fakeRunner) RunStream(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 	f.calls = append(f.calls, call{name: name, args: args, opts: opts})
 
+	var read int64
+
+	if f.reads && opts.Stdin != nil {
+		// a command sees a broken input only as its end.
+		input, _ := io.ReadAll(opts.Stdin)
+		f.inputs = append(f.inputs, input)
+		read = int64(len(input))
+	}
+
 	if f.err != nil {
-		return &runners.StreamResult{Stderr: f.stderr}, f.err
+		return &runners.StreamResult{Stderr: f.stderr, BytesIn: read}, f.err
+	}
+
+	if opts.OnProgress != nil && read > 0 {
+		opts.OnProgress(read)
 	}
 
 	if opts.Stdout != nil {
 		_, _ = io.WriteString(opts.Stdout, f.stdout)
 	}
 
-	return &runners.StreamResult{}, nil
+	return &runners.StreamResult{BytesIn: read}, nil
 }
 
 func (f *fakeRunner) lastArgs(t *testing.T) []string {

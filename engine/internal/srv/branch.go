@@ -259,7 +259,7 @@ func (s *Server) createBranch(w http.ResponseWriter, r *http.Request) {
 
 	branchSnapshot := fmt.Sprintf("%s@%s", brName, dataStateAt)
 
-	if err := fsm.Snapshot(branchSnapshot); err != nil {
+	if err := fsm.SnapshotBranch(branchSnapshot, snapshotID); err != nil {
 		api.SendBadRequestError(w, r, err.Error())
 		return
 	}

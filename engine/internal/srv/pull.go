@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -399,6 +400,11 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 		resolvedTargetGUID = matched.GUID
 	}
 
+	// the policy is checked for the snapshot the stream is named after, so no other snapshot goes with it.
+	if s.getGovernance().pullRequiresMasked(r) {
+		skipIntermediaries = true
+	}
+
 	plan := models.PullPlan{
 		Branch:             branch,
 		TargetGUID:         resolvedTargetGUID,
@@ -562,7 +568,18 @@ func (s *Server) syncPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := s.checkReceiveIntoPool(svc, receiveTarget); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
 	result, err := svc.Syncer.Pull(r.Context(), req, nil)
+
+	// an interrupted pull keeps the snapshots it completed, and a resume can end before the branch head.
+	if !req.DryRun {
+		s.refreshSnapshotsAfterReceive(svc, receiveTarget)
+	}
+
 	if err != nil {
 		if errors.Is(err, pull.ErrRemoteNotFound) {
 			api.SendNotFoundError(w, r)
@@ -688,6 +705,11 @@ func (s *Server) pushPull(w http.ResponseWriter, r *http.Request) {
 	syncer := svc.Syncer
 	if syncer == nil {
 		syncer = pull.NewSyncer(svc.Remotes, svc.StreamRunner, svc.LocalEnv, svc.PoolName)
+	}
+
+	// only the target is checked against the policy, so the intermediate snapshots are left out.
+	if s.getGovernance().pullRequiresMasked(r) {
+		req.SkipIntermediaries = true
 	}
 
 	// Lift response deadlines so large multi-GB streaming pushes are not aborted by server timeouts.
@@ -900,6 +922,12 @@ func (s *Server) executePushReceive(
 		}
 	}
 
+	// a dry run is refused as well, so that a pushing engine does not start to stream.
+	if err := s.checkReceiveIntoPool(svc, targetDataset); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
 	// ReceiveStream compares the token with the pending one of the target under the receive lock.
 	resumeToken := strings.TrimSpace(req.ResumeToken)
 	if resumeToken != "" && !pull.IsValidResumeToken(resumeToken) {
@@ -937,6 +965,12 @@ func (s *Server) executePushReceive(
 		Manifest:      manifest,
 		ServerEnv:     serverEnv,
 	})
+
+	// a receive that failed keeps the snapshots it completed, so the list is refreshed whatever came of it.
+	if !dryRun {
+		s.refreshSnapshotsAfterReceive(svc, targetDataset)
+	}
+
 	if err != nil {
 		if errors.Is(err, pull.ErrResumeTokenUnauthorized) {
 			_ = api.WriteJSON(w, http.StatusForbidden, models.New(models.ErrCodeBadRequest, err.Error()))
@@ -1300,6 +1334,50 @@ func (s *Server) validatePullTargetDataset(svc *PullService, targetDataset strin
 	return nil
 }
 
+// checkReceiveIntoPool refuses to receive into a pool dataset that the engine snapshots itself: those
+// snapshots would hold the received data without dle:received, and their clones would keep the
+// postgresql.auto.conf of the remote.
+func (s *Server) checkReceiveIntoPool(svc *PullService, targetDataset string) error {
+	if s.Retrieval == nil || !s.Retrieval.HasSnapshotJobs() || !slices.Contains(s.enginePoolDatasets(svc), targetDataset) {
+		return nil
+	}
+
+	return models.New(models.ErrCodeBadRequest, fmt.Sprintf(
+		"refusing to receive into %q: the engine takes its own snapshots of this pool dataset, and they would not be marked "+
+			"as received; receive into a child dataset such as %q", targetDataset, targetDataset+"/received"))
+}
+
+func (s *Server) refreshSnapshotsAfterReceive(svc *PullService, targetDataset string) {
+	refreshed := false
+
+	if s.pm != nil {
+		for _, fsm := range s.pm.GetFSManagerList() {
+			if fsm == nil || fsm.Pool() == nil {
+				continue
+			}
+
+			poolName := fsm.Pool().Name
+			if targetDataset == "" || targetDataset == poolName ||
+				strings.HasPrefix(targetDataset, poolName+"/") ||
+				strings.HasPrefix(poolName, targetDataset+"/") {
+				fsm.RefreshSnapshotList()
+
+				refreshed = true
+			}
+		}
+	}
+
+	if !refreshed && svc != nil && svc.FSManager != nil {
+		svc.FSManager.RefreshSnapshotList()
+	}
+
+	if s.Cloning != nil {
+		if reloadErr := s.Cloning.ReloadSnapshots(); reloadErr != nil {
+			log.Dbg("failed to reload snapshots after pull receive:", reloadErr)
+		}
+	}
+}
+
 // checkForcedReceive refuses a forced receive that would discard data the engine serves. zfs receive -F
 // rolls the target back to the base of the stream and destroys what is newer. The branch area of a
 // pool holds the datasets of branches and clones, so a forced receive into it is refused whatever
@@ -1307,6 +1385,12 @@ func (s *Server) validatePullTargetDataset(svc *PullService, targetDataset strin
 func (s *Server) checkForcedReceive(ctx context.Context, svc *PullService, targetDataset string, force bool) error {
 	if !force {
 		return nil
+	}
+
+	if !s.liesInEnginePool(svc, targetDataset) {
+		return models.New(models.ErrCodeBadRequest, fmt.Sprintf(
+			"refusing a forced receive into %q: it is not a dataset of a DBLab pool or one inside it, and force rolls the "+
+				"dataset back and destroys what is newer; retry without force", targetDataset))
 	}
 
 	if s.isBranchAreaDataset(svc, targetDataset) {
@@ -1359,6 +1443,15 @@ func (s *Server) poolWriteActivity(ctx context.Context) string {
 	}
 
 	return ""
+}
+
+// liesInEnginePool reports whether dataset is a dataset of an engine pool or lies inside one.
+func (s *Server) liesInEnginePool(svc *PullService, dataset string) bool {
+	target := strings.Trim(strings.TrimSpace(dataset), "/")
+
+	return slices.ContainsFunc(s.enginePoolDatasets(svc), func(poolDataset string) bool {
+		return target == poolDataset || strings.HasPrefix(target, poolDataset+"/")
+	})
 }
 
 // isEnginePoolDataset reports whether dataset is a pool the engine serves, lies inside one, or

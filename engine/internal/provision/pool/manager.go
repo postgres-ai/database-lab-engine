@@ -86,6 +86,7 @@ type Branching interface {
 	GetAllRepo() (*models.Repo, error)
 	SetRelation(parent, snapshotName string) error
 	Snapshot(snapshotName string) error
+	SnapshotBranch(snapshotName, originSnapshotID string) error
 	GetSnapshotProperties(snapshotName string) (thinclones.SnapshotProperties, error)
 	AddBranchProp(branch, snapshotName string) error
 	DeleteBranchProp(branch, snapshotName string) error
