@@ -419,12 +419,7 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 	case resumeToken != "":
 		branchDataset, _, _ := strings.Cut(manifest.SnapshotName, "@")
 
-		decoded, err := pull.ValidateResumeTokenForBranch(
-			resumeToken,
-			branchDataset,
-			manifest.AvailableSnapshots,
-			manifest.SnapshotName,
-		)
+		decoded, err := pull.ValidateResumeTokenForBranch(resumeToken, branchDataset, manifest)
 		if err != nil {
 			if errors.Is(err, pull.ErrResumeTokenUnauthorized) {
 				_ = api.WriteJSON(w, http.StatusForbidden, models.New(models.ErrCodeBadRequest, err.Error()))
@@ -666,12 +661,7 @@ func (s *Server) pushPull(w http.ResponseWriter, r *http.Request) {
 	if resumeToken := strings.TrimSpace(req.ResumeToken); resumeToken != "" {
 		branchDataset, _, _ := strings.Cut(manifest.SnapshotName, "@")
 
-		decoded, tokenErr := pull.ValidateResumeTokenForBranch(
-			resumeToken,
-			branchDataset,
-			manifest.AvailableSnapshots,
-			manifest.SnapshotName,
-		)
+		decoded, tokenErr := pull.ValidateResumeTokenForBranch(resumeToken, branchDataset, manifest)
 		if tokenErr != nil {
 			if errors.Is(tokenErr, pull.ErrResumeTokenUnauthorized) {
 				_ = api.WriteJSON(w, http.StatusForbidden, models.New(models.ErrCodeBadRequest, tokenErr.Error()))

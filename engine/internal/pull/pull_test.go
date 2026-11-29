@@ -277,6 +277,11 @@ func TestCompat_AllChecks(t *testing.T) {
 	})
 }
 
+// listedHead builds the manifest of a branch whose head is also its only listed snapshot.
+func listedHead(snapshot, guid string) models.SnapshotManifest {
+	return models.SnapshotManifest{SnapshotName: snapshot, AvailableSnapshots: []models.SnapshotEntry{{GUID: guid, SnapshotName: snapshot}}}
+}
+
 func TestResumeToken_EncodeDecodeAndBranchValidation(t *testing.T) {
 	tok, err := EncodeResumeToken(ResumeTokenInfo{
 		ToName:   "cloud_pool/dataset_1@snap_02",
@@ -293,39 +298,28 @@ func TestResumeToken_EncodeDecodeAndBranchValidation(t *testing.T) {
 	assert.Equal(t, "9001", decoded.FromGUID)
 
 	// Valid against authorized branch dataset.
-	_, err = ValidateResumeTokenForBranch(
-		tok,
-		"cloud_pool/dataset_1",
-		[]models.SnapshotEntry{{GUID: "9002", SnapshotName: "cloud_pool/dataset_1@snap_02"}},
-		"cloud_pool/dataset_1@snap_02",
-	)
+	_, err = ValidateResumeTokenForBranch(tok, "cloud_pool/dataset_1", listedHead("cloud_pool/dataset_1@snap_02", "9002"))
 	require.NoError(t, err)
 
 	// the head name with the guid of another snapshot is refused: zfs send -t would follow the guid.
-	_, err = ValidateResumeTokenForBranch(
-		tok,
-		"cloud_pool/dataset_1",
-		[]models.SnapshotEntry{{GUID: "7777", SnapshotName: "cloud_pool/dataset_1@snap_02"}},
-		"cloud_pool/dataset_1@snap_02",
-	)
+	_, err = ValidateResumeTokenForBranch(tok, "cloud_pool/dataset_1", listedHead("cloud_pool/dataset_1@snap_02", "7777"))
+	require.ErrorIs(t, err, ErrResumeTokenUnauthorized)
+
+	// a head the list lacks, as for a branch outside the first pool, is checked against the manifest guid.
+	unlisted := models.SnapshotManifest{SnapshotName: "cloud_pool/dataset_1@snap_02", GUID: "9002"}
+	_, err = ValidateResumeTokenForBranch(tok, "cloud_pool/dataset_1", unlisted)
+	require.NoError(t, err)
+
+	unlisted.GUID = "7777"
+	_, err = ValidateResumeTokenForBranch(tok, "cloud_pool/dataset_1", unlisted)
 	require.ErrorIs(t, err, ErrResumeTokenUnauthorized)
 
 	// Rejected when targeting another dataset (unauthorized cross-dataset exfiltration attempt).
-	_, err = ValidateResumeTokenForBranch(
-		tok,
-		"other_pool/dataset_1",
-		[]models.SnapshotEntry{{GUID: "9002", SnapshotName: "other_pool/dataset_1@snap_02"}},
-		"other_pool/dataset_1@snap_02",
-	)
+	_, err = ValidateResumeTokenForBranch(tok, "other_pool/dataset_1", listedHead("other_pool/dataset_1@snap_02", "9002"))
 	require.ErrorIs(t, err, ErrResumeTokenUnauthorized)
 
 	// Rejected when snapshot is not in branch snapshots.
-	_, err = ValidateResumeTokenForBranch(
-		tok,
-		"cloud_pool/dataset_1",
-		[]models.SnapshotEntry{{GUID: "9001", SnapshotName: "cloud_pool/dataset_1@snap_01"}},
-		"cloud_pool/dataset_1@snap_01",
-	)
+	_, err = ValidateResumeTokenForBranch(tok, "cloud_pool/dataset_1", listedHead("cloud_pool/dataset_1@snap_01", "9001"))
 	require.ErrorIs(t, err, ErrResumeTokenUnauthorized)
 
 	// Invalid formats rejected.

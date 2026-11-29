@@ -16,6 +16,7 @@ import (
 	"hash/crc64"
 	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -136,15 +137,10 @@ func DecodeResumeToken(token string) (ResumeTokenInfo, error) {
 }
 
 // ValidateResumeTokenForBranch decodes token and verifies that its target snapshot belongs to
-// authorizedDataset and, when the branch snapshots are known, is one of them by both name and GUID.
+// authorizedDataset and is the head or a listed snapshot of the manifest by both name and GUID.
 // zfs send -t takes its source by toguid, from anywhere up to the pool root, so a token that names a
 // snapshot of the branch and carries the GUID of another one would send that other snapshot.
-func ValidateResumeTokenForBranch(
-	token string,
-	authorizedDataset string,
-	allowedSnapshots []models.SnapshotEntry,
-	headSnapshot string,
-) (ResumeTokenInfo, error) {
+func ValidateResumeTokenForBranch(token, authorizedDataset string, manifest models.SnapshotManifest) (ResumeTokenInfo, error) {
 	info, err := DecodeResumeToken(token)
 	if err != nil {
 		return ResumeTokenInfo{}, err
@@ -160,11 +156,14 @@ func ValidateResumeTokenForBranch(
 		)
 	}
 
-	if headSnapshot == "" && len(allowedSnapshots) == 0 {
+	if manifest.SnapshotName == "" && len(manifest.AvailableSnapshots) == 0 {
 		return info, nil
 	}
 
-	for _, entry := range allowedSnapshots {
+	// the head is named by the manifest itself: the list can hold the snapshots of another pool.
+	head := models.SnapshotEntry{SnapshotName: manifest.SnapshotName, GUID: manifest.GUID}
+
+	for _, entry := range slices.Concat(manifest.AvailableSnapshots, []models.SnapshotEntry{head}) {
 		if entry.SnapshotName != info.ToName {
 			continue
 		}
