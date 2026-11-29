@@ -583,6 +583,40 @@ func TestCloneAndSnapshotCommands(t *testing.T) {
 		})
 	})
 
+	t.Run("SnapshotBranch hands dle:received of the origin to the branch snapshot", func(t *testing.T) {
+		const (
+			origin   = "pool/dataset_1@snap_1"
+			branch   = "pool/branch/feature@20260101000000"
+			getCmd   = "zfs get -H -p -o name,property,value,source dle:received " + origin
+			plainCmd = "zfs snapshot " + branch
+		)
+
+		testCases := []struct {
+			name  string
+			value string
+			want  string
+		}{
+			{name: "received origin", value: "true\tlocal", want: "zfs snapshot -o dle:received=true " + branch},
+			{name: "local origin", value: "-\t-", want: plainCmd},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				runner := newRecordingRunner()
+				runner.outputs[getCmd] = origin + "\tdle:received\t" + tc.value + "\n"
+
+				require.NoError(t, NewFSManager(runner, config).SnapshotBranch(branch, origin))
+				assert.Equal(t, tc.want, runner.cmds[len(runner.cmds)-1])
+			})
+		}
+
+		runner := newRecordingRunner()
+		failing := failingRunner{recordingRunnerMock: runner, failOn: getCmd, stderr: "permission denied"}
+
+		require.Error(t, NewFSManager(failing, config).SnapshotBranch(branch, origin))
+		assert.NotContains(t, runner.cmds, plainCmd, "no snapshot is taken when the origin cannot be checked")
+	})
+
 	t.Run("missing clone is not destroyed", func(t *testing.T) {
 		runner := newRecordingRunner()
 		m := NewFSManager(failingRunner{recordingRunnerMock: runner, failOn: existsCmd, stderr: missing}, config)

@@ -781,6 +781,22 @@ publish-binary-client-rc:
         exit 1
       fi
     - bash engine/test/9.v5_logical_cdc.sh
+    - |
+      set -o pipefail
+      bash engine/test/10.v5_pull_push.sh 2>&1 | tee v5_pull_push.log
+    - |
+      if [ "${V5_MIGRATION_LOOP_REQUIRED}" = "true" ] && ! grep -q "V5_PULL_PUSH_RESULT: executed" v5_pull_push.log; then
+        echo "ERROR: this job must run v5 pull/push E2E, but no V5_PULL_PUSH_RESULT: executed was reported" >&2
+        exit 1
+      fi
+    - |
+      set -o pipefail
+      bash engine/test/11.v5_supabase_isolation.sh 2>&1 | tee v5_supabase_iso.log
+    - |
+      if [ "${V5_MIGRATION_LOOP_REQUIRED}" = "true" ] && ! grep -q "V5_SUPABASE_ISO_RESULT: executed" v5_supabase_iso.log; then
+        echo "ERROR: this job must run v5 Supabase isolation E2E, but no V5_SUPABASE_ISO_RESULT: executed was reported" >&2
+        exit 1
+      fi
   after_script:
     - bash engine/test/_cleanup.sh
   # A dedicated shell runner per host with `limit = 1`. The scripts own the host while they run - one

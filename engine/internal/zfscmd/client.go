@@ -25,6 +25,12 @@ const (
 
 	optionPrefix = "-"
 
+	// snapshotSeparator parts the dataset of a snapshot name from the snapshot itself.
+	snapshotSeparator = "@"
+
+	// guidProperty identifies a snapshot wherever a send stream takes it.
+	guidProperty = "guid"
+
 	// propertyNameBreakers are the characters that would end a property name inside the argument it is placed in.
 	propertyNameBreakers = "=,\t\n "
 

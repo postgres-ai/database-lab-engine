@@ -301,6 +301,15 @@ func TestResumeToken_EncodeDecodeAndBranchValidation(t *testing.T) {
 	)
 	require.NoError(t, err)
 
+	// the head name with the guid of another snapshot is refused: zfs send -t would follow the guid.
+	_, err = ValidateResumeTokenForBranch(
+		tok,
+		"cloud_pool/dataset_1",
+		[]models.SnapshotEntry{{GUID: "7777", SnapshotName: "cloud_pool/dataset_1@snap_02"}},
+		"cloud_pool/dataset_1@snap_02",
+	)
+	require.ErrorIs(t, err, ErrResumeTokenUnauthorized)
+
 	// Rejected when targeting another dataset (unauthorized cross-dataset exfiltration attempt).
 	_, err = ValidateResumeTokenForBranch(
 		tok,

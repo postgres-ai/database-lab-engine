@@ -235,6 +235,10 @@ func (m mockFSManager) Snapshot(_ string) error {
 	return nil
 }
 
+func (m mockFSManager) SnapshotBranch(_, _ string) error {
+	return nil
+}
+
 func (m mockFSManager) Reset(_ string, _ thinclones.ResetOptions) error {
 	return nil
 }

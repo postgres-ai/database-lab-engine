@@ -158,7 +158,7 @@ func ReceiveStream(
 	added, markErr := window.close(ctx, runner)
 
 	if err != nil {
-		// nothing reached zfs receive, so the dataset holds no resume state for this stream.
+		// a refused stream is not offered for resume. snapshots received before the refusal stay.
 		replication := errors.Is(err, zfscmd.ErrReplicationStream)
 
 		if markErr != nil {

@@ -135,8 +135,10 @@ func DecodeResumeToken(token string) (ResumeTokenInfo, error) {
 	return info, nil
 }
 
-// ValidateResumeTokenForBranch decodes token and verifies that its target snapshot belongs
-// to authorizedDataset and (when known) matches headSnapshot or an entry in allowedSnapshots.
+// ValidateResumeTokenForBranch decodes token and verifies that its target snapshot belongs to
+// authorizedDataset and, when the branch snapshots are known, is one of them by both name and GUID.
+// zfs send -t takes its source by toguid, from anywhere up to the pool root, so a token that names a
+// snapshot of the branch and carries the GUID of another one would send that other snapshot.
 func ValidateResumeTokenForBranch(
 	token string,
 	authorizedDataset string,
@@ -158,35 +160,33 @@ func ValidateResumeTokenForBranch(
 		)
 	}
 
-	if headSnapshot != "" && info.ToName == headSnapshot {
+	if headSnapshot == "" && len(allowedSnapshots) == 0 {
 		return info, nil
 	}
 
 	for _, entry := range allowedSnapshots {
-		if entry.SnapshotName == info.ToName {
-			if info.ToGUID != "" && entry.GUID != "" && info.ToGUID != entry.GUID {
-				return info, fmt.Errorf(
-					"%w: token guid %s does not match snapshot %s guid %s",
-					ErrResumeTokenUnauthorized,
-					info.ToGUID,
-					entry.SnapshotName,
-					entry.GUID,
-				)
-			}
-
-			return info, nil
+		if entry.SnapshotName != info.ToName {
+			continue
 		}
+
+		if info.ToGUID == "" || info.ToGUID != entry.GUID {
+			return info, fmt.Errorf(
+				"%w: token guid %q does not match snapshot %s guid %q",
+				ErrResumeTokenUnauthorized,
+				info.ToGUID,
+				entry.SnapshotName,
+				entry.GUID,
+			)
+		}
+
+		return info, nil
 	}
 
-	if headSnapshot != "" || len(allowedSnapshots) > 0 {
-		return info, fmt.Errorf(
-			"%w: snapshot %q is not in authorized branch snapshots",
-			ErrResumeTokenUnauthorized,
-			info.ToName,
-		)
-	}
-
-	return info, nil
+	return info, fmt.Errorf(
+		"%w: snapshot %q is not in authorized branch snapshots",
+		ErrResumeTokenUnauthorized,
+		info.ToName,
+	)
 }
 
 // ValidateReceiveResumeToken verifies that resumeToken is structurally valid (decodable XDR nvlist)

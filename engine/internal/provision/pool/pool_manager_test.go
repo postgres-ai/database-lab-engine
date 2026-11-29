@@ -73,6 +73,7 @@ func (m *mockFSManager) GetRepo() (*models.Repo, error)    { return nil, nil }
 func (m *mockFSManager) GetAllRepo() (*models.Repo, error) { return nil, nil }
 func (m *mockFSManager) SetRelation(_, _ string) error     { return nil }
 func (m *mockFSManager) Snapshot(_ string) error           { return nil }
+func (m *mockFSManager) SnapshotBranch(_, _ string) error  { return nil }
 func (m *mockFSManager) GetSnapshotProperties(_ string) (thinclones.SnapshotProperties, error) {
 	return thinclones.SnapshotProperties{}, nil
 }

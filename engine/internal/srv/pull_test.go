@@ -33,7 +33,9 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/pull"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval"
+	retrievalConfig "gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/config"
 	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/config/global"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -90,9 +92,14 @@ func (r *stubStreamRunner) runStream(
 
 type fakePullFSManager struct {
 	pool.FSManager
-	poolObj  *resources.Pool
-	branches map[string]string
-	repo     *models.Repo
+	poolObj   *resources.Pool
+	branches  map[string]string
+	repo      *models.Repo
+	refreshes int
+}
+
+func (f *fakePullFSManager) RefreshSnapshotList() {
+	f.refreshes++
 }
 
 func (f *fakePullFSManager) Pool() *resources.Pool {
@@ -691,6 +698,18 @@ func TestPullStream_EnforcesGovernanceRequireMaskedForPullOnStreamedSnapshot(t *
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	assertPolicyDenialBody(t, rec.Body.Bytes())
 	assert.Empty(t, stub.calls)
+
+	// an incremental stream to the masked head carries no intermediate snapshot the policy has not seen.
+	stub.calls = nil
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/pull/stream?branch=main&target_guid=9002&base_guid=9001", nil)
+	req.Header.Set("Verification-Token", "secret")
+	pull.ApplyEnvHeaders(req.Header, compatibleEnv)
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Len(t, stub.calls, 1)
+	assert.Contains(t, stub.calls[0], "-i")
+	assert.NotContains(t, stub.calls[0], "-I")
 }
 
 func TestPullRoutes_SyncEndpoint(t *testing.T) {
@@ -1535,6 +1554,32 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 		assert.Contains(t, joinedSets, "dle:message=pushed-by-local-engine cloud_pool/dataset_1@snap_02")
 	})
 
+	t.Run("a push under a masked-only policy sends no intermediate snapshots", func(t *testing.T) {
+		localStub.calls = nil
+		gov := localSrv.getGovernance()
+		_, govErr := gov.policy.Set(models.QuotaPolicy{RequireMaskedForPull: true})
+		require.NoError(t, govErr)
+
+		defer func() { _, _ = gov.policy.Set(models.QuotaPolicy{}) }()
+
+		_, govErr = gov.stamper.Stamp(governance.KindSnapshot, "local_pool/dataset_1@snap_02", "",
+			models.Provenance{SnapshotID: "local_pool/dataset_1@snap_02", Masked: true})
+		require.NoError(t, govErr)
+
+		body, marshalErr := json.Marshal(models.PushRequest{
+			Remote: "cloud", Branch: "agent-work", TargetDataset: "cloud_pool/dataset_1", BaseGUID: "9001",
+		})
+		require.NoError(t, marshalErr)
+
+		req := httptest.NewRequest(http.MethodPost, "/pull/push", bytes.NewReader(body))
+		req.Header.Set("Verification-Token", "local-secret")
+		localRouter.ServeHTTP(httptest.NewRecorder(), req)
+
+		require.Len(t, localStub.calls, 1)
+		assert.Contains(t, localStub.calls[0], "-i")
+		assert.NotContains(t, localStub.calls[0], "-I")
+	})
+
 	t.Run("incompatible local manifest returns 409 Conflict without streaming", func(t *testing.T) {
 		localStub.calls = nil
 		activeManifest = localManifest
@@ -2057,6 +2102,74 @@ func TestPullReceive_GuardsForcedAndReplicationStreams(t *testing.T) {
 		}
 	})
 
+	childPool := func(t *testing.T, jobs ...string) (http.Handler, func() int) {
+		s, stub, router := newServer(t)
+		s.SetPullService(&PullService{
+			StreamRunner: stub,
+			PoolName:     "cloud_pool/dataset_1",
+			LocalEnv:     pull.LocalEnv{Arch: "arm64", PGMajor: 18, GlibcVersion: "2.39", CollationVersion: "2.39"},
+		})
+		s.Retrieval.Reload(context.Background(), &retrievalConfig.Config{Jobs: jobs}, global.Config{})
+		s.Retrieval.State.SetStatus(models.Finished)
+
+		return router, func() int { return receivesOf(stub) }
+	}
+
+	t.Run("a forced receive outside the datasets of the pools is refused", func(t *testing.T) {
+		router, receives := childPool(t)
+
+		rec := receive(router, "target_dataset=cloud_pool/dataset_2&force=true", []byte("stream"))
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "not a dataset of a DBLab pool")
+		assert.Zero(t, receives())
+
+		// the stub brings no snapshot to this dataset, so only that zfs receive ran is asserted.
+		receive(router, "target_dataset=cloud_pool/dataset_2", []byte("stream"))
+		assert.Equal(t, 1, receives(), "the same receive without force runs")
+	})
+
+	t.Run("a receive into a pool dataset the engine snapshots is refused", func(t *testing.T) {
+		router, receives := childPool(t, "logicalSnapshot")
+
+		for _, query := range []string{"target_dataset=cloud_pool/dataset_1", "target_dataset=cloud_pool/dataset_1&dry_run=true"} {
+			rec := receive(router, query, []byte("stream"))
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), "takes its own snapshots")
+		}
+
+		assert.Zero(t, receives())
+
+		receive(router, "target_dataset=cloud_pool/dataset_1/received", []byte("stream"))
+		assert.Equal(t, 1, receives(), "a child of the pool dataset takes a receive")
+	})
+
+	t.Run("a pool dataset takes a receive when the engine takes no snapshots", func(t *testing.T) {
+		router, _ := childPool(t, "logicalDump", "logicalRestore")
+
+		rec := receive(router, "target_dataset=cloud_pool/dataset_1", []byte("stream"))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	})
+
+	t.Run("the snapshot list is refreshed after a receive that failed", func(t *testing.T) {
+		s, stub, router := newServer(t)
+		fsm := &fakePullFSManager{poolObj: resources.NewPool("cloud_pool")}
+		s.SetPullService(&PullService{
+			StreamRunner: stub,
+			FSManager:    fsm,
+			PoolName:     "cloud_pool",
+			LocalEnv:     pull.LocalEnv{Arch: "arm64", PGMajor: 18, GlibcVersion: "2.39", CollationVersion: "2.39"},
+		})
+
+		// the stub brings no snapshot to this dataset, so the receive is reported as failed.
+		rec := receive(router, "target_dataset=cloud_pool/other", []byte("stream"))
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Equal(t, 1, fsm.refreshes)
+
+		rec = receive(router, "target_dataset=cloud_pool/other&dry_run=true", []byte("stream"))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Equal(t, 1, fsm.refreshes, "a dry run receives nothing")
+	})
+
 	t.Run("a receive into the branch area without force is not refused", func(t *testing.T) {
 		s, stub, router := newServer(t)
 		s.Retrieval.State.SetStatus(models.Finished)
@@ -2077,9 +2190,10 @@ func TestPullReceive_GuardsForcedAndReplicationStreams(t *testing.T) {
 	t.Run("a replication stream is refused before zfs receive runs", func(t *testing.T) {
 		_, stub, router := newServer(t)
 
-		// the begin record of a send stream: magic at byte 8, version info at byte 16 with the
-		// compound header type in its two low bits.
+		// the begin record of a replication/properties package stream (-R, -p, -h): non-zero
+		// drr_payloadlen at byte 4, magic at byte 8, compound header type (0x2) at byte 16.
 		header := make([]byte, 24)
+		binary.LittleEndian.PutUint32(header[4:], 128)
 		binary.LittleEndian.PutUint64(header[8:], 0x2F5bacbac)
 		binary.LittleEndian.PutUint64(header[16:], 0x2)
 
@@ -2088,6 +2202,19 @@ func TestPullReceive_GuardsForcedAndReplicationStreams(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), "replication streams")
 		assert.NotContains(t, rec.Body.String(), "resume")
 		assert.Zero(t, receivesOf(stub))
+	})
+
+	t.Run("an incremental-with-intermediaries (-I) compound stream with zero payloadlen is accepted", func(t *testing.T) {
+		_, stub, router := newServer(t)
+
+		// zfs send -I sets DMU_COMPOUNDSTREAM (0x2) with drr_payloadlen == 0 (no nvlist package).
+		header := make([]byte, 24)
+		binary.LittleEndian.PutUint64(header[8:], 0x2F5bacbac)
+		binary.LittleEndian.PutUint64(header[16:], 0x2)
+
+		rec := receive(router, "target_dataset=cloud_pool/dataset_1", append(header, "substreams"...))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Equal(t, 1, receivesOf(stub))
 	})
 }
 

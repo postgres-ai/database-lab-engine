@@ -64,7 +64,9 @@ A clone holds real users, with masked but working rows in `auth.users`, so a tes
 - A stack has its own JWT secret and keys. A token minted with `auth-as` is valid for that stack only and expires.
 - In `piiIsolated` mode, the engine attaches the branch clone container to a per-branch `internal: true` Docker network and detaches all non-internal networks (such as `bridge`), keeping internal engine networks (`dle_network_*`, `internal: true`) attached. While isolated, the clone has no external egress and its published host TCP port is unbound (engine health checks and superuser Joe reach it over its Unix socket, and companion containers reach it over the internal Docker DNS alias). The engine persists the detached networks so `Down` reconnects them after a restart, and re-applies isolation automatically whenever a clone container is recreated by reset, checkpoint rewind, or upgrade. Outside `piiIsolated` mode, the engine does not build a general IP egress filter for clone containers.
 
-Open: all of Rule 3 lands with the Supabase companion module.
+Implemented in `engine/internal/supabase` and `engine/internal/srv/supabase.go`.
+
+Open: the `pg_net` and database webhook sinks are installed automatically only for `piiIsolated` stacks. Other stacks get them through `POST /supabase/branch/{id}/sinks/apply`.
 
 ### Rule 4. An agent gets masked data only, and the engine can prove it
 
@@ -73,19 +75,23 @@ Open: all of Rule 3 lands with the Supabase companion module.
 - When the masked-only policy is on, the governance module refuses to create a clone for an agent, or to serve a pull, from a snapshot whose provenance does not name an approved policy. The refusal is `POLICY_DENIED`, exit code 4, and nothing is created.
 - A column that appears on the source after the policy was written is masked by default. A project can choose to stop snapshot promotion instead until someone approves the change.
 
-Open: all of Rule 4 lands with the masking and governance modules. Until then, masking is what the operator configures in retrieval (`preprocessingScript`, logical dump options), and the engine does not record or check it.
+Implemented: `engine/internal/governance` holds the provenance records and the masked-only policy checks. A CDC pipeline started with `POST /cdc/start` (`engine/internal/logicalcdc`, `engine/internal/masking`) applies one masking policy, the default for new columns included, to its initial copy and to the changes it streams into the target database.
+
+Open: retrieval jobs do not apply that policy, so a refresh is masked only by what the operator configures there (`preprocessingScript`, logical dump options). Snapshots are stamped by `POST /snapshot`, `POST /snapshot/clone` and push receives only, never as masked, and the engine reads provenance from memory, so it does not survive a restart.
 
 ### Rule 5. Pull only; no ZFS stream from an untrusted machine
 
 `zfs receive` parses a binary stream in the kernel, and a received dataset holds a Postgres data directory with files that Postgres acts on, such as `postgresql.auto.conf` with an `archive_command`, so a stream from a laptop is untrusted input for both.
 
-- An engine receives a stream only from a remote that an administrator added, over an authenticated HTTPS connection (plain HTTP is allowed only for loopback in tests), or via admin-authenticated push endpoints (`POST /pull/receive`, `POST /pull/abort-receive`) guarded by pool containment, replication-stream rejection, and active-write forced-receive checks.
-- Every snapshot a receive adds, intermediate snapshots included, is stamped with `dle:received=true`. Until that is done the target dataset carries `dle:receive_pending`, and a snapshot created on it after the receive started is treated as received as well, including one the engine takes there in the meantime. Creating or resetting a clone from a received snapshot removes `postgresql.auto.conf` before PostgreSQL starts, without affecting physical-mode snapshots or user `ALTER SYSTEM` changes on existing clones.
+- An engine receives a stream only from a remote that an administrator added, over an authenticated HTTPS connection (plain HTTP is allowed only for loopback in tests), or via admin-authenticated push endpoints (`POST /pull/receive`, `POST /pull/abort-receive`) guarded by pool containment, replication-stream rejection, and active-write forced-receive checks. The package of an incremental `zfs send -I` stream never reaches `zfs receive`: the engine runs one `zfs receive` for each snapshot in it and refuses another package inside it. A forced receive goes only into a dataset of a DBLab pool or one inside it, and a pool dataset the engine takes its own snapshots of takes no receive, because those snapshots would not be marked as received.
+- Every snapshot a receive adds, intermediate snapshots included, is stamped with `dle:received=true`. Until that is done the target dataset carries `dle:receive_pending`, and a snapshot created on it after the receive started is treated as received as well, including one the engine takes there in the meantime. Creating or resetting a clone from a received snapshot removes `postgresql.auto.conf` before PostgreSQL starts, without affecting physical-mode snapshots or user `ALTER SYSTEM` changes on existing clones. A branch created from a received snapshot starts with a snapshot that is marked as well.
 - Inbound push request headers are never trusted as masked provenance (`masked = false`); when `requireMaskedForPull` is enabled, inbound pushes are rejected until local masking or signed provenance verification is wired.
 - Before any data moves, both sides compare architecture, PostgreSQL major, glibc and collation versions, ZFS features and masking provenance. A mismatch is `INCOMPATIBLE`, exit code 2.
-- The serving side sends only snapshots that Rule 4 allows.
+- The serving side sends only snapshots that Rule 4 allows. When the policy requires masked data, an incremental stream leaves the intermediate snapshots out, so the snapshot that was checked is the only one it adds.
 
-Open: lands with the pull module.
+Implemented in `engine/internal/pull`, `engine/internal/zfscmd`, and `engine/internal/srv/pull.go`.
+
+Open: an incoming stream marked as a clone takes any snapshot of the zpool with the GUID it names as its origin. Pulling a branch from a common snapshot relies on such streams.
 
 ### Rule 6. Tokens are compared in constant time, and admin routes take the shared token only
 

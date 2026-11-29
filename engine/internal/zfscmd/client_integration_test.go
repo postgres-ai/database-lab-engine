@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -206,28 +207,65 @@ func TestClient_AgainstRealZFS(t *testing.T) {
 		assert.ErrorIs(t, err, ErrNotFound)
 	})
 
-	t.Run("a replication stream is recognised and refused, a plain one is not", func(t *testing.T) {
+	t.Run("a replication stream is recognised and refused, plain and -I streams are not", func(t *testing.T) {
 		var plain bytes.Buffer
 
 		_, err := client.Send(ctx, SendOptions{Snapshot: first}, &plain, Progress{})
 		require.NoError(t, err)
-		assert.False(t, isCompoundStreamHeader(plain.Bytes()[:streamHeaderLen]))
+		assert.False(t, isReplicationStreamHeader(plain.Bytes()[:streamHeaderLen]))
+
+		require.NoError(t, client.Snapshot(ctx, second, nil))
+
+		var inc bytes.Buffer
+
+		_, err = client.Send(ctx, SendOptions{Snapshot: second, From: first}, &inc, Progress{})
+		require.NoError(t, err)
+		assert.False(t, isReplicationStreamHeader(inc.Bytes()[:streamHeaderLen]))
+
+		copied := root + "/incremental"
+
+		_, err = client.Receive(ctx, ReceiveOptions{Target: copied, NoMount: true}, bytes.NewReader(plain.Bytes()), Progress{})
+		require.NoError(t, err)
+
+		third := second + "_next"
+		require.NoError(t, client.Snapshot(ctx, third, nil))
+
+		var both bytes.Buffer
+
+		_, err = client.Send(ctx, SendOptions{Snapshot: third, From: first}, &both, Progress{})
+		require.NoError(t, err)
+
+		_, err = client.Receive(ctx, ReceiveOptions{Target: copied, NoMount: true, Force: true}, &both, Progress{})
+		require.NoError(t, err, "every stream of a real -I package is received")
+
+		for _, snapshot := range []string{second, third} {
+			_, name, _ := strings.Cut(snapshot, "@")
+
+			exists, err := client.Exists(ctx, copied+"@"+name)
+			require.NoError(t, err)
+			assert.True(t, exists, name)
+		}
 
 		for _, flag := range []string{"-R", "-p"} {
 			var replication bytes.Buffer
 
 			_, err = client.stream(ctx, zfsBinary, []string{"send", flag, first}, runners.StreamOptions{Stdout: &replication})
 			require.NoError(t, err, flag)
-			assert.True(t, isCompoundStreamHeader(replication.Bytes()[:streamHeaderLen]), flag)
+			assert.True(t, isReplicationStreamHeader(replication.Bytes()[:streamHeaderLen]), flag)
 
-			target := root + "/refused"
+			// the opening and closing records of the -I package around the replication stream.
+			wrapped := slices.Concat(inc.Bytes()[:2*streamRecordLen], replication.Bytes(), inc.Bytes()[inc.Len()-streamRecordLen:])
 
-			_, err = client.Receive(ctx, ReceiveOptions{Target: target, NoMount: true, Force: true}, &replication, Progress{})
-			require.ErrorIs(t, err, ErrReplicationStream, flag)
+			for name, stream := range map[string][]byte{flag: replication.Bytes(), "wrapped " + flag: wrapped} {
+				target := root + "/refused"
 
-			exists, err := client.Exists(ctx, target)
-			require.NoError(t, err)
-			assert.False(t, exists, flag)
+				_, err = client.Receive(ctx, ReceiveOptions{Target: target, NoMount: true, Force: true}, bytes.NewReader(stream), Progress{})
+				require.ErrorIs(t, err, ErrReplicationStream, name)
+
+				exists, err := client.Exists(ctx, target)
+				require.NoError(t, err)
+				assert.False(t, exists, name)
+			}
 		}
 	})
 
