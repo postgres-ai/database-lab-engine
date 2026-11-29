@@ -1,0 +1,441 @@
+/*
+2026 © Postgres.ai
+*/
+
+package logicalcdc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/jackc/pglogrepl"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+)
+
+const (
+	defaultReconnectInitial = 1 * time.Second
+	defaultReconnectMax     = 30 * time.Second
+	reconnectBackoffFactor  = 2
+
+	// maxAttemptsWithoutProgress stops supervision after this many consecutive failed attempts
+	// that applied nothing. With the 1s..30s backoff the attempts span about five minutes
+	// (1+2+4+8+16 s, then 30 s for each of the other nine gaps), plus the attempts themselves.
+	maxAttemptsWithoutProgress = 15
+
+	// healthyRunBackoffMultiple makes an attempt whose Run streamed without error for this many
+	// times the backoff ceiling count as progress (5 minutes with the default 30 s ceiling): a quiet
+	// source applies nothing between disconnects, and an attempt that crash-loops fails within
+	// seconds, far below it.
+	healthyRunBackoffMultiple = 10
+
+	sqlStateClassLen                = 2
+	sqlStateObjectNotInPrerequisite = "55000"
+)
+
+// permanentSQLStateClasses lists PostgreSQL error classes that a replay of the same position
+// reproduces: feature not supported (0A), data exception (22), integrity constraint violation (23),
+// invalid authorization (28), invalid catalog or schema name (3D, 3F), and syntax error or access
+// rule violation (42), which covers undefined objects and insufficient privilege.
+var permanentSQLStateClasses = map[string]bool{"0A": true, "22": true, "23": true, "28": true, "3D": true, "3F": true, "42": true}
+
+// isPermanentError reports whether err comes from a condition retrying cannot fix: an invalid
+// configuration value, a replication slot the consumer may not create, a copy that needs a new
+// slot, a replica identity that cannot find the target row, a copy or stream TRUNCATE that cannot
+// empty exactly its tables, a column type the target lacks, an exact key that matched several
+// target rows, a DSN that cannot be parsed, or a PostgreSQL error of a permanent class. 55000 (object not in prerequisite state) counts as
+// permanent: it is what the source answers when wal_level is below logical or the slot was
+// invalidated. Connection, resource and transaction-rollback errors stay retryable.
+func isPermanentError(err error) bool {
+	for _, permanent := range []error{ErrSlotMissing, ErrInvalidConfig, ErrCopyNeedsNewSlot, ErrNoRowIdentity, ErrTruncateBlocked,
+		ErrStreamTruncateBlocked, ErrMissingTargetType, ErrKeyNotUnique} {
+		if errors.Is(err, permanent) {
+			return true
+		}
+	}
+
+	var parseErr *pgconn.ParseConfigError
+	if errors.As(err, &parseErr) {
+		return true
+	}
+
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+
+	if pgErr.Code == sqlStateObjectNotInPrerequisite {
+		return true
+	}
+
+	return len(pgErr.Code) >= sqlStateClassLen && permanentSQLStateClasses[strings.ToUpper(pgErr.Code[:sqlStateClassLen])]
+}
+
+// appliedLSNOf returns the applied LSN the worker reports, 0 when it reports none.
+func appliedLSNOf(worker cdcWorker) pglogrepl.LSN {
+	return parseStatusLSN(worker.Status().AppliedLSN)
+}
+
+// madeProgress reports whether an attempt that started at fromLSN applied anything.
+func madeProgress(worker cdcWorker, fromLSN pglogrepl.LSN) bool {
+	st := worker.Status()
+
+	return st.InitialCopyCompleted || parseStatusLSN(st.AppliedLSN) > fromLSN
+}
+
+func parseStatusLSN(raw string) pglogrepl.LSN {
+	lsn, err := pglogrepl.ParseLSN(raw)
+	if err != nil {
+		return 0
+	}
+
+	return lsn
+}
+
+// cdcWorker is the lifecycle interface driven by Runner, allowing unit tests to inject
+// deterministic fake workers for start/stop/cancel/reconnect races.
+type cdcWorker interface {
+	Prepare(ctx context.Context) error
+	Run(ctx context.Context) error
+	Status() models.CDCStatus
+	ApproveColumn(ctx context.Context, table, column string) error
+	Teardown(ctx context.Context, opts TeardownOptions) error
+}
+
+// Runner manages the lifecycle of an active production logical CDC Consumer inside dblab-server,
+// running Prepare and continuous WAL streaming on a runner-owned context with automatic
+// exponential-backoff reconnect on errors that can heal. A permanent error, or
+// maxAttemptsWithoutProgress consecutive attempts that applied nothing, ends supervision in the
+// terminal "failed" state; the replication slot is left in place and keeps retaining WAL until
+// CDC is started again or stopped with drop_slot.
+type Runner struct {
+	mu                 sync.Mutex
+	tracker            *StatusTracker
+	worker             cdcWorker
+	workerFactory      func(ConsumerConfig, *StatusTracker) (cdcWorker, error)
+	reconnectInitial   time.Duration
+	reconnectMax       time.Duration
+	maxStalledAttempts int
+	cancel             context.CancelFunc
+	done               chan struct{}
+	failure            string
+	notice             string
+	stopped            bool
+}
+
+// NewRunner creates a Runner backed by the given StatusTracker.
+func NewRunner(tracker *StatusTracker) *Runner {
+	if tracker == nil {
+		tracker = NewStatusTracker(SlotGuardConfig{}, DDLCaptureModeEventTrigger)
+	}
+
+	return &Runner{
+		tracker:            tracker,
+		reconnectInitial:   defaultReconnectInitial,
+		reconnectMax:       defaultReconnectMax,
+		maxStalledAttempts: maxAttemptsWithoutProgress,
+		workerFactory: func(cfg ConsumerConfig, tr *StatusTracker) (cdcWorker, error) {
+			return NewConsumer(cfg, tr)
+		},
+	}
+}
+
+// Start validates cfg synchronously and launches Prepare + continuous WAL streaming in the
+// background on a runner-owned context so Stop and Server.Shutdown can cancel in-flight copies.
+func (r *Runner) Start(cfg ConsumerConfig) (models.CDCStatus, error) {
+	r.mu.Lock()
+	if r.cancel != nil {
+		select {
+		case <-r.done:
+			r.cancel = nil
+			r.done = nil
+		default:
+			r.mu.Unlock()
+
+			return models.CDCStatus{}, ErrConsumerAlreadyRunning
+		}
+	}
+
+	resyncDone := &atomic.Bool{}
+	cfg = trackResync(cfg, resyncDone)
+
+	worker, err := r.workerFactory(cfg, r.tracker)
+	if err != nil {
+		r.mu.Unlock()
+
+		return models.CDCStatus{}, err
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	r.worker = worker
+	r.cancel = cancel
+	r.done = done
+	r.failure = ""
+	r.notice = ""
+	r.stopped = false
+	r.mu.Unlock()
+
+	go r.supervise(runCtx, done, cfg, worker, resyncDone)
+
+	st := worker.Status()
+	if st.State == "stopped" || st.State == "awaiting_samples" {
+		st.State = "starting"
+	}
+
+	return st, nil
+}
+
+func (r *Runner) supervise(
+	ctx context.Context,
+	done chan struct{},
+	cfg ConsumerConfig,
+	initialWorker cdcWorker,
+	resyncDone *atomic.Bool,
+) {
+	defer close(done)
+
+	initialBackoff := r.reconnectInitial
+	if initialBackoff <= 0 {
+		initialBackoff = defaultReconnectInitial
+	}
+
+	backoff := initialBackoff
+
+	maxBackoff := r.reconnectMax
+	if maxBackoff <= 0 {
+		maxBackoff = defaultReconnectMax
+	}
+
+	maxStalled := r.maxStalledAttempts
+	if maxStalled <= 0 {
+		maxStalled = maxAttemptsWithoutProgress
+	}
+
+	healthyRun := healthyRunBackoffMultiple * maxBackoff
+
+	worker := initialWorker
+	attempt := 0
+	stalled := 0
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		if attempt > 0 {
+			// a force_resync is repeated until a start has recorded it on the target; from then on
+			// the pending-copy mark (or the recreated slot) carries it.
+			nextCfg := cfg
+			nextCfg.ForceResync = cfg.ForceResync && !resyncDone.Load()
+
+			nextWorker, err := r.workerFactory(nextCfg, r.tracker)
+			if err != nil {
+				r.fail(fmt.Errorf("create CDC consumer for retry: %w", err))
+
+				return
+			}
+
+			r.mu.Lock()
+			r.worker = nextWorker
+			r.mu.Unlock()
+
+			worker = nextWorker
+		}
+
+		attempt++
+
+		err := worker.Prepare(ctx)
+		if err != nil {
+			if cons, ok := worker.(*Consumer); ok {
+				cons.setLastError(err)
+			}
+		}
+
+		// Prepare leaves the worker at its resume point; a completed initial copy, what Run commits
+		// past that point, or a Run that streamed long enough counts as progress.
+		fromLSN := appliedLSNOf(worker)
+
+		var ranFor time.Duration
+
+		if err == nil {
+			runStarted := time.Now()
+			err = worker.Run(ctx)
+			ranFor = time.Since(runStarted)
+		}
+
+		if err == nil ||
+			ctx.Err() != nil ||
+			errors.Is(err, context.Canceled) ||
+			errors.Is(err, ErrSnapshotPromotionHeld) ||
+			errors.Is(err, ErrSlotLostResyncRequired) {
+			return
+		}
+
+		if isPermanentError(err) {
+			r.fail(err)
+
+			return
+		}
+
+		// the backoff restarts only after progress, so attempts that fail right after a successful
+		// Prepare still back off and the retry limit spans the minutes described at the constant.
+		stalled++
+		if madeProgress(worker, fromLSN) || ranFor >= healthyRun {
+			stalled = 0
+			backoff = initialBackoff
+		}
+
+		if stalled >= maxStalled {
+			r.fail(fmt.Errorf("%d consecutive attempts applied nothing; last error: %w", stalled, err))
+
+			return
+		}
+
+		if sleepErr := sleepWithContext(ctx, backoff); sleepErr != nil {
+			return
+		}
+
+		backoff *= reconnectBackoffFactor
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+// Stop cancels the running Consumer (including any in-flight Prepare/initial copy), waits for
+// goroutine exit until ctx expires, and optionally tears down slot/publication/triggers.
+func (r *Runner) Stop(ctx context.Context, opts TeardownOptions) (models.CDCStatus, error) {
+	r.mu.Lock()
+	cancel := r.cancel
+	done := r.done
+	worker := r.worker
+	r.notice = ""
+	r.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+
+		if done != nil {
+			select {
+			case <-done:
+				r.mu.Lock()
+				if r.done == done {
+					r.cancel = nil
+					r.done = nil
+				}
+				r.mu.Unlock()
+			case <-ctx.Done():
+				return r.Status(), ctx.Err()
+			}
+		}
+	}
+
+	// supervision is over: an explicit stop ends a failed run too, and the state reads stopped.
+	r.mu.Lock()
+	r.failure = ""
+	r.stopped = cancel != nil || worker != nil
+	r.mu.Unlock()
+
+	if worker != nil {
+		if err := worker.Teardown(ctx, opts); err != nil {
+			return r.Status(), err
+		}
+	}
+
+	return r.Status(), nil
+}
+
+// ReportNotStarted records why a pipeline expected to run was not started; until the next Start
+// or Stop the status reports state "stopped" with notice as its last error.
+func (r *Runner) ReportNotStarted(notice string) {
+	r.mu.Lock()
+	r.notice = notice
+	r.mu.Unlock()
+}
+
+// trackResync makes cfg report into done when its force_resync has been recorded on the target,
+// still calling the hook the caller set.
+func trackResync(cfg ConsumerConfig, done *atomic.Bool) ConsumerConfig {
+	callerHook := cfg.OnResyncRecorded
+	cfg.OnResyncRecorded = func() {
+		done.Store(true)
+
+		if callerHook != nil {
+			callerHook()
+		}
+	}
+
+	return cfg
+}
+
+// fail ends supervision in the terminal failed state with err as the reported last error.
+func (r *Runner) fail(err error) {
+	r.mu.Lock()
+	r.failure = err.Error()
+	worker := r.worker
+	r.mu.Unlock()
+
+	if cons, ok := worker.(*Consumer); ok {
+		cons.setLastError(err)
+	}
+}
+
+// ApproveColumn explicitly approves a held column and persists the updated state.
+func (r *Runner) ApproveColumn(ctx context.Context, table, column string) (models.CDCStatus, error) {
+	r.mu.Lock()
+	worker := r.worker
+	r.mu.Unlock()
+
+	if worker == nil {
+		return models.CDCStatus{}, fmt.Errorf("no CDC consumer has been started")
+	}
+
+	if err := worker.ApproveColumn(ctx, table, column); err != nil {
+		return r.Status(), err
+	}
+
+	return r.Status(), nil
+}
+
+// Status returns live CDC status from the active Consumer if present, otherwise from StatusTracker.
+// After supervision ended on a permanent error or on the retry limit, the state is "failed" with
+// that error until the next Start or Stop; after a Stop it is "stopped".
+func (r *Runner) Status() models.CDCStatus {
+	r.mu.Lock()
+	worker := r.worker
+	failure := r.failure
+	notice := r.notice
+	stopped := r.stopped
+	r.mu.Unlock()
+
+	statusOf := r.tracker.Status
+	if worker != nil {
+		statusOf = worker.Status
+	}
+
+	st := statusOf()
+
+	switch {
+	case failure != "":
+		st.State = cdcStateFailed
+		st.Running = false
+		st.LastError = failure
+	case notice != "":
+		st.State = cdcStateStopped
+		st.Running = false
+		st.LastError = notice
+	case stopped:
+		st.State = cdcStateStopped
+		st.Running = false
+	}
+
+	return st
+}

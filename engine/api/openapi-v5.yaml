@@ -1222,6 +1222,77 @@ paths:
           $ref: '#/components/responses/CdcStatus'
         default:
           $ref: '#/components/responses/Error'
+  /cdc/start:
+    post:
+      operationId: startCdc
+      summary: Start continuous logical CDC consumer and masked applier (admin token only)
+      description: >-
+        An accepted start is stored in the engine's meta directory and repeated when the engine restarts,
+        without start_lsn; force_resync is kept until the start acting on it has recorded the resync on the
+        target, so a restart in between still performs it. Secrets are never stored: pass passwords through
+        source_password_env and target_password_env (and the sslpassword counterparts) and the salt through the
+        masking config's salt_env, and the pipeline restarts on its own. A source_dsn or target_dsn that embeds a
+        password, or an explicit masking_salt, still starts, but after a restart comes back in state stopped with
+        a last_error naming the reference to use. Errors never contain a connection string.
+      tags:
+      - cdc
+      x-dblab-feature: cdc
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CdcStartRequest'
+      responses:
+        '202':
+          $ref: '#/components/responses/CdcStatus'
+        default:
+          $ref: '#/components/responses/Error'
+  /cdc/stop:
+    post:
+      operationId: stopCdc
+      summary: Stop the running continuous logical CDC consumer and optionally tear down source objects (admin token only)
+      description: >-
+        An explicit stop also forgets the stored start, so the pipeline does not come back after an engine
+        restart, and ends a failed run: the state reads stopped. An engine shutdown is not a stop.
+      tags:
+      - cdc
+      x-dblab-feature: cdc
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CdcStopRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/CdcStatus'
+        default:
+          $ref: '#/components/responses/Error'
+  /cdc/approve-column:
+    post:
+      operationId: approveCdcColumn
+      summary: Approve a held column after GitOps PR review and persist the updated CDC state (admin token only)
+      tags:
+      - cdc
+      x-dblab-feature: cdc
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CdcApproveColumnRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/CdcStatus'
+        default:
+          $ref: '#/components/responses/Error'
   /governance/policy:
     get:
       operationId: getGovernancePolicy
@@ -4829,59 +4900,277 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Check'
+    CdcStartRequest:
+      type: object
+      required:
+      - source_dsn
+      - target_dsn
+      properties:
+        source_dsn:
+          type: string
+          description: Source PostgreSQL connection string (replication=database is added automatically for the WAL stream).
+        target_dsn:
+          type: string
+          description: Target PostgreSQL connection string where masked rows and _dblab_cdc state are written.
+        source_password_env:
+          type: string
+          pattern: '^DBLAB_CDC_SOURCE_[A-Z0-9_]+$'
+          description: >-
+            Name of an environment variable of the engine that holds the source password, read like the masking
+            config's salt_env. Only names matching ^DBLAB_CDC_SOURCE_[A-Z0-9_]+$ are accepted (400 otherwise),
+            because the value is sent to the host source_dsn names, so a variable meant for the target can never
+            be sent to the source. The password is set on the parsed connection, never written into source_dsn or
+            to disk. A source_dsn that also embeds a password is rejected; a missing or empty variable fails the
+            start. The variable is read from the engine's environment, which changes only when the engine is
+            restarted.
+        target_password_env:
+          type: string
+          pattern: '^DBLAB_CDC_TARGET_[A-Z0-9_]+$'
+          description: >-
+            Name of an environment variable of the engine that holds the target password, matching
+            ^DBLAB_CDC_TARGET_[A-Z0-9_]+$; see source_password_env.
+        source_sslpassword_env:
+          type: string
+          pattern: '^DBLAB_CDC_SOURCE_[A-Z0-9_]+$'
+          description: >-
+            Name of an environment variable of the engine that holds the passphrase of the source client key
+            (libpq sslpassword), matching ^DBLAB_CDC_SOURCE_[A-Z0-9_]+$; see source_password_env.
+        target_sslpassword_env:
+          type: string
+          pattern: '^DBLAB_CDC_TARGET_[A-Z0-9_]+$'
+          description: >-
+            Name of an environment variable of the engine that holds the passphrase of the target client key,
+            matching ^DBLAB_CDC_TARGET_[A-Z0-9_]+$.
+        slot_name:
+          type: string
+          default: dblab_cdc_slot
+        publication_name:
+          type: string
+          default: dblab_cdc_pub
+        create_publication:
+          type: boolean
+          default: false
+        create_slot:
+          type: boolean
+          default: false
+          description: >-
+            Allow creating or recreating the replication slot. Every initial copy needs it: a copy reads only the
+            snapshot a newly created slot exports, including a copy left pending by a start that did not commit it.
+        temporary_slot:
+          type: boolean
+          default: false
+        force_resync:
+          type: boolean
+          default: false
+          description: >-
+            Reset the replication position: drop and recreate the slot and, with run_initial_copy,
+            truncate and copy the target tables again. The truncate empties exactly the copied tables:
+            each with ONLY, a partitioned table as its copied partitions, never with CASCADE. A target
+            table outside the copy that references a copied one by foreign key, or a partition or
+            inheritance child only the target has and that has rows, fails the start permanently and
+            is named. The masking state of the target (dynamic rules,
+            baseline columns, fail_closed holds) is kept and applies to every copied row; a held
+            consumer does not resync until the hold is released. A resync whose copy does not commit is
+            redone by the next start, which never resumes from the old checkpoint.
+        install_ddl_trigger:
+          type: boolean
+          default: false
+        run_initial_copy:
+          type: boolean
+          default: false
+        start_lsn:
+          type: string
+        ddl_capture_mode:
+          type: string
+          enum:
+          - event_trigger
+          - catalog_diff
+          default: event_trigger
+        slot_poll_seconds:
+          type: integer
+          default: 5
+        catalog_poll_seconds:
+          type: integer
+          default: 15
+        warn_lag_percent:
+          type: number
+          default: 60
+          description: Slot lag, in percent of max_slot_wal_keep_size or max_lag_bytes, at which state becomes warning.
+        pause_lag_percent:
+          type: number
+          default: 80
+          description: >-
+            Slot lag, in percent of max_slot_wal_keep_size or max_lag_bytes, at which state becomes critical.
+            Consumption continues; the name is kept for compatibility.
+        max_lag_bytes:
+          type: integer
+          format: int64
+        masking_config_yaml:
+          type: string
+        masking_config:
+          type: object
+        masking_salt:
+          type: string
+    CdcStopRequest:
+      type: object
+      properties:
+        drop_slot:
+          type: boolean
+          default: false
+        drop_publication:
+          type: boolean
+          default: false
+        uninstall_ddl_trigger:
+          type: boolean
+          default: false
+    CdcApproveColumnRequest:
+      type: object
+      required:
+      - table
+      - column
+      properties:
+        table:
+          type: string
+        column:
+          type: string
+    MaskingProvenance:
+      type: object
+      properties:
+        masking_policy_sha:
+          type: string
+        git_sha:
+          type: string
+        config_version:
+          type: string
+        new_column_policy:
+          type: string
+          enum:
+          - auto_obfuscate
+          - fail_closed
+        validated_at:
+          type: string
+          format: date-time
     CdcStatus:
       type: object
       required:
+      - running
+      - slot_name
       - state
+      - slot_lost
+      - lag_bytes
+      - max_slot_wal_keep_bytes
+      - lag_percent
+      - paused
+      - samples_recorded
+      - ddl_capture_mode
+      - held_promotion
       properties:
+        running:
+          type: boolean
+        slot_name:
+          type: string
+        publication:
+          type: string
         state:
           type: string
+          description: >-
+            warning and critical report slot lag above warn_lag_percent and pause_lag_percent while
+            consumption continues; critical with slot_lost true means the slot is gone and a resync is
+            required. failed means CDC stopped on an error retrying cannot fix, or after repeated attempts
+            that applied nothing; the slot is kept until CDC is started again or stopped with drop_slot.
+            stopped with a last_error after an engine restart means the stored start lacked secrets that are
+            not kept on disk and a new start is required.
           enum:
-          - disabled
-          - initial-copy
+          - awaiting_samples
+          - starting
+          - initial_copy
           - streaming
-          - paused
+          - warning
+          - critical
+          - held
           - failed
-        pausedReason:
+          - error
+          - stopped
+        restart_lsn:
           type: string
-        lagBytes:
+        applied_lsn:
+          type: string
+        slot_lost:
+          type: boolean
+        lag_bytes:
           type: integer
-        lagSeconds:
+          format: int64
+        max_slot_wal_keep_bytes:
+          type: integer
+          format: int64
+        lag_percent:
           type: number
-        lastAppliedLsn:
+        paused:
+          type: boolean
+          description: Always false; slot lag never stops consumption. Kept for compatibility.
+        pause_reason:
           type: string
-        lastAppliedAt:
+          description: Reason for the current lag warning, critical lag, or lost slot. The name is kept for compatibility.
+        alerts:
+          type: array
+          items:
+            type: string
+        samples_recorded:
+          type: integer
+        last_sample_at:
           type: string
           format: date-time
-        slot:
-          type: object
-          description: The replication slot on the source.
-          properties:
-            name:
-              type: string
-            active:
-              type: boolean
-            retainedWalBytes:
-              type: integer
-              description: WAL the source keeps for the slot.
-            maxSlotWalKeepSizeBytes:
-              type: integer
-              description: '`max_slot_wal_keep_size` on the source; -1 when it is not limited.'
-        ddl:
-          type: object
-          properties:
-            mode:
-              type: string
-              enum:
-              - event-triggers
-              - catalog-diff
-            resyncTables:
-              type: array
-              description: Tables waiting for a resync after a breaking DDL.
-              items:
-                type: string
-        maskingPolicySha:
+        initial_copy_completed:
+          type: boolean
+        initial_rows_applied:
+          type: integer
+          format: int64
+        events_applied:
+          type: integer
+          format: int64
+        rows_not_found:
+          type: integer
+          format: int64
+          description: >-
+            UPDATE and DELETE changes skipped because the row they identify was not found on the target, as the
+            PostgreSQL apply worker counts update_missing and delete_missing. Counted per table on the target in
+            the change's transaction, so the count survives reconnects, engine restarts and new slots; every
+            such table is alerted and listed in pending_resync_tables until a copy of it commits.
+        ddl_events_seen:
+          type: integer
+          format: int64
+        last_event_at:
           type: string
+          format: date-time
+        last_error:
+          type: string
+        ddl_capture_mode:
+          type: string
+          enum:
+          - event_trigger
+          - catalog_diff
+        last_ddl_at:
+          type: string
+          format: date-time
+        pending_resync_tables:
+          type: array
+          description: >-
+            Tables touched by breaking DDL; tables whose target definition differs from the source in a way a
+            resume does not change (a column type, or a column that exists only on the target); tables with
+            rows_not_found or skipped changes; and source tables, or columns of them, that were dropped and
+            created again under the same name (detected by catalog identity, pg_class.oid and
+            pg_attribute.attnum), whose target still holds rows of the dropped object. A table that exists
+            only on the target is reported once in alerts and is never listed here.
+          items:
+            type: string
+        held_promotion:
+          type: boolean
+        hold_reasons:
+          type: array
+          items:
+            type: string
+        provenance:
+          $ref: '#/components/schemas/MaskingProvenance'
     Subclone:
       type: object
       description: A database inside a clone, copied from the template database.

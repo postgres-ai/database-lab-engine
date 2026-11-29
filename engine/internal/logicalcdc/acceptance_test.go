@@ -181,8 +181,8 @@ func TestAcceptance_SnapshotVsCDCMaskingConsistency(t *testing.T) {
 }
 
 // TestAcceptance_FailureAndSlotLagSafeguards verifies SlotGuard warning/critical thresholds,
-// max_slot_wal_keep_size breach, null restart_lsn (invalidated/lost slot) immediate pause+alert,
-// and fail_closed new-column drift refusal.
+// max_slot_wal_keep_size breach without blocking events, null restart_lsn (invalidated/lost slot)
+// immediate critical+alert, and fail_closed new-column drift refusal.
 func TestAcceptance_FailureAndSlotLagSafeguards(t *testing.T) {
 	const walLimit = int64(10 * 1024 * 1024 * 1024) // 10 GiB max_slot_wal_keep_size
 
@@ -231,7 +231,7 @@ func TestAcceptance_FailureAndSlotLagSafeguards(t *testing.T) {
 		ObservedAt:          time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC),
 	})
 	assert.Equal(t, SlotActionOK, dOK.Action)
-	assert.False(t, dOK.Paused)
+	assert.False(t, dOK.Critical)
 	assert.Equal(t, "streaming", tracker.Status().State)
 
 	// 2. Warning threshold (65%): emits warning alert, keeps streaming.
@@ -243,11 +243,11 @@ func TestAcceptance_FailureAndSlotLagSafeguards(t *testing.T) {
 		MaxSlotWALKeepBytes: walLimit,
 	})
 	assert.Equal(t, SlotActionWarn, dWarn.Action)
-	assert.False(t, dWarn.Paused)
+	assert.False(t, dWarn.Critical)
 	assert.Contains(t, dWarn.Alert, "warning threshold")
 	assert.Equal(t, "warning", tracker.Status().State)
 
-	// 3. Critical / max_slot_wal_keep_size breach (105%): immediate pause + blocks CDC events.
+	// 3. critical / max_slot_wal_keep_size breach (105%): critical state + alert, cdc events keep flowing.
 	dBreach := tracker.RecordSample(SlotLagSnapshot{
 		SlotName:            "dblab_prod_slot",
 		Active:              true,
@@ -255,19 +255,22 @@ func TestAcceptance_FailureAndSlotLagSafeguards(t *testing.T) {
 		LagBytes:            105 * walLimit / 100,
 		MaxSlotWALKeepBytes: walLimit,
 	})
-	assert.Equal(t, SlotActionPause, dBreach.Action)
-	assert.True(t, dBreach.Paused)
+	assert.Equal(t, SlotActionCritical, dBreach.Action)
+	assert.True(t, dBreach.Critical)
 	assert.GreaterOrEqual(t, dBreach.LagPercent, 100.0)
-	assert.Equal(t, "paused", tracker.Status().State)
+	assert.Contains(t, dBreach.Alert, "critical threshold")
+	assert.Equal(t, "critical", tracker.Status().State)
+	assert.False(t, tracker.Status().Paused)
 
-	_, err = pipe.ProcessCDCEvent(CDCEvent{
+	breachRes, err := pipe.ProcessCDCEvent(CDCEvent{
 		Operation: OpInsert,
 		Table:     "public.users",
-		NewRow:    map[string]any{"id": int64(1), "email": "blocked@prod.example.com"},
+		NewRow:    map[string]any{"id": int64(1), "email": "lagging@prod.example.com"},
 	})
-	require.ErrorIs(t, err, ErrReplicationPaused)
+	require.NoError(t, err)
+	assert.Contains(t, breachRes.MaskedNewRow["email"], "@example.invalid")
 
-	// 4. NULL restart_lsn (invalidated/lost slot): immediate critical pause + alert, NEVER healthy.
+	// 4. null restart_lsn (invalidated/lost slot): immediate critical + alert, never healthy.
 	dLost := tracker.RecordSample(SlotLagSnapshot{
 		SlotName:            "dblab_prod_slot",
 		Active:              false,
@@ -275,8 +278,8 @@ func TestAcceptance_FailureAndSlotLagSafeguards(t *testing.T) {
 		LagBytes:            0,
 		MaxSlotWALKeepBytes: walLimit,
 	})
-	assert.Equal(t, SlotActionPause, dLost.Action)
-	assert.True(t, dLost.Paused)
+	assert.Equal(t, SlotActionCritical, dLost.Action)
+	assert.True(t, dLost.Critical)
 	assert.True(t, dLost.SlotLost)
 	assert.Contains(t, dLost.Alert, "CRITICAL")
 	st := tracker.Status()

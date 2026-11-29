@@ -464,27 +464,56 @@ func countPatternSampleMatches(re *regexp.Regexp, samples []string) (int, int) {
 
 func recommendRuleForColumn(qualifiedTable string, col models.ColumnSchema) models.MaskingRule {
 	colName := strings.ToLower(strings.TrimSpace(col.Name))
+	dt := strings.ToLower(strings.TrimSpace(col.DataType))
+	isText := dt == "" || dt == "text" || strings.HasPrefix(dt, "varchar") ||
+		strings.HasPrefix(dt, "character") || strings.HasPrefix(dt, "bpchar") ||
+		dt == "citext" || dt == "name"
+	maxLen := columnEffectiveMaxLength(col)
 
 	if finding, ok := classifyColumn(qualifiedTable, col); ok {
-		return models.MaskingRule{
-			Table:     qualifiedTable,
-			Column:    colName,
-			Transform: finding.RecommendedTransform,
+		if isText || finding.RecommendedTransform == models.TransformNullify ||
+			finding.RecommendedTransform == models.TransformDeterministicFKHash {
+			rule := models.MaskingRule{
+				Table:     qualifiedTable,
+				Column:    colName,
+				Transform: finding.RecommendedTransform,
+			}
+
+			if maxLen > 0 {
+				if rule.Transform == models.TransformSaltedHash || rule.Transform == models.TransformRedact {
+					rule.MaxLength = maxLen
+				}
+
+				if minOut := minimumTransformOutputLength(rule); minOut > 0 && maxLen < minOut {
+					return models.MaskingRule{
+						Table:     qualifiedTable,
+						Column:    colName,
+						Transform: models.TransformAutoObfuscate,
+						Params:    map[string]string{"data_type": dt},
+					}
+				}
+			}
+
+			return rule
 		}
 	}
 
-	transform := models.TransformSaltedHash
-	if normalizeTypeFamily(col.DataType) == typeFamilyInteger {
-		transform = models.TransformDeterministicFKHash
+	if !isText {
+		return models.MaskingRule{
+			Table:     qualifiedTable,
+			Column:    colName,
+			Transform: models.TransformAutoObfuscate,
+			Params:    map[string]string{"data_type": dt},
+		}
 	}
 
 	rule := models.MaskingRule{
 		Table:     qualifiedTable,
 		Column:    colName,
-		Transform: transform,
+		Transform: models.TransformSaltedHash,
 	}
 
-	if maxLen := columnEffectiveMaxLength(col); maxLen > 0 && transform == models.TransformSaltedHash {
+	if maxLen > 0 {
 		rule.MaxLength = maxLen
 	}
 

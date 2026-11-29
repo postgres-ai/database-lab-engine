@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
@@ -49,6 +50,16 @@ const (
 	ssnLast4Mod          = 10000
 	autoObfFloatMod      = 100000
 	autoObfFloatDiv      = 100.0
+	autoObfDateDaysMod   = 3650
+	autoObfBaseYear      = 2000
+	autoObfSecondsInDay  = 86400
+	autoObfByteaHexBytes = 8
+	autoObfIPv4HostMod   = 254
+	autoObfNumericMaxInt = 1000000000
+	autoObfDecimalBase   = 10
+	autoObfMinPrefixLen  = 5
+	macByteIdx2          = 2
+	numericScaleIdx      = 2
 	float64ExactIntLimit = 1 << 53
 	float32BitSize       = 32
 	float64BitSize       = 64
@@ -56,7 +67,11 @@ const (
 	int64BitSize         = 64
 )
 
-var uuidRe = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+var (
+	uuidRe           = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	numericPrecRe    = regexp.MustCompile(`(?i)(?:numeric|decimal)\s*\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\)`)
+	numericMatchFull = 3
+)
 
 var syntheticFirstNames = []string{
 	"Alex", "Jordan", "Morgan", "Taylor", "Casey", "Riley", "Avery", "Quinn",
@@ -76,8 +91,9 @@ type Engine struct {
 	excludedTables map[string]bool
 	rulesByTable   map[string]map[string]models.MaskingRule
 
-	schemaMu    sync.RWMutex
-	columnTypes map[string]map[string]string
+	schemaMu     sync.RWMutex
+	columnTypes  map[string]map[string]string
+	tableParents map[string]string
 }
 
 // NewEngine creates a deterministic masking Engine using an explicit salt string.
@@ -96,6 +112,7 @@ func NewEngine(cfg *models.MaskingConfig, salt string) (*Engine, error) {
 		excludedTables: make(map[string]bool),
 		rulesByTable:   make(map[string]map[string]models.MaskingRule),
 		columnTypes:    make(map[string]map[string]string),
+		tableParents:   make(map[string]string),
 	}
 
 	for _, rule := range cfg.Rules {
@@ -135,13 +152,14 @@ func NewEngineFromEnv(cfg *models.MaskingConfig) (*Engine, error) {
 	return NewEngine(cfg, salt)
 }
 
-// SetSchema registers introspected column SQL data types on the engine so bit-width-aware
-// transforms such as deterministic_fk_hash respect smallint, integer, and bigint bounds.
+// SetSchema registers introspected column SQL data types and partition/inheritance root
+// mappings on the engine so transforms and exclusions apply uniformly to parent and child tables.
 func (e *Engine) SetSchema(schema *models.DatabaseSchema) {
 	e.schemaMu.Lock()
 	defer e.schemaMu.Unlock()
 
 	types := make(map[string]map[string]string)
+	parents := make(map[string]string)
 
 	if schema != nil {
 		for _, tbl := range schema.Tables {
@@ -153,10 +171,30 @@ func (e *Engine) SetSchema(schema *models.DatabaseSchema) {
 			}
 
 			types[qn] = cols
+
+			if strings.TrimSpace(tbl.ParentTable) != "" {
+				parents[qn] = models.NormalizeTableName("", tbl.ParentTable)
+			}
 		}
 	}
 
 	e.columnTypes = types
+	e.tableParents = parents
+}
+
+// ResolveRootTable returns the top-level partition or inheritance root for table if registered,
+// otherwise the normalized table name itself.
+func (e *Engine) ResolveRootTable(table string) string {
+	qn := models.NormalizeTableName("", table)
+
+	e.schemaMu.RLock()
+	defer e.schemaMu.RUnlock()
+
+	if root, ok := e.tableParents[qn]; ok && root != "" {
+		return root
+	}
+
+	return qn
 }
 
 func (e *Engine) columnTypeFor(table, column string) string {
@@ -167,7 +205,15 @@ func (e *Engine) columnTypeFor(table, column string) string {
 	defer e.schemaMu.RUnlock()
 
 	if cols, ok := e.columnTypes[qn]; ok {
-		return cols[col]
+		if dt := cols[col]; dt != "" {
+			return dt
+		}
+	}
+
+	if root, ok := e.tableParents[qn]; ok && root != "" {
+		if cols, ok := e.columnTypes[root]; ok {
+			return cols[col]
+		}
 	}
 
 	return ""
@@ -178,34 +224,59 @@ func (e *Engine) Config() *models.MaskingConfig {
 	return e.cfg
 }
 
-// IsTableExcluded returns true if the table is excluded from extraction and replication.
+// IsTableExcluded returns true if the table or its partition/inheritance root is excluded.
 func (e *Engine) IsTableExcluded(table string) bool {
-	return e.excludedTables[models.NormalizeTableName("", table)]
+	qn := models.NormalizeTableName("", table)
+	if e.excludedTables[qn] {
+		return true
+	}
+
+	root := e.ResolveRootTable(qn)
+
+	return root != qn && e.excludedTables[root]
 }
 
-// ExcludedTables returns a copy of the excluded table set.
+// ExcludedTables returns a copy of the excluded table set, including partition/inheritance
+// children of any excluded root table.
 func (e *Engine) ExcludedTables() map[string]bool {
 	out := make(map[string]bool, len(e.excludedTables))
 	for k, v := range e.excludedTables {
 		out[k] = v
 	}
 
+	e.schemaMu.RLock()
+	for child, root := range e.tableParents {
+		if e.excludedTables[root] {
+			out[child] = true
+		}
+	}
+	e.schemaMu.RUnlock()
+
 	return out
 }
 
-// RuleFor returns the masking rule configured for (table, column), if any.
+// RuleFor returns the masking rule configured for (table, column), falling back to the
+// table's partition/inheritance root when no child-specific rule exists.
 func (e *Engine) RuleFor(table, column string) (models.MaskingRule, bool) {
 	qn := models.NormalizeTableName("", table)
 	col := strings.ToLower(strings.TrimSpace(column))
 
-	cols, ok := e.rulesByTable[qn]
-	if !ok {
-		return models.MaskingRule{}, false
+	if cols, ok := e.rulesByTable[qn]; ok {
+		if rule, exists := cols[col]; exists {
+			return rule, true
+		}
 	}
 
-	rule, exists := cols[col]
+	root := e.ResolveRootTable(qn)
+	if root != qn {
+		if cols, ok := e.rulesByTable[root]; ok {
+			if rule, exists := cols[col]; exists {
+				return rule, true
+			}
+		}
+	}
 
-	return rule, exists
+	return models.MaskingRule{}, false
 }
 
 // IsColumnDropped reports whether (table, column) is configured with transform drop_column.
@@ -215,14 +286,21 @@ func (e *Engine) IsColumnDropped(table, column string) bool {
 	return ok && rule.Transform == models.TransformDropColumn
 }
 
-// DroppedColumns returns a copy of the lowercase column names dropped on table.
+// DroppedColumns returns a copy of the lowercase column names dropped on table or its root.
 func (e *Engine) DroppedColumns(table string) map[string]bool {
 	qn := models.NormalizeTableName("", table)
-	rules := e.rulesByTable[qn]
-
 	dropped := make(map[string]bool)
 
-	for col, rule := range rules {
+	root := e.ResolveRootTable(qn)
+	if root != qn {
+		for col, rule := range e.rulesByTable[root] {
+			if rule.Transform == models.TransformDropColumn {
+				dropped[col] = true
+			}
+		}
+	}
+
+	for col, rule := range e.rulesByTable[qn] {
 		if rule.Transform == models.TransformDropColumn {
 			dropped[col] = true
 		}
@@ -255,20 +333,20 @@ func (e *Engine) FilterActiveColumns(table string, cols []models.ColumnSchema) [
 	return out
 }
 
-// TransformRow applies all configured rules for table to row and returns a new masked map
-// without mutating the input map. Columns configured with drop_column are omitted from the
-// output map so raw values never pass through. If the table is excluded, returns (nil, true, nil).
+// TransformRow applies all configured rules for table (inheriting partition/inheritance root
+// rules and exclusions) to row and returns a new masked map without mutating the input map.
+// Columns configured with drop_column are omitted from the output map so raw values never pass through.
+// If the table is excluded, returns (nil, true, nil).
 func (e *Engine) TransformRow(table string, row map[string]any) (map[string]any, bool, error) {
 	qn := models.NormalizeTableName("", table)
-	if e.excludedTables[qn] {
+	if e.IsTableExcluded(qn) {
 		return nil, true, nil
 	}
 
 	out := make(map[string]any, len(row))
-	rules := e.rulesByTable[qn]
 
 	for col, val := range row {
-		rule, ok := rules[strings.ToLower(col)]
+		rule, ok := e.RuleFor(qn, col)
 		if !ok {
 			out[col] = val
 			continue
@@ -360,9 +438,183 @@ func (e *Engine) TransformValue(rule models.MaskingRule, val any) (any, error) {
 	case models.TransformCheckPreserving:
 		return e.applyCheckPreserving(rule, raw)
 
+	case models.TransformAutoObfuscate:
+		dt := e.columnTypeFor(rule.Table, rule.Column)
+		if dt == "" && rule.Params != nil {
+			dt = rule.Params["data_type"]
+		}
+
+		return e.AutoObfuscateTypedValue(rule.Table, rule.Column, dt, val), nil
+
 	default:
 		return nil, fmt.Errorf("unsupported transform %q", rule.Transform)
 	}
+}
+
+// AutoObfuscateTypedValue deterministically obfuscates val for a column whose PostgreSQL SQL
+// type is dataType, returning a value that PostgreSQL accepts without type conversion errors.
+func (e *Engine) AutoObfuscateTypedValue(table, column, dataType string, val any) any {
+	if val == nil {
+		return nil
+	}
+
+	qn := models.NormalizeTableName("", table)
+	col := strings.ToLower(strings.TrimSpace(column))
+	dt := strings.ToLower(strings.TrimSpace(dataType))
+	raw := canonicalString(val)
+	mac := e.hmacBytes("auto_obfuscate:"+qn+":"+col, raw)
+
+	switch {
+	case dt == "":
+		return e.AutoObfuscateValue(table, column, val)
+	case dt == "smallint" || dt == "int2":
+		return boundedPositiveInt(mac, uint64(math.MaxInt16))
+	case dt == "integer" || dt == "int" || dt == "int4":
+		return boundedPositiveInt(mac, uint64(math.MaxInt32))
+	case dt == "bigint" || dt == "int8":
+		return boundedPositiveInt(mac, uint64(math.MaxInt64))
+	case dt == "boolean" || dt == "bool":
+		return (mac[0] & 1) == 1
+	case strings.HasPrefix(dt, "numeric") || strings.HasPrefix(dt, "decimal"):
+		return formatObfuscatedNumeric(mac, dt)
+	case dt == "real" || dt == "float4" || dt == "double precision" || dt == "float8":
+		n := binary.BigEndian.Uint32(mac[:uint32Bytes]) % autoObfFloatMod
+
+		return float64(n) / autoObfFloatDiv
+	case dt == "uuid":
+		return formatUUIDFromBytes(mac[:uuidByteLen])
+	case dt == "inet":
+		return fmt.Sprintf("198.51.100.%d", int(mac[0])%autoObfIPv4HostMod+1)
+	case dt == "cidr":
+		return fmt.Sprintf("198.51.100.%d/32", int(mac[0])%autoObfIPv4HostMod+1)
+	case dt == "macaddr":
+		return fmt.Sprintf("02:00:00:%02x:%02x:%02x", mac[0], mac[1], mac[macByteIdx2])
+	case dt == "macaddr8":
+		return fmt.Sprintf("02:00:00:ff:fe:%02x:%02x:%02x", mac[0], mac[1], mac[macByteIdx2])
+	case dt == "date":
+		days := int(binary.BigEndian.Uint32(mac[:uint32Bytes]) % autoObfDateDaysMod)
+
+		return formatObfuscatedDate(days)
+	case strings.HasPrefix(dt, "timestamp"):
+		days := int(binary.BigEndian.Uint32(mac[:uint32Bytes]) % autoObfDateDaysMod)
+		secs := int(binary.BigEndian.Uint32(mac[uint32Bytes:uint64Bytes]) % autoObfSecondsInDay)
+
+		return formatObfuscatedTimestamp(days, secs)
+	case strings.HasPrefix(dt, "time"):
+		secs := int(binary.BigEndian.Uint32(mac[:uint32Bytes]) % autoObfSecondsInDay)
+
+		return formatObfuscatedTime(secs)
+	case dt == "json" || dt == "jsonb":
+		return fmt.Sprintf(`{"obfuscated":"%s"}`, hex.EncodeToString(mac[:autoObfHexMACBytes]))
+	case dt == "bytea":
+		out := make([]byte, autoObfByteaHexBytes)
+		copy(out, mac[:autoObfByteaHexBytes])
+
+		return out
+	case strings.HasSuffix(dt, "[]"):
+		return "{}"
+	case dt == "text" || strings.HasPrefix(dt, "varchar") ||
+		strings.HasPrefix(dt, "character") || strings.HasPrefix(dt, "bpchar") ||
+		dt == "citext" || dt == "name":
+		return formatObfuscatedText(mac, dt)
+	default:
+		return nil
+	}
+}
+
+func formatObfuscatedText(mac []byte, dt string) string {
+	hexPart := hex.EncodeToString(mac[:autoObfHexMACBytes])
+	out := "obf_" + hexPart
+
+	maxLen := columnEffectiveMaxLength(models.ColumnSchema{DataType: dt})
+	if maxLen > 0 && maxLen < len(out) {
+		if maxLen < autoObfMinPrefixLen {
+			return hexPart[:maxLen]
+		}
+
+		return out[:maxLen]
+	}
+
+	return out
+}
+
+func formatObfuscatedNumeric(mac []byte, dt string) any {
+	m := numericPrecRe.FindStringSubmatch(dt)
+	if len(m) != numericMatchFull {
+		n := binary.BigEndian.Uint32(mac[:uint32Bytes]) % autoObfFloatMod
+
+		return float64(n) / autoObfFloatDiv
+	}
+
+	prec, pErr := strconv.Atoi(m[1])
+	if pErr != nil || prec <= 0 {
+		n := binary.BigEndian.Uint32(mac[:uint32Bytes]) % autoObfFloatMod
+
+		return float64(n) / autoObfFloatDiv
+	}
+
+	scale := 0
+
+	if m[numericScaleIdx] != "" {
+		if s, sErr := strconv.Atoi(m[numericScaleIdx]); sErr == nil && s >= 0 {
+			scale = s
+		}
+	}
+
+	intDigits := prec - scale
+	if intDigits < 0 {
+		intDigits = 0
+	}
+
+	intBound := uint64(1)
+	for i := 0; i < intDigits && intBound < autoObfNumericMaxInt; i++ {
+		intBound *= autoObfDecimalBase
+	}
+
+	whole := uint64(0)
+	if intBound > 1 {
+		whole = binary.BigEndian.Uint64(mac[:uint64Bytes]) % intBound
+	}
+
+	if scale == 0 {
+		return strconv.FormatUint(whole, decimalBase)
+	}
+
+	fracBound := uint64(1)
+	for i := 0; i < scale && fracBound < autoObfNumericMaxInt; i++ {
+		fracBound *= autoObfDecimalBase
+	}
+
+	frac := binary.BigEndian.Uint64(mac[uint64Bytes:uuidByteLen]) % fracBound
+	fracStr := strconv.FormatUint(frac, decimalBase)
+
+	if len(fracStr) < scale {
+		fracStr = strings.Repeat("0", scale-len(fracStr)) + fracStr
+	}
+
+	if len(fracStr) > scale {
+		fracStr = fracStr[:scale]
+	}
+
+	return fmt.Sprintf("%d.%s", whole, fracStr)
+}
+
+func formatObfuscatedDate(days int) string {
+	base := time.Date(autoObfBaseYear, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+	return base.AddDate(0, 0, days).Format("2006-01-02")
+}
+
+func formatObfuscatedTimestamp(days, secs int) string {
+	base := time.Date(autoObfBaseYear, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+	return base.AddDate(0, 0, days).Add(time.Duration(secs) * time.Second).Format(time.RFC3339)
+}
+
+func formatObfuscatedTime(secs int) string {
+	base := time.Date(autoObfBaseYear, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+	return base.Add(time.Duration(secs) * time.Second).Format("15:04:05")
 }
 
 // AutoObfuscateValue deterministically obfuscates a value for an unmapped newly drifted column

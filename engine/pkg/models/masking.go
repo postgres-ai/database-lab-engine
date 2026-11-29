@@ -29,6 +29,7 @@ const (
 	TransformExcludeTable          = "exclude_table"
 	TransformUniqueGenerator       = "unique_generator"
 	TransformCheckPreserving       = "check_preserving"
+	TransformAutoObfuscate         = "auto_obfuscate"
 )
 
 // Supported referentially-intact subsetting modes.
@@ -94,15 +95,23 @@ type DatabaseSchema struct {
 
 // TableSchema describes a single PostgreSQL table and its constraints.
 type TableSchema struct {
-	Schema            string             `yaml:"schema,omitempty" json:"schema,omitempty"`
-	Name              string             `yaml:"name" json:"name"`
-	Columns           []ColumnSchema     `yaml:"columns" json:"columns"`
-	PrimaryKey        []string           `yaml:"primary_key,omitempty" json:"primary_key,omitempty"`
-	UniqueConstraints []UniqueConstraint `yaml:"unique_constraints,omitempty" json:"unique_constraints,omitempty"`
-	CheckConstraints  []CheckConstraint  `yaml:"check_constraints,omitempty" json:"check_constraints,omitempty"`
-	ForeignKeys       []ForeignKey       `yaml:"foreign_keys,omitempty" json:"foreign_keys,omitempty"`
-	FunctionalIndexes []FunctionalIndex  `yaml:"functional_indexes,omitempty" json:"functional_indexes,omitempty"`
-	ReplicaIdentity   string             `yaml:"replica_identity,omitempty" json:"replica_identity,omitempty"`
+	Schema                string             `yaml:"schema,omitempty" json:"schema,omitempty"`
+	Name                  string             `yaml:"name" json:"name"`
+	Columns               []ColumnSchema     `yaml:"columns" json:"columns"`
+	PrimaryKey            []string           `yaml:"primary_key,omitempty" json:"primary_key,omitempty"`
+	UniqueConstraints     []UniqueConstraint `yaml:"unique_constraints,omitempty" json:"unique_constraints,omitempty"`
+	CheckConstraints      []CheckConstraint  `yaml:"check_constraints,omitempty" json:"check_constraints,omitempty"`
+	ForeignKeys           []ForeignKey       `yaml:"foreign_keys,omitempty" json:"foreign_keys,omitempty"`
+	FunctionalIndexes     []FunctionalIndex  `yaml:"functional_indexes,omitempty" json:"functional_indexes,omitempty"`
+	ReplicaIdentity       string             `yaml:"replica_identity,omitempty" json:"replica_identity,omitempty"`
+	IsPartitioned         bool               `yaml:"is_partitioned,omitempty" json:"is_partitioned,omitempty"`
+	IsPartition           bool               `yaml:"is_partition,omitempty" json:"is_partition,omitempty"`
+	ParentTable           string             `yaml:"parent_table,omitempty" json:"parent_table,omitempty"`
+	ImmediateParentSchema string             `yaml:"immediate_parent_schema,omitempty" json:"immediate_parent_schema,omitempty"`
+	ImmediateParentTable  string             `yaml:"immediate_parent_table,omitempty" json:"immediate_parent_table,omitempty"`
+	PartitionKey          string             `yaml:"partition_key,omitempty" json:"partition_key,omitempty"`
+	PartitionBound        string             `yaml:"partition_bound,omitempty" json:"partition_bound,omitempty"`
+	OID                   uint32             `yaml:"oid,omitempty" json:"oid,omitempty"`
 }
 
 // QualifiedName returns the canonical "schema.table" name, defaulting schema to "public".
@@ -147,13 +156,17 @@ func SplitTableName(name string) (string, string) {
 
 // ColumnSchema describes a PostgreSQL table column.
 type ColumnSchema struct {
-	Name         string   `yaml:"name" json:"name"`
-	DataType     string   `yaml:"data_type" json:"data_type"`
-	Nullable     bool     `yaml:"nullable" json:"nullable"`
-	MaxLength    int      `yaml:"max_length,omitempty" json:"max_length,omitempty"`
-	HasDefault   bool     `yaml:"has_default,omitempty" json:"has_default,omitempty"`
-	IsTOASTable  bool     `yaml:"is_toastable,omitempty" json:"is_toastable,omitempty"`
-	SampleValues []string `yaml:"sample_values,omitempty" json:"sample_values,omitempty"`
+	Name             string   `yaml:"name" json:"name"`
+	DataType         string   `yaml:"data_type" json:"data_type"`
+	Nullable         bool     `yaml:"nullable" json:"nullable"`
+	MaxLength        int      `yaml:"max_length,omitempty" json:"max_length,omitempty"`
+	HasDefault       bool     `yaml:"has_default,omitempty" json:"has_default,omitempty"`
+	IsTOASTable      bool     `yaml:"is_toastable,omitempty" json:"is_toastable,omitempty"`
+	Generated        bool     `yaml:"generated,omitempty" json:"generated,omitempty"`
+	Identity         string   `yaml:"identity,omitempty" json:"identity,omitempty"`
+	SupportsEquality *bool    `yaml:"supports_equality,omitempty" json:"supports_equality,omitempty"`
+	AttNum           int      `yaml:"attnum,omitempty" json:"attnum,omitempty"`
+	SampleValues     []string `yaml:"sample_values,omitempty" json:"sample_values,omitempty"`
 }
 
 // UniqueConstraint represents a PostgreSQL UNIQUE constraint or unique index over columns.
@@ -201,24 +214,38 @@ type MaskingProvenance struct {
 }
 
 // CDCStatus reports the current state of continuous logical replication, slot lag protection,
-// DDL capture, and snapshot promotion holds.
+// DDL capture, applied LSN telemetry, and snapshot promotion holds.
+//
+// Paused is always false: slot lag never stops consumption, and the lag level is reported by
+// State ("warning", "critical"), LagPercent and Alerts. PauseReason describes the current lag
+// warning, critical lag, or lost slot. Both keep their names for API compatibility.
 type CDCStatus struct {
-	SlotName            string             `json:"slot_name"`
-	State               string             `json:"state"`
-	RestartLSN          string             `json:"restart_lsn,omitempty"`
-	SlotLost            bool               `json:"slot_lost"`
-	LagBytes            int64              `json:"lag_bytes"`
-	MaxSlotWALKeepBytes int64              `json:"max_slot_wal_keep_bytes"`
-	LagPercent          float64            `json:"lag_percent"`
-	Paused              bool               `json:"paused"`
-	PauseReason         string             `json:"pause_reason,omitempty"`
-	Alerts              []string           `json:"alerts,omitempty"`
-	SamplesRecorded     int                `json:"samples_recorded"`
-	LastSampleAt        *time.Time         `json:"last_sample_at,omitempty"`
-	DDLCaptureMode      string             `json:"ddl_capture_mode"`
-	LastDDLAt           *time.Time         `json:"last_ddl_at,omitempty"`
-	PendingResyncTables []string           `json:"pending_resync_tables,omitempty"`
-	HeldPromotion       bool               `json:"held_promotion"`
-	HoldReasons         []string           `json:"hold_reasons,omitempty"`
-	Provenance          *MaskingProvenance `json:"provenance,omitempty"`
+	Running              bool               `json:"running"`
+	SlotName             string             `json:"slot_name"`
+	Publication          string             `json:"publication,omitempty"`
+	State                string             `json:"state"`
+	RestartLSN           string             `json:"restart_lsn,omitempty"`
+	AppliedLSN           string             `json:"applied_lsn,omitempty"`
+	SlotLost             bool               `json:"slot_lost"`
+	LagBytes             int64              `json:"lag_bytes"`
+	MaxSlotWALKeepBytes  int64              `json:"max_slot_wal_keep_bytes"`
+	LagPercent           float64            `json:"lag_percent"`
+	Paused               bool               `json:"paused"`
+	PauseReason          string             `json:"pause_reason,omitempty"`
+	Alerts               []string           `json:"alerts,omitempty"`
+	SamplesRecorded      int                `json:"samples_recorded"`
+	LastSampleAt         *time.Time         `json:"last_sample_at,omitempty"`
+	InitialCopyCompleted bool               `json:"initial_copy_completed,omitempty"`
+	InitialRowsApplied   int64              `json:"initial_rows_applied,omitempty"`
+	EventsApplied        int64              `json:"events_applied,omitempty"`
+	RowsNotFound         int64              `json:"rows_not_found,omitempty"`
+	DDLEventsSeen        int64              `json:"ddl_events_seen,omitempty"`
+	LastEventAt          *time.Time         `json:"last_event_at,omitempty"`
+	LastError            string             `json:"last_error,omitempty"`
+	DDLCaptureMode       string             `json:"ddl_capture_mode"`
+	LastDDLAt            *time.Time         `json:"last_ddl_at,omitempty"`
+	PendingResyncTables  []string           `json:"pending_resync_tables,omitempty"`
+	HeldPromotion        bool               `json:"held_promotion"`
+	HoldReasons          []string           `json:"hold_reasons,omitempty"`
+	Provenance           *MaskingProvenance `json:"provenance,omitempty"`
 }
