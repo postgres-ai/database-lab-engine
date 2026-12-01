@@ -209,6 +209,7 @@ func main() {
 	server := srv.NewServer(&cfg.Server, &cfg.Global, &engProps, docker, cloningSvc, provisioner, retrievalSvc, platformSvc,
 		billingSvc, obs, pm, tm, tokenHolder, logFilter, embeddedUI, reloadConfigFn, webhookChan)
 	server.SetRetention(cfg.Retention)
+	server.SetLogicalCDC(cfg.LogicalCDC)
 
 	server.InitHandlers()
 
@@ -394,6 +395,7 @@ func reloadConfig(ctx context.Context, engProp global.EngineProps, provisionSvc 
 	platformSvc.Reload(newPlatformSvc)
 	billingSvc.Reload(newPlatformSvc.Client())
 	server.Reload(cfg.Server)
+	server.SetLogicalCDC(cfg.LogicalCDC)
 	server.SetGlobal(cfg.Global)
 	server.SetRetention(cfg.Retention)
 	whs.Reload(&cfg.Webhooks)

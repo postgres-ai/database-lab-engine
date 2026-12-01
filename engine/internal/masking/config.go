@@ -35,6 +35,10 @@ const (
 	// cannot allocate unbounded memory.
 	MaxTransformStringLength = 4096
 
+	// MaxNumericTypeDigits caps the precision and scale of a numeric data type a caller supplies, as
+	// PostgreSQL caps the precision, so formatting a value cannot allocate unbounded memory.
+	MaxNumericTypeDigits = 1000
+
 	yamlIndentSpaces = 2
 	maxSamplePercent = 100
 )
@@ -203,6 +207,10 @@ func validateRuleStructure(idx int, rule models.MaskingRule, seen map[string]boo
 	if rule.MaxLength > 0 && rule.MinLength > rule.MaxLength {
 		return fmt.Errorf("rule[%d] (%s.%s): min_length (%d) exceeds max_length (%d)",
 			idx, rule.Table, rule.Column, rule.MinLength, rule.MaxLength)
+	}
+
+	if err := ValidateDataType(rule.Params["data_type"]); err != nil {
+		return fmt.Errorf("rule[%d] (%s.%s): params.data_type: %w", idx, rule.Table, rule.Column, err)
 	}
 
 	key := normTable + ":" + normCol

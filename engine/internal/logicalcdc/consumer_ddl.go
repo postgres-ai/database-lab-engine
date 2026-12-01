@@ -46,6 +46,11 @@ func (c *Consumer) applyLogicalMessage(
 func (c *Consumer) syncSchemaDeltaToTarget(ctx context.Context, tx pgx.Tx) error {
 	c.sourceCtrlMu.Lock()
 	currSchema, err := IntrospectSchema(ctx, c.sourceCtrlConn)
+
+	if err == nil {
+		c.checkReplicaIdentity(ctx)
+	}
+
 	c.sourceCtrlMu.Unlock()
 
 	if err != nil {
@@ -62,8 +67,17 @@ func (c *Consumer) syncSchemaDeltaToTarget(ctx context.Context, tx pgx.Tx) error
 func (c *Consumer) applySchemaDelta(ctx context.Context, tx pgx.Tx, currSchema *models.DatabaseSchema) error {
 	c.indexSchema(currSchema)
 
+	// renames come first, so what follows compares the new names with the new names.
+	if err := c.followRenames(ctx, tx, currSchema); err != nil {
+		return err
+	}
+
 	diff, drifts, err := c.pipeline.HandleSchemaSnapshot(currSchema)
 	if err != nil {
+		return err
+	}
+
+	if err := c.checkHierarchy(ctx); err != nil {
 		return err
 	}
 
@@ -86,6 +100,15 @@ func (c *Consumer) applySchemaDelta(ctx context.Context, tx pgx.Tx, currSchema *
 		return err
 	}
 
+	// keys come last: they can name columns added just now.
+	if err := c.applyKeyChanges(ctx, tx, diff.Changes, true); err != nil {
+		return err
+	}
+
+	if err := c.forgetTargetMetadata(ctx, tx); err != nil {
+		return err
+	}
+
 	if tx == nil && c.targetConn != nil && c.pipeline != nil {
 		if err := saveMaskingState(ctx, c.targetConn, c.pipeline.ExportState()); err != nil {
 			return err
@@ -98,11 +121,12 @@ func (c *Consumer) applySchemaDelta(ctx context.Context, tx pgx.Tx, currSchema *
 // reconcileTargetSchema brings the target up to sourceSchema additively, on resume, on reconnect
 // and inside the copy transaction (tx) before a copy truncates or inserts: the tables and columns
 // the target lacks are created once the new-column policy has given every new column a rule, a
-// dynamic rule or a hold, as for a mid-stream addition; a hold stops it before any DDL. Nothing is
-// dropped and no type is changed. A difference that is not additive is reported in alerts and its
-// table in pending_resync_tables; drops and type changes are applied only when their DDL arrives in
-// the stream (applySchemaDelta). It returns the tables it created. Outside a transaction it saves
-// the masking state; inside one the caller does.
+// dynamic rule or a hold, as for a mid-stream addition; a hold stops it before any DDL. A primary
+// key the target lacks is added. Nothing is dropped and no type is changed. A difference that is not
+// additive is reported in alerts and its table in pending_resync_tables; drops and type changes are
+// applied only when their DDL arrives in the stream (applySchemaDelta). It returns the tables it
+// created. Outside a transaction it adds the keys and saves the masking state; inside one the caller
+// does both.
 func (c *Consumer) reconcileTargetSchema(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -119,7 +143,8 @@ func (c *Consumer) reconcileTargetSchema(
 		c.recordWarning(alert)
 
 		// a table only the target has is not a divergence a resync could fix: it is reported, never pending.
-		if ch.Kind != ddlKindDropTable {
+		// so is a primary key the target has differently: rows are found by the key the source sends.
+		if ch.Kind != ddlKindDropTable && ch.Kind != ddlKindAlterPrimaryKey {
 			c.pipeline.MarkPendingResync(ch.Table)
 		}
 	}
@@ -137,7 +162,20 @@ func (c *Consumer) reconcileTargetSchema(
 		return nil, err
 	}
 
-	if tx != nil || c.targetConn == nil {
+	// inside the copy transaction keys are added once the copy has written the rows.
+	if tx != nil {
+		return addedTables, c.forgetTargetMetadata(ctx, tx)
+	}
+
+	if err := c.applyKeyChanges(ctx, nil, diff.Changes, false); err != nil {
+		return nil, err
+	}
+
+	if err := c.forgetTargetMetadata(ctx, nil); err != nil {
+		return nil, err
+	}
+
+	if c.targetConn == nil {
 		return addedTables, nil
 	}
 
@@ -152,12 +190,25 @@ func (c *Consumer) resumeDifferenceAlert(ch DDLChange) string {
 		return ""
 	}
 
+	// a key the target lacks is added, and a partition has the key of its partitioned table.
+	if ch.Kind == ddlKindAlterPrimaryKey && (len(ch.PreviousKeyColumns) == 0 || c.isPartitionTable(ch.Table)) {
+		return ""
+	}
+
 	columnLevel := ch.Kind == ddlKindDropColumn || ch.Kind == ddlKindAlterColumnType
 	if columnLevel && (c.engine.IsColumnDropped(ch.Table, ch.Column) || c.isPartitionTable(ch.Table)) {
 		return ""
 	}
 
 	switch ch.Kind {
+	case ddlKindAlterPrimaryKey:
+		if len(ch.KeyColumns) == 0 {
+			return fmt.Sprintf("the target has a primary key (%s) on %s that the source does not have; left unchanged, rows "+
+				"that repeat it fail", strings.Join(ch.PreviousKeyColumns, ", "), ch.Table)
+		}
+
+		return fmt.Sprintf("the primary key of %s is (%s) on the target and (%s) on the source; left unchanged (informational)",
+			ch.Table, strings.Join(ch.PreviousKeyColumns, ", "), strings.Join(ch.KeyColumns, ", "))
 	case ddlKindDropTable:
 		return fmt.Sprintf("table %s exists on the target but not on the source; left unchanged (informational)", ch.Table)
 	case ddlKindDropColumn:
@@ -247,7 +298,7 @@ func (c *Consumer) applyNonAdditiveChange(ctx context.Context, tx pgx.Tx, ch DDL
 	case ch.Kind == ddlKindAlterColumnType && !columnSkipped:
 		stmt := buildAlterColumnTypeSQL(schemaName, tableName, ch.Column, ch.ColumnDataType)
 		if err := c.execTarget(ctx, tx, stmt); err != nil {
-			return fmt.Errorf("apply alter column type on target %s.%s: %w", ch.Table, ch.Column, err)
+			return targetDDLError(err, "apply alter column type "+ch.Column, ch.Table)
 		}
 	}
 

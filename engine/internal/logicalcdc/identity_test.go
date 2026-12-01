@@ -154,7 +154,7 @@ func TestReconcileWithSourceRenewsWhatWasRecreatedWhileDown(t *testing.T) {
 		t.Run(policy, func(t *testing.T) {
 			pipe := newIdentityPipeline(t, policy, live)
 
-			assert.True(t, restoreTargetState(pipe, saved, true, live), "the renewed state must be saved")
+			assert.True(t, restoreState(t, pipe, saved, true, live), "the renewed state must be saved")
 			assert.Equal(t, policy == models.NewColumnPolicyFailClosed, pipe.IsHeld(), "fail_closed holds the start before any row")
 			assert.Equal(t, []string{"public.users"}, pipe.ExportState().RecreatedTables)
 
@@ -172,7 +172,7 @@ func TestStateWithoutIdentitiesAdoptsTheLiveOnes(t *testing.T) {
 
 	pipe := newIdentityPipeline(t, models.NewColumnPolicyFailClosed, live)
 
-	assert.True(t, restoreTargetState(pipe, saved, true, live), "identities recorded for the first time are saved")
+	assert.True(t, restoreState(t, pipe, saved, true, live), "identities recorded for the first time are saved")
 	assert.False(t, pipe.IsHeld())
 
 	snap := pipe.ExportState()

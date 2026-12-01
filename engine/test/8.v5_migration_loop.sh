@@ -97,8 +97,9 @@ sudo docker run \
   --detach \
   "postgres:${POSTGRES_VERSION}-alpine"
 
+# probe over tcp: the temporary server of initdb listens on the unix socket only, and stops right after.
 check_database_readiness() {
-  sudo docker exec dblab_pg_initdb psql -U postgres -c 'select 1' > /dev/null 2>&1
+  sudo docker exec dblab_pg_initdb psql -h 127.0.0.1 -U postgres -c 'select 1' > /dev/null 2>&1
 }
 
 for _ in {1..300}; do

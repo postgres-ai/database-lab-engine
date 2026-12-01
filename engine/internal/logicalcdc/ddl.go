@@ -25,6 +25,7 @@ const (
 	ddlKindDropTable       = "drop_table"
 	ddlKindDropColumn      = "drop_column"
 	ddlKindAlterColumnType = "alter_column_type"
+	ddlKindAlterPrimaryKey = "alter_primary_key"
 )
 
 // DDL capture modes reported in CDCStatus.
@@ -72,6 +73,9 @@ type DDLChange struct {
 	Classification DDLClassification `json:"classification"`
 	RequiresResync bool              `json:"requires_resync"`
 	Detail         string            `json:"detail"`
+	// KeyColumns and PreviousKeyColumns are the primary key of an alter_primary_key change.
+	KeyColumns         []string `json:"key_columns,omitempty"`
+	PreviousKeyColumns []string `json:"previous_key_columns,omitempty"`
 }
 
 // NewColumnChange identifies a newly added column detected via catalog diff so the pipeline
@@ -354,11 +358,15 @@ func diffExistingTable(
 	if !sameStringSliceCI(prevTbl.PrimaryKey, currTbl.PrimaryKey) {
 		res.Changes = append(res.Changes, DDLChange{
 			Table:          qn,
-			Kind:           "alter_primary_key",
+			OriginalSchema: currTbl.Schema,
+			OriginalTable:  currTbl.Name,
+			Kind:           ddlKindAlterPrimaryKey,
 			Classification: DDLClassBreaking,
 			RequiresResync: true,
 			Detail: fmt.Sprintf("primary key changed from (%s) to (%s)",
 				strings.Join(prevTbl.PrimaryKey, ","), strings.Join(currTbl.PrimaryKey, ",")),
+			KeyColumns:         currTbl.PrimaryKey,
+			PreviousKeyColumns: prevTbl.PrimaryKey,
 		})
 		resyncSet[qn] = true
 	}

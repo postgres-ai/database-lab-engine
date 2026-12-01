@@ -6,6 +6,7 @@ package srv
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,6 +79,7 @@ func (s *Server) registerMaskingRoutes(r *mux.Router, authMW *mw.Auth) {
 	r.HandleFunc("/masking/discover", authMW.Authorized(s.discoverMaskingPII)).Methods(http.MethodPost)
 	r.HandleFunc("/masking/subset-plan", authMW.Authorized(s.planMaskingSubset)).Methods(http.MethodPost)
 	r.HandleFunc("/cdc/status", authMW.Authorized(s.getCDCStatus)).Methods(http.MethodGet)
+	r.Handle("/cdc/check", authMW.AdminMW(http.HandlerFunc(s.checkCDC))).Methods(http.MethodPost)
 	r.Handle("/cdc/start", authMW.AdminMW(http.HandlerFunc(s.startCDC))).Methods(http.MethodPost)
 	r.Handle("/cdc/stop", authMW.AdminMW(http.HandlerFunc(s.stopCDC))).Methods(http.MethodPost)
 	r.Handle("/cdc/approve-column", authMW.AdminMW(http.HandlerFunc(s.approveCDCColumn))).Methods(http.MethodPost)
@@ -251,6 +253,7 @@ type cdcStartRequest struct {
 	MaskingConfigYAML      string                `json:"masking_config_yaml,omitempty"`
 	MaskingConfig          *models.MaskingConfig `json:"masking_config,omitempty"`
 	MaskingSalt            string                `json:"masking_salt,omitempty"`
+	Pool                   string                `json:"pool,omitempty"`
 }
 
 type cdcStopRequest struct {
@@ -291,6 +294,37 @@ func (s *Server) isAdminRequest(r *http.Request) bool {
 	return r.Header.Get(mw.VerificationTokenHeader) == s.Config.VerificationToken
 }
 
+func (s *Server) checkCDC(w http.ResponseWriter, r *http.Request) {
+	var req cdcStartRequest
+	if err := api.ReadJSON(r, &req); err != nil {
+		api.SendDecodeError(w, r, err)
+
+		return
+	}
+
+	cfg, err := cdcConsumerConfig(req)
+	if err == nil {
+		err = s.validateCDCPool(req.Pool)
+	}
+
+	if err != nil {
+		api.SendBadRequestError(w, r, err.Error())
+
+		return
+	}
+
+	report, err := logicalcdc.CheckPreflight(r.Context(), cfg)
+	if err != nil {
+		api.SendError(w, r, err)
+
+		return
+	}
+
+	if err := api.WriteJSON(w, http.StatusOK, report); err != nil {
+		api.SendError(w, r, err)
+	}
+}
+
 func (s *Server) startCDC(w http.ResponseWriter, r *http.Request) {
 	var req cdcStartRequest
 	if err := api.ReadJSON(r, &req); err != nil {
@@ -300,6 +334,10 @@ func (s *Server) startCDC(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg, err := cdcConsumerConfig(req)
+	if err == nil {
+		err = s.validateCDCPool(req.Pool)
+	}
+
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
 
@@ -309,7 +347,7 @@ func (s *Server) startCDC(w http.ResponseWriter, r *http.Request) {
 	cfg.OnResyncRecorded = s.recordCDCResyncDone
 
 	s.cdcStateMu.Lock()
-	status, err := s.CDCRunner().Start(cfg)
+	status, err := s.startCDCRunner(cfg, req.Pool)
 
 	if err == nil {
 		s.recordCDCStarted(req)
@@ -413,19 +451,52 @@ func (s *Server) stopCDC(w http.ResponseWriter, r *http.Request) {
 		UninstallDDLTrigger: req.UninstallDDLTrigger,
 	}
 
-	// an explicit stop forgets the pipeline for engine restarts even when the teardown below fails.
-	s.recordCDCStopped()
+	// the pipeline is not resumed after an engine restart even when the teardown below fails, while
+	// the stored start is kept until that teardown is done.
+	s.recordCDCStopRequested()
 
-	status, err := s.CDCRunner().Stop(r.Context(), opts)
+	status, err := s.stopAndTearDownCDC(r.Context(), opts)
+
+	// the pipeline is stopped even when its teardown failed, so its hold no longer gates snapshots.
+	s.releaseCDCHold()
+
+	// the stored start names a slot the target has no record of, so no later stop may tear down from it.
+	if errors.Is(err, logicalcdc.ErrSlotNotRecorded) {
+		s.recordCDCStopped()
+	}
+
+	if errors.Is(err, logicalcdc.ErrSlotNotRecorded) || errors.Is(err, logicalcdc.ErrInvalidConfig) {
+		api.SendBadRequestError(w, r, err.Error())
+
+		return
+	}
+
 	if err != nil {
 		api.SendError(w, r, err)
 
 		return
 	}
 
+	s.recordCDCStopped()
+
 	if err := api.WriteJSON(w, http.StatusOK, status); err != nil {
 		api.SendError(w, r, err)
 	}
+}
+
+// stopAndTearDownCDC stops the consumer and performs opts with it, or from the stored start when
+// this engine process has none.
+func (s *Server) stopAndTearDownCDC(ctx context.Context, opts logicalcdc.TeardownOptions) (models.CDCStatus, error) {
+	status, err := s.CDCRunner().Stop(ctx, opts)
+	if !errors.Is(err, logicalcdc.ErrNoConsumer) {
+		return status, err
+	}
+
+	if err := s.tearDownStoredCDC(ctx, opts); err != nil {
+		return status, err
+	}
+
+	return s.CDCRunner().Stop(ctx, logicalcdc.TeardownOptions{})
 }
 
 func (s *Server) approveCDCColumn(w http.ResponseWriter, r *http.Request) {
@@ -497,6 +568,22 @@ func validateMaskingRequestLimits(schema *models.DatabaseSchema, cfg *models.Mas
 		totalConstraints += len(tbl.CheckConstraints) + len(tbl.FunctionalIndexes) + len(tbl.UniqueConstraints)
 		if totalConstraints > maxMaskingConstraints {
 			return fmt.Errorf("schema exceeds maximum allowed constraints (%d)", maxMaskingConstraints)
+		}
+
+		if err := validateColumnTypes(tbl); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func validateColumnTypes(tbl models.TableSchema) error {
+	for _, col := range tbl.Columns {
+		for _, dataType := range []string{col.DataType, col.BaseType} {
+			if err := masking.ValidateDataType(dataType); err != nil {
+				return fmt.Errorf("schema column %s.%s: %w", tbl.QualifiedName(), col.Name, err)
+			}
 		}
 	}
 

@@ -212,3 +212,30 @@ func TestAuthenticationFailureOnAReferencedPasswordSaysWhereItIsRead(t *testing.
 		})
 	}
 }
+
+func TestResolveConnConfigPinsSessionSettings(t *testing.T) {
+	const dsn = "host=db user=app dbname=app Search_Path=public datestyle=German application_name=cdc"
+
+	cases := []struct {
+		side string
+		want map[string]string
+	}{
+		{connSideSource, map[string]string{"search_path": "pg_catalog, pg_temp", "datestyle": "ISO", "intervalstyle": "postgres",
+			"extra_float_digits": "3", "application_name": "cdc"}},
+		{connSideTarget, map[string]string{"search_path": "pg_catalog, pg_temp", "datestyle": "German", "application_name": "cdc"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.side, func(t *testing.T) {
+			cfg, err := resolveConnConfig(tc.side, dsn, connRefs{})
+			require.NoError(t, err)
+			assert.Subset(t, cfg.RuntimeParams, tc.want)
+			assert.NotContains(t, cfg.RuntimeParams, "Search_Path")
+		})
+	}
+
+	cfg, err := resolveConnConfig(connSideSource, dsn, connRefs{})
+	require.NoError(t, err)
+	assert.Equal(t, "pg_catalog, pg_temp", replicationConfig(cfg).RuntimeParams["search_path"])
+	assert.Equal(t, "ISO", replicationConfig(cfg).RuntimeParams["datestyle"])
+}

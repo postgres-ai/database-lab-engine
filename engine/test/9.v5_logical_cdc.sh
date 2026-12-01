@@ -38,6 +38,25 @@ export DLE_TEST_POOL_NAME="test_dblab_pool"
 VERIFICATION_TOKEN="secret_v5_cdc_token"
 DIR=${0%/*}
 
+# The oldest PostgreSQL major this test runs on: the source needs max_slot_wal_keep_size and
+# publish_via_partition_root (PostgreSQL 13), and the seed a stored generated column (PostgreSQL 12).
+# .bash-test-base calls the script for every POSTGRES_VERSION of the matrix; an older one reports a
+# skip instead of running.
+V5_LOGICAL_CDC_MIN_MAJOR=13
+
+# A skipped run and a completed run both say what they did, so the trace can be checked for it.
+report_logical_cdc_test() {
+  echo "V5_LOGICAL_CDC_RESULT: $1 postgres=${POSTGRES_VERSION}"
+}
+
+### Step 0. Decide whether this PostgreSQL version is covered. This runs before the prerequisites and
+### the cleanup trap because it needs nothing but the version.
+if [[ "${POSTGRES_VERSION}" -lt "${V5_LOGICAL_CDC_MIN_MAJOR}" ]]; then
+  report_logical_cdc_test "skipped-version-not-supported"
+  echo "SKIP: v5 logical CDC is exercised on PostgreSQL ${V5_LOGICAL_CDC_MIN_MAJOR} and newer only"
+  exit 0
+fi
+
 cleanup_cdc() {
   local rc=$?
   if [[ "${rc}" -ne 0 ]]; then
@@ -292,10 +311,16 @@ sudo docker run \
   --detach \
   "postgres:${POSTGRES_VERSION}-alpine"
 
+# probe over tcp: the temporary server of initdb listens on the unix socket only, and stops right after.
+seed_ready() {
+  sudo docker exec dblab_pg_initdb psql -h 127.0.0.1 -U postgres -c 'select 1' >/dev/null 2>&1
+}
+
 for _ in {1..120}; do
-  sudo docker exec dblab_pg_initdb psql -U postgres -c 'select 1' >/dev/null 2>&1 && break
+  seed_ready && break
   sleep 1
 done
+seed_ready || { echo "ERROR: seed Postgres never became ready" >&2; exit 1; }
 sudo docker stop dblab_pg_initdb
 sudo docker rm dblab_pg_initdb
 
@@ -865,10 +890,12 @@ FC_PAYLOAD=$(jq -n \
     masking_config_yaml: $yaml
   }')
 
+# The target was written through the first slot, so the first start of another slot name needs force_resync;
+# the later starts of this slot resume it without it.
 curl -fsS -X POST \
   -H "Verification-Token: ${VERIFICATION_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d "${FC_PAYLOAD}" \
+  -d "$(echo "${FC_PAYLOAD}" | jq '.force_resync = true')" \
   "${BASE_URL}/cdc/start" >/dev/null
 wait_cdc_state "streaming"
 
@@ -995,10 +1022,11 @@ CATDIFF_PAYLOAD=$(jq -n \
     masking_config_yaml: $yaml
   }')
 
+# A third slot name on the same target: force_resync moves the target to it.
 curl -fsS -X POST \
   -H "Verification-Token: ${VERIFICATION_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d "${CATDIFF_PAYLOAD}" \
+  -d "$(echo "${CATDIFF_PAYLOAD}" | jq '.force_resync = true')" \
   "${BASE_URL}/cdc/start" >/dev/null
 wait_cdc_state "streaming"
 
@@ -1065,6 +1093,8 @@ SLOT3_LEFT=$(sudo docker exec "${SRC_PG}" psql -U postgres -d appdb -tAc "select
 test "${SLOT3_LEFT}" -eq 0
 
 echo "SUCCESS: V5 Continuous Masked Logical CDC E2E (partitions + mid-stream new partition, non-public schema, bounded varchar/inet/numeric, REPLICA IDENTITY FULL + TOAST + single-tuple PK-less delete, PK update, identity/generated, offline DDL, persisted dynamic rules + fail_closed hold + approve-column resume + GitOps PR auto-release, catalog_diff zero-race mode, slot teardown) passed!"
+
+report_logical_cdc_test "executed"
 
 sudo docker stop "${DLE_SERVER_NAME}" || true
 

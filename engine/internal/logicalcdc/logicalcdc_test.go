@@ -314,7 +314,7 @@ func TestSlotGuard_LockTimeoutRetryAndReplicaIdentity(t *testing.T) {
 		assert.Contains(t, q, "pg_replication_slots")
 		assert.Contains(t, q, "max_slot_wal_keep_size")
 		assert.Contains(t, q, "(restart_lsn is null) as slot_lost")
-		assert.NotContains(t, q, "coalesce(pg_wal_lsn_diff")
+		assert.NotContains(t, q, "coalesce(pg_catalog.pg_wal_lsn_diff")
 	})
 
 	t.Run("NULL or empty restart_lsn is treated as CRITICAL lost slot, NEVER 0 lag healthy", func(t *testing.T) {

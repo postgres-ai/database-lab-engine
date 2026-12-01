@@ -47,14 +47,19 @@ var permanentSQLStateClasses = map[string]bool{"0A": true, "22": true, "23": tru
 
 // isPermanentError reports whether err comes from a condition retrying cannot fix: an invalid
 // configuration value, a replication slot the consumer may not create, a copy that needs a new
-// slot, a replica identity that cannot find the target row, a copy or stream TRUNCATE that cannot
-// empty exactly its tables, a column type the target lacks, an exact key that matched several
-// target rows, a DSN that cannot be parsed, or a PostgreSQL error of a permanent class. 55000 (object not in prerequisite state) counts as
-// permanent: it is what the source answers when wal_level is below logical or the slot was
-// invalidated. Connection, resource and transaction-rollback errors stay retryable.
+// slot, a target that follows another slot, a slot the target has no record of, a publication that
+// would break writes on the source, a masking rule that cannot be applied to the source table
+// hierarchy, a replica identity that cannot find the target row, a copy or stream TRUNCATE that
+// cannot empty exactly its tables, a column type the target lacks, an exact key that matched several
+// target rows, a masked row that collides with another, a rename that cannot be followed, a DSN that
+// cannot be parsed, or a PostgreSQL error of a permanent class. 55000
+// (object not in prerequisite state) counts as permanent: it is what the source answers when
+// wal_level is below logical or the slot was invalidated. Connection, resource and
+// transaction-rollback errors stay retryable.
 func isPermanentError(err error) bool {
 	for _, permanent := range []error{ErrSlotMissing, ErrInvalidConfig, ErrCopyNeedsNewSlot, ErrNoRowIdentity, ErrTruncateBlocked,
-		ErrStreamTruncateBlocked, ErrMissingTargetType, ErrKeyNotUnique} {
+		ErrStreamTruncateBlocked, ErrMissingTargetType, ErrKeyNotUnique, ErrNoReplicaIdentity, ErrTargetFollowsAnotherSlot,
+		ErrSlotNotRecorded, ErrRuleNotEnforceable, ErrRenameNotApplicable, ErrKeyCollision} {
 		if errors.Is(err, permanent) {
 			return true
 		}
@@ -185,12 +190,7 @@ func (r *Runner) Start(cfg ConsumerConfig) (models.CDCStatus, error) {
 
 	go r.supervise(runCtx, done, cfg, worker, resyncDone)
 
-	st := worker.Status()
-	if st.State == "stopped" || st.State == "awaiting_samples" {
-		st.State = "starting"
-	}
-
-	return st, nil
+	return r.Status(), nil
 }
 
 func (r *Runner) supervise(
@@ -310,6 +310,10 @@ func (r *Runner) supervise(
 	}
 }
 
+// ErrNoConsumer is returned by Runner.Stop when a teardown is requested and there is no consumer to
+// perform it: this process has started none.
+var ErrNoConsumer = errors.New("no CDC consumer has been started by this engine process")
+
 // Stop cancels the running Consumer (including any in-flight Prepare/initial copy), waits for
 // goroutine exit until ctx expires, and optionally tears down slot/publication/triggers.
 func (r *Runner) Stop(ctx context.Context, opts TeardownOptions) (models.CDCStatus, error) {
@@ -317,6 +321,13 @@ func (r *Runner) Stop(ctx context.Context, opts TeardownOptions) (models.CDCStat
 	cancel := r.cancel
 	done := r.done
 	worker := r.worker
+
+	if worker == nil && opts.requested() {
+		r.mu.Unlock()
+
+		return r.Status(), ErrNoConsumer
+	}
+
 	r.notice = ""
 	r.mu.Unlock()
 
@@ -351,6 +362,21 @@ func (r *Runner) Stop(ctx context.Context, opts TeardownOptions) (models.CDCStat
 	}
 
 	return r.Status(), nil
+}
+
+// HoldLoaded reports whether a consumer of this process has loaded the masking state of its target,
+// so that Status reports the snapshot promotion hold the target records.
+func (r *Runner) HoldLoaded() bool {
+	return r.tracker.HasPipeline()
+}
+
+// Active reports whether a started pipeline is still supervised: not yet ended by Stop, a permanent
+// error or the retry limit.
+func (r *Runner) Active() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.supervisingLocked()
 }
 
 // ReportNotStarted records why a pipeline expected to run was not started; until the next Start
@@ -407,13 +433,15 @@ func (r *Runner) ApproveColumn(ctx context.Context, table, column string) (model
 
 // Status returns live CDC status from the active Consumer if present, otherwise from StatusTracker.
 // After supervision ended on a permanent error or on the retry limit, the state is "failed" with
-// that error until the next Start or Stop; after a Stop it is "stopped".
+// that error until the next Start or Stop; after a Stop it is "stopped". While supervision runs, a
+// worker that reports "stopped" has not prepared yet or is between attempts, and reads "starting".
 func (r *Runner) Status() models.CDCStatus {
 	r.mu.Lock()
 	worker := r.worker
 	failure := r.failure
 	notice := r.notice
 	stopped := r.stopped
+	supervising := r.supervisingLocked()
 	r.mu.Unlock()
 
 	statusOf := r.tracker.Status
@@ -435,7 +463,23 @@ func (r *Runner) Status() models.CDCStatus {
 	case stopped:
 		st.State = cdcStateStopped
 		st.Running = false
+	case supervising && st.State == cdcStateStopped:
+		st.State = cdcStateStarting
 	}
 
 	return st
+}
+
+// supervisingLocked reports whether the supervisor of the last Start is still running. r.mu is held.
+func (r *Runner) supervisingLocked() bool {
+	if r.done == nil {
+		return false
+	}
+
+	select {
+	case <-r.done:
+		return false
+	default:
+		return true
+	}
 }

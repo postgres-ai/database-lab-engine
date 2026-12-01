@@ -689,3 +689,34 @@ func TestRunKeepsRefreshStateAcrossReloads(t *testing.T) {
 		})
 	}
 }
+
+func TestRunUnderAHoldKeepsThePhysicalSnapshotSchedules(t *testing.T) {
+	const poolName = "vg-lv1"
+
+	r, pm := newRunTestRetrieval(t, poolName)
+	r.State.mode = models.Physical
+	snapshotSchedule := map[string]interface{}{"timetable": "0 0 1 1 *"}
+	spec := config.JobSpec{Name: "physicalSnapshot",
+		Options: map[string]interface{}{"scheduler": map[string]interface{}{"snapshot": snapshotSchedule}}}
+	r.cfg = &config.Config{Jobs: []string{spec.Name}, JobsSpec: map[string]config.JobSpec{spec.Name: spec}}
+
+	asked := 0
+
+	r.SetPromotionGate(func(string) (bool, []string) {
+		asked++
+		return true, nil
+	})
+
+	fsm, err := pm.GetFSManager(poolName)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	err = r.run(ctx, &refreshProbe{FSManager: fsm, onInitBranching: func() error { return nil }})
+	require.ErrorIs(t, err, ErrPromotionHeld)
+	assert.True(t, r.isHeldRunSkipped(err))
+	assert.Equal(t, 1, asked, "the job, which starts the schedulers, is what asks the gate")
+	assert.Len(t, r.statefulJobList(), 1)
+	assert.NotEqual(t, models.Failed, r.State.Status(), "a held snapshot is not a failed one, and the pool is not reset")
+}

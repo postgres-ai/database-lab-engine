@@ -23,12 +23,13 @@ const (
 )
 
 // tableMeta holds introspected structural hints needed by pgoutput SQL builders.
-// ConflictCols is the ON CONFLICT target of inserts. KeyCols is a key that identifies exactly one
+// UniqueCols are the primary key, or the first unique index: a target table the engine creates
+// enforces them, so that rows which collide after masking are refused. KeyCols is a key that identifies exactly one
 // row: the primary key, otherwise the first unique index (in index-name order, the order
 // introspection returns them) whose key columns are all NOT NULL. Partial and expression indexes
 // never reach UniqueConstraints, so they are never a key.
 type tableMeta struct {
-	ConflictCols       []string
+	UniqueCols         []string
 	KeyCols            []string
 	GeneratedCols      map[string]bool
 	AlwaysIdentityCols map[string]bool
@@ -43,12 +44,12 @@ func buildTableMeta(tbl models.TableSchema) tableMeta {
 	}
 
 	if len(tbl.PrimaryKey) > 0 {
-		meta.ConflictCols = append([]string(nil), tbl.PrimaryKey...)
+		meta.UniqueCols = append([]string(nil), tbl.PrimaryKey...)
 		meta.KeyCols = append([]string(nil), tbl.PrimaryKey...)
 	}
 
-	if len(meta.ConflictCols) == 0 && len(tbl.UniqueConstraints) > 0 {
-		meta.ConflictCols = append([]string(nil), tbl.UniqueConstraints[0].Columns...)
+	if len(meta.UniqueCols) == 0 && len(tbl.UniqueConstraints) > 0 {
+		meta.UniqueCols = append([]string(nil), tbl.UniqueConstraints[0].Columns...)
 	}
 
 	if len(meta.KeyCols) == 0 {
@@ -100,7 +101,7 @@ func firstNotNullUniqueKey(tbl models.TableSchema) []string {
 
 // relationInfo caches pgoutput RelationMessage metadata for a relation OID.
 // IdentityColumns are the columns that find the target row of an UPDATE or DELETE; with
-// SingleRow they are a whole-row match bounded to one tuple, otherwise an exact key.
+// SingleRow they are a whole-row match of which one tuple is changed, otherwise an exact key.
 type relationInfo struct {
 	RelationID         uint32
 	Schema             string
@@ -108,12 +109,15 @@ type relationInfo struct {
 	QualifiedName      string
 	ReplicaIdentity    uint8
 	Columns            []relationColumn
-	ConflictColumns    []string
 	IdentityColumns    []string
 	SingleRow          bool
 	GeneratedCols      map[string]bool
 	AlwaysIdentityCols map[string]bool
 	NonComparableCols  map[string]bool
+	// TargetColumns is the cache of Consumer.targetColumns, nil until looked up.
+	TargetColumns map[string]targetColumn
+	// wire is the RelationMessage this was built from, as the source sent it.
+	wire *pglogrepl.RelationMessage
 	// Stale marks a relation id the live source no longer has: its changes were written before the
 	// table was dropped, or dropped and created again, and are skipped (Consumer.skipStaleChange).
 	Stale bool
@@ -151,14 +155,6 @@ func buildRelationInfo(msg *pglogrepl.RelationMessage, meta tableMeta) *relation
 		}
 	}
 
-	// ConflictColumns come strictly from introspected PK/unique indexes (never all columns under
-	// REPLICA IDENTITY FULL, which would fail with SQLSTATE 42P10).
-	conflictCols := append([]string(nil), meta.ConflictCols...)
-
-	if len(conflictCols) == 0 && msg.ReplicaIdentity != replicaIdentByteFull && len(flaggedCols) > 0 {
-		conflictCols = append(conflictCols, flaggedCols...)
-	}
-
 	identityCols, singleRow := resolveRowIdentity(msg.ReplicaIdentity, flaggedCols, meta)
 
 	return &relationInfo{
@@ -168,7 +164,6 @@ func buildRelationInfo(msg *pglogrepl.RelationMessage, meta tableMeta) *relation
 		QualifiedName:      qn,
 		ReplicaIdentity:    msg.ReplicaIdentity,
 		Columns:            cols,
-		ConflictColumns:    conflictCols,
 		IdentityColumns:    identityCols,
 		SingleRow:          singleRow,
 		GeneratedCols:      meta.GeneratedCols,
@@ -183,8 +178,8 @@ func buildRelationInfo(msg *pglogrepl.RelationMessage, meta tableMeta) *relation
 //     only those columns, and without an old tuple the new tuple's key columns find the row, so the
 //     flagged columns are the exact key.
 //   - FULL flags every column and sends the whole old row. A usable key of the table (KeyCols) is
-//     part of it and is the exact key; without one every comparable column is matched and the
-//     statement is bounded to one tuple (singleRow).
+//     part of it and is the exact key; without one every column is matched and one tuple is changed
+//     (singleRow).
 //   - NOTHING flags nothing: no identity, and an UPDATE or DELETE fails with ErrNoRowIdentity.
 func resolveRowIdentity(replicaIdentity uint8, flagged []string, meta tableMeta) ([]string, bool) {
 	if replicaIdentity != replicaIdentByteFull {
@@ -195,7 +190,7 @@ func resolveRowIdentity(replicaIdentity uint8, flagged []string, meta tableMeta)
 		return append([]string(nil), meta.KeyCols...), false
 	}
 
-	return filterComparableCols(flagged, meta.NonComparableCols), true
+	return append([]string(nil), flagged...), true
 }
 
 func containsAllFold(set, items []string) bool {
@@ -281,13 +276,13 @@ func quoteQualifiedTable(schema, table string) string {
 	return quoteIdent(schema) + "." + quoteIdent(table)
 }
 
-// buildUpsertSQL builds a parameterized INSERT ... ON CONFLICT DO UPDATE (or plain INSERT
-// when no primary/unique constraint exists) for a masked row. Generated columns are omitted,
-// and GENERATED ALWAYS identity columns emit OVERRIDING SYSTEM VALUE.
-func buildUpsertSQL(
+// buildInsertSQL builds a parameterized INSERT for a masked row. It has no ON CONFLICT clause: a
+// row whose masked key another source row already has must fail rather than overwrite that row. A
+// replay cannot insert a row twice, because the checkpoint commits with the rows it covers.
+// Generated columns are omitted, and GENERATED ALWAYS identity columns emit OVERRIDING SYSTEM VALUE.
+func buildInsertSQL(
 	schema, table string,
 	row map[string]any,
-	conflictCols []string,
 	generatedCols map[string]bool,
 	alwaysIdentityCols map[string]bool,
 ) (string, []any, error) {
@@ -325,52 +320,12 @@ func buildUpsertSQL(
 		overrideClause = " overriding system value"
 	}
 
-	base := fmt.Sprintf(
+	return fmt.Sprintf(
 		"insert into %s (%s)%s values (%s)",
 		quoteQualifiedTable(schema, table),
 		strings.Join(quotedCols, ", "),
 		overrideClause,
 		strings.Join(placeholders, ", "),
-	)
-
-	presentKeys := filterPresentCols(conflictCols, row)
-	if len(presentKeys) == 0 {
-		return base, args, nil
-	}
-
-	keySet := make(map[string]bool, len(presentKeys))
-	quotedKeys := make([]string, len(presentKeys))
-
-	for i, k := range presentKeys {
-		keySet[strings.ToLower(k)] = true
-		quotedKeys[i] = quoteIdent(k)
-	}
-
-	var updates []string
-
-	for _, col := range cols {
-		colLower := strings.ToLower(col)
-		if keySet[colLower] {
-			continue
-		}
-
-		if alwaysIdentityCols != nil && alwaysIdentityCols[colLower] {
-			continue
-		}
-
-		q := quoteIdent(col)
-		updates = append(updates, fmt.Sprintf("%s = excluded.%s", q, q))
-	}
-
-	if len(updates) == 0 {
-		return fmt.Sprintf("%s on conflict (%s) do nothing", base, strings.Join(quotedKeys, ", ")), args, nil
-	}
-
-	return fmt.Sprintf(
-		"%s on conflict (%s) do update set %s",
-		base,
-		strings.Join(quotedKeys, ", "),
-		strings.Join(updates, ", "),
 	), args, nil
 }
 
@@ -378,8 +333,9 @@ func buildUpsertSQL(
 // oldRow (the old tuple the source sent when the key changed or under REPLICA IDENTITY FULL) or,
 // without an old tuple, in newRow. SET skips unchanged TOAST, generated, and GENERATED ALWAYS
 // identity columns. When singleRow is true (REPLICA IDENTITY FULL without a usable key), the
-// update is bounded via ctid limit 1 to match PostgreSQL native single-tuple logical replication
-// semantics. A row identity that cannot find one row fails with ErrNoRowIdentity.
+// update changes one of the rows that store the whole old row (buildSingleRowWhere), as the
+// PostgreSQL apply worker changes one tuple. A row identity that cannot find one row fails with
+// ErrNoRowIdentity. targetColumns describes the target columns (Consumer.targetColumns).
 func buildUpdateSQL(
 	schema, table string,
 	newRow map[string]any,
@@ -389,6 +345,7 @@ func buildUpdateSQL(
 	generatedCols map[string]bool,
 	alwaysIdentityCols map[string]bool,
 	nonComparableCols map[string]bool,
+	targetColumns map[string]targetColumn,
 	singleRow bool,
 ) (string, []any, error) {
 	setCols := make([]string, 0, len(newRow))
@@ -420,7 +377,7 @@ func buildUpdateSQL(
 		whereSource = newRow
 	}
 
-	whereCols, err := resolveWhereColumns(identityCols, whereSource, nonComparableCols, singleRow)
+	whereCols, err := resolveWhereColumns(identityCols, whereSource, singleRow)
 	if err != nil {
 		return "", nil, fmt.Errorf("build update for %s.%s: %w", schema, table, err)
 	}
@@ -433,20 +390,23 @@ func buildUpdateSQL(
 		setParts = append(setParts, fmt.Sprintf("%s = $%d", quoteIdent(col), len(args)))
 	}
 
-	whereParts := buildWhereParts(whereCols, whereSource, &args)
 	target := quoteQualifiedTable(schema, table)
 
 	if singleRow {
+		where, err := buildSingleRowWhere(whereCols, whereSource, nonComparableCols, targetColumns, &args)
+		if err != nil {
+			return "", nil, fmt.Errorf("build update for %s.%s: %w", schema, table, err)
+		}
+
 		query := fmt.Sprintf(
-			"update %s set %s where ctid in (select ctid from %s where %s limit 1)",
-			target,
-			strings.Join(setParts, ", "),
-			target,
-			strings.Join(whereParts, " and "),
+			"%s update %s as dblab_row set %s from dblab_match where %s",
+			singleRowMatch(target, where), target, strings.Join(setParts, ", "), singleRowJoin,
 		)
 
 		return query, args, nil
 	}
+
+	whereParts := buildWhereParts(whereCols, whereSource, targetColumns, &args)
 
 	query := fmt.Sprintf(
 		"update %s set %s where %s",
@@ -459,34 +419,38 @@ func buildUpdateSQL(
 }
 
 // buildDeleteSQL builds a parameterized DELETE statement matching identityCols in the old tuple.
-// When singleRow is true (REPLICA IDENTITY FULL without a usable key), bounds deletion to one
-// matching tuple. A row identity that cannot find one row fails with ErrNoRowIdentity.
+// When singleRow is true (REPLICA IDENTITY FULL without a usable key), it deletes one of the rows
+// that store the whole old row (buildSingleRowWhere). A row identity that cannot find one row fails
+// with ErrNoRowIdentity.
 func buildDeleteSQL(
 	schema, table string,
 	oldRow map[string]any,
 	identityCols []string,
 	nonComparableCols map[string]bool,
+	targetColumns map[string]targetColumn,
 	singleRow bool,
 ) (string, []any, error) {
-	whereCols, err := resolveWhereColumns(identityCols, oldRow, nonComparableCols, singleRow)
+	whereCols, err := resolveWhereColumns(identityCols, oldRow, singleRow)
 	if err != nil {
 		return "", nil, fmt.Errorf("build delete for %s.%s: %w", schema, table, err)
 	}
 
 	args := make([]any, 0, len(whereCols))
-	whereParts := buildWhereParts(whereCols, oldRow, &args)
 	target := quoteQualifiedTable(schema, table)
 
 	if singleRow {
-		query := fmt.Sprintf(
-			"delete from %s where ctid in (select ctid from %s where %s limit 1)",
-			target,
-			target,
-			strings.Join(whereParts, " and "),
-		)
+		where, err := buildSingleRowWhere(whereCols, oldRow, nonComparableCols, targetColumns, &args)
+		if err != nil {
+			return "", nil, fmt.Errorf("build delete for %s.%s: %w", schema, table, err)
+		}
+
+		query := fmt.Sprintf("%s delete from %s as dblab_row using dblab_match where %s",
+			singleRowMatch(target, where), target, singleRowJoin)
 
 		return query, args, nil
 	}
+
+	whereParts := buildWhereParts(whereCols, oldRow, targetColumns, &args)
 
 	query := fmt.Sprintf(
 		"delete from %s where %s",
@@ -495,6 +459,52 @@ func buildDeleteSQL(
 	)
 
 	return query, args, nil
+}
+
+// singleRowJoin finds the one row singleRowMatch picked. A ctid alone is not unique across the
+// partitions of a table.
+const singleRowJoin = "dblab_row.tableoid = dblab_match.tableoid and dblab_row.ctid = dblab_match.ctid"
+
+func singleRowMatch(target, where string) string {
+	return fmt.Sprintf("with dblab_match as (select tableoid, ctid from %s where %s limit 1)", target, where)
+}
+
+// buildSingleRowWhere matches the rows that store exactly the old row: record_image_eq compares the
+// stored bytes of every column, after each value is read as the type of its column, so neither a
+// missing or lossy equality operator nor a collation lets a different row match. The = of the columns
+// that have one is added so that an index can be used. Rows that match are alike in every column.
+func buildSingleRowWhere(
+	whereCols []string,
+	row map[string]any,
+	nonComparableCols map[string]bool,
+	targetColumns map[string]targetColumn,
+	args *[]any,
+) (string, error) {
+	parts := buildWhereParts(filterComparableCols(whereCols, nonComparableCols), row, targetColumns, args)
+	stored := make([]string, 0, len(whereCols))
+	sent := make([]string, 0, len(whereCols))
+
+	for _, col := range whereCols {
+		column, ok := targetColumns[col]
+		if !ok {
+			return "", fmt.Errorf("the target has no column %s", col)
+		}
+
+		stored = append(stored, quoteIdent(col))
+
+		if row[col] == nil {
+			sent = append(sent, "null::"+column.DataType)
+			continue
+		}
+
+		*args = append(*args, row[col])
+		sent = append(sent, fmt.Sprintf("$%d::%s", len(*args), column.DataType))
+	}
+
+	parts = append(parts, fmt.Sprintf("pg_catalog.record_image_eq(row(%s), row(%s))",
+		strings.Join(stored, ", "), strings.Join(sent, ", ")))
+
+	return strings.Join(parts, " and "), nil
 }
 
 func buildTruncateSQL(tables []truncateTarget, option uint8) string {
@@ -626,14 +636,9 @@ func buildDropTableSQL(schema, table string) string {
 // resolveWhereColumns returns the columns of row that find the target row. An exact key
 // (singleRow false) must be complete in row and free of NULLs: a key column dropped by the
 // masking policy, left out as unchanged TOAST, or nullified would make the WHERE match the wrong
-// rows. A whole-row match (singleRow true) uses every identity column present in row that
-// supports equality and needs at least one.
-func resolveWhereColumns(
-	identityCols []string,
-	row map[string]any,
-	nonComparableCols map[string]bool,
-	singleRow bool,
-) ([]string, error) {
+// rows. A whole-row match (singleRow true) uses every identity column present in row and needs at
+// least one.
+func resolveWhereColumns(identityCols []string, row map[string]any, singleRow bool) ([]string, error) {
 	if len(identityCols) == 0 {
 		return nil, fmt.Errorf("%w: the source sends no key columns (replica identity nothing, or default without a primary key)",
 			ErrNoRowIdentity)
@@ -642,12 +647,11 @@ func resolveWhereColumns(
 	present := filterPresentCols(identityCols, row)
 
 	if singleRow {
-		cols := filterComparableCols(present, nonComparableCols)
-		if len(cols) == 0 {
-			return nil, fmt.Errorf("%w: the old row has no column that supports equality", ErrNoRowIdentity)
+		if len(present) == 0 {
+			return nil, fmt.Errorf("%w: the old row has none of the columns", ErrNoRowIdentity)
 		}
 
-		return cols, nil
+		return present, nil
 	}
 
 	if len(present) < len(identityCols) {
@@ -681,7 +685,7 @@ func filterComparableCols(cols []string, nonComparableCols map[string]bool) []st
 	return out
 }
 
-func buildWhereParts(whereCols []string, row map[string]any, args *[]any) []string {
+func buildWhereParts(whereCols []string, row map[string]any, columns map[string]targetColumn, args *[]any) []string {
 	parts := make([]string, 0, len(whereCols))
 
 	for _, col := range whereCols {
@@ -693,7 +697,7 @@ func buildWhereParts(whereCols []string, row map[string]any, args *[]any) []stri
 		}
 
 		*args = append(*args, val)
-		parts = append(parts, fmt.Sprintf("%s = $%d", quoteIdent(col), len(*args)))
+		parts = append(parts, fmt.Sprintf("%s %s $%d", quoteIdent(col), equalsOperator(columns[col].OperatorSchema), len(*args)))
 	}
 
 	return parts

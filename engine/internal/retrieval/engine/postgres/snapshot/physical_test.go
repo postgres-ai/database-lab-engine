@@ -7,6 +7,7 @@ package snapshot
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -16,7 +17,9 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/zfs"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/config"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/dbmarker"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/config/global"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 )
 
@@ -318,4 +321,38 @@ func TestPhysicalInitial_UpdateDataStateAtWritesPoolServedAfterReload(t *testing
 	job.updateDataStateAt()
 
 	assert.Equal(t, time.Date(2026, 10, 27, 21, 27, 55, 0, time.UTC), fsm.Pool().DSA)
+}
+
+func TestPhysicalInitial_ScheduledSnapshotSkippedWhileHeld(t *testing.T) {
+	asked := 0
+	// the job has no clone manager or pool, so a snapshot that went on would panic.
+	job := &PhysicalInitial{snapshotGate: func() error {
+		asked++
+		return errors.New("held")
+	}}
+
+	require.NotPanics(t, job.runAutoSnapshot(context.Background()))
+	assert.Equal(t, 1, asked)
+}
+
+func TestPhysicalInitial_HeldRunStartsTheSchedulersWithoutASnapshot(t *testing.T) {
+	asked := 0
+	snapshotSchedule := map[string]interface{}{"timetable": "0 0 1 1 *"}
+	options := map[string]interface{}{"scheduler": map[string]interface{}{"snapshot": snapshotSchedule}}
+
+	job, err := NewPhysicalInitialJob(config.JobConfig{
+		Spec:         config.JobSpec{Name: PhysicalSnapshotType, Options: options},
+		SnapshotGate: func() error { asked++; return errors.New("held") },
+	}, &global.Config{}, &global.EngineProps{}, nil, nil)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// the job has no clone manager or pool, so a snapshot that went on would panic.
+	require.ErrorContains(t, job.Run(ctx), "held")
+	require.Len(t, job.scheduler.Entries(), 1)
+
+	job.scheduler.Entries()[0].Job.Run()
+	assert.Equal(t, 2, asked, "the gate of the job configuration is asked at the start and by the scheduled run")
 }

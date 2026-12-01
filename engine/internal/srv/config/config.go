@@ -39,3 +39,30 @@ type Retention struct {
 	// MaxDeletionsPerTick bounds how many entities the sweeper deletes per cycle.
 	MaxDeletionsPerTick uint `yaml:"maxDeletionsPerTick"`
 }
+
+// LogicalCDC configures declarative startup of the continuous logical CDC + masking pipeline from
+// server.yml. Passwords must not be embedded in sourceDSN or targetDSN; reference environment
+// variables via sourcePasswordEnv (DBLAB_CDC_SOURCE_*) and targetPasswordEnv (DBLAB_CDC_TARGET_*).
+type LogicalCDC struct {
+	Enabled                bool    `yaml:"enabled,omitempty" json:"-"`
+	SourceDSN              string  `yaml:"sourceDSN,omitempty" json:"-"`
+	TargetDSN              string  `yaml:"targetDSN,omitempty" json:"-"`
+	SourcePasswordEnv      string  `yaml:"sourcePasswordEnv,omitempty" json:"-"`
+	TargetPasswordEnv      string  `yaml:"targetPasswordEnv,omitempty" json:"-"`
+	SourceSSLPasswordEnv   string  `yaml:"sourceSSLPasswordEnv,omitempty" json:"-"`
+	TargetSSLPasswordEnv   string  `yaml:"targetSSLPasswordEnv,omitempty" json:"-"`
+	SlotName               string  `yaml:"slotName,omitempty" json:"-"`
+	PublicationName        string  `yaml:"publicationName,omitempty" json:"-"`
+	CreatePublication      bool    `yaml:"createPublication,omitempty" json:"-"`
+	CreateSlot             bool    `yaml:"createSlot,omitempty" json:"-"`
+	InstallDDLEventTrigger bool    `yaml:"installDDLEventTrigger,omitempty" json:"-"`
+	RunInitialCopy         bool    `yaml:"runInitialCopy,omitempty" json:"-"`
+	DDLCaptureMode         string  `yaml:"ddlCaptureMode,omitempty" json:"-"`
+	MaskingConfigPath      string  `yaml:"maskingConfigPath,omitempty" json:"-"`
+	SlotPollSeconds        int     `yaml:"slotPollSeconds,omitempty" json:"-"`
+	CatalogPollSeconds     int     `yaml:"catalogPollSeconds,omitempty" json:"-"`
+	WarnLagPercent         float64 `yaml:"warnLagPercent,omitempty" json:"-"`
+	PauseLagPercent        float64 `yaml:"pauseLagPercent,omitempty" json:"-"`
+	MaxLagBytes            int64   `yaml:"maxLagBytes,omitempty" json:"-"`
+	Pool                   string  `yaml:"pool,omitempty" json:"-"`
+}

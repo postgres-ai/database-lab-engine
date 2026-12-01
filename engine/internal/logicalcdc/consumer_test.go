@@ -43,7 +43,7 @@ func TestBuildRelationInfoReplicaIdentityFullAndDecodeTuple(t *testing.T) {
 		},
 	}
 
-	// Table with PK under REPLICA IDENTITY FULL: ConflictColumns must contain ONLY PK, not all columns.
+	// table with a primary key under replica identity full: the primary key finds the row.
 	metaWithPK := buildTableMeta(models.TableSchema{
 		Schema:     "public",
 		Name:       "profiles",
@@ -56,12 +56,12 @@ func TestBuildRelationInfoReplicaIdentityFullAndDecodeTuple(t *testing.T) {
 	})
 
 	rel := buildRelationInfo(relMsg, metaWithPK)
-	assert.Equal(t, []string{"id"}, rel.ConflictColumns)
+	assert.Equal(t, []string{"id"}, metaWithPK.UniqueCols)
 	assert.Equal(t, []string{"id"}, rel.IdentityColumns)
 	assert.False(t, rel.SingleRow)
 	assert.True(t, rel.NonComparableCols["prefs"])
 
-	// Table WITHOUT PK under REPLICA IDENTITY FULL: ConflictColumns must be empty (plain INSERT, never 42P10).
+	// table without a primary key under replica identity full: every column of the old row finds the row.
 	metaNoPK := buildTableMeta(models.TableSchema{
 		Schema: "public",
 		Name:   "profiles",
@@ -71,8 +71,8 @@ func TestBuildRelationInfoReplicaIdentityFullAndDecodeTuple(t *testing.T) {
 		},
 	})
 	relNoPK := buildRelationInfo(relMsg, metaNoPK)
-	assert.Empty(t, relNoPK.ConflictColumns)
-	assert.NotContains(t, relNoPK.IdentityColumns, "prefs")
+	assert.Empty(t, metaNoPK.UniqueCols)
+	assert.Equal(t, []string{"id", "email", "bio", "prefs", "avatar"}, relNoPK.IdentityColumns)
 	assert.True(t, relNoPK.SingleRow)
 
 	tuple := &pglogrepl.TupleData{
@@ -97,26 +97,20 @@ func TestBuildRelationInfoReplicaIdentityFullAndDecodeTuple(t *testing.T) {
 	assert.False(t, hasBioVal)
 }
 
-func TestBuildUpsertSQLGeneratedAndIdentityAlways(t *testing.T) {
-	q, args, err := buildUpsertSQL(
+func TestBuildInsertSQLGeneratedAndIdentityAlways(t *testing.T) {
+	q, args, err := buildInsertSQL(
 		"public",
 		"items",
 		map[string]any{"id": "10", "label": "masked", "full_label": "computed"},
-		[]string{"id"},
 		map[string]bool{"full_label": true},
 		map[string]bool{"id": true},
 	)
 	require.NoError(t, err)
-	assert.Equal(
-		t,
-		`insert into "public"."items" ("id", "label") overriding system value values ($1, $2) `+
-			`on conflict ("id") do update set "label" = excluded."label"`,
-		q,
-	)
+	// no on conflict clause: a colliding row fails instead of overwriting the one on the target.
+	assert.Equal(t, `insert into "public"."items" ("id", "label") overriding system value values ($1, $2)`, q)
 	assert.Equal(t, []any{"10", "masked"}, args)
 
-	// No conflict columns -> plain INSERT.
-	qNoPK, argsNoPK, err := buildUpsertSQL("public", "logs", map[string]any{"msg": "hi"}, nil, nil, nil)
+	qNoPK, argsNoPK, err := buildInsertSQL("public", "logs", map[string]any{"msg": "hi"}, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, `insert into "public"."logs" ("msg") values ($1)`, qNoPK)
 	assert.Equal(t, []any{"hi"}, argsNoPK)
@@ -133,6 +127,7 @@ func TestBuildUpdateAndDeleteSkipToastGeneratedIdentityAndNonComparable(t *testi
 		map[string]bool{"full_label": true},
 		map[string]bool{"id": true},
 		map[string]bool{"prefs": true},
+		nil,
 		false,
 	)
 	require.NoError(t, err)
@@ -145,60 +140,74 @@ func TestBuildUpdateAndDeleteSkipToastGeneratedIdentityAndNonComparable(t *testi
 		map[string]any{"id": "99", "prefs": `{"a":1}`, "tenant_id": nil},
 		[]string{"id"},
 		map[string]bool{"prefs": true},
+		nil,
 		false,
 	)
 	require.NoError(t, err)
 	assert.Equal(t, `delete from "public"."profiles" where "id" = $1`, delQ)
 	assert.Equal(t, []any{"99"}, delArgs)
 
-	// a whole-row match skips non-comparable columns, matches nulls with "is null" and stays bounded to one tuple.
+	profileColumns := map[string]targetColumn{
+		"id": {DataType: "bigint"}, "prefs": {DataType: "json"}, "tenant_id": {DataType: "integer"},
+	}
+	join := ` where dblab_row.tableoid = dblab_match.tableoid and dblab_row.ctid = dblab_match.ctid`
+
+	// a whole-row match compares the stored image of every column, uses = only where the type has it,
+	// and changes one tuple of one partition.
 	wholeDelQ, wholeDelArgs, err := buildDeleteSQL(
 		"public",
 		"profiles",
 		map[string]any{"id": "99", "prefs": `{"a":1}`, "tenant_id": nil},
 		[]string{"id", "prefs", "tenant_id"},
 		map[string]bool{"prefs": true},
+		profileColumns,
 		true,
 	)
 	require.NoError(t, err)
-	assert.Equal(t,
-		`delete from "public"."profiles" where ctid in (select ctid from "public"."profiles" where "id" = $1 and "tenant_id" is null limit 1)`,
-		wholeDelQ)
-	assert.Equal(t, []any{"99"}, wholeDelArgs)
+	assert.Equal(t, `with dblab_match as (select tableoid, ctid from "public"."profiles" where "id" = $1 and "tenant_id" is null and `+
+		`pg_catalog.record_image_eq(row("id", "prefs", "tenant_id"), row($2::bigint, $3::json, null::integer)) limit 1) `+
+		`delete from "public"."profiles" as dblab_row using dblab_match`+join, wholeDelQ)
+	assert.Equal(t, []any{"99", "99", `{"a":1}`}, wholeDelArgs)
 
-	// PK-less REPLICA IDENTITY FULL table must bound UPDATE/DELETE to one matching tuple via ctid limit 1.
+	_, _, err = buildDeleteSQL("public", "profiles", map[string]any{"other": "1"}, []string{"other"}, nil, profileColumns, true)
+	require.ErrorContains(t, err, "the target has no column other")
+
+	noteColumns := map[string]targetColumn{"body": {DataType: "text"}}
+	noteMatch := `with dblab_match as (select tableoid, ctid from "public"."notes" where "body" = $%d and ` +
+		`pg_catalog.record_image_eq(row("body"), row($%d::text)) limit 1) `
+
+	// a PK-less REPLICA IDENTITY FULL table changes one of the rows that are alike.
 	singleUpdQ, singleUpdArgs, err := buildUpdateSQL(
 		"public",
 		"notes",
 		map[string]any{"body": "updated"},
 		map[string]any{"body": "dup"},
 		[]string{"body"},
-		nil, nil, nil, nil,
+		nil, nil, nil, nil, noteColumns,
 		true,
 	)
 	require.NoError(t, err)
-	assert.Equal(
-		t,
-		`update "public"."notes" set "body" = $1 where ctid in (select ctid from "public"."notes" where "body" = $2 limit 1)`,
-		singleUpdQ,
-	)
-	assert.Equal(t, []any{"updated", "dup"}, singleUpdArgs)
+	assert.Equal(t, fmt.Sprintf(noteMatch, 2, 3)+`update "public"."notes" as dblab_row set "body" = $1 from dblab_match`+join,
+		singleUpdQ)
+	assert.Equal(t, []any{"updated", "dup", "dup"}, singleUpdArgs)
 
 	singleDelQ, singleDelArgs, err := buildDeleteSQL(
 		"public",
 		"notes",
 		map[string]any{"body": "dup"},
 		[]string{"body"},
-		nil,
+		nil, noteColumns,
 		true,
 	)
 	require.NoError(t, err)
-	assert.Equal(
-		t,
-		`delete from "public"."notes" where ctid in (select ctid from "public"."notes" where "body" = $1 limit 1)`,
-		singleDelQ,
-	)
-	assert.Equal(t, []any{"dup"}, singleDelArgs)
+	assert.Equal(t, fmt.Sprintf(noteMatch, 1, 2)+`delete from "public"."notes" as dblab_row using dblab_match`+join, singleDelQ)
+	assert.Equal(t, []any{"dup", "dup"}, singleDelArgs)
+
+	// an = operator outside pg_catalog is named with its schema.
+	extQ, _, err := buildDeleteSQL("public", "nodes", map[string]any{"path": "a.b", "n": "1"}, []string{"path", "n"},
+		nil, map[string]targetColumn{"path": {DataType: "public.ltree", OperatorSchema: "public"}}, false)
+	require.NoError(t, err)
+	assert.Equal(t, `delete from "public"."nodes" where "path" operator("public".=) $1 and "n" = $2`, extQ)
 }
 
 func TestBuildDDLSQLHelpersPreserveOriginalCase(t *testing.T) {
@@ -625,33 +634,60 @@ func TestHandleWALDataScriptedBeginInsertUpdateDeleteCommit(t *testing.T) {
 }
 
 func TestDecideStartActionBranches(t *testing.T) {
-	// inputs: hasCheckpoint, slotExists, createSlot, runInitialCopy, forceResync, copyPending, explicitStartLSN.
+	// inputs: hasCheckpoint, slotExists, createSlot, runInitialCopy, forceResync, copyPending, explicitStartLSN, followsOtherSlot.
 	cases := []struct {
 		name       string
 		in         startInputs
 		wantAction startAction
 		wantErr    error
 	}{
-		{"missing slot with checkpoint fails closed", startInputs{true, false, true, false, false, false, false}, startActionFailSlotLost, ErrSlotLostResyncRequired},
-		{"resume existing checkpoint and slot", startInputs{true, true, true, true, false, false, false}, startActionResume, nil},
-		{"stale slot without checkpoint recreates for copy", startInputs{false, true, true, true, false, false, false}, startActionRecreateCopy, nil},
-		{"fresh slot with initial copy", startInputs{false, false, true, true, false, false, false}, startActionCreateAndCopy, nil},
-		{"fresh slot without copy", startInputs{false, false, true, false, false, false, false}, startActionCreateNoCopy, nil},
-		{"force resync drops and recreates existing slot", startInputs{true, true, true, true, true, false, false}, startActionRecreateCopy, nil},
-		{"force resync without copy recreates the slot only", startInputs{true, true, true, false, true, false, false}, startActionRecreateNoCopy, nil},
-		{"force resync creates missing slot for copy", startInputs{true, false, true, true, true, false, false}, startActionCreateAndCopy, nil},
-		{"missing slot without create_slot fails permanently", startInputs{false, false, false, true, false, false, false}, startActionFailNoSlot, ErrSlotMissing},
-		{"force resync with missing slot and no create_slot fails permanently", startInputs{true, false, false, true, true, false, false}, startActionFailNoSlot, ErrSlotMissing},
-		{"missing slot with checkpoint stays slot lost without create_slot", startInputs{true, false, false, false, false, false, false}, startActionFailSlotLost, ErrSlotLostResyncRequired},
-		{"existing slot without create_slot is used as is", startInputs{false, true, false, false, false, false, false}, startActionUseExistingRaw, nil},
-		{"existing slot without checkpoint never copies without a snapshot", startInputs{false, true, false, true, false, false, false}, startActionFailCopyNeedsSlot, ErrCopyNeedsNewSlot},
-		{"force resync copy without create_slot fails permanently", startInputs{true, true, false, true, true, false, false}, startActionFailCopyNeedsSlot, ErrCopyNeedsNewSlot},
-		{"pending copy with old checkpoint recreates instead of resuming", startInputs{true, true, true, false, false, true, false}, startActionRecreateCopy, nil},
-		{"pending copy without checkpoint recreates the leftover slot", startInputs{false, true, true, false, false, true, false}, startActionRecreateCopy, nil},
-		{"pending copy with the slot gone creates and copies", startInputs{true, false, true, false, false, true, false}, startActionCreateAndCopy, nil},
-		{"pending copy without create_slot fails permanently", startInputs{true, true, false, true, false, true, false}, startActionFailCopyNeedsSlot, ErrCopyNeedsNewSlot},
-		{"start_lsn streams from the named position", startInputs{true, true, false, false, false, false, true}, startActionExplicitLSN, nil},
-		{"start_lsn is refused while a copy is pending", startInputs{true, true, true, false, false, true, true}, startActionFailStartLSN, ErrInvalidConfig},
+		{"missing slot with checkpoint fails closed", startInputs{true, false, true, false, false, false, false, false}, startActionFailSlotLost, ErrSlotLostResyncRequired},
+		{"resume existing checkpoint and slot", startInputs{true, true, true, true, false, false, false, false}, startActionResume, nil},
+		{"unrecorded slot is not dropped for a copy",
+			startInputs{false, true, true, true, false, false, false, false}, startActionFailUnrecorded, ErrSlotNotRecorded},
+		{"unrecorded slot is not dropped by force_resync",
+			startInputs{false, true, true, true, true, false, false, false}, startActionFailUnrecorded, ErrSlotNotRecorded},
+		{"unrecorded slot is not dropped by force_resync without a copy",
+			startInputs{false, true, true, false, true, false, false, false}, startActionFailUnrecorded, ErrSlotNotRecorded},
+		{"unrecorded slot is not taken over with create_slot",
+			startInputs{false, true, true, false, false, false, false, false}, startActionFailUnrecorded, ErrSlotNotRecorded},
+		{"force resync without create_slot uses the slot as is",
+			startInputs{false, true, false, false, true, false, false, false}, startActionUseExistingRaw, nil},
+		{"new slot name on a target with state needs force resync",
+			startInputs{false, false, true, true, false, false, false, true}, startActionFailOtherSlot, ErrTargetFollowsAnotherSlot},
+		{"new slot name without a copy needs force resync",
+			startInputs{false, false, true, false, false, false, false, true}, startActionFailOtherSlot, ErrTargetFollowsAnotherSlot},
+		{"pre-created slot on a target with state needs force resync",
+			startInputs{false, true, false, false, false, false, false, true}, startActionFailOtherSlot, ErrTargetFollowsAnotherSlot},
+		{"earlier slot is not resumed after another one",
+			startInputs{true, true, true, true, false, false, false, true}, startActionFailOtherSlot, ErrTargetFollowsAnotherSlot},
+		{"overtaken pending copy needs force resync",
+			startInputs{false, true, true, true, false, true, false, true}, startActionFailOtherSlot, ErrTargetFollowsAnotherSlot},
+		{"force resync copies over the other slot's state",
+			startInputs{false, false, true, true, true, false, false, true}, startActionCreateAndCopy, nil},
+		{"force resync without a copy moves to a new slot",
+			startInputs{false, false, true, false, true, false, false, true}, startActionCreateNoCopy, nil},
+		{"force resync returns to an earlier slot",
+			startInputs{true, true, true, true, true, false, false, true}, startActionRecreateCopy, nil},
+		{"start_lsn names the position whatever the target follows",
+			startInputs{false, true, false, false, false, false, true, true}, startActionExplicitLSN, nil},
+		{"fresh slot with initial copy", startInputs{false, false, true, true, false, false, false, false}, startActionCreateAndCopy, nil},
+		{"fresh slot without copy", startInputs{false, false, true, false, false, false, false, false}, startActionCreateNoCopy, nil},
+		{"force resync drops and recreates existing slot", startInputs{true, true, true, true, true, false, false, false}, startActionRecreateCopy, nil},
+		{"force resync without copy recreates the slot only", startInputs{true, true, true, false, true, false, false, false}, startActionRecreateNoCopy, nil},
+		{"force resync creates missing slot for copy", startInputs{true, false, true, true, true, false, false, false}, startActionCreateAndCopy, nil},
+		{"missing slot without create_slot fails permanently", startInputs{false, false, false, true, false, false, false, false}, startActionFailNoSlot, ErrSlotMissing},
+		{"force resync with missing slot and no create_slot fails permanently", startInputs{true, false, false, true, true, false, false, false}, startActionFailNoSlot, ErrSlotMissing},
+		{"missing slot with checkpoint stays slot lost without create_slot", startInputs{true, false, false, false, false, false, false, false}, startActionFailSlotLost, ErrSlotLostResyncRequired},
+		{"existing slot without create_slot is used as is", startInputs{false, true, false, false, false, false, false, false}, startActionUseExistingRaw, nil},
+		{"existing slot without checkpoint never copies without a snapshot", startInputs{false, true, false, true, false, false, false, false}, startActionFailCopyNeedsSlot, ErrCopyNeedsNewSlot},
+		{"force resync copy without create_slot fails permanently", startInputs{true, true, false, true, true, false, false, false}, startActionFailCopyNeedsSlot, ErrCopyNeedsNewSlot},
+		{"pending copy with old checkpoint recreates instead of resuming", startInputs{true, true, true, false, false, true, false, false}, startActionRecreateCopy, nil},
+		{"pending copy without checkpoint recreates the leftover slot", startInputs{false, true, true, false, false, true, false, false}, startActionRecreateCopy, nil},
+		{"pending copy with the slot gone creates and copies", startInputs{true, false, true, false, false, true, false, false}, startActionCreateAndCopy, nil},
+		{"pending copy without create_slot fails permanently", startInputs{true, true, false, true, false, true, false, false}, startActionFailCopyNeedsSlot, ErrCopyNeedsNewSlot},
+		{"start_lsn streams from the named position", startInputs{true, true, false, false, false, false, true, false}, startActionExplicitLSN, nil},
+		{"start_lsn is refused while a copy is pending", startInputs{true, true, true, false, false, true, true, false}, startActionFailStartLSN, ErrInvalidConfig},
 	}
 
 	for _, tc := range cases {
@@ -929,6 +965,34 @@ func TestRestoreStateAutoReleasesHoldWhenGitOpsPRAddsMaskingRule(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, res.MaskedNewRow["tax_id"], "000-00-")
 	assert.NotEqual(t, "999-88-7777", res.MaskedNewRow["tax_id"])
+
+	released := pipe2.ExportState()
+	assert.NotContains(t, released.BaselineColumns["public.users"], "tax_id", "a configured rule is not an approval")
+
+	for _, policy := range []string{models.NewColumnPolicyFailClosed, models.NewColumnPolicyAutoObfuscate} {
+		t.Run("the rule is removed, "+policy, func(t *testing.T) {
+			cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT", NewColumnPolicy: policy, Rules: cfgBefore.Rules}
+			eng, err := masking.NewEngine(cfg, "gitops-salt")
+			require.NoError(t, err)
+			pipe, err := NewPipeline(cfg, eng, driftedSchema, nil, DDLCaptureModeEventTrigger)
+			require.NoError(t, err)
+			pipe.RestoreState(released)
+
+			row := map[string]any{"id": "8", "email": "ada@corp.io", "tax_id": "999-88-7777"}
+			res, err := pipe.ProcessCDCEvent(CDCEvent{Operation: OpInsert, Table: "public.users", NewRow: row})
+
+			if policy == models.NewColumnPolicyFailClosed {
+				require.ErrorIs(t, err, ErrSnapshotPromotionHeld)
+				assert.True(t, pipe.IsHeld())
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.NotEqual(t, "999-88-7777", res.MaskedNewRow["tax_id"], "without the rule the column is new again, not raw")
+			assert.Contains(t, pipe.ExportState().DynamicRules["public.users"], "tax_id")
+		})
+	}
 }
 
 func TestAutoObfuscateBoundedVarcharNumericAndNetworkTypes(t *testing.T) {
@@ -1003,6 +1067,18 @@ func TestRelationRequiresSchemaSyncAndOrderAddTableChanges(t *testing.T) {
 	assert.Equal(t, "public.events", ordered[0].Table)
 	assert.Equal(t, "public.events_2026", ordered[1].Table)
 	assert.Equal(t, "public.events_2026_12", ordered[2].Table)
+}
+
+// restoreState is restoreTargetState for a source that renamed nothing; it reports whether the
+// state changed.
+func restoreState(t *testing.T, pipe *Pipeline, saved PipelineStateSnapshot, hasSaved bool, live *models.DatabaseSchema) bool {
+	t.Helper()
+
+	restored, err := restoreTargetState(pipe, saved, hasSaved, live)
+	require.NoError(t, err)
+	require.Empty(t, restored.renames.renames)
+
+	return restored.changed
 }
 
 func newFakeTargetConsumer(t *testing.T, cfg *models.MaskingConfig, schema *models.DatabaseSchema) (*Consumer, *fakeTargetExec) {
@@ -1347,6 +1423,15 @@ func TestIsPermanentErrorClassifiesSQLStatesAndConfigErrors(t *testing.T) {
 		{"unparsable start_lsn", fmt.Errorf("%w: parse start_lsn %q", ErrInvalidConfig, "zz"), true},
 		{"unparsable dsn", fmt.Errorf("connect target DB: %w", &pgconn.ParseConfigError{ConnString: "postgres://bad"}), true},
 		{"network error", errors.New("dial tcp 10.0.0.1:5432: connect: connection refused"), false},
+		{"publication that would break source writes", noReplicaIdentityError("dblab_cdc_pub", []string{"public.t"}), true},
+		{"target follows another slot", startError(ErrTargetFollowsAnotherSlot, "new_slot", "old_slot"), true},
+		{"slot the target has no record of", startError(ErrSlotNotRecorded, "taken_slot", ""), true},
+		{"masked rows that collide", rowWriteError(&pgconn.PgError{Code: "23505"}, "apply masked insert", "public.t"), true},
+		{"rename that cannot be followed", fmt.Errorf("%w: public.users", ErrRenameNotApplicable), true},
+		{"copy refused by row-level security", sourceReadError(&pgconn.PgError{Code: "42501",
+			Message: `query would be affected by row-level security policy for table "t"`}, "public.t"), true},
+		{"table gone before the copy locked it", sourceReadError(&pgconn.PgError{Code: "42P01"}, "public.t"), false},
+		{"column gone before the copy read it", sourceReadError(&pgconn.PgError{Code: "42703"}, "public.t"), false},
 	}
 
 	for _, tc := range cases {
@@ -1509,7 +1594,8 @@ func TestRunnerKeepsRetryingWhileAttemptsApplyChanges(t *testing.T) {
 }
 
 func TestIntrospectUniqueQueryReadsKeyColumnsOnly(t *testing.T) {
-	assert.Contains(t, introspectUniqueQuery, `on k.ord <= coalesce((to_jsonb(idx) ->> 'indnkeyatts')::int, idx.indnatts)`)
+	assert.Contains(t, introspectUniqueQuery,
+		`on k.ord <= coalesce((pg_catalog.to_jsonb(idx) ->> 'indnkeyatts')::int, idx.indnatts)`)
 	assert.Contains(t, introspectUniqueQuery, "idx.indpred is null")
 	assert.Contains(t, introspectUniqueQuery, "idx.indexprs is null")
 	assert.Contains(t, introspectUniqueQuery, "and idx.indisvalid")
@@ -1522,10 +1608,10 @@ func TestBuildTableMetaKeyNeedsNotNullUniqueColumns(t *testing.T) {
 	}
 
 	cases := []struct {
-		name         string
-		tbl          models.TableSchema
-		wantKey      []string
-		wantConflict []string
+		name       string
+		tbl        models.TableSchema
+		wantKey    []string
+		wantUnique []string
 	}{
 		{"primary key wins", models.TableSchema{Name: "t", PrimaryKey: []string{"id"}, Columns: cols,
 			UniqueConstraints: []models.UniqueConstraint{{Name: "a_serial", Columns: []string{"serial"}}}}, []string{"id"}, []string{"id"}},
@@ -1542,7 +1628,7 @@ func TestBuildTableMetaKeyNeedsNotNullUniqueColumns(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			meta := buildTableMeta(tc.tbl)
 			assert.Equal(t, tc.wantKey, meta.KeyCols)
-			assert.Equal(t, tc.wantConflict, meta.ConflictCols)
+			assert.Equal(t, tc.wantUnique, meta.UniqueCols)
 		})
 	}
 }
@@ -1562,7 +1648,7 @@ func TestResolveRowIdentityUsesTheKeyTheSourceSends(t *testing.T) {
 		{"default sends the primary key", 'd', []string{"id"}, withPK, []string{"id"}, false},
 		{"using index sends the index columns, not the primary key", 'i', []string{"serial"}, withPK, []string{"serial"}, false},
 		{"full with a usable key matches the key", 'f', []string{"id", "code", "prefs"}, withPK, []string{"id"}, false},
-		{"full without a usable key matches the whole row once", 'f', []string{"code", "prefs", "label"}, noKey, []string{"code", "label"}, true},
+		{"full without a usable key matches the whole row", 'f', []string{"code", "prefs"}, noKey, []string{"code", "prefs"}, true},
 		{"nothing sends no key", 'n', nil, withPK, []string{}, false},
 		{"default without a primary key sends no key", 'd', nil, noKey, []string{}, false},
 	}
@@ -1595,7 +1681,7 @@ func TestResolveWhereColumnsRefusesRowsItCannotIdentify(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cols, err := resolveWhereColumns(tc.identity, tc.row, nil, tc.singleRow)
+			cols, err := resolveWhereColumns(tc.identity, tc.row, tc.singleRow)
 			if tc.wantErr {
 				require.ErrorIs(t, err, ErrNoRowIdentity)
 				assert.True(t, isPermanentError(err))
@@ -1709,8 +1795,10 @@ func TestApplyUpdateAndDeleteMatchTheReplicaIdentity(t *testing.T) {
 			encodeRelation(2, "tags", 'f', []string{"code", "label"}, map[string]bool{"code": true, "label": true}),
 			append(binary.BigEndian.AppendUint32([]byte{'D'}, 2),
 				append([]byte{'O'}, encodeNullableTuple([]*string{nil, strPtr("a")})...)...),
-			`delete from "public"."tags" where ctid in (select ctid from "public"."tags" where "code" is null and "label" = $1 limit 1)`,
-			[]any{"a"},
+			`with dblab_match as (select tableoid, ctid from "public"."tags" where "code" is null and "label" = $1 and ` +
+				`pg_catalog.record_image_eq(row("code", "label"), row(null::text, $2::text)) limit 1) delete from "public"."tags" ` +
+				`as dblab_row using dblab_match where dblab_row.tableoid = dblab_match.tableoid and dblab_row.ctid = dblab_match.ctid`,
+			[]any{"a", "a"},
 		},
 	}
 
@@ -1718,6 +1806,7 @@ func TestApplyUpdateAndDeleteMatchTheReplicaIdentity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c, fake := newFakeTargetConsumer(t, &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, schema)
 			ctx := context.Background()
+			fake.answer = func(string, []any) [][]any { return [][]any{{"code", "text", ""}, {"label", "text", ""}} }
 
 			_, err := c.handleWALData(ctx, nil, pglogrepl.XLogData{WALData: tc.relation})
 			require.NoError(t, err)
@@ -2014,7 +2103,7 @@ func TestPipelineForgetsDroppedColumnsAndTables(t *testing.T) {
 
 	t.Run("on resume what the live source lacks is forgotten and a hold on it released", func(t *testing.T) {
 		pipe := newPipe(t, failClosed, users("id"))
-		released := restoreTargetState(pipe, PipelineStateSnapshot{
+		released := restoreState(t, pipe, PipelineStateSnapshot{
 			BaselineColumns: map[string]map[string]bool{"public.users": {"id": true, "token": true}, "public.legacy": {"id": true}},
 			DynamicRules:    map[string]map[string]models.MaskingRule{"public.users": {"note": {Transform: models.TransformRedact}}},
 			HeldPromotion:   true,
@@ -2049,7 +2138,7 @@ func TestRestoreTargetStateRestoresWheneverTheTargetHasOne(t *testing.T) {
 		pipe, err := NewPipeline(cfg, eng, live, nil, DDLCaptureModeEventTrigger)
 		require.NoError(t, err)
 
-		assert.False(t, restoreTargetState(pipe, saved, hasSaved, live))
+		assert.False(t, restoreState(t, pipe, saved, hasSaved, live))
 
 		_, hasRule := pipe.ExportState().DynamicRules["public.users"]["loyalty_note"]
 		assert.Equal(t, hasSaved, hasRule)
@@ -2067,6 +2156,7 @@ func TestResolveStartPointLeavesTheSlotAloneWhileHeld(t *testing.T) {
 	require.ErrorIs(t, err, ErrSnapshotPromotionHeld)
 	assert.False(t, created)
 	assert.False(t, runCopy)
+	assert.NoError(t, c.checkStartRefusal(context.Background(), c.pipeline), "a held start is not refused")
 }
 
 func TestHeldPipelineShowsHeldEvenWhenItsSlotIsMissing(t *testing.T) {
@@ -2164,6 +2254,71 @@ func TestRunnerStopEndsAFailedRun(t *testing.T) {
 	assert.Equal(t, "stopped", st.State)
 	assert.False(t, st.Running)
 	assert.Equal(t, "stopped", runner.Status().State)
+}
+
+func TestRunnerReportsStartingWhileAWorkerHasNoStateYet(t *testing.T) {
+	prepareEntered := make(chan struct{})
+	prepareResult := make(chan error)
+
+	runner := NewRunner(nil)
+	runner.reconnectInitial = time.Millisecond
+	runner.reconnectMax = time.Millisecond
+	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (cdcWorker, error) {
+		return &stubWorker{state: "stopped", prepareFn: func(ctx context.Context) error {
+			prepareEntered <- struct{}{}
+
+			select {
+			case err := <-prepareResult:
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}}, nil
+	}
+
+	st, err := runner.Start(ConsumerConfig{
+		SourceDSN: "postgres://src", TargetDSN: "postgres://dst",
+		MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, MaskingSalt: "s",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "starting", st.State)
+	assert.Equal(t, "starting", runner.Status().State)
+
+	<-prepareEntered
+	assert.Equal(t, "starting", runner.Status().State, "the first attempt prepares")
+
+	prepareResult <- errors.New("connect source control DB: connection refused")
+	<-prepareEntered
+	assert.Equal(t, "starting", runner.Status().State, "the retry prepares")
+
+	st, err = runner.Stop(context.Background(), TeardownOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "stopped", st.State)
+	assert.Equal(t, "stopped", runner.Status().State)
+}
+
+func TestConsumerStatusBeforeItStreams(t *testing.T) {
+	cases := []struct {
+		name, phase, lastError, want string
+	}{
+		{name: "never prepared", phase: "stopped", want: "stopped"},
+		{name: "prepare failed before the error is recorded", phase: "error", want: "error"},
+		{name: "error recorded", phase: "error", lastError: "connection refused", want: "error"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := NewConsumer(ConsumerConfig{
+				SourceDSN: "postgres://src", TargetDSN: "postgres://dst",
+				MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, MaskingSalt: "s",
+			}, nil)
+			require.NoError(t, err)
+
+			c.phase, c.lastError = tc.phase, tc.lastError
+
+			assert.Equal(t, tc.want, c.Status().State)
+		})
+	}
 }
 
 func TestMadeProgressCountsACompletedCopy(t *testing.T) {
@@ -2310,4 +2465,133 @@ func TestImportingAVanishedSnapshotIsRetried(t *testing.T) {
 	other := snapshotImportError("00000003-00000002-1", &pgconn.PgError{Code: "22P02", Message: "invalid input syntax"})
 	assert.NotErrorIs(t, other, errExportedSnapshotGone)
 	assert.True(t, isPermanentError(other))
+}
+
+func TestRunnerStopWithoutAConsumerCannotTearDown(t *testing.T) {
+	runner := NewRunner(nil)
+	runner.ReportNotStarted("not resumed")
+
+	for _, opts := range []TeardownOptions{{DropSlot: true}, {DropPublication: true}, {UninstallDDLTrigger: true}} {
+		st, err := runner.Stop(context.Background(), opts)
+		require.ErrorIs(t, err, ErrNoConsumer)
+		assert.Equal(t, "not resumed", st.LastError, "a refused stop changes nothing")
+	}
+
+	_, err := runner.Stop(context.Background(), TeardownOptions{})
+	require.NoError(t, err)
+}
+
+func TestConfiguredRulesReplaceDynamicOnes(t *testing.T) {
+	live := &models.DatabaseSchema{Tables: []models.TableSchema{
+		{Schema: "public", Name: "owners", Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}}},
+		{Schema: "public", Name: "users", Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"},
+			{Name: "owner_id", DataType: "bigint"}}},
+	}}
+	ownerKey := models.MaskingRule{Table: "public.owners", Column: "id", Transform: models.TransformDeterministicFKHash, FKGroup: "own"}
+	saved := PipelineStateSnapshot{
+		PerTableInheritance: true,
+		BaselineColumns:     map[string]map[string]bool{"public.owners": {"id": true}, "public.users": {"id": true}},
+		DynamicRules: map[string]map[string]models.MaskingRule{"public.users": {
+			"owner_id": {Table: "public.users", Column: "owner_id", Transform: models.TransformSaltedHash},
+		}},
+	}
+	start := func(t *testing.T, saved PipelineStateSnapshot, rules ...models.MaskingRule) (*Pipeline, bool) {
+		t.Helper()
+
+		cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT", Rules: append([]models.MaskingRule{ownerKey}, rules...)}
+		eng, err := masking.NewEngine(cfg, "refine-salt")
+		require.NoError(t, err)
+		pipe, err := NewPipeline(cfg, eng, live, nil, DDLCaptureModeEventTrigger)
+		require.NoError(t, err)
+
+		return pipe, restoreState(t, pipe, saved, true, live)
+	}
+	masked := func(t *testing.T, pipe *Pipeline, table, column string, value any) (any, bool) {
+		t.Helper()
+
+		res, err := pipe.ProcessCDCEvent(CDCEvent{Operation: OpInsert, Table: table, NewRow: map[string]any{column: value}})
+		require.NoError(t, err)
+		got, ok := res.MaskedNewRow[column]
+
+		return got, ok
+	}
+	column := func(transform string) models.MaskingRule {
+		return models.MaskingRule{Table: "public.users", Column: "owner_id", Transform: transform, FKGroup: "own"}
+	}
+
+	cases := []struct {
+		transform string
+		want      any
+		dropped   bool
+	}{
+		{transform: models.TransformDropColumn, dropped: true},
+		{transform: models.TransformNullify},
+		{transform: models.TransformRedact, want: "[REDACTED]"},
+		{transform: models.TransformDeterministicFKHash},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.transform, func(t *testing.T) {
+			pipe, changed := start(t, saved, column(tc.transform))
+			got, present := masked(t, pipe, "public.users", "owner_id", "7")
+
+			want := tc.want
+			if tc.transform == models.TransformDeterministicFKHash {
+				want, _ = masked(t, pipe, "public.owners", "id", "7")
+			}
+
+			assert.Equal(t, !tc.dropped, present)
+			assert.Equal(t, want, got)
+			assert.True(t, changed, "the state without the dynamic rule has to be saved")
+			assert.Empty(t, pipe.ExportState().DynamicRules["public.users"])
+			assert.NotContains(t, pipe.ExportState().BaselineColumns["public.users"], "owner_id")
+
+			removed, _ := start(t, pipe.ExportState())
+			after, _ := masked(t, removed, "public.users", "owner_id", "7")
+			assert.NotEqual(t, "7", after, "without the configured rule the column is new again, not raw")
+		})
+	}
+}
+
+func TestATableWhoseDynamicRulesAreAllConfiguredNowStaysKnown(t *testing.T) {
+	live := &models.DatabaseSchema{Tables: []models.TableSchema{
+		{Schema: "public", Name: "added", Columns: []models.ColumnSchema{{Name: "remark", DataType: "text"}}},
+	}}
+	cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT", NewColumnPolicy: models.NewColumnPolicyFailClosed,
+		Rules: []models.MaskingRule{redactRule("public.added", "remark")}}
+	eng, err := masking.NewEngine(cfg, "known-salt")
+	require.NoError(t, err)
+	pipe, err := NewPipeline(cfg, eng, live, nil, DDLCaptureModeEventTrigger)
+	require.NoError(t, err)
+
+	restoreState(t, pipe, PipelineStateSnapshot{PerTableInheritance: true,
+		DynamicRules: map[string]map[string]models.MaskingRule{"public.added": {
+			"remark": {Table: "public.added", Column: "remark", Transform: models.TransformSaltedHash}}},
+	}, true, live)
+	res, err := pipe.ProcessCDCEvent(CDCEvent{Operation: OpInsert, Table: "public.added",
+		NewRow: map[string]any{"remark": "raw"}})
+
+	require.NoError(t, err)
+	assert.Equal(t, "[REDACTED]", res.MaskedNewRow["remark"])
+}
+
+func TestConfiguredRuleOfAPartitionWinsOverADynamicRuleOfItsRoot(t *testing.T) {
+	columns := []models.ColumnSchema{{Name: "id", DataType: "bigint"}}
+	live := &models.DatabaseSchema{Tables: []models.TableSchema{
+		{Schema: "public", Name: "events", IsPartitioned: true, Columns: columns},
+		{Schema: "public", Name: "events_1", IsPartition: true, ParentTable: "public.events", Columns: columns},
+	}}
+	cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT",
+		Rules: []models.MaskingRule{redactRule("public.events_1", "remark")}}
+	eng, err := masking.NewEngine(cfg, "leaf-salt")
+	require.NoError(t, err)
+	pipe, err := NewPipeline(cfg, eng, live, nil, DDLCaptureModeEventTrigger)
+	require.NoError(t, err)
+
+	for _, table := range []string{"public.events", "public.events_1"} {
+		res, err := pipe.ProcessCDCEvent(CDCEvent{Operation: OpInsert, Table: table, NewRow: map[string]any{"remark": "raw"}})
+		require.NoError(t, err)
+		assert.NotEqual(t, "raw", res.MaskedNewRow["remark"])
+		assert.Equal(t, table == "public.events_1", res.MaskedNewRow["remark"] == "[REDACTED]", table)
+	}
 }

@@ -417,6 +417,10 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.rejectHeldPromotion(w, clone.Snapshot.Pool) {
+		return
+	}
+
 	fsm, err := s.pm.GetFSManager(clone.Snapshot.Pool)
 
 	if err != nil {

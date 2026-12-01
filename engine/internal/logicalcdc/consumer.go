@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -69,6 +70,10 @@ var ErrCopyNeedsNewSlot = errors.New(
 // one row on the target; retrying cannot fix it.
 var ErrNoRowIdentity = errors.New("replica identity cannot identify the target row")
 
+// ErrKeyCollision is returned when a masked row cannot be written because the target already has a
+// row with the same unique value; retrying cannot fix it.
+var ErrKeyCollision = errors.New("a masked row collides with a row on the target")
+
 // ErrSubsettingNotSupported is returned when a row-filtering subsetting mode is requested
 // with continuous logical CDC.
 var ErrSubsettingNotSupported = errors.New(
@@ -83,6 +88,10 @@ type TeardownOptions struct {
 	DropSlot            bool
 	DropPublication     bool
 	UninstallDDLTrigger bool
+}
+
+func (o TeardownOptions) requested() bool {
+	return o.DropSlot || o.DropPublication || o.UninstallDDLTrigger
 }
 
 // ConsumerConfig configures a production PostgreSQL pgoutput logical replication consumer
@@ -211,9 +220,17 @@ type Consumer struct {
 	schemaByQN   map[string]models.TableSchema
 	txEventCnt   int64
 	txDivergence map[string]tableDivergence
+	// announced is the relation of a RelationMessage no row change has followed yet.
+	announced uint32
+	// txRenames are the renames applied in the open transaction of the stream.
+	txRenames [][]tableRename
+	// hasChildren is set with schemaByQN when one of its tables is a classic inheritance child.
+	hasChildren bool
 
 	// truncateBeforeCopy is set by resolveStartPoint and read by runInitialCopy, both in Prepare.
 	truncateBeforeCopy bool
+	// slotUnrecorded is set when decideStart refuses a start and read by Teardown.
+	slotUnrecorded bool
 
 	mu                   sync.RWMutex
 	phase                string
@@ -228,6 +245,7 @@ type Consumer struct {
 	ddlEventsSeen        int64
 	lastEventAt          *time.Time
 	lastError            string
+	unidentifiedTables   []string
 }
 
 // NewConsumer constructs a Consumer backed by tracker.
@@ -290,7 +308,9 @@ func (c *Consumer) Pipeline() *Pipeline {
 
 // Prepare connects to source and target PostgreSQL, ensures _dblab_cdc state tables, restores
 // any persisted dynamic masking rules and fail_closed holds, configures publication/slot/DDL
-// capture, and optionally executes the consistent FK-ordered masked initial copy.
+// capture, and optionally executes the consistent FK-ordered masked initial copy. A start the slot
+// record or the publication refuses returns before the target follows what the source renamed and
+// before the restored state is saved; a held start still does both.
 func (c *Consumer) Prepare(ctx context.Context) error {
 	c.setPhase("initial_copy")
 
@@ -347,6 +367,11 @@ func (c *Consumer) Prepare(ctx context.Context) error {
 
 	c.indexSchema(schema)
 
+	sourceID, err := c.sourceIdentity(ctx)
+	if err != nil {
+		return err
+	}
+
 	effectiveDDLMode := c.configureDDLCapture(ctx)
 
 	c.mu.Lock()
@@ -358,6 +383,13 @@ func (c *Consumer) Prepare(ctx context.Context) error {
 		return fmt.Errorf("create masking pipeline: %w", err)
 	}
 
+	pipe.sourceID = sourceID
+
+	// refused before the state, the publication and the slot are touched.
+	if err := c.checkHierarchy(ctx); err != nil {
+		return err
+	}
+
 	// the masking state belongs to the target, not to the slot: force_resync and a new slot name
 	// reset only the replication position, so the state is restored whenever the target has one.
 	savedState, hasSavedState, err := loadMaskingState(ctx, c.targetConn)
@@ -365,10 +397,27 @@ func (c *Consumer) Prepare(ctx context.Context) error {
 		return err
 	}
 
-	if restoreTargetState(pipe, savedState, hasSavedState, schema) {
-		if err := saveMaskingState(ctx, c.targetConn, pipe.ExportState()); err != nil {
+	restored, err := restoreTargetState(pipe, savedState, hasSavedState, schema)
+	if err != nil {
+		return err
+	}
+
+	// a start the slot record or the publication refuses leaves the target as it was: nothing on it
+	// is renamed and the restored masking state is not saved.
+	if err := c.checkStartRefusal(ctx, pipe); err != nil {
+		return err
+	}
+
+	if c.cfg.CreatePublication {
+		if err := c.ensurePublication(ctx); err != nil {
 			return err
 		}
+	}
+
+	c.checkReplicaIdentity(ctx)
+
+	if err := c.persistRestoredState(ctx, pipe, restored); err != nil {
+		return err
 	}
 
 	divergence, err := loadDivergence(ctx, c.targetConn)
@@ -380,14 +429,9 @@ func (c *Consumer) Prepare(ctx context.Context) error {
 	c.divergence = divergence
 	c.mu.Unlock()
 
+	// the pipeline is the consumer's only once the target follows it: ApproveColumn saves its state.
 	c.pipeline = pipe
 	c.tracker.AttachPipeline(pipe)
-
-	if c.cfg.CreatePublication {
-		if err := c.ensurePublication(ctx); err != nil {
-			return err
-		}
-	}
 
 	startLSN, snapshotName, slotCreated, runCopy, err := c.resolveStartPoint(ctx)
 	if errors.Is(err, ErrSnapshotPromotionHeld) {
@@ -420,9 +464,9 @@ func (c *Consumer) Prepare(ctx context.Context) error {
 		return nil
 	}
 
-	// on resume, add the tables and columns the target lacks (offline DDL, or DDL held earlier and
-	// approved since) before WAL replay; differences that are not additive are only reported.
-	if hasSavedState && !c.cfg.ForceResync {
+	// without a copy, add the tables and columns the target lacks (offline DDL, or DDL held earlier
+	// and approved since) before WAL replay; differences that are not additive are only reported.
+	if hasSavedState {
 		targetSchema, tgtErr := IntrospectSchema(ctx, c.targetConn)
 		if tgtErr != nil {
 			return fmt.Errorf("introspect target schema for resume reconciliation: %w", tgtErr)
@@ -436,6 +480,10 @@ func (c *Consumer) Prepare(ctx context.Context) error {
 				c.appliedLSN = startLSN
 				c.flushedLSN = startLSN
 				c.mu.Unlock()
+
+				if err := c.recordNewSlot(ctx, createdSlot, startLSN); err != nil {
+					return err
+				}
 
 				_ = c.pollSlotLagOnce(ctx)
 				cleanupOnFail = false
@@ -458,6 +506,10 @@ func (c *Consumer) Prepare(ctx context.Context) error {
 		c.appliedLSN = startLSN
 		c.flushedLSN = startLSN
 		c.mu.Unlock()
+	}
+
+	if err := c.recordNewSlot(ctx, createdSlot, startLSN); err != nil {
+		return err
 	}
 
 	_ = c.pollSlotLagOnce(ctx)
@@ -591,47 +643,108 @@ func (c *Consumer) holdAtStart(ctx context.Context) {
 	c.mu.Unlock()
 }
 
+// restoredState is what restoring the masking state of the target changed.
+type restoredState struct {
+	// changed reports a state that differs from the stored one and must be persisted: entries were
+	// forgotten or renewed, a hold was released, identities were recorded for the first time, or a
+	// dynamic rule gave way to a configured one.
+	changed bool
+	// renames are what the source renamed while CDC was down; the target has to follow them in the
+	// transaction that persists the state.
+	renames appliedRenames
+}
+
 // restoreTargetState restores the target's masking state into pipe whenever the target has one,
 // whatever force_resync or slot_name the start uses: those reset only the replication position.
-// The state is then reconciled with the live source schema (Pipeline.ReconcileWithSource). It
-// reports whether the state differs from the stored one and must be persisted: entries were
-// forgotten or renewed, a hold was released, or identities were recorded for the first time.
-func restoreTargetState(pipe *Pipeline, saved PipelineStateSnapshot, hasSaved bool, live *models.DatabaseSchema) bool {
+// The state then follows what the source renamed (Pipeline.applyRenames) and is reconciled with the
+// live source schema (Pipeline.ReconcileWithSource).
+func restoreTargetState(
+	pipe *Pipeline,
+	saved PipelineStateSnapshot,
+	hasSaved bool,
+	live *models.DatabaseSchema,
+) (restoredState, error) {
 	if !hasSaved {
-		return false
+		return restoredState{}, nil
 	}
 
 	pipe.RestoreState(saved)
+
+	renames, err := pipe.applyRenames(live)
+	if err != nil {
+		return restoredState{}, err
+	}
+
 	changed := pipe.ReconcileWithSource(live)
 	current := pipe.ExportState()
 
-	return changed || saved.HeldPromotion != current.HeldPromotion || !sameIdentities(saved.Identities, current.Identities)
+	changed = changed || saved.HeldPromotion != current.HeldPromotion || !sameIdentities(saved.Identities, current.Identities) ||
+		!sameDynamicColumns(saved.DynamicRules, current.DynamicRules)
+
+	return restoredState{changed: changed, renames: renames}, nil
+}
+
+func sameDynamicColumns(a, b map[string]map[string]models.MaskingRule) bool {
+	return maps.EqualFunc(a, b, func(x, y map[string]models.MaskingRule) bool {
+		return maps.EqualFunc(x, y, func(models.MaskingRule, models.MaskingRule) bool { return true })
+	})
 }
 
 func sameIdentities(a, b map[string]TableIdentity) bool {
-	return maps.EqualFunc(a, b, func(x, y TableIdentity) bool { return x.OID == y.OID && maps.Equal(x.Columns, y.Columns) })
+	return maps.EqualFunc(a, b, func(x, y TableIdentity) bool {
+		return x.OID == y.OID && maps.Equal(x.Columns, y.Columns) && slices.Equal(x.Parents, y.Parents)
+	})
 }
 
 // Teardown optionally drops the replication slot, drops the publication, and uninstalls
-// the pure-SQL DDL event triggers on the source database.
+// the pure-SQL DDL event triggers on the source database. It tears down nothing when asked to drop
+// a slot the start refused because the target has no record of it.
 func (c *Consumer) Teardown(ctx context.Context, opts TeardownOptions) error {
-	if !opts.DropSlot && !opts.DropPublication && !opts.UninstallDDLTrigger {
-		return nil
+	if opts.DropSlot && c.slotUnrecorded {
+		return fmt.Errorf("nothing is torn down, slot %q is not dropped: %w; drop it on the source if it is yours, "+
+			"and stop again without drop_slot", c.cfg.SlotName, ErrSlotNotRecorded)
 	}
 
+	return teardownSource(ctx, c.sourceConnCfg, c.cfg.SlotName, c.cfg.PublicationName, opts)
+}
+
+// TeardownSource performs a requested teardown on the source without a consumer, for a pipeline an
+// earlier engine process started. Only the source connection, slot and publication of cfg are used.
+func TeardownSource(ctx context.Context, cfg ConsumerConfig, opts TeardownOptions) error {
+	if strings.TrimSpace(cfg.SourceDSN) == "" {
+		return fmt.Errorf("%w: source_dsn is required", ErrInvalidConfig)
+	}
+
+	if err := validatePasswordEnvNames(cfg); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+
+	c := cfg.withDefaults()
+
+	connCfg, err := resolveConnConfig(connSideSource, c.SourceDSN, connRefs{
+		passwordEnv: c.SourcePasswordEnv, sslPasswordEnv: c.SourceSSLPasswordEnv,
+	})
+	if err != nil {
+		return err
+	}
+
+	return teardownSource(ctx, connCfg, c.SlotName, c.PublicationName, opts)
+}
+
+// teardownSource removes from the source what opts names; what is already gone counts as removed.
+func teardownSource(ctx context.Context, connCfg *pgx.ConnConfig, slot, publication string, opts TeardownOptions) error {
 	var errs []string
 
 	if opts.DropSlot {
-		rConn, err := pgconn.ConnectConfig(ctx, replicationConfig(c.sourceConnCfg))
+		rConn, err := pgconn.ConnectConfig(ctx, replicationConfig(connCfg))
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("connect replication for slot drop: %v", err))
 		}
 
 		if err == nil {
-			if dropErr := pglogrepl.DropReplicationSlot(
-				ctx, rConn, c.cfg.SlotName, pglogrepl.DropReplicationSlotOptions{Wait: false},
-			); dropErr != nil {
-				errs = append(errs, fmt.Sprintf("drop slot %q: %v", c.cfg.SlotName, dropErr))
+			dropErr := pglogrepl.DropReplicationSlot(ctx, rConn, slot, pglogrepl.DropReplicationSlotOptions{Wait: false})
+			if dropErr != nil && !isUndefinedObject(dropErr) {
+				errs = append(errs, fmt.Sprintf("drop slot %q: %v", slot, dropErr))
 			}
 
 			_ = rConn.Close(ctx)
@@ -639,16 +752,16 @@ func (c *Consumer) Teardown(ctx context.Context, opts TeardownOptions) error {
 	}
 
 	if opts.DropPublication || opts.UninstallDDLTrigger {
-		sConn, err := pgx.ConnectConfig(ctx, c.sourceConnCfg.Copy())
+		sConn, err := pgx.ConnectConfig(ctx, connCfg.Copy())
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("connect source for teardown: %v", err))
 		}
 
 		if err == nil {
 			if opts.DropPublication {
-				stmt := fmt.Sprintf("drop publication if exists %s", quoteIdent(c.cfg.PublicationName))
+				stmt := fmt.Sprintf("drop publication if exists %s", quoteIdent(publication))
 				if _, execErr := sConn.Exec(ctx, stmt); execErr != nil {
-					errs = append(errs, fmt.Sprintf("drop publication %q: %v", c.cfg.PublicationName, execErr))
+					errs = append(errs, fmt.Sprintf("drop publication %q: %v", publication, execErr))
 				}
 			}
 
@@ -696,6 +809,10 @@ func (c *Consumer) Status() models.CDCStatus {
 
 	applyDivergence(&st, c.divergence)
 
+	if len(c.unidentifiedTables) > 0 {
+		st.Alerts = append(st.Alerts, replicaIdentityAlert(c.cfg.PublicationName, c.unidentifiedTables))
+	}
+
 	// a hold is what a held pipeline shows, even when its slot is missing: it does not stream.
 	switch {
 	case st.HeldPromotion || c.phase == cdcStateHeld:
@@ -709,13 +826,31 @@ func (c *Consumer) Status() models.CDCStatus {
 		st.State = lagState
 	case c.running:
 		st.State = cdcStateStreaming
-	case c.lastError != "":
+	case c.lastError != "" || c.phase == cdcStateError:
 		st.State = cdcStateError
 	default:
 		st.State = cdcStateStopped
 	}
 
 	return st
+}
+
+// persistRestoredState saves a restored masking state that changed. What the source renamed while
+// CDC was down is renamed on the target in the same transaction.
+func (c *Consumer) persistRestoredState(ctx context.Context, pipe *Pipeline, restored restoredState) error {
+	if len(restored.renames.renames) > 0 {
+		for _, warning := range restored.renames.warnings {
+			c.recordWarning(warning)
+		}
+
+		return c.commitRenames(ctx, pipe, nil, restored.renames.renames)
+	}
+
+	if !restored.changed {
+		return nil
+	}
+
+	return saveMaskingState(ctx, c.targetConn, pipe.ExportState())
 }
 
 // applyDivergence reports the persisted divergence of the target: rows_not_found is the total,
@@ -797,17 +932,20 @@ func (c *Consumer) indexSchema(schema *models.DatabaseSchema) {
 
 	metas := make(map[string]tableMeta, len(schema.Tables))
 	byQN := make(map[string]models.TableSchema, len(schema.Tables))
+	hasChildren := false
 
 	for _, t := range schema.Tables {
 		qn := t.QualifiedName()
 		metas[qn] = buildTableMeta(t)
 		byQN[qn] = t
+		hasChildren = hasChildren || (!t.IsPartition && len(t.InheritsFrom) > 0)
 	}
 
 	// the index is the source schema as last read, so a table dropped since is no longer in it.
 	c.mu.Lock()
 	c.tableMetas = metas
 	c.schemaByQN = byQN
+	c.hasChildren = hasChildren
 	c.mu.Unlock()
 }
 

@@ -67,6 +67,15 @@ type PipelineStateSnapshot struct {
 	PolicySHA       string                                   `json:"policy_sha"`
 	Identities      map[string]TableIdentity                 `json:"identities,omitempty"`
 	RecreatedTables []string                                 `json:"recreated_tables,omitempty"`
+	// PerTableInheritance marks a state that keys every classic inheritance child by itself. A state
+	// without it keeps one entry for a whole tree (Pipeline.splitInheritanceStateLocked).
+	PerTableInheritance bool `json:"per_table_inheritance,omitempty"`
+	// SourceTables are the source tables the target follows, by oid.
+	SourceTables map[uint32]SourceTable `json:"source_tables,omitempty"`
+	// SourceID names the source database the oids of SourceTables belong to.
+	SourceID string `json:"source_id,omitempty"`
+	// HashScopes keys the deterministic values of renamed columns on their former names.
+	HashScopes map[string]map[string]masking.ColumnScope `json:"hash_scopes,omitempty"`
 }
 
 // Pipeline is the single production-boundary masking pipeline shared by BOTH initial copy
@@ -84,6 +93,9 @@ type Pipeline struct {
 	dynamicRules   map[string]map[string]models.MaskingRule
 	heldColumns    map[string]map[string]bool
 	identities     map[string]TableIdentity
+	sourceTables   map[uint32]SourceTable
+	sourceID       string
+	hashScopes     map[string]map[string]masking.ColumnScope
 	recreated      map[string]bool
 	pendingResync  map[string]bool
 	heldPromotion  bool
@@ -125,6 +137,11 @@ func NewPipeline(
 	if schema != nil {
 		for _, tbl := range schema.Tables {
 			qn := engine.ResolveRootTable(tbl.QualifiedName())
+			// a table excluded through a parent has no baseline: once out of that tree its columns are new.
+			if engine.IsExcludedByAncestor(qn) {
+				continue
+			}
+
 			if knownCols[qn] == nil {
 				knownCols[qn] = make(map[string]bool, len(tbl.Columns))
 			}
@@ -145,6 +162,7 @@ func NewPipeline(
 		dynamicRules:   make(map[string]map[string]models.MaskingRule),
 		heldColumns:    make(map[string]map[string]bool),
 		identities:     make(map[string]TableIdentity),
+		hashScopes:     make(map[string]map[string]masking.ColumnScope),
 		recreated:      make(map[string]bool),
 		pendingResync:  make(map[string]bool),
 		provenance: &models.MaskingProvenance{
@@ -157,6 +175,8 @@ func NewPipeline(
 	}
 
 	p.recordIdentitiesLocked(schema)
+	p.recordSourceTablesLocked(schema)
+	engine.SetHashScopes(p.hashScopes)
 
 	return p, nil
 }
@@ -168,6 +188,8 @@ func (p *Pipeline) ExportState() PipelineStateSnapshot {
 	defer p.mu.RUnlock()
 
 	snap := PipelineStateSnapshot{
+		PerTableInheritance: true,
+
 		BaselineColumns: make(map[string]map[string]bool, len(p.knownColumns)),
 		DynamicRules:    make(map[string]map[string]models.MaskingRule, len(p.dynamicRules)),
 		HeldPromotion:   p.heldPromotion,
@@ -175,6 +197,9 @@ func (p *Pipeline) ExportState() PipelineStateSnapshot {
 		HoldReasons:     append([]string(nil), p.holdReasons...),
 		Identities:      copyIdentities(p.identities, func(t string) string { return t }),
 		RecreatedTables: sortedSet(p.recreated),
+		SourceTables:    cloneSourceTables(p.sourceTables),
+		SourceID:        p.sourceID,
+		HashScopes:      cloneScopes(p.hashScopes),
 	}
 
 	if p.provenance != nil {
@@ -217,6 +242,10 @@ func (p *Pipeline) RestoreState(snap PipelineStateSnapshot) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if !snap.PerTableInheritance {
+		snap = p.splitInheritanceStateLocked(snap)
+	}
+
 	restoredKnown := make(map[string]map[string]bool, len(snap.BaselineColumns))
 
 	for tbl, cols := range snap.BaselineColumns {
@@ -238,15 +267,22 @@ func (p *Pipeline) RestoreState(snap PipelineStateSnapshot) {
 
 	for tbl, rules := range snap.DynamicRules {
 		qn := p.engine.ResolveRootTable(tbl)
-		if restoredDyn[qn] == nil {
-			restoredDyn[qn] = make(map[string]models.MaskingRule, len(rules))
-		}
 
 		for c, r := range rules {
 			colLower := strings.ToLower(strings.TrimSpace(c))
 			// Never keep an auto-obfuscated column in baseline knownColumns without a rule.
 			if p.knownColumns[qn] != nil {
 				delete(p.knownColumns[qn], colLower)
+			}
+
+			// a configured rule replaces the dynamic one, which is not kept in the state.
+			if _, configured := p.engine.RuleFor(qn, colLower); configured {
+				p.keepTableKnownLocked(qn)
+				continue
+			}
+
+			if restoredDyn[qn] == nil {
+				restoredDyn[qn] = make(map[string]models.MaskingRule, len(rules))
 			}
 
 			restoredDyn[qn][colLower] = r
@@ -270,14 +306,10 @@ func (p *Pipeline) RestoreState(snap PipelineStateSnapshot) {
 
 			colLower := strings.ToLower(strings.TrimSpace(c))
 
-			// if a GitOps masking PR added an explicit rule for this column, release its hold.
+			// a configured rule releases the hold without putting the column into the baseline: once the
+			// rule is removed the column goes through new_column_policy again.
 			if _, hasRule := p.engine.RuleFor(qn, colLower); hasRule {
-				if p.knownColumns[qn] == nil {
-					p.knownColumns[qn] = make(map[string]bool)
-				}
-
-				p.knownColumns[qn][colLower] = true
-
+				p.keepTableKnownLocked(qn)
 				continue
 			}
 
@@ -300,6 +332,18 @@ func (p *Pipeline) RestoreState(snap PipelineStateSnapshot) {
 	}
 
 	p.identities = copyIdentities(snap.Identities, p.engine.ResolveRootTable)
+
+	switch {
+	// the oids of another database say nothing about these tables, so the live ones stand.
+	case snap.SourceID != "" && p.sourceID != "" && snap.SourceID != p.sourceID:
+	case len(snap.SourceTables) > 0:
+		p.sourceTables = cloneSourceTables(snap.SourceTables)
+	case len(snap.Identities) > 0:
+		p.sourceTables = sourceTablesFromIdentities(snap.Identities)
+	}
+
+	p.hashScopes = cloneScopes(snap.HashScopes)
+	p.engine.SetHashScopes(p.hashScopes)
 
 	p.recreated = make(map[string]bool, len(snap.RecreatedTables))
 	for _, tbl := range snap.RecreatedTables {
@@ -516,6 +560,8 @@ func (p *Pipeline) HandleSchemaSnapshot(
 
 	p.knownSchema = currSchema
 	p.recordIdentitiesLocked(currSchema)
+	p.recordSourceTablesLocked(currSchema)
+	p.engine.SetHashScopes(p.hashScopes)
 
 	return diff, drifts, nil
 }
@@ -594,6 +640,8 @@ func (p *Pipeline) ReconcileWithSource(live *models.DatabaseSchema) bool {
 	p.releaseEmptyHoldLocked(hadHeld)
 	p.applyNewColumnPolicyLocked(renewed)
 	p.recordIdentitiesLocked(live)
+	p.recordSourceTablesLocked(live)
+	p.engine.SetHashScopes(p.hashScopes)
 
 	return changed
 }
@@ -635,12 +683,14 @@ func (p *Pipeline) forgetTableLocked(table string) {
 	delete(p.knownColumns, table)
 	delete(p.dynamicRules, table)
 	delete(p.heldColumns, table)
+	delete(p.hashScopes, table)
 }
 
 func (p *Pipeline) forgetColumnLocked(table, col string) {
 	delete(p.knownColumns[table], col)
 	delete(p.dynamicRules[table], col)
 	delete(p.heldColumns[table], col)
+	delete(p.hashScopes[table], col)
 
 	if len(p.heldColumns[table]) == 0 {
 		delete(p.heldColumns, table)
@@ -666,13 +716,9 @@ func (p *Pipeline) applyNewColumnPolicyLocked(newCols []NewColumnChange) []*mask
 		tableKey := p.engine.ResolveRootTable(nc.Table)
 		colLower := strings.ToLower(strings.TrimSpace(nc.Column.Name))
 
+		// a configured rule does not put a column into the baseline: without the rule it is new again.
 		if _, hasRule := p.engine.RuleFor(tableKey, colLower); hasRule {
-			if p.knownColumns[tableKey] == nil {
-				p.knownColumns[tableKey] = make(map[string]bool)
-			}
-
-			p.knownColumns[tableKey][colLower] = true
-
+			p.keepTableKnownLocked(tableKey)
 			continue
 		}
 
@@ -782,6 +828,11 @@ func (p *Pipeline) maskRowWithDriftPolicy(
 			continue
 		}
 
+		// a configured rule wins over a dynamic one, and TransformRow has applied it.
+		if _, configured := p.engine.RuleFor(qn, colLower); configured {
+			continue
+		}
+
 		if rule.Transform == models.TransformDropColumn {
 			delete(masked, col)
 			continue
@@ -826,7 +877,7 @@ func (p *Pipeline) evaluateRowDrift(
 
 		for _, col := range keys {
 			colLower := strings.ToLower(col)
-			if _, ok := p.engine.RuleFor(tableKey, colLower); ok {
+			if _, ok := p.engine.RuleFor(qn, colLower); ok {
 				continue
 			}
 
@@ -852,11 +903,7 @@ func (p *Pipeline) evaluateRowDrift(
 	for _, col := range keys {
 		colLower := strings.ToLower(col)
 
-		if _, ok := p.engine.RuleFor(tableKey, colLower); ok {
-			if tableKnown {
-				knownCols[colLower] = true
-			}
-
+		if _, ok := p.engine.RuleFor(qn, colLower); ok {
 			continue
 		}
 
@@ -900,6 +947,14 @@ func (p *Pipeline) evaluateRowDrift(
 	}
 
 	return drifts, dynRules, held
+}
+
+// keepTableKnownLocked gives table a baseline entry without columns when it has none, so it does
+// not count as an unknown table.
+func (p *Pipeline) keepTableKnownLocked(table string) {
+	if p.knownColumns[table] == nil {
+		p.knownColumns[table] = make(map[string]bool)
+	}
 }
 
 func (p *Pipeline) recordHeldColumnLocked(tableKey, colLower string) {
@@ -953,6 +1008,15 @@ func (p *Pipeline) recordHoldReasonLocked(reason string) {
 	}
 
 	p.holdReasons = append(p.holdReasons, trimmed)
+}
+
+func cloneScopes(scopes map[string]map[string]masking.ColumnScope) map[string]map[string]masking.ColumnScope {
+	out := make(map[string]map[string]masking.ColumnScope, len(scopes))
+	for table, columns := range scopes {
+		out[table] = maps.Clone(columns)
+	}
+
+	return out
 }
 
 func inferColumnSchema(name string, val any) models.ColumnSchema {

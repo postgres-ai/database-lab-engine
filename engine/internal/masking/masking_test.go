@@ -1008,3 +1008,206 @@ func TestSecurity_M7_FailClosedRejectsUncoveredColumns(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, reportOK.Valid, "expected valid report when all columns are covered or excluded: %+v", reportOK.Errors)
 }
+
+func TestSchemaQualifiedCitextIsMaskedAsText(t *testing.T) {
+	eng, err := NewEngine(&models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, "citext-salt")
+	require.NoError(t, err)
+
+	for _, dataType := range []string{"citext", "public.citext", `"Ext".citext`} {
+		t.Run(dataType, func(t *testing.T) {
+			got := eng.AutoObfuscateTypedValue("public.users", "alias", dataType, "raw-alias")
+			assert.Contains(t, got, "obf_")
+
+			rule := recommendRuleForColumn("public.users", models.ColumnSchema{Name: "alias", DataType: dataType})
+			assert.Equal(t, models.TransformSaltedHash, rule.Transform)
+		})
+	}
+}
+
+func TestRulesAndExclusionsReachEveryTableBelow(t *testing.T) {
+	rule := func(table, column, transform string) models.MaskingRule {
+		return models.MaskingRule{Table: table, Column: column, Transform: transform}
+	}
+	cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT", Rules: []models.MaskingRule{
+		rule("public.people", "email", models.TransformRedact),
+		rule("public.staff", "email", models.TransformNullify),
+		rule("public.staff", "dept", models.TransformDropColumn),
+		rule("public.contacts", "phone", models.TransformRedact),
+		rule("public.other", "email", models.TransformRedact),
+		rule("public.audit", "", models.TransformExcludeTable),
+	}}
+	eng, err := NewEngine(cfg, "tree-salt")
+	require.NoError(t, err)
+
+	table := func(name string, parents ...string) models.TableSchema {
+		return models.TableSchema{Schema: "public", Name: name, InheritsFrom: parents}
+	}
+	part := models.TableSchema{Schema: "public", Name: "events_leaf", IsPartition: true, ParentTable: "public.events",
+		InheritsFrom: []string{"public.events_mid"}}
+	eng.SetSchema(&models.DatabaseSchema{Tables: []models.TableSchema{
+		table("people"), table("contacts"), table("other"), table("logs"), table("staff", "public.people"),
+		table("admins", "public.staff", "public.contacts"), table("both", "public.people", "public.other"),
+		table("audit", "public.logs"), table("audit_deep", "public.audit"), table("events_mid", "public.events"), part,
+	}})
+
+	assert.Equal(t, []string{"public.staff", "public.contacts", "public.people"}, eng.Ancestors("public.admins"))
+	assert.Equal(t, "public.admins", eng.ResolveRootTable("public.admins"), "an inheritance child is its own table")
+	assert.Equal(t, "public.events", eng.ResolveRootTable("public.events_leaf"))
+	assert.Equal(t, []string{"public.events_mid", "public.events"}, eng.Ancestors("public.events_leaf"))
+
+	cases := []struct {
+		table, column, want string
+		conflicts           []string
+	}{
+		{table: "public.admins", column: "email", want: models.TransformNullify},
+		{table: "public.admins", column: "dept", want: models.TransformDropColumn},
+		{table: "public.admins", column: "phone", want: models.TransformRedact},
+		{table: "public.staff", column: "email", want: models.TransformNullify},
+		{table: "public.people", column: "dept"},
+		{table: "public.both", column: "email", want: models.TransformRedact,
+			conflicts: []string{"public.people", "public.other"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.table+"."+tc.column, func(t *testing.T) {
+			got, ok := eng.RuleFor(tc.table, tc.column)
+
+			assert.Equal(t, tc.want != "", ok)
+			assert.Equal(t, tc.want, got.Transform)
+			assert.Equal(t, tc.conflicts, eng.ConflictingRuleTables(tc.table, tc.column))
+		})
+	}
+
+	assert.Equal(t, map[string]bool{"dept": true}, eng.DroppedColumns("public.admins"))
+	assert.True(t, eng.IsTableExcluded("public.audit_deep"))
+	assert.True(t, eng.IsExcludedByAncestor("public.audit_deep"))
+	assert.False(t, eng.IsExcludedByAncestor("public.audit"))
+	assert.False(t, eng.IsTableExcluded("public.logs"))
+	assert.Equal(t, map[string]bool{"public.audit": true, "public.audit_deep": true}, eng.ExcludedTables())
+	assert.True(t, eng.HasOwnRules("public.audit"))
+	assert.False(t, eng.HasOwnRules("public.admins"))
+}
+
+func TestNumericPrecisionAndScaleAreBounded(t *testing.T) {
+	eng, err := NewEngine(&models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, "numeric-salt")
+	require.NoError(t, err)
+
+	cases := []struct {
+		dataType string
+		rejected bool
+	}{
+		{dataType: "numeric(10,2)"},
+		{dataType: "numeric(1000,1000)"},
+		{dataType: "numeric(5,-2)"},
+		{dataType: "numeric(1001)", rejected: true},
+		{dataType: "numeric(2000000,2000000)", rejected: true},
+		{dataType: "DECIMAL( 10 , 1001 )", rejected: true},
+		{dataType: "numeric(1,99999999999999999999)", rejected: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.dataType, func(t *testing.T) {
+			got := eng.AutoObfuscateTypedValue("public.t", "c", tc.dataType, "1")
+			assert.LessOrEqual(t, len(fmt.Sprint(got)), 2*MaxNumericTypeDigits)
+
+			cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT", Rules: []models.MaskingRule{{Table: "public.t",
+				Column: "c", Transform: models.TransformAutoObfuscate, Params: map[string]string{"data_type": tc.dataType}}}}
+
+			assert.Equal(t, tc.rejected, ValidateDataType(tc.dataType) != nil)
+			assert.Equal(t, tc.rejected, ValidateConfigStructure(cfg) != nil)
+		})
+	}
+}
+
+func TestAutoObfuscatedValuesFitTheColumnType(t *testing.T) {
+	cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}
+	eng, err := NewEngine(cfg, "type-salt")
+	require.NoError(t, err)
+
+	labels := []string{"low", "High"}
+	columns := []models.ColumnSchema{
+		{Name: "mood", DataType: "public.mood", TypeKind: "e", EnumLabels: labels},
+		{Name: "level", DataType: "public.level", BaseType: "public.mood", TypeKind: "e", EnumLabels: labels},
+		{Name: "code", DataType: "public.code", BaseType: "character varying(4)", TypeKind: "b"},
+		{Name: "span", DataType: "public.span", TypeKind: "r"},
+		{Name: "spans", DataType: "int4multirange", TypeKind: "m"},
+		{Name: "numbers", DataType: "numeric[]"}, {Name: "stamps", DataType: "timestamp with time zone[]"},
+		{Name: "period", DataType: "interval"}, {Name: "bits", DataType: "bit(3)"}, {Name: "flags", DataType: `"bit"`},
+		{Name: "amount", DataType: "money"}, {Name: "doc", DataType: "xml"}, {Name: "place", DataType: "point"},
+		{Name: "letter", DataType: `"char"`}, {Name: "unknown", DataType: "public.vector"},
+	}
+	eng.SetSchema(&models.DatabaseSchema{Tables: []models.TableSchema{{Schema: "public", Name: "t", Columns: columns}}})
+
+	cases := []struct{ column, pattern string }{
+		{"mood", `^(low|High)$`}, {"level", `^(low|High)$`}, {"code", `^[0-9a-f_o]{1,4}$`}, {"span", `^empty$`},
+		{"spans", `^\{\}$`}, {"numbers", `^\{\}$`}, {"stamps", `^\{\}$`}, {"period", `^\d+ seconds$`}, {"bits", `^[01]{3}$`},
+		{"flags", `^[01]$`}, {"amount", `^\d+$`}, {"doc", `^<obfuscated>[0-9a-f]+</obfuscated>$`},
+		{"place", `^\(\d+,\d+\)$`}, {"letter", `^[0-9a-f]$`}, {"unknown", `^<nil>$`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.column, func(t *testing.T) {
+			rule := models.MaskingRule{Table: "public.t", Column: tc.column, Transform: models.TransformAutoObfuscate}
+
+			got, err := eng.TransformValue(rule, "raw")
+
+			require.NoError(t, err)
+			assert.Regexp(t, tc.pattern, fmt.Sprint(got))
+
+			again, err := eng.TransformValue(rule, "raw")
+			require.NoError(t, err)
+			assert.Equal(t, got, again)
+		})
+	}
+}
+
+func TestUniqueGeneratorFollowsTheColumnType(t *testing.T) {
+	eng, err := NewEngine(&models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, "unique-salt")
+	require.NoError(t, err)
+
+	eng.SetSchema(&models.DatabaseSchema{Tables: []models.TableSchema{{Schema: "public", Name: "t", Columns: []models.ColumnSchema{
+		{Name: "big", DataType: "bigint"}, {Name: "small", DataType: "smallint"}, {Name: "num", DataType: "numeric(6,0)"},
+		{Name: "id", DataType: "uuid"}, {Name: "short", DataType: "character varying(10)"}, {Name: "free", DataType: "text"},
+	}}}})
+
+	cases := []struct{ column, pattern string }{
+		{"big", `^\d{1,19}$`}, {"small", `^\d{1,5}$`}, {"num", `^\d{1,6}$`},
+		{"id", `^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$`},
+		{"short", `^uniq_[0-9a-f]{5}$`}, {"free", `^uniq_[0-9a-f]{24}$`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.column, func(t *testing.T) {
+			// values arrive as text from both the copy and the stream.
+			got, err := eng.TransformValue(models.MaskingRule{Table: "public.t", Column: tc.column,
+				Transform: models.TransformUniqueGenerator}, "42")
+
+			require.NoError(t, err)
+			assert.Regexp(t, tc.pattern, fmt.Sprint(got))
+		})
+	}
+}
+
+func TestHashScopesKeepAMaskAcrossARename(t *testing.T) {
+	eng, err := NewEngine(&models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, "scope-salt")
+	require.NoError(t, err)
+
+	transforms := []string{models.TransformSaltedHash, models.TransformFormatPreservingEmail, models.TransformFormatPreservingPhone,
+		models.TransformFormatPreservingSSN, models.TransformFormatPreservingName, models.TransformUniqueGenerator,
+		models.TransformCheckPreserving, models.TransformAutoObfuscate}
+
+	for _, transform := range transforms {
+		t.Run(transform, func(t *testing.T) {
+			eng.SetHashScopes(nil)
+			former, err := eng.TransformValue(models.MaskingRule{Table: "public.users", Column: "email", Transform: transform}, "v")
+			require.NoError(t, err)
+
+			eng.SetHashScopes(map[string]map[string]ColumnScope{
+				"public.accounts": {"contact": {Table: "public.users", Column: "email"}}})
+			renamed, err := eng.TransformValue(models.MaskingRule{Table: "public.accounts", Column: "contact", Transform: transform}, "v")
+
+			require.NoError(t, err)
+			assert.Equal(t, former, renamed)
+		})
+	}
+}
