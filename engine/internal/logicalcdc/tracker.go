@@ -60,6 +60,15 @@ func (t *StatusTracker) AttachPipeline(p *Pipeline) {
 	t.pipeline = p
 }
 
+// HasPipeline reports whether a pipeline has been attached, that is whether a consumer of this
+// process has loaded the masking state of its target, including the hold it records.
+func (t *StatusTracker) HasPipeline() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	return t.pipeline != nil
+}
+
 // Guard returns the current SlotGuard managed by this tracker.
 func (t *StatusTracker) Guard() *SlotGuard {
 	t.mu.RLock()

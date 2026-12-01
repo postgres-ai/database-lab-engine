@@ -17,11 +17,13 @@ import (
 // that state names: pg_class.oid and pg_attribute.attnum. A rename or a type change in place keeps
 // both; a drop and re-add under the same name does not, so a recreated table or column is new even
 // when no diff of names and types can see it. Identities are kept for the tables that key the
-// masking state: a plain table, or the root of a partition or inheritance tree (the relation
-// pgoutput reports with publish_via_partition_root). Partitions and children have none of their own.
+// masking state: a plain table, an inheritance child, or the top of a partition tree (the relation
+// pgoutput reports with publish_via_partition_root). Partitions have none of their own.
 type TableIdentity struct {
 	OID     uint32         `json:"oid,omitempty"`
 	Columns map[string]int `json:"columns,omitempty"`
+	// Parents lists every table an inheritance child was below, whose rules covered it.
+	Parents []string `json:"parents,omitempty"`
 }
 
 // stateKeyOf returns the masking-state key of tbl and whether tbl is that key itself.
@@ -36,8 +38,10 @@ func (p *Pipeline) stateKeyOf(tbl models.TableSchema) (string, bool) {
 // baseline entry, dynamic rule and hold are forgotten, the table is recorded as recreated (the
 // target still holds rows of the old object; the record is part of the masking state, saved with the
 // new identities, and lists the table in pending_resync_tables until a copy of it commits), and the
-// columns are returned so the caller runs new_column_policy on them. Entries without a recorded
-// identity are left as they are.
+// columns are returned so the caller runs new_column_policy on them. A child that is no longer below
+// a table with rules or an exclusion is treated as new the same way, and listed in
+// pending_resync_tables without being recorded. Entries without a recorded identity are left as
+// they are.
 func (p *Pipeline) renewChangedIdentitiesLocked(schema *models.DatabaseSchema) []NewColumnChange {
 	if schema == nil {
 		return nil
@@ -58,9 +62,17 @@ func (p *Pipeline) renewChangedIdentitiesLocked(schema *models.DatabaseSchema) [
 			delete(p.identities, key)
 			p.recreated[key] = true
 
-			for _, col := range tbl.Columns {
-				renewed = append(renewed, newColumnChangeOf(tbl, col))
-			}
+			renewed = append(renewed, newColumnChangesOf(tbl)...)
+
+			continue
+		}
+
+		if p.leftRuledParentLocked(rec, key) {
+			p.forgetTableLocked(key)
+			delete(p.identities, key)
+			p.pendingResync[key] = true
+
+			renewed = append(renewed, newColumnChangesOf(tbl)...)
 
 			continue
 		}
@@ -80,6 +92,15 @@ func (p *Pipeline) renewChangedIdentitiesLocked(schema *models.DatabaseSchema) [
 	}
 
 	return renewed
+}
+
+// leftRuledParentLocked reports whether table is no longer below a recorded parent that has rules.
+func (p *Pipeline) leftRuledParentLocked(rec TableIdentity, table string) bool {
+	above := p.engine.Ancestors(table)
+
+	return slices.ContainsFunc(rec.Parents, func(parent string) bool {
+		return !slices.Contains(above, parent) && p.engine.HasOwnRules(parent)
+	})
 }
 
 // recordIdentitiesLocked records, from schema, the identity of every table and column the masking
@@ -123,8 +144,9 @@ func (p *Pipeline) recordIdentitiesLocked(schema *models.DatabaseSchema) {
 		}
 
 		id.Columns = next
+		id.Parents = p.engine.Ancestors(key)
 
-		if id.OID == 0 && len(next) == 0 {
+		if id.OID == 0 && len(next) == 0 && len(id.Parents) == 0 {
 			delete(p.identities, key)
 
 			continue
@@ -191,6 +213,15 @@ func newColumnChangeOf(tbl models.TableSchema, col models.ColumnSchema) NewColum
 	return NewColumnChange{Table: tbl.QualifiedName(), OriginalSchema: tbl.Schema, OriginalTable: tbl.Name, Column: col}
 }
 
+func newColumnChangesOf(tbl models.TableSchema) []NewColumnChange {
+	out := make([]NewColumnChange, 0, len(tbl.Columns))
+	for _, col := range tbl.Columns {
+		out = append(out, newColumnChangeOf(tbl, col))
+	}
+
+	return out
+}
+
 func copyIdentities(src map[string]TableIdentity, key func(string) string) map[string]TableIdentity {
 	out := make(map[string]TableIdentity, len(src))
 
@@ -200,7 +231,7 @@ func copyIdentities(src map[string]TableIdentity, key func(string) string) map[s
 			cols[strings.ToLower(strings.TrimSpace(col))] = at
 		}
 
-		out[key(tbl)] = TableIdentity{OID: id.OID, Columns: cols}
+		out[key(tbl)] = TableIdentity{OID: id.OID, Columns: cols, Parents: slices.Clone(id.Parents)}
 	}
 
 	return out

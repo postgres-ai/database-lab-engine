@@ -94,6 +94,12 @@ type Server struct {
 	cdcRunner            *logicalcdc.Runner
 	cdcStatePath         string
 	cdcStateMu           sync.Mutex
+	cdcHoldMu            sync.Mutex
+	cdcHoldStored        cdcHold
+	cdcPool              string
+	cdcStopped           bool
+	logicalCDCMu         sync.RWMutex
+	logicalCDC           srvCfg.LogicalCDC
 	supabaseCtrlMu       sync.RWMutex
 	supabaseController   *supabaseController
 	supabaseStateRoot    string
@@ -167,6 +173,8 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 		supabaseStateRoot: supabase.DefaultStateRoot,
 	}
 
+	server.cdcHoldStored = loadCDCHold(cdcHoldPath(server.cdcStatePath))
+
 	collector, err := metrics.NewCollector(m, cloning, retrievalSvc, pm, engineProps, dockerClient, startedAt)
 	if err != nil {
 		log.Err("failed to create metrics collector:", err)
@@ -185,6 +193,8 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 		}
 
 		if retrievalSvc != nil {
+			retrievalSvc.SetPromotionGate(server.cdcPromotionGate)
+
 			goroutine.Loop(metricsCtx, "sync health monitoring", func() {
 				server.runSyncHealthPoller(metricsCtx, metricsCollectionInterval)
 			})
@@ -443,6 +453,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	goroutine.Loop(ctx, "auto-deletion sweeper", func() { s.runAutoDeletion(ctx) })
 	goroutine.Loop(ctx, "pull hold cleanup", func() { s.runPullHoldCleanup(ctx) })
+	goroutine.Loop(ctx, "logical CDC hold recorder", func() { s.runCDCHoldRecorder(ctx) })
 	goroutine.Go("logical CDC resume", s.resumeCDC)
 
 	return s.httpSrv.ListenAndServe()

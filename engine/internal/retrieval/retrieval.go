@@ -6,11 +6,13 @@
 package retrieval
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -51,6 +53,9 @@ const (
 	snapshotJobs jobGroup = "snapshot"
 
 	pendingFilename = "pending.retrieval"
+
+	// promotionRecheckInterval is how often a refresh whose snapshot a CDC hold refused checks the hold.
+	promotionRecheckInterval = 30 * time.Second
 )
 
 var errNoJobs = errors.New("no jobs to snapshot pool data")
@@ -59,20 +64,23 @@ type jobGroup string
 
 // Retrieval describes a data retrieval.
 type Retrieval struct {
-	State        State
-	imageState   *db.ImageContent
-	cfgMu        sync.RWMutex
-	cfg          *config.Config
-	global       global.Config
-	engineProps  *global.EngineProps
-	docker       *client.Client
-	poolManager  *pool.Manager
-	tm           *telemetry.Agent
-	runner       runners.Runner
-	runMu        sync.RWMutex
-	scheduler    Scheduler
-	ctxCancel    context.CancelFunc
-	statefulJobs []components.JobRunner
+	State         State
+	imageState    *db.ImageContent
+	cfgMu         sync.RWMutex
+	cfg           *config.Config
+	global        global.Config
+	engineProps   *global.EngineProps
+	docker        *client.Client
+	poolManager   *pool.Manager
+	tm            *telemetry.Agent
+	runner        runners.Runner
+	runMu         sync.RWMutex
+	scheduler     Scheduler
+	ctxCancel     context.CancelFunc
+	statefulJobs  []components.JobRunner
+	promotionGate func(pool string) (held bool, reasons []string)
+	// promotionRecheck overrides promotionRecheckInterval when positive.
+	promotionRecheck time.Duration
 }
 
 // Scheduler defines a refresh scheduler. Reload rebuilds it while HTTP handlers report the next
@@ -86,6 +94,13 @@ var (
 	ErrRefreshInProgress = errors.New("The data refresh/snapshot is currently in progress. Skip a new data refresh iteration")
 	ErrRefreshPending    = errors.New("Data retrieving suspended because Retrieval state is pending")
 	ErrNoAvailablePool   = errors.New("Pool to perform full refresh not found. Skip refreshing")
+	// ErrPromotionHeld is returned when snapshot creation/promotion is blocked by an active CDC fail_closed hold.
+	ErrPromotionHeld = errors.New("snapshot promotion held by logical CDC masking policy")
+	// ErrRefreshHeld is returned when a refresh is not started because no snapshot could follow it.
+	ErrRefreshHeld = errors.New("data refresh skipped")
+	// ErrSnapshotDeferred is returned when a logical refresh finished while a CDC hold refused its
+	// snapshot: the snapshot is taken in the background once the hold is released.
+	ErrSnapshotDeferred = errors.New("snapshot of the refreshed data deferred until the logical CDC hold is released")
 )
 
 // New creates a new data retrieval.
@@ -314,6 +329,15 @@ func (r *Retrieval) Run(ctx context.Context) error {
 	}
 
 	if err := r.run(runCtx, fsManager); err != nil {
+		// a hold is released at runtime, so the timetable must be in place for the refresh that follows.
+		if errors.Is(err, ErrPromotionHeld) {
+			r.setupScheduler(ctx)
+		}
+
+		if r.isHeldRunSkipped(err) {
+			return nil
+		}
+
 		r.State.addAlert(telemetry.Alert{Level: models.RefreshFailed, Message: err.Error()})
 		// Build a generic message to avoid sending sensitive data.
 		r.tm.SendEvent(ctx, telemetry.AlertEvent, telemetry.Alert{Level: models.RefreshFailed,
@@ -427,6 +451,10 @@ func (r *Retrieval) run(ctx context.Context, fsm pool.FSManager) (err error) {
 		return errors.Errorf("pool %s not found", poolName)
 	}
 
+	if err := r.holdRefresh(poolName); err != nil {
+		return err
+	}
+
 	r.poolManager.BeginRefresh(poolName)
 	defer r.poolManager.EndRefresh()
 
@@ -438,10 +466,31 @@ func (r *Retrieval) run(ctx context.Context, fsm pool.FSManager) (err error) {
 		r.State.cleanAlerts()
 	}
 
-	if err := r.SnapshotData(ctx, poolName); err != nil && !isSnapshotExempt(err) {
+	takeSnapshot := r.SnapshotData
+
+	// a physical snapshot job asks the gate itself: it starts its schedulers whether or not it takes a snapshot now.
+	if r.State.Mode() == models.Physical {
+		takeSnapshot = r.runSnapshotJobs
+	}
+
+	err = takeSnapshot(ctx, poolName)
+
+	// a hold raised during a logical refresh: the run must not wait for it, the engine start waits for the run.
+	if r.State.Mode() == models.Logical && errors.Is(err, ErrPromotionHeld) {
+		goroutine.Go("snapshot of a held refresh", func() { r.snapshotWhenReleased(ctx, fsm, poolElement) })
+
+		return fmt.Errorf("%w: %w", ErrSnapshotDeferred, err)
+	}
+
+	if err != nil && !isSnapshotExempt(err) {
 		return err
 	}
 
+	return r.promoteRefreshed(fsm, poolElement)
+}
+
+// promoteRefreshed makes a pool whose refresh and snapshot finished the active one.
+func (r *Retrieval) promoteRefreshed(fsm pool.FSManager, poolElement *list.Element) error {
 	if r.State.Status() == models.Finished {
 		r.poolManager.MakeActive(poolElement)
 		r.State.cleanAlerts()
@@ -456,6 +505,49 @@ func (r *Retrieval) run(ctx context.Context, fsm pool.FSManager) (err error) {
 	}
 
 	return nil
+}
+
+// snapshotWhenReleased takes the snapshot of a logical refresh that a CDC hold refused, once the hold is
+// released, and promotes the pool. A later refresh or a reload cancels ctx and with it the wait.
+func (r *Retrieval) snapshotWhenReleased(ctx context.Context, fsm pool.FSManager, poolElement *list.Element) {
+	poolName := fsm.Pool().Name
+
+	interval := r.promotionRecheck
+	if interval <= 0 {
+		interval = promotionRecheckInterval
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		if r.checkPromotionGate(poolName) != nil {
+			continue
+		}
+
+		err := r.SnapshotData(ctx, poolName)
+		if errors.Is(err, ErrPromotionHeld) {
+			continue
+		}
+
+		if err != nil && !isSnapshotExempt(err) {
+			log.Err("failed to take the snapshot of a refresh that logical CDC held:", err)
+
+			return
+		}
+
+		if err := r.promoteRefreshed(fsm, poolElement); err != nil {
+			log.Err("failed to promote a refresh that logical CDC held:", err)
+		}
+
+		return
+	}
 }
 
 // isSnapshotExempt reports whether a SnapshotData error must not abort the run: having no
@@ -523,8 +615,92 @@ func (r *Retrieval) RefreshData(ctx context.Context, poolName string) error {
 	return nil
 }
 
+// SetPromotionGate installs an optional callback checked before creating or promoting a snapshot of a
+// pool. When the gate reports held=true for the pool, SnapshotData and scheduled snapshots refuse to run
+// with ErrPromotionHeld, and a refresh of the pool is not started.
+func (r *Retrieval) SetPromotionGate(fn func(pool string) (held bool, reasons []string)) {
+	r.runMu.Lock()
+	r.promotionGate = fn
+	r.runMu.Unlock()
+}
+
+func (r *Retrieval) checkPromotionGate(pool string) error {
+	r.runMu.RLock()
+	gate := r.promotionGate
+	r.runMu.RUnlock()
+
+	if gate == nil {
+		return nil
+	}
+
+	held, reasons := gate(pool)
+	if !held {
+		return nil
+	}
+
+	if len(reasons) == 0 {
+		return ErrPromotionHeld
+	}
+
+	return fmt.Errorf("%w: %s", ErrPromotionHeld, strings.Join(reasons, "; "))
+}
+
+// refuseHeldSnapshot applies the promotion gate of pool and reports a refusal as a skipped refresh.
+func (r *Retrieval) refuseHeldSnapshot(pool string) error {
+	err := r.checkPromotionGate(pool)
+	if err == nil {
+		return nil
+	}
+
+	r.State.addAlert(telemetry.Alert{
+		Level:   models.RefreshSkipped,
+		Message: err.Error(),
+	})
+	log.Warn("skipping snapshot creation:", err.Error())
+
+	return err
+}
+
+// holdRefresh refuses a logical refresh, which replaces the pool data, while no snapshot could
+// follow it. A physical run goes on: it starts the sync instance and the snapshot schedulers.
+func (r *Retrieval) holdRefresh(pool string) error {
+	if r.State.Mode() != models.Logical {
+		return nil
+	}
+
+	return r.holdFullRefresh(pool)
+}
+
+// holdFullRefresh refuses a refresh of pool while no snapshot could follow it.
+func (r *Retrieval) holdFullRefresh(pool string) error {
+	if err := r.refuseHeldSnapshot(pool); err != nil {
+		return fmt.Errorf("%w: %w", ErrRefreshHeld, err)
+	}
+
+	return nil
+}
+
+// isHeldRunSkipped reports whether a run that a hold stopped has failed at nothing: a logical refresh
+// that was not started or waits for its snapshot, or a physical run that went on without its snapshot.
+func (r *Retrieval) isHeldRunSkipped(err error) bool {
+	if errors.Is(err, ErrRefreshHeld) || errors.Is(err, ErrSnapshotDeferred) {
+		return true
+	}
+
+	return r.State.Mode() == models.Physical && errors.Is(err, ErrPromotionHeld)
+}
+
 // SnapshotData runs a group of data snapshot jobs.
 func (r *Retrieval) SnapshotData(ctx context.Context, poolName string) error {
+	if err := r.refuseHeldSnapshot(poolName); err != nil {
+		return err
+	}
+
+	return r.runSnapshotJobs(ctx, poolName)
+}
+
+// runSnapshotJobs runs the snapshot jobs of a pool without asking the promotion gate.
+func (r *Retrieval) runSnapshotJobs(ctx context.Context, poolName string) error {
 	fsm, err := r.poolManager.GetFSManager(poolName)
 	if err != nil {
 		return fmt.Errorf("failed to get %q FSManager: %w", poolName, err)
@@ -557,7 +733,7 @@ func (r *Retrieval) SnapshotData(ctx context.Context, poolName string) error {
 
 		var existsErr *thinclones.SnapshotExistsError
 
-		if err != nil && !errors.As(err, &existsErr) {
+		if err != nil && !errors.As(err, &existsErr) && !errors.Is(err, ErrPromotionHeld) {
 			r.State.SetStatus(models.Failed)
 			r.State.addAlert(telemetry.Alert{
 				Level:   models.RefreshFailed,
@@ -606,10 +782,11 @@ func (r *Retrieval) buildJobs(fsm pool.FSManager, groupName jobGroup) ([]compone
 		}
 
 		jobCfg := config.JobConfig{
-			Spec:   jobSpec,
-			Docker: r.docker,
-			Marker: dbMarker,
-			FSPool: fsm.Pool(),
+			Spec:         jobSpec,
+			Docker:       r.docker,
+			Marker:       dbMarker,
+			FSPool:       fsm.Pool(),
+			SnapshotGate: func() error { return r.refuseHeldSnapshot(fsm.Pool().Name) },
 		}
 
 		job, err := retrievalRunner.BuildJob(jobCfg)
@@ -703,16 +880,19 @@ func (r *Retrieval) refreshFunc(ctx context.Context) func() {
 	}
 }
 
-// IsRefreshSkipped reports whether the error means the refresh never started. FullRefresh has
-// already alerted and logged in that case, so the caller must not report it as a failure.
+// IsRefreshSkipped reports whether the error means the refresh never started, or finished with its
+// snapshot deferred until a CDC hold is released. FullRefresh has already alerted and logged in those
+// cases, so the caller must not report them as failures.
 func IsRefreshSkipped(err error) bool {
-	return errors.Is(err, ErrRefreshInProgress) || errors.Is(err, ErrRefreshPending)
+	return errors.Is(err, ErrRefreshInProgress) || errors.Is(err, ErrRefreshPending) || errors.Is(err, ErrRefreshHeld) ||
+		errors.Is(err, ErrSnapshotDeferred)
 }
 
 // FullRefresh performs full refresh for an unused storage pool and makes it active. It claims the
 // single refresh slot and releases it on every return path. When the slot cannot be claimed it
-// returns ErrRefreshInProgress or ErrRefreshPending, having already alerted and logged; callers
-// must filter those with IsRefreshSkipped instead of reporting them as failures.
+// returns ErrRefreshInProgress or ErrRefreshPending, and while snapshots are held a refresh
+// returns ErrRefreshHeld, having already alerted and logged in each case; callers must filter those
+// with IsRefreshSkipped instead of reporting them as failures.
 func (r *Retrieval) FullRefresh(ctx context.Context) error {
 	if err := r.State.TryStartRefresh(); err != nil {
 		switch {
@@ -752,6 +932,12 @@ func (r *Retrieval) FullRefresh(ctx context.Context) error {
 	poolToUpdate, err := r.poolManager.GetFSManager(elementToUpdate.Value.(string))
 	if err != nil {
 		return errors.Wrap(err, "failed to get FSManager")
+	}
+
+	// checked before anything is stopped, as for any other skipped refresh. A held physical one would stop
+	// the sync instance and the snapshot schedulers for a snapshot it cannot take.
+	if err := r.holdFullRefresh(poolToUpdate.Pool().Name); err != nil {
+		return err
 	}
 
 	log.Msg("Pool selected to perform full refresh: ", poolToUpdate.Pool())

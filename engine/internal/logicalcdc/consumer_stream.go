@@ -176,6 +176,12 @@ func (c *Consumer) streamLoop(ctx context.Context) error {
 					c.txEventCnt = 0
 				}
 
+				if err := c.restoreTxRenames(ctx); err != nil {
+					c.recordWarning(fmt.Sprintf("follow source renames on the target: %v", err))
+
+					return handleErr
+				}
+
 				if errors.Is(handleErr, ErrSnapshotPromotionHeld) {
 					c.persistHoldState(ctx)
 
@@ -206,6 +212,15 @@ func (c *Consumer) handleWALData(
 		return tx, fmt.Errorf("parse pgoutput message: %w", err)
 	}
 
+	stale, err := c.checkAnnouncedPartition(logicalMsg)
+	if err != nil {
+		return tx, err
+	}
+
+	if stale != nil {
+		return tx, c.skipStaleChange(ctx, tx, stale)
+	}
+
 	switch msg := logicalMsg.(type) {
 	case *pglogrepl.RelationMessage:
 		if err := c.handleRelation(ctx, tx, msg); err != nil {
@@ -218,6 +233,7 @@ func (c *Consumer) handleWALData(
 		}
 
 		c.txEventCnt = 0
+		c.txRenames = nil
 		clear(c.txDivergence)
 
 		if c.targetOverride != nil {
@@ -229,7 +245,7 @@ func (c *Consumer) handleWALData(
 			return nil, fmt.Errorf("begin target transaction: %w", beginErr)
 		}
 
-		return newTx, nil
+		return newTx, c.syncReparented(ctx, newTx)
 
 	case *pglogrepl.InsertMessage:
 		if err := c.applyInsert(ctx, tx, msg, xld.WALStart); err != nil {
@@ -294,6 +310,7 @@ func (c *Consumer) handleCommitMessage(
 
 		tx = nil
 		committedInTx = true
+		c.txRenames = nil
 	}
 
 	if !committedInTx && c.targetOverride == nil && c.targetConn != nil && commitLSN > 0 {
@@ -377,11 +394,10 @@ func (c *Consumer) applyInsert(
 		return nil
 	}
 
-	query, args, err := buildUpsertSQL(
+	query, args, err := buildInsertSQL(
 		rel.Schema,
 		rel.Table,
 		rowToWrite,
-		rel.ConflictColumns,
 		rel.GeneratedCols,
 		rel.AlwaysIdentityCols,
 	)
@@ -390,7 +406,7 @@ func (c *Consumer) applyInsert(
 	}
 
 	if err := c.execTarget(ctx, tx, query, args...); err != nil {
-		return fmt.Errorf("apply masked insert on %s: %w", rel.QualifiedName, err)
+		return rowWriteError(err, "apply masked insert", rel.QualifiedName)
 	}
 
 	c.txEventCnt++
@@ -447,6 +463,11 @@ func (c *Consumer) applyUpdate(
 	newRowToWrite := c.filterCurrentTargetColumns(rel.QualifiedName, res.MaskedNewRow)
 	oldRowToMatch := c.filterCurrentTargetColumns(rel.QualifiedName, res.MaskedOldRow)
 
+	columns, err := c.targetColumns(ctx, tx, rel)
+	if err != nil {
+		return err
+	}
+
 	query, args, err := buildUpdateSQL(
 		rel.Schema,
 		rel.Table,
@@ -457,6 +478,7 @@ func (c *Consumer) applyUpdate(
 		rel.GeneratedCols,
 		rel.AlwaysIdentityCols,
 		rel.NonComparableCols,
+		columns,
 		rel.SingleRow,
 	)
 	if err != nil {
@@ -469,7 +491,7 @@ func (c *Consumer) applyUpdate(
 
 	affected, err := c.execTargetRows(ctx, tx, query, args...)
 	if err != nil {
-		return fmt.Errorf("apply masked update on %s: %w", rel.QualifiedName, err)
+		return rowWriteError(err, "apply masked update", rel.QualifiedName)
 	}
 
 	if affected > 1 {
@@ -521,12 +543,18 @@ func (c *Consumer) applyDelete(
 
 	oldRowToMatch := c.filterCurrentTargetColumns(rel.QualifiedName, res.MaskedOldRow)
 
+	columns, err := c.targetColumns(ctx, tx, rel)
+	if err != nil {
+		return err
+	}
+
 	query, args, err := buildDeleteSQL(
 		rel.Schema,
 		rel.Table,
 		oldRowToMatch,
 		rel.IdentityColumns,
 		rel.NonComparableCols,
+		columns,
 		rel.SingleRow,
 	)
 	if err != nil {

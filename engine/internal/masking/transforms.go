@@ -14,6 +14,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -91,9 +92,14 @@ type Engine struct {
 	excludedTables map[string]bool
 	rulesByTable   map[string]map[string]models.MaskingRule
 
-	schemaMu     sync.RWMutex
-	columnTypes  map[string]map[string]string
-	tableParents map[string]string
+	schemaMu    sync.RWMutex
+	columnTypes map[string]map[string]columnType
+	// hashScopes names, by table and column, the column a renamed one keys its values on.
+	hashScopes map[string]map[string]ColumnScope
+	// ancestors lists, nearest first, every table above a partition or inheritance child.
+	ancestors map[string][]string
+	// partitionRoots maps a partition to its top partitioned table.
+	partitionRoots map[string]string
 }
 
 // NewEngine creates a deterministic masking Engine using an explicit salt string.
@@ -111,8 +117,9 @@ func NewEngine(cfg *models.MaskingConfig, salt string) (*Engine, error) {
 		salt:           []byte(salt),
 		excludedTables: make(map[string]bool),
 		rulesByTable:   make(map[string]map[string]models.MaskingRule),
-		columnTypes:    make(map[string]map[string]string),
-		tableParents:   make(map[string]string),
+		columnTypes:    make(map[string]map[string]columnType),
+		ancestors:      make(map[string][]string),
+		partitionRoots: make(map[string]string),
 	}
 
 	for _, rule := range cfg.Rules {
@@ -152,71 +159,135 @@ func NewEngineFromEnv(cfg *models.MaskingConfig) (*Engine, error) {
 	return NewEngine(cfg, salt)
 }
 
-// SetSchema registers introspected column SQL data types and partition/inheritance root
-// mappings on the engine so transforms and exclusions apply uniformly to parent and child tables.
+// SetSchema registers introspected column SQL data types and the partition and inheritance
+// hierarchy on the engine so rules and exclusions of a table apply to everything below it.
 func (e *Engine) SetSchema(schema *models.DatabaseSchema) {
 	e.schemaMu.Lock()
 	defer e.schemaMu.Unlock()
 
-	types := make(map[string]map[string]string)
-	parents := make(map[string]string)
+	types := make(map[string]map[string]columnType)
+	parents := make(map[string][]string)
+	roots := make(map[string]string)
 
 	if schema != nil {
 		for _, tbl := range schema.Tables {
 			qn := tbl.QualifiedName()
-			cols := make(map[string]string, len(tbl.Columns))
+			cols := make(map[string]columnType, len(tbl.Columns))
 
 			for _, col := range tbl.Columns {
-				cols[strings.ToLower(strings.TrimSpace(col.Name))] = strings.ToLower(strings.TrimSpace(col.DataType))
+				cols[strings.ToLower(strings.TrimSpace(col.Name))] = columnTypeOf(col)
 			}
 
 			types[qn] = cols
 
-			if strings.TrimSpace(tbl.ParentTable) != "" {
-				parents[qn] = models.NormalizeTableName("", tbl.ParentTable)
+			if direct := directParents(tbl); len(direct) > 0 {
+				parents[qn] = direct
+			}
+
+			if tbl.IsPartition && strings.TrimSpace(tbl.ParentTable) != "" {
+				roots[qn] = models.NormalizeTableName("", tbl.ParentTable)
 			}
 		}
 	}
 
+	ancestors := make(map[string][]string, len(parents))
+	for qn := range parents {
+		ancestors[qn] = collectAncestors(parents, qn)
+	}
+
 	e.columnTypes = types
-	e.tableParents = parents
+	e.ancestors = ancestors
+	e.partitionRoots = roots
 }
 
-// ResolveRootTable returns the top-level partition or inheritance root for table if registered,
-// otherwise the normalized table name itself.
+// directParents returns the parents of tbl: InheritsFrom, or ParentTable of a schema without it.
+func directParents(tbl models.TableSchema) []string {
+	names := tbl.InheritsFrom
+	if len(names) == 0 {
+		names = []string{tbl.ParentTable}
+	}
+
+	out := make([]string, 0, len(names))
+
+	for _, name := range names {
+		if strings.TrimSpace(name) != "" {
+			out = append(out, models.NormalizeTableName("", name))
+		}
+	}
+
+	return out
+}
+
+// collectAncestors walks parents breadth first from table, listing each ancestor once.
+func collectAncestors(parents map[string][]string, table string) []string {
+	seen := map[string]bool{table: true}
+	queue := []string{table}
+
+	var out []string
+
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+
+		for _, parent := range parents[current] {
+			if seen[parent] {
+				continue
+			}
+
+			seen[parent] = true
+
+			out = append(out, parent)
+			queue = append(queue, parent)
+		}
+	}
+
+	return out
+}
+
+// Ancestors returns every table above table in its partition or inheritance hierarchy, nearest first.
+func (e *Engine) Ancestors(table string) []string {
+	qn := models.NormalizeTableName("", table)
+
+	e.schemaMu.RLock()
+	defer e.schemaMu.RUnlock()
+
+	return e.ancestors[qn]
+}
+
+// ResolveRootTable returns the top partitioned table of a partition, otherwise the normalized table
+// name itself: a classic inheritance child is a table of its own.
 func (e *Engine) ResolveRootTable(table string) string {
 	qn := models.NormalizeTableName("", table)
 
 	e.schemaMu.RLock()
 	defer e.schemaMu.RUnlock()
 
-	if root, ok := e.tableParents[qn]; ok && root != "" {
+	if root, ok := e.partitionRoots[qn]; ok {
 		return root
 	}
 
 	return qn
 }
 
+// columnTypeFor returns the lowercase SQL type of a column, of a domain the type under it.
 func (e *Engine) columnTypeFor(table, column string) string {
+	return e.columnInfoFor(table, column).dataType
+}
+
+func (e *Engine) columnInfoFor(table, column string) columnType {
 	qn := models.NormalizeTableName("", table)
 	col := strings.ToLower(strings.TrimSpace(column))
 
 	e.schemaMu.RLock()
 	defer e.schemaMu.RUnlock()
 
-	if cols, ok := e.columnTypes[qn]; ok {
-		if dt := cols[col]; dt != "" {
-			return dt
+	for _, name := range append([]string{qn}, e.ancestors[qn]...) {
+		if info := e.columnTypes[name][col]; info.dataType != "" {
+			return info
 		}
 	}
 
-	if root, ok := e.tableParents[qn]; ok && root != "" {
-		if cols, ok := e.columnTypes[root]; ok {
-			return cols[col]
-		}
-	}
-
-	return ""
+	return columnType{}
 }
 
 // Config returns the underlying MaskingConfig.
@@ -224,20 +295,27 @@ func (e *Engine) Config() *models.MaskingConfig {
 	return e.cfg
 }
 
-// IsTableExcluded returns true if the table or its partition/inheritance root is excluded.
+// IsTableExcluded returns true if the table or any table above it is excluded.
 func (e *Engine) IsTableExcluded(table string) bool {
 	qn := models.NormalizeTableName("", table)
-	if e.excludedTables[qn] {
-		return true
-	}
 
-	root := e.ResolveRootTable(qn)
-
-	return root != qn && e.excludedTables[root]
+	return e.excludedTables[qn] || e.IsExcludedByAncestor(qn)
 }
 
-// ExcludedTables returns a copy of the excluded table set, including partition/inheritance
-// children of any excluded root table.
+// IsExcludedByAncestor returns true if a table above table is excluded.
+func (e *Engine) IsExcludedByAncestor(table string) bool {
+	return slices.ContainsFunc(e.Ancestors(table), func(name string) bool { return e.excludedTables[name] })
+}
+
+// HasOwnRules reports whether the config names table itself, with column rules or exclude_table.
+func (e *Engine) HasOwnRules(table string) bool {
+	qn := models.NormalizeTableName("", table)
+
+	return e.excludedTables[qn] || len(e.rulesByTable[qn]) > 0
+}
+
+// ExcludedTables returns a copy of the excluded table set, including every table below an
+// excluded one.
 func (e *Engine) ExcludedTables() map[string]bool {
 	out := make(map[string]bool, len(e.excludedTables))
 	for k, v := range e.excludedTables {
@@ -245,38 +323,77 @@ func (e *Engine) ExcludedTables() map[string]bool {
 	}
 
 	e.schemaMu.RLock()
-	for child, root := range e.tableParents {
-		if e.excludedTables[root] {
+	defer e.schemaMu.RUnlock()
+
+	for child, above := range e.ancestors {
+		if slices.ContainsFunc(above, func(name string) bool { return e.excludedTables[name] }) {
 			out[child] = true
 		}
 	}
-	e.schemaMu.RUnlock()
 
 	return out
 }
 
-// RuleFor returns the masking rule configured for (table, column), falling back to the
-// table's partition/inheritance root when no child-specific rule exists.
+// RuleFor returns the masking rule of (table, column): the rule of the table itself, otherwise the
+// rule of the nearest table above it that has one. See ConflictingRuleTables for the case of
+// several such tables.
 func (e *Engine) RuleFor(table, column string) (models.MaskingRule, bool) {
 	qn := models.NormalizeTableName("", table)
 	col := strings.ToLower(strings.TrimSpace(column))
 
-	if cols, ok := e.rulesByTable[qn]; ok {
-		if rule, exists := cols[col]; exists {
-			return rule, true
-		}
+	if rule, exists := e.rulesByTable[qn][col]; exists {
+		return rule, true
 	}
 
-	root := e.ResolveRootTable(qn)
-	if root != qn {
-		if cols, ok := e.rulesByTable[root]; ok {
-			if rule, exists := cols[col]; exists {
-				return rule, true
-			}
-		}
+	if from := e.inheritedRuleTables(qn, col); len(from) > 0 {
+		return e.rulesByTable[from[0]][col], true
 	}
 
 	return models.MaskingRule{}, false
+}
+
+// ConflictingRuleTables returns the tables above table that give column different rules none of
+// which overrides another: no one of them is above another, and table has no rule of its own.
+// It returns nil when at most one rule applies.
+func (e *Engine) ConflictingRuleTables(table, column string) []string {
+	qn := models.NormalizeTableName("", table)
+	col := strings.ToLower(strings.TrimSpace(column))
+
+	if _, own := e.rulesByTable[qn][col]; own {
+		return nil
+	}
+
+	if from := e.inheritedRuleTables(qn, col); len(from) > 1 {
+		return from
+	}
+
+	return nil
+}
+
+// inheritedRuleTables returns the tables above qn that have a rule for col, without those that
+// are above another one of them, nearest first.
+func (e *Engine) inheritedRuleTables(qn, col string) []string {
+	var withRule []string
+
+	for _, name := range e.Ancestors(qn) {
+		if _, exists := e.rulesByTable[name][col]; exists {
+			withRule = append(withRule, name)
+		}
+	}
+
+	if len(withRule) <= 1 {
+		return withRule
+	}
+
+	overridden := make(map[string]bool)
+
+	for _, name := range withRule {
+		for _, above := range e.Ancestors(name) {
+			overridden[above] = true
+		}
+	}
+
+	return slices.DeleteFunc(withRule, func(name string) bool { return overridden[name] })
 }
 
 // IsColumnDropped reports whether (table, column) is configured with transform drop_column.
@@ -286,23 +403,16 @@ func (e *Engine) IsColumnDropped(table, column string) bool {
 	return ok && rule.Transform == models.TransformDropColumn
 }
 
-// DroppedColumns returns a copy of the lowercase column names dropped on table or its root.
+// DroppedColumns returns the lowercase column names a drop_column rule removes from table.
 func (e *Engine) DroppedColumns(table string) map[string]bool {
 	qn := models.NormalizeTableName("", table)
 	dropped := make(map[string]bool)
 
-	root := e.ResolveRootTable(qn)
-	if root != qn {
-		for col, rule := range e.rulesByTable[root] {
-			if rule.Transform == models.TransformDropColumn {
+	for _, name := range append([]string{qn}, e.Ancestors(qn)...) {
+		for col := range e.rulesByTable[name] {
+			if e.IsColumnDropped(qn, col) {
 				dropped[col] = true
 			}
-		}
-	}
-
-	for col, rule := range e.rulesByTable[qn] {
-		if rule.Transform == models.TransformDropColumn {
-			dropped[col] = true
 		}
 	}
 
@@ -333,8 +443,8 @@ func (e *Engine) FilterActiveColumns(table string, cols []models.ColumnSchema) [
 	return out
 }
 
-// TransformRow applies all configured rules for table (inheriting partition/inheritance root
-// rules and exclusions) to row and returns a new masked map without mutating the input map.
+// TransformRow applies all configured rules for table (inheriting the rules and exclusions of the
+// tables above it) to row and returns a new masked map without mutating the input map.
 // Columns configured with drop_column are omitted from the output map so raw values never pass through.
 // If the table is excluded, returns (nil, true, nil).
 func (e *Engine) TransformRow(table string, row map[string]any) (map[string]any, bool, error) {
@@ -380,7 +490,7 @@ func (e *Engine) TransformValue(rule models.MaskingRule, val any) (any, error) {
 		return e.applyDeterministicFKHash(rule, val), nil
 
 	case models.TransformFormatPreservingEmail:
-		mac := e.hmacBytes("email:"+rule.Table+":"+rule.Column, raw)
+		mac := e.columnMAC("email", rule.Table, rule.Column, raw)
 		domain := strings.TrimSpace(rule.Domain)
 
 		if domain == "" {
@@ -390,7 +500,7 @@ func (e *Engine) TransformValue(rule models.MaskingRule, val any) (any, error) {
 		return fmt.Sprintf("user_%s@%s", hex.EncodeToString(mac[:emailMACBytes]), domain), nil
 
 	case models.TransformFormatPreservingPhone:
-		mac := e.hmacBytes("phone:"+rule.Table+":"+rule.Column, raw)
+		mac := e.columnMAC("phone", rule.Table, rule.Column, raw)
 		n := binary.BigEndian.Uint64(mac[:uint64Bytes])
 		mid := n % phoneMidMod
 		last := (n / phoneMidMod) % phoneLastMod
@@ -398,20 +508,20 @@ func (e *Engine) TransformValue(rule models.MaskingRule, val any) (any, error) {
 		return fmt.Sprintf("+1-555-%03d-%04d", mid, last), nil
 
 	case models.TransformFormatPreservingSSN:
-		mac := e.hmacBytes("ssn:"+rule.Table+":"+rule.Column, raw)
+		mac := e.columnMAC("ssn", rule.Table, rule.Column, raw)
 		last4 := binary.BigEndian.Uint32(mac[:uint32Bytes]) % ssnLast4Mod
 
 		return fmt.Sprintf("000-00-%04d", last4), nil
 
 	case models.TransformFormatPreservingName:
-		mac := e.hmacBytes("name:"+rule.Table+":"+rule.Column, raw)
+		mac := e.columnMAC("name", rule.Table, rule.Column, raw)
 		first := syntheticFirstNames[int(mac[0])%len(syntheticFirstNames)]
 		last := syntheticLastNames[int(mac[1])%len(syntheticLastNames)]
 
 		return first + " " + last, nil
 
 	case models.TransformSaltedHash:
-		mac := e.hmacBytes("hash:"+rule.Table+":"+rule.Column, raw)
+		mac := e.columnMAC("hash", rule.Table, rule.Column, raw)
 		out := hex.EncodeToString(mac)
 
 		if rule.MaxLength > 0 && rule.MaxLength < len(out) {
@@ -439,12 +549,12 @@ func (e *Engine) TransformValue(rule models.MaskingRule, val any) (any, error) {
 		return e.applyCheckPreserving(rule, raw)
 
 	case models.TransformAutoObfuscate:
-		dt := e.columnTypeFor(rule.Table, rule.Column)
-		if dt == "" && rule.Params != nil {
-			dt = rule.Params["data_type"]
+		info := e.columnInfoFor(rule.Table, rule.Column)
+		if info.dataType == "" && rule.Params != nil {
+			info.dataType = rule.Params["data_type"]
 		}
 
-		return e.AutoObfuscateTypedValue(rule.Table, rule.Column, dt, val), nil
+		return e.obfuscateColumn(rule.Table, rule.Column, info, val), nil
 
 	default:
 		return nil, fmt.Errorf("unsupported transform %q", rule.Transform)
@@ -458,15 +568,15 @@ func (e *Engine) AutoObfuscateTypedValue(table, column, dataType string, val any
 		return nil
 	}
 
-	qn := models.NormalizeTableName("", table)
-	col := strings.ToLower(strings.TrimSpace(column))
 	dt := strings.ToLower(strings.TrimSpace(dataType))
-	raw := canonicalString(val)
-	mac := e.hmacBytes("auto_obfuscate:"+qn+":"+col, raw)
+	mac := e.columnMAC("auto_obfuscate", table, column, canonicalString(val))
 
 	switch {
 	case dt == "":
 		return e.AutoObfuscateValue(table, column, val)
+	// an array type contains the name of its element type, so it is told apart first.
+	case strings.HasSuffix(dt, "[]"):
+		return "{}"
 	case dt == "smallint" || dt == "int2":
 		return boundedPositiveInt(mac, uint64(math.MaxInt16))
 	case dt == "integer" || dt == "int" || dt == "int4":
@@ -511,15 +621,17 @@ func (e *Engine) AutoObfuscateTypedValue(table, column, dataType string, val any
 		copy(out, mac[:autoObfByteaHexBytes])
 
 		return out
-	case strings.HasSuffix(dt, "[]"):
-		return "{}"
-	case dt == "text" || strings.HasPrefix(dt, "varchar") ||
-		strings.HasPrefix(dt, "character") || strings.HasPrefix(dt, "bpchar") ||
-		dt == "citext" || dt == "name":
+	case isTextType(dt):
 		return formatObfuscatedText(mac, dt)
 	default:
-		return nil
+		return obfuscatedOtherValue(mac, dt)
 	}
+}
+
+// isCitext reports whether dt names the citext extension type. format_type qualifies it with its
+// schema when that schema is not on the search_path of the session that read the column.
+func isCitext(dt string) bool {
+	return dt == "citext" || strings.HasSuffix(dt, ".citext")
 }
 
 func formatObfuscatedText(mac []byte, dt string) string {
@@ -538,9 +650,30 @@ func formatObfuscatedText(mac []byte, dt string) string {
 	return out
 }
 
+// ValidateDataType rejects a numeric data type whose precision or scale is above
+// MaxNumericTypeDigits.
+func ValidateDataType(dataType string) error {
+	m := numericPrecRe.FindStringSubmatch(dataType)
+	if len(m) != numericMatchFull {
+		return nil
+	}
+
+	for _, digits := range m[1:] {
+		if digits == "" {
+			continue
+		}
+
+		if n, err := strconv.Atoi(digits); err != nil || n > MaxNumericTypeDigits {
+			return fmt.Errorf("numeric precision and scale must not exceed %d", MaxNumericTypeDigits)
+		}
+	}
+
+	return nil
+}
+
 func formatObfuscatedNumeric(mac []byte, dt string) any {
 	m := numericPrecRe.FindStringSubmatch(dt)
-	if len(m) != numericMatchFull {
+	if len(m) != numericMatchFull || ValidateDataType(dt) != nil {
 		n := binary.BigEndian.Uint32(mac[:uint32Bytes]) % autoObfFloatMod
 
 		return float64(n) / autoObfFloatDiv
@@ -624,10 +757,8 @@ func (e *Engine) AutoObfuscateValue(table, column string, val any) any {
 		return nil
 	}
 
-	qn := models.NormalizeTableName("", table)
-	col := strings.ToLower(strings.TrimSpace(column))
 	raw := canonicalString(val)
-	mac := e.hmacBytes("auto_obfuscate:"+qn+":"+col, raw)
+	mac := e.columnMAC("auto_obfuscate", table, column, raw)
 
 	switch val.(type) {
 	case int8, int16, uint8:
@@ -721,7 +852,8 @@ func boundedPositiveInt(mac []byte, maxInclusive uint64) int64 {
 }
 
 func (e *Engine) applyUniqueGenerator(rule models.MaskingRule, val any, raw string) any {
-	mac := e.hmacBytes("uniq:"+rule.Table+":"+rule.Column, raw)
+	mac := e.columnMAC("uniq", rule.Table, rule.Column, raw)
+	info := e.columnInfoFor(rule.Table, rule.Column)
 
 	format := ""
 	if rule.Params != nil {
@@ -741,6 +873,11 @@ func (e *Engine) applyUniqueGenerator(rule models.MaskingRule, val any, raw stri
 		return formatUUIDFromBytes(mac[:uuidByteLen])
 	}
 
+	// values arrive as text, so the column type and not the Go type says what the column takes.
+	if info.dataType != "" && !isTextType(info.dataType) {
+		return e.uniqueTypedValue(rule, info, mac, val)
+	}
+
 	if format == "int64" || isIntegerValue(val) {
 		return boundedPositiveInt(mac, uint64(math.MaxInt64))
 	}
@@ -751,15 +888,21 @@ func (e *Engine) applyUniqueGenerator(rule models.MaskingRule, val any, raw stri
 	}
 
 	out := prefix + "_" + hex.EncodeToString(mac[:uniqueHexMACBytes])
-	if rule.MaxLength > 0 && rule.MaxLength < len(out) {
-		out = out[:rule.MaxLength]
+
+	limit := columnEffectiveMaxLength(models.ColumnSchema{DataType: info.dataType})
+	if rule.MaxLength > 0 && (limit == 0 || rule.MaxLength < limit) {
+		limit = rule.MaxLength
+	}
+
+	if limit > 0 && limit < len(out) {
+		out = out[:limit]
 	}
 
 	return out
 }
 
 func (e *Engine) applyCheckPreserving(rule models.MaskingRule, raw string) (any, error) {
-	mac := e.hmacBytes("chk:"+rule.Table+":"+rule.Column, raw)
+	mac := e.columnMAC("chk", rule.Table, rule.Column, raw)
 
 	if len(rule.AllowedValues) > 0 {
 		idx := int(binary.BigEndian.Uint64(mac[:uint64Bytes]) % uint64(len(rule.AllowedValues)))

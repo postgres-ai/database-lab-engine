@@ -112,6 +112,8 @@ type TableSchema struct {
 	PartitionKey          string             `yaml:"partition_key,omitempty" json:"partition_key,omitempty"`
 	PartitionBound        string             `yaml:"partition_bound,omitempty" json:"partition_bound,omitempty"`
 	OID                   uint32             `yaml:"oid,omitempty" json:"oid,omitempty"`
+	// InheritsFrom names every direct parent of a partition or classic inheritance child, in inheritance order.
+	InheritsFrom []string `yaml:"inherits_from,omitempty" json:"inherits_from,omitempty"`
 }
 
 // QualifiedName returns the canonical "schema.table" name, defaulting schema to "public".
@@ -167,6 +169,12 @@ type ColumnSchema struct {
 	SupportsEquality *bool    `yaml:"supports_equality,omitempty" json:"supports_equality,omitempty"`
 	AttNum           int      `yaml:"attnum,omitempty" json:"attnum,omitempty"`
 	SampleValues     []string `yaml:"sample_values,omitempty" json:"sample_values,omitempty"`
+	// BaseType is the type under a domain, empty for any other type.
+	BaseType string `yaml:"base_type,omitempty" json:"base_type,omitempty"`
+	// TypeKind is pg_type.typtype of the type, of BaseType for a domain.
+	TypeKind string `yaml:"type_kind,omitempty" json:"type_kind,omitempty"`
+	// EnumLabels lists the labels of an enum type in their order.
+	EnumLabels []string `yaml:"enum_labels,omitempty" json:"enum_labels,omitempty"`
 }
 
 // UniqueConstraint represents a PostgreSQL UNIQUE constraint or unique index over columns.

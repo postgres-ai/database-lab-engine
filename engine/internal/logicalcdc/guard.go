@@ -362,9 +362,10 @@ func BuildSlotLagQuery(slotName string) string {
     active,
     coalesce(restart_lsn::text, '') as restart_lsn,
     (restart_lsn is null) as slot_lost,
-    pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint as lag_bytes,
-    pg_size_bytes(nullif(current_setting('max_slot_wal_keep_size'), '-1'))::bigint as max_slot_wal_keep_bytes
-from pg_replication_slots
+    pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), restart_lsn)::bigint as lag_bytes,
+    pg_catalog.pg_size_bytes(nullif(pg_catalog.current_setting('max_slot_wal_keep_size'), '-1'))::bigint
+        as max_slot_wal_keep_bytes
+from pg_catalog.pg_replication_slots
 where slot_name = '%s';`, escaped)
 }
 

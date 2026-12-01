@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"regexp"
@@ -221,9 +222,39 @@ type connRefs struct {
 	sslPasswordEnv string
 }
 
-// resolveConnConfig parses the connection string of one side and injects the passwords its
-// references name into the parsed config, never into the string. The string is never part of an
-// error: a parse error names the side and the reason class only.
+// sessionSettings are the startup parameters of every CDC connection. With only pg_catalog and
+// pg_temp on search_path, an object a database role creates is never found by name, so it cannot
+// stand in for one the engine means; every statement names other objects with their schema.
+var sessionSettings = map[string]string{"search_path": "pg_catalog, pg_temp"}
+
+// sourceSessionSettings are added on the source. The first three keep the text of a value from
+// depending on how the source database or role is configured, as PostgreSQL's apply worker does.
+// With row_security off a read that a row-level security policy would filter fails instead, and no
+// function of a policy runs as the CDC role.
+var sourceSessionSettings = map[string]string{
+	"datestyle": "ISO", "intervalstyle": "postgres", "extra_float_digits": "3", "row_security": "off",
+}
+
+// pinSessionSettings sets the startup parameters of one side, replacing every spelling of them the
+// connection string carries. A startup parameter outranks the database and role settings and the
+// options parameter.
+func pinSessionSettings(side string, params map[string]string) {
+	pinned := maps.Clone(sessionSettings)
+	if side == connSideSource {
+		maps.Copy(pinned, sourceSessionSettings)
+	}
+
+	maps.DeleteFunc(params, func(name, _ string) bool {
+		_, found := pinned[strings.ToLower(name)]
+
+		return found
+	})
+	maps.Copy(params, pinned)
+}
+
+// resolveConnConfig parses the connection string of one side, injects the passwords its references
+// name into the parsed config, never into the string, and pins the session settings. The string is
+// never part of an error: a parse error names the side and the reason class only.
 func resolveConnConfig(side, connStr string, refs connRefs) (*pgx.ConnConfig, error) {
 	secrets := readConnSecrets(connStr)
 
@@ -259,6 +290,8 @@ func resolveConnConfig(side, connStr string, refs connRefs) (*pgx.ConnConfig, er
 	if password != "" {
 		cfg.Password = password
 	}
+
+	pinSessionSettings(side, cfg.RuntimeParams)
 
 	return cfg, nil
 }

@@ -55,17 +55,28 @@ func (c *Consumer) runInitialCopy(
 		return fmt.Errorf("introspect source schema in the copy snapshot: %w", err)
 	}
 
+	if err := c.lockCopiedTables(ctx, srcTx, snapSchema); err != nil {
+		return err
+	}
+
+	// what was renamed since Prepare read the schema is renamed before the target is read.
+	c.indexSchema(snapSchema)
+
+	if err := c.followRenames(ctx, nil, snapSchema); err != nil {
+		return err
+	}
+
+	targetSchema, err := IntrospectSchema(ctx, c.targetConn)
+	if err != nil {
+		return fmt.Errorf("introspect target schema for the initial copy: %w", err)
+	}
+
 	dstTx, err := c.targetConn.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin target initial copy tx: %w", err)
 	}
 
 	defer func() { _ = dstTx.Rollback(context.Background()) }()
-
-	targetSchema, err := IntrospectSchema(ctx, dstTx.Conn())
-	if err != nil {
-		return fmt.Errorf("introspect target schema for the initial copy: %w", err)
-	}
 
 	plan, err := c.copyPlanFromSnapshot(ctx, dstTx, snapSchema, targetSchema)
 	if err != nil {
@@ -89,6 +100,11 @@ func (c *Consumer) runInitialCopy(
 		totalRows += copied
 	}
 
+	// a key the target lacks is added over the copied rows: before the truncate it could fail on old ones.
+	if err := c.applyKeyChanges(ctx, dstTx, CatalogDiffFallback(targetSchema, snapSchema).Changes, false); err != nil {
+		return err
+	}
+
 	if err := c.commitCopyState(ctx, dstTx, consistentLSN, plan); err != nil {
 		return err
 	}
@@ -100,6 +116,97 @@ func (c *Consumer) runInitialCopy(
 	c.copyCommitted(consistentLSN, totalRows, plan)
 
 	return nil
+}
+
+// errSourceChangedDuringCopy marks a source table that was rewritten, replaced or altered between
+// the snapshot of the copy and the lock on it: the snapshot cannot read it anymore. The copy is
+// pending, so the retry takes a new snapshot.
+var errSourceChangedDuringCopy = errors.New("a source table changed while the initial copy started")
+
+// changedSinceSnapshotQuery lists the tables of $1, as the transaction snapshot has them, whose name
+// now means another relation or whose rows were rewritten into another file. The functions read the
+// current catalog, not the snapshot.
+const changedSinceSnapshotQuery = `
+select n.nspname || '.' || c.relname
+from pg_catalog.pg_class c
+join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+where c.oid = any($1::pg_catalog.oid[])
+  and (
+      pg_catalog.to_regclass(pg_catalog.format('%I.%I', n.nspname, c.relname))::pg_catalog.oid is distinct from c.oid
+      or pg_catalog.pg_relation_filenode(c.oid) is distinct from nullif(c.relfilenode, 0)
+  )
+order by 1
+`
+
+// lockCopiedTables takes ACCESS SHARE on every table the copy reads before it reads the first one,
+// so none is rewritten while the copy runs: a rewriting ALTER TABLE or a TRUNCATE is not MVCC-safe,
+// and leaves an older snapshot an empty table. A table rewritten between the snapshot and its lock
+// fails the copy with errSourceChangedDuringCopy.
+func (c *Consumer) lockCopiedTables(ctx context.Context, srcTx pgx.Tx, schema *models.DatabaseSchema) error {
+	// exclusions reach partitions and children through the hierarchy of this schema.
+	c.engine.SetSchema(schema)
+
+	var oids []uint32
+
+	for _, tbl := range schema.Tables {
+		qn := tbl.QualifiedName()
+		if tbl.IsPartitioned || c.engine.IsTableExcluded(qn) {
+			continue
+		}
+
+		// reading no row takes the lock and needs no privilege beyond those of the copy itself.
+		query := fmt.Sprintf("select from only %s limit 0", quoteQualifiedTable(tbl.Schema, tbl.Name))
+		if _, err := srcTx.Exec(ctx, query); err != nil {
+			return sourceReadError(err, qn)
+		}
+
+		oids = append(oids, tbl.OID)
+	}
+
+	rows, err := srcTx.Query(ctx, changedSinceSnapshotQuery, oids)
+	if err != nil {
+		return fmt.Errorf("check the locked source tables: %w", err)
+	}
+
+	changed, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("check the locked source tables: %w", err)
+	}
+
+	if len(changed) > 0 {
+		return fmt.Errorf("%w: %s", errSourceChangedDuringCopy, namedTables(changed))
+	}
+
+	return nil
+}
+
+const (
+	sqlStateInsufficientPrivilege = "42501"
+	sqlStateUndefinedTable        = "42P01"
+	sqlStateUndefinedColumn       = "42703"
+)
+
+// sourceReadError explains why the copy could not read table. A table or column the snapshot has and
+// the source does not anymore is retried with a new snapshot, so the PgError is not kept in the chain.
+// A row-level security refusal is permanent.
+func sourceReadError(err error, table string) error {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return fmt.Errorf("select initial copy rows from %s: %w", table, err)
+	}
+
+	switch pgErr.Code {
+	case sqlStateUndefinedTable, sqlStateUndefinedColumn, sqlStateInvalidSchemaName:
+		return fmt.Errorf("%w: %s: %s", errSourceChangedDuringCopy, table, pgErr.Message)
+	case sqlStateInsufficientPrivilege:
+		if strings.Contains(pgErr.Message, "row-level security") {
+			return fmt.Errorf("select initial copy rows from %s: %w; the copy would run the policy functions and leave out "+
+				"the rows they filter. Give the source role BYPASSRLS, use a role the policy does not apply to, or "+
+				"exclude the table", table, err)
+		}
+	}
+
+	return fmt.Errorf("select initial copy rows from %s: %w", table, err)
 }
 
 // copyCommitted brings the in-memory view up to a committed copy: it is complete, the stream starts
@@ -161,6 +268,11 @@ func (c *Consumer) copyPlanFromSnapshot(
 
 	_, drifts, err := c.pipeline.HandleSchemaSnapshot(snapSchema)
 	if err != nil {
+		return copyPlan{}, err
+	}
+
+	// a partition or child added since Prepare read the schema is checked before any of its rows.
+	if err := c.checkHierarchy(ctx); err != nil {
 		return copyPlan{}, err
 	}
 
@@ -274,8 +386,7 @@ func (c *Consumer) copySingleTable(
 
 	for i, col := range activeCols {
 		colNames[i] = col.Name
-		// cast to text on read so pgoutput text-mode and initial-copy produce identical masked values.
-		selectCols[i] = fmt.Sprintf("%s::text", quoteIdent(col.Name))
+		selectCols[i] = quoteIdent(col.Name)
 	}
 
 	// use ONLY so partitioned parents and classic-inheritance parents never duplicate child rows.
@@ -285,9 +396,12 @@ func (c *Consumer) copySingleTable(
 		quoteQualifiedTable(tbl.Schema, tbl.Name),
 	)
 
-	rows, err := srcTx.Query(ctx, query)
+	// the values are read in text format and not cast: that is what the output function of the type
+	// writes, which pgoutput sends too, so copy and stream mask the same text. A cast to text can
+	// write something else, and can be a function of the type owner that would run as the CDC role.
+	rows, err := srcTx.Query(ctx, query, pgx.QueryResultFormats{pgx.TextFormatCode})
 	if err != nil {
-		return 0, fmt.Errorf("select initial copy rows from %s: %w", qn, err)
+		return 0, sourceReadError(err, qn)
 	}
 	defer rows.Close()
 
@@ -296,15 +410,7 @@ func (c *Consumer) copySingleTable(
 	var count int64
 
 	for rows.Next() {
-		rawVals, valErr := rows.Values()
-		if valErr != nil {
-			return count, fmt.Errorf("read initial row from %s: %w", qn, valErr)
-		}
-
-		rowMap := make(map[string]any, len(colNames))
-		for i, name := range colNames {
-			rowMap[name] = rawVals[i]
-		}
+		rowMap := textRow(colNames, rows.RawValues())
 
 		res, maskErr := c.pipeline.ProcessInitialRow(qn, rowMap)
 		if maskErr != nil {
@@ -315,11 +421,10 @@ func (c *Consumer) copySingleTable(
 			continue
 		}
 
-		insertSQL, args, buildErr := buildUpsertSQL(
+		insertSQL, args, buildErr := buildInsertSQL(
 			tbl.Schema,
 			tbl.Name,
 			res.MaskedNewRow,
-			meta.ConflictCols,
 			meta.GeneratedCols,
 			meta.AlwaysIdentityCols,
 		)
@@ -328,17 +433,34 @@ func (c *Consumer) copySingleTable(
 		}
 
 		if _, execErr := dstTx.Exec(ctx, insertSQL, args...); execErr != nil {
-			return count, fmt.Errorf("insert initial masked row into %s: %w", qn, execErr)
+			return count, rowWriteError(execErr, "insert initial masked row", qn)
 		}
 
 		count++
 	}
 
 	if err := rows.Err(); err != nil {
-		return count, fmt.Errorf("iterate initial copy rows from %s: %w", qn, err)
+		return count, sourceReadError(err, qn)
 	}
 
 	return count, nil
+}
+
+// textRow names the text format values of one row; a nil value is NULL. The bytes are copied: they
+// belong to the connection until the next row is read.
+func textRow(names []string, values [][]byte) map[string]any {
+	row := make(map[string]any, len(names))
+
+	for i, name := range names {
+		if values[i] == nil {
+			row[name] = nil
+			continue
+		}
+
+		row[name] = string(values[i])
+	}
+
+	return row
 }
 
 func filterWritableColumns(cols []models.ColumnSchema) []models.ColumnSchema {

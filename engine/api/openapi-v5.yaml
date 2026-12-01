@@ -296,6 +296,7 @@ paths:
     post:
       operationId: createSnapshot
       summary: Create a snapshot of a pool
+      description: Answers 409 while CDC holds snapshot promotion, and takes no snapshot.
       tags:
       - snapshots
       x-dblab-feature: snapshots
@@ -314,6 +315,8 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Snapshot'
+        '409':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
   /snapshot/{id}:
@@ -375,6 +378,7 @@ paths:
     post:
       operationId: createSnapshotFromClone
       summary: Create a snapshot from the current state of a clone
+      description: Answers 409 while CDC holds snapshot promotion, and takes no snapshot.
       tags:
       - snapshots
       x-dblab-feature: snapshots
@@ -395,6 +399,8 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Snapshot'
+        '409':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
   /clones:
@@ -585,7 +591,9 @@ paths:
       tags:
       - branches
       x-dblab-feature: branches
-      description: Takes a snapshot of the clone and makes it the head of the branch the clone belongs to.
+      description: >-
+        Takes a snapshot of the clone and makes it the head of the branch the clone belongs to.
+        Answers 409 while CDC holds snapshot promotion, and takes no snapshot.
       parameters:
       - $ref: '#/components/parameters/RequestId'
       requestBody:
@@ -623,6 +631,8 @@ paths:
                       properties:
                         snapshotID:
                           type: string
+        '409':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
   /branch/snapshot/{id}:
@@ -1173,10 +1183,11 @@ paths:
       tags:
       - masking
       x-dblab-feature: masking
-      description: 'Checks a config against the schema without touching data. A config the engine cannot parse is a 400. A
-        config that parses and
+      description: 'Checks a config against the schema without touching data. A config the engine cannot parse is a 400, and
+        so is a config or schema that declares a numeric type with precision or scale above 1000. A config that parses and
 
-        leaves sensitive columns without a rule is a 422 `CHECK_FAILED` with exit code 4 and the result in `data`.
+        leaves sensitive columns without a rule is a 422 `CHECK_FAILED` with exit code 4 and the result in `data`. It does
+        not check what logical CDC requires of the table hierarchy (see startCdc).
 
         '
       parameters:
@@ -1222,6 +1233,26 @@ paths:
           $ref: '#/components/responses/CdcStatus'
         default:
           $ref: '#/components/responses/Error'
+  /cdc/check:
+    post:
+      operationId: checkCdc
+      summary: Run read-only prerequisite checks before starting continuous logical CDC (admin token only)
+      tags:
+      - cdc
+      x-dblab-feature: cdc
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CdcStartRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/CdcPreflight'
+        default:
+          $ref: '#/components/responses/Error'
   /cdc/start:
     post:
       operationId: startCdc
@@ -1234,6 +1265,25 @@ paths:
         masking config's salt_env, and the pipeline restarts on its own. A source_dsn or target_dsn that embeds a
         password, or an explicit masking_salt, still starts, but after a restart comes back in state stopped with
         a last_error naming the reference to use. Errors never contain a connection string.
+        An accepted start can still end in state failed. It does so before creating or dropping a slot when
+        the target was last written through another slot_name and force_resync is false, and when the slot
+        exists, create_slot is true and the target has no record of it; neither applies with start_lsn. With
+        create_publication it does so, creating neither publication nor slot, when a table the publication
+        would publish has no replica identity. Every source and
+        target session runs with search_path "pg_catalog, pg_temp", so column types and the functions that
+        partition keys use must exist on the target in the same schema as on the source.
+        A table takes the rules and exclude_table of every partition or inheritance parent above it. The start
+        fails before creating a publication or a slot when a partition has rules or exclude_table of its own
+        while the publication has publish_via_partition_root (unless the top table is excluded), or when an
+        inheritance child gets different rules for a column from unrelated parents and has none of its own; a
+        streaming pipeline fails the same way when such a partition or parent appears later.
+        Renamed source tables, columns and schemas are renamed on the target with their masking state. A start
+        or a streaming pipeline fails when a masking rule or exclude_table names a renamed identifier and
+        nothing covers the new one, when the target already uses the new name, or when changes written before
+        a rename cannot be matched to columns. Rows are inserted without on conflict, so masked rows that
+        collide on a primary key or unique column fail the pipeline instead of being merged. The initial copy
+        locks every copied table in access share mode until it commits, and a source role that a row-level
+        security policy applies to fails it.
       tags:
       - cdc
       x-dblab-feature: cdc
@@ -1255,8 +1305,16 @@ paths:
       operationId: stopCdc
       summary: Stop the running continuous logical CDC consumer and optionally tear down source objects (admin token only)
       description: >-
-        An explicit stop also forgets the stored start, so the pipeline does not come back after an engine
-        restart, and ends a failed run: the state reads stopped. An engine shutdown is not a stop.
+        An explicit stop keeps the pipeline from coming back after an engine restart, even with logicalCDC
+        enabled in server.yml, and ends a failed run: the state reads stopped. An engine shutdown is not a
+        stop. A 200 response means everything the request asks to tear down is gone from the source; then the
+        stored start is forgotten. When this engine process has no consumer, for example after a restart that
+        did not resume CDC, the teardown runs from the stored start. If it cannot run or fails, the response is
+        an error and the stored start is kept, marked as not running, so the stop can be repeated: 400 when
+        there is no stored start (a pipeline started from server.yml has none), it leaves out a source_dsn that
+        carried a password, a password variable it names is missing, or drop_slot follows a start refused
+        because the target has no record of the slot (nothing is torn down then, and the stored start is
+        forgotten); 500 when the source cannot be reached or refuses a drop.
       tags:
       - cdc
       x-dblab-feature: cdc
@@ -2648,6 +2706,22 @@ components:
               properties:
                 data:
                   $ref: '#/components/schemas/CdcStatus'
+    CdcPreflight:
+      description: Read-only CDC prerequisite report
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/CdcPreflightReport'
     Checkpoint:
       description: The checkpoint was created.
       headers:
@@ -4900,6 +4974,43 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Check'
+    CdcPreflightCheck:
+      type: object
+      required:
+      - name
+      - status
+      - detail
+      properties:
+        name:
+          type: string
+        status:
+          type: string
+          enum:
+          - pass
+          - warn
+          - fail
+        detail:
+          type: string
+    CdcPreflightReport:
+      type: object
+      required:
+      - ok
+      - checks
+      - checked_at_utc
+      properties:
+        ok:
+          type: boolean
+        system_id:
+          type: string
+        timeline:
+          type: integer
+        checks:
+          type: array
+          items:
+            $ref: '#/components/schemas/CdcPreflightCheck'
+        checked_at_utc:
+          type: string
+          format: date-time
     CdcStartRequest:
       type: object
       required:
@@ -4944,18 +5055,28 @@ components:
         slot_name:
           type: string
           default: dblab_cdc_slot
+          description: >-
+            Replication slot on the source. Moving a target to another slot name, or back to an earlier one,
+            needs force_resync (or start_lsn), because it would otherwise copy over the target or skip changes.
         publication_name:
           type: string
           default: dblab_cdc_pub
         create_publication:
           type: boolean
           default: false
+          description: >-
+            Create a for all tables publication when publication_name does not exist (PostgreSQL 12 or newer).
+            It is refused, naming the tables, while any table or leaf partition has no replica identity, because
+            update and delete on it would then fail on the source. Tables created later are reported in the
+            status alerts.
         create_slot:
           type: boolean
           default: false
           description: >-
             Allow creating or recreating the replication slot. Every initial copy needs it: a copy reads only the
             snapshot a newly created slot exports, including a copy left pending by a start that did not commit it.
+            An existing slot the target has no checkpoint or pending copy for is never dropped; with create_slot
+            true such a start fails, and with create_slot false and no initial copy the slot is streamed as it is.
         temporary_slot:
           type: boolean
           default: false
@@ -4963,8 +5084,9 @@ components:
           type: boolean
           default: false
           description: >-
-            Reset the replication position: drop and recreate the slot and, with run_initial_copy,
-            truncate and copy the target tables again. The truncate empties exactly the copied tables:
+            Reset the replication position: drop and recreate the slot (only one the target has a record of)
+            and, with run_initial_copy, truncate and copy the target tables again. Required to move the target
+            to another slot name. The truncate empties exactly the copied tables:
             each with ONLY, a partitioned table as its copied partitions, never with CASCADE. A target
             table outside the copy that references a copied one by foreign key, or a partition or
             inheritance child only the target has and that has rows, fails the start permanently and
@@ -5011,6 +5133,12 @@ components:
           type: object
         masking_salt:
           type: string
+        pool:
+          type: string
+          description: >-
+            Pool whose snapshots and refreshes a fail_closed hold of this pipeline refuses, the pool that holds the
+            database CDC writes to. Without it a hold applies to every pool. A pool the engine does not have is
+            refused with 400.
     CdcStopRequest:
       type: object
       properties:
@@ -5157,10 +5285,12 @@ components:
           description: >-
             Tables touched by breaking DDL; tables whose target definition differs from the source in a way a
             resume does not change (a column type, or a column that exists only on the target); tables with
-            rows_not_found or skipped changes; and source tables, or columns of them, that were dropped and
+            rows_not_found or skipped changes; source tables, or columns of them, that were dropped and
             created again under the same name (detected by catalog identity, pg_class.oid and
-            pg_attribute.attnum), whose target still holds rows of the dropped object. A table that exists
-            only on the target is reported once in alerts and is never listed here.
+            pg_attribute.attnum), whose target still holds rows of the dropped object; renamed tables whose
+            new names have masking rules the old ones did not; and tables whose primary key could not be
+            created because existing target rows have no value in it. A table that exists only on the target
+            is reported once in alerts and is never listed here.
           items:
             type: string
         held_promotion:

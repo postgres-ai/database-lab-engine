@@ -467,7 +467,7 @@ func recommendRuleForColumn(qualifiedTable string, col models.ColumnSchema) mode
 	dt := strings.ToLower(strings.TrimSpace(col.DataType))
 	isText := dt == "" || dt == "text" || strings.HasPrefix(dt, "varchar") ||
 		strings.HasPrefix(dt, "character") || strings.HasPrefix(dt, "bpchar") ||
-		dt == "citext" || dt == "name"
+		isCitext(dt) || dt == "name"
 	maxLen := columnEffectiveMaxLength(col)
 
 	if finding, ok := classifyColumn(qualifiedTable, col); ok {

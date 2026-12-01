@@ -176,7 +176,14 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.Retrieval.SnapshotData(context.Background(), poolName); err != nil {
+		if errors.Is(err, retrieval.ErrPromotionHeld) {
+			_ = api.WriteJSON(w, http.StatusConflict, models.New(models.ErrCodeBadRequest, err.Error()))
+
+			return
+		}
+
 		api.SendBadRequestError(w, r, err.Error())
+
 		return
 	}
 
@@ -647,6 +654,10 @@ func (s *Server) createSnapshotClone(w http.ResponseWriter, r *http.Request) {
 
 	if s.Cloning.HasUnsettledRewind(createRequest.CloneID) {
 		api.SendBadRequestError(w, r, "clone is being rewound")
+		return
+	}
+
+	if s.rejectHeldPromotion(w, clone.Snapshot.Pool) {
 		return
 	}
 

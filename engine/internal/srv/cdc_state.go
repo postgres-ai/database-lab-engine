@@ -5,16 +5,19 @@
 package srv
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/logicalcdc"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util"
 )
 
@@ -35,6 +38,11 @@ type cdcDesiredState struct {
 	Start          cdcStartRequest `json:"start"`
 	OmittedSecrets []string        `json:"omitted_secrets,omitempty"`
 	UpdatedAt      time.Time       `json:"updated_at"`
+}
+
+// hasStart reports whether the state holds a start request; the record a stop leaves behind does not.
+func (st cdcDesiredState) hasStart() bool {
+	return st.Start != (cdcStartRequest{}) || len(st.OmittedSecrets) > 0
 }
 
 func defaultCDCStatePath() string {
@@ -123,7 +131,13 @@ func loadCDCDesiredState(path string) (cdcDesiredState, bool, error) {
 
 // writeCDCDesiredState replaces the state file atomically with an owner-only file.
 func writeCDCDesiredState(path string, st cdcDesiredState) error {
-	data, err := json.MarshalIndent(st, "", "  ")
+	return writeCDCFile(path, st)
+}
+
+// writeCDCFile replaces the file at path with v as JSON, atomically: a reader sees the old file or the
+// new one, never a part of it.
+func writeCDCFile(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode CDC state: %w", err)
 	}
@@ -188,8 +202,43 @@ func (s *Server) recordCDCStarted(req cdcStartRequest) {
 	}
 }
 
-// recordCDCStopped forgets the pipeline on an explicit POST /cdc/stop. An engine shutdown is not a
-// stop and never calls it.
+// recordCDCStopRequested marks the stored start as not running on an explicit POST /cdc/stop, so no
+// engine restart resumes it, and keeps it: a teardown that fails has to be able to run again. With an
+// enabled logicalCDC section and nothing stored it leaves a stopped record, so the section does not
+// start CDC again until the next POST /cdc/start. An engine shutdown is not a stop and never calls it.
+func (s *Server) recordCDCStopRequested() {
+	if s.cdcStatePath == "" {
+		return
+	}
+
+	s.cdcStateMu.Lock()
+	defer s.cdcStateMu.Unlock()
+
+	st, ok, err := loadCDCDesiredState(s.cdcStatePath)
+	if err != nil {
+		log.Err("failed to load logical CDC state:", err)
+
+		return
+	}
+
+	alreadyStopped := ok && !st.Running
+	nothingToStop := !ok && !s.LogicalCDC().Enabled
+
+	if alreadyStopped || nothingToStop {
+		return
+	}
+
+	st.Running = false
+	st.UpdatedAt = time.Now().UTC()
+
+	if err := writeCDCDesiredState(s.cdcStatePath, st); err != nil {
+		log.Err("failed to record the logical CDC stop:", err)
+	}
+}
+
+// recordCDCStopped forgets the stored start once its explicit stop, with any teardown it asked for,
+// is complete. With an enabled logicalCDC section a stopped record takes its place. A start accepted
+// meanwhile has stored itself as running and is kept.
 func (s *Server) recordCDCStopped() {
 	if s.cdcStatePath == "" {
 		return
@@ -198,14 +247,39 @@ func (s *Server) recordCDCStopped() {
 	s.cdcStateMu.Lock()
 	defer s.cdcStateMu.Unlock()
 
-	if err := clearCDCDesiredState(s.cdcStatePath); err != nil {
-		log.Err("failed to clear logical CDC state:", err)
+	if st, ok, err := loadCDCDesiredState(s.cdcStatePath); err == nil && ok && st.Running {
+		return
 	}
+
+	if err := s.storeCDCStopped(); err != nil {
+		log.Err("failed to record the logical CDC stop:", err)
+	}
+}
+
+func (s *Server) storeCDCStopped() error {
+	if !s.LogicalCDC().Enabled {
+		return clearCDCDesiredState(s.cdcStatePath)
+	}
+
+	return writeCDCDesiredState(s.cdcStatePath, cdcDesiredState{UpdatedAt: time.Now().UTC()})
 }
 
 // recordCDCResyncDone forgets a stored force_resync once the start acting on it has recorded it on
 // the target, so a later engine restart resumes instead of resyncing again.
 func (s *Server) recordCDCResyncDone() {
+	s.updateCDCDesiredState(func(st *cdcDesiredState) bool {
+		if !st.Start.ForceResync {
+			return false
+		}
+
+		st.Start.ForceResync = false
+
+		return true
+	})
+}
+
+// updateCDCDesiredState writes the stored state back when change reports that it changed it.
+func (s *Server) updateCDCDesiredState(change func(*cdcDesiredState) bool) {
 	if s.cdcStatePath == "" {
 		return
 	}
@@ -220,16 +294,44 @@ func (s *Server) recordCDCResyncDone() {
 		return
 	}
 
-	if !ok || !st.Start.ForceResync {
+	if !ok || !change(&st) {
 		return
 	}
 
-	st.Start.ForceResync = false
 	st.UpdatedAt = time.Now().UTC()
 
 	if err := writeCDCDesiredState(s.cdcStatePath, st); err != nil {
 		log.Err("failed to persist logical CDC state:", err)
 	}
+}
+
+// tearDownStoredCDC performs the teardown of a stop from the stored start, for a pipeline this
+// engine process has not run, such as one not resumed after a restart.
+func (s *Server) tearDownStoredCDC(ctx context.Context, opts logicalcdc.TeardownOptions) error {
+	st, ok, err := loadCDCDesiredState(s.cdcStatePath)
+	if err != nil {
+		return err
+	}
+
+	if !ok || !st.hasStart() {
+		return models.New(models.ErrCodeBadRequest, "nothing was torn down: there is no consumer and no stored CDC start "+
+			"to tear down from; drop the replication slot and publication on the source")
+	}
+
+	if slices.Contains(st.OmittedSecrets, "source_dsn") {
+		return models.New(models.ErrCodeBadRequest, "nothing was torn down: the stored CDC start leaves out source_dsn, "+
+			"which carried a password; drop the objects on the source, or start with POST /cdc/start and stop again")
+	}
+
+	cfg := logicalcdc.ConsumerConfig{
+		SourceDSN:            st.Start.SourceDSN,
+		SourcePasswordEnv:    st.Start.SourcePasswordEnv,
+		SourceSSLPasswordEnv: st.Start.SourceSSLPasswordEnv,
+		SlotName:             st.Start.SlotName,
+		PublicationName:      st.Start.PublicationName,
+	}
+
+	return logicalcdc.TeardownSource(ctx, cfg, opts)
 }
 
 // resumeCDC starts the CDC pipeline that was running when the engine stopped, with the stored
@@ -238,6 +340,8 @@ func (s *Server) recordCDCResyncDone() {
 // cannot start: the status then reports stopped with a notice that a start is required.
 func (s *Server) resumeCDC() {
 	if s.cdcStatePath == "" {
+		s.startDeclarativeCDC()
+
 		return
 	}
 
@@ -248,7 +352,13 @@ func (s *Server) resumeCDC() {
 		return
 	}
 
-	if !ok || !st.Running {
+	if !ok {
+		s.startDeclarativeCDC()
+
+		return
+	}
+
+	if !st.Running {
 		return
 	}
 
@@ -262,6 +372,10 @@ func (s *Server) resumeCDC() {
 	}
 
 	cfg, err := cdcConsumerConfig(st.Start)
+	if err == nil {
+		err = s.validateCDCPool(st.Start.Pool)
+	}
+
 	if err != nil {
 		runner.ReportNotStarted(fmt.Sprintf(
 			"CDC was running before the engine restarted and was not started again: stored start request is invalid: %v", err,
@@ -272,7 +386,7 @@ func (s *Server) resumeCDC() {
 
 	cfg.OnResyncRecorded = s.recordCDCResyncDone
 
-	_, err = runner.Start(cfg)
+	_, err = s.startCDCRunner(cfg, st.Start.Pool)
 
 	// a manual start that won the race is running: that is what the stored state asked for.
 	if errors.Is(err, logicalcdc.ErrConsumerAlreadyRunning) {

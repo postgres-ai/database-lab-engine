@@ -37,4 +37,7 @@ type JobConfig struct {
 	Docker *client.Client
 	Marker *dbmarker.Marker
 	FSPool *resources.Pool
+	// SnapshotGate returns an error while snapshots must not be taken. Jobs that take snapshots on
+	// their own schedule call it before each one.
+	SnapshotGate func() error
 }

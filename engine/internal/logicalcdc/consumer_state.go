@@ -35,7 +35,20 @@ const (
 	startActionFailCopyNeedsSlot startAction = "fail_copy_needs_new_slot"
 	startActionFailStartLSN      startAction = "fail_start_lsn_with_pending_copy"
 	startActionExplicitLSN       startAction = "explicit_start_lsn"
+	startActionFailOtherSlot     startAction = "fail_target_follows_another_slot"
+	startActionFailUnrecorded    startAction = "fail_slot_not_recorded"
 )
+
+// ErrTargetFollowsAnotherSlot is returned when the target wrote a checkpoint of another replication
+// slot after anything it holds for this one: starting would copy over that data or skip the changes
+// in between.
+var ErrTargetFollowsAnotherSlot = errors.New(
+	"the target was last written through another replication slot; explicit resync (force_resync) required",
+)
+
+// ErrSlotNotRecorded is returned instead of dropping or taking over a replication slot the target
+// has no checkpoint and no pending copy for: it may belong to another consumer.
+var ErrSlotNotRecorded = errors.New("the replication slot exists but this target has no record of it")
 
 // errStartLSNWithPendingCopy refuses start_lsn while a copy for the slot never committed: the copy
 // has to be redone from a new snapshot, and a position chosen by hand would skip it.
@@ -51,7 +64,8 @@ func (a startAction) copies() bool {
 
 // startInputs is what decideStartAction decides on: what the target and the source hold for the
 // slot, and what the start request allows. copyPending means a copy was started for this slot
-// and never committed; explicitStartLSN means the request names the position to stream from.
+// and never committed; explicitStartLSN means the request names the position to stream from;
+// followsOtherSlot means the target was written through another slot since (followedSlot).
 type startInputs struct {
 	hasCheckpoint    bool
 	slotExists       bool
@@ -60,13 +74,17 @@ type startInputs struct {
 	forceResync      bool
 	copyPending      bool
 	explicitStartLSN bool
+	followsOtherSlot bool
 }
 
 // decideStartAction encodes the start-LSN / slot / checkpoint state machine so all combinations
-// are deterministic and unit-testable without a live database. A pending copy outranks every
-// other input: its checkpoint, if any, belongs to a slot that is gone, so the only safe start
-// is a new slot and a copy from its snapshot. Every copy reads the snapshot a slot exports when
-// it is created, so a copy never runs on an existing slot.
+// are deterministic and unit-testable without a live database. A target that follows another slot
+// needs force_resync for anything but a named start_lsn. A pending copy outranks every remaining
+// input: its checkpoint, if any, belongs to a slot that is gone, so the only safe start is a new
+// slot and a copy from its snapshot. Every copy reads the snapshot a slot exports when it is
+// created, so a copy never runs on an existing slot. An existing slot the target has no checkpoint
+// and no pending copy for is never dropped, and is streamed only when create_slot is false or
+// start_lsn names the position.
 func decideStartAction(in startInputs) (startAction, error) {
 	wantsCopy := in.runInitialCopy && (in.forceResync || !in.hasCheckpoint)
 
@@ -75,6 +93,8 @@ func decideStartAction(in startInputs) (startAction, error) {
 		return startActionFailStartLSN, errStartLSNWithPendingCopy
 	case in.explicitStartLSN:
 		return startActionExplicitLSN, nil
+	case in.followsOtherSlot && !in.forceResync:
+		return startActionFailOtherSlot, ErrTargetFollowsAnotherSlot
 	case in.copyPending && !in.createSlot:
 		return startActionFailCopyNeedsSlot, ErrCopyNeedsNewSlot
 	case in.copyPending && in.slotExists:
@@ -91,6 +111,8 @@ func decideStartAction(in startInputs) (startAction, error) {
 		return startActionCreateAndCopy, nil
 	case !in.slotExists:
 		return startActionCreateNoCopy, nil
+	case in.createSlot && !in.hasCheckpoint:
+		return startActionFailUnrecorded, ErrSlotNotRecorded
 	case in.forceResync && in.createSlot && in.runInitialCopy:
 		return startActionRecreateCopy, nil
 	case in.forceResync && in.createSlot:
@@ -99,47 +121,66 @@ func decideStartAction(in startInputs) (startAction, error) {
 		return startActionUseExistingRaw, nil
 	case in.hasCheckpoint:
 		return startActionResume, nil
-	case wantsCopy:
-		return startActionRecreateCopy, nil
 	default:
 		return startActionUseExistingRaw, nil
 	}
 }
 
-// resolveStartPoint decides where streaming starts and creates, recreates or keeps the slot. A held
-// pipeline returns ErrSnapshotPromotionHeld before it reads or changes anything: a force_resync
-// waiting on a hold must not leave a new slot behind the checkpoint of the old one.
-func (c *Consumer) resolveStartPoint(
-	ctx context.Context,
-) (pglogrepl.LSN, string, bool, bool, error) {
-	if c.pipeline != nil && c.pipeline.IsHeld() {
-		return 0, "", false, false, ErrSnapshotPromotionHeld
-	}
+// slotRecord is what the target and the source hold for the slot of a start.
+type slotRecord struct {
+	inputs          startInputs
+	savedLSN        pglogrepl.LSN
+	pendingTruncate bool
+	otherSlot       string
+}
 
+// readSlotRecord reads the slot record of the configured slot. It changes nothing.
+func (c *Consumer) readSlotRecord(ctx context.Context) (slotRecord, error) {
 	copyPending, pendingTruncate, err := loadCopyPending(ctx, c.targetConn, c.cfg.SlotName)
 	if err != nil {
-		return 0, "", false, false, err
+		return slotRecord{}, err
 	}
 
 	savedLSN, hasCheckpoint, err := loadCheckpoint(ctx, c.targetConn, c.cfg.SlotName)
 	if err != nil {
-		return 0, "", false, false, err
+		return slotRecord{}, err
 	}
 
 	slotPresent, err := c.slotExists(ctx)
 	if err != nil {
-		return 0, "", false, false, err
+		return slotRecord{}, err
 	}
 
-	action, err := decideStartAction(startInputs{
-		hasCheckpoint:    hasCheckpoint,
-		slotExists:       slotPresent,
-		createSlot:       c.cfg.CreateSlot,
-		runInitialCopy:   c.cfg.RunInitialCopy,
-		forceResync:      c.cfg.ForceResync,
-		copyPending:      copyPending,
-		explicitStartLSN: strings.TrimSpace(c.cfg.StartLSN) != "",
-	})
+	otherSlot, err := followedSlot(ctx, c.targetConn, c.cfg.SlotName)
+	if err != nil {
+		return slotRecord{}, err
+	}
+
+	return slotRecord{
+		inputs: startInputs{
+			hasCheckpoint:    hasCheckpoint,
+			slotExists:       slotPresent,
+			createSlot:       c.cfg.CreateSlot,
+			runInitialCopy:   c.cfg.RunInitialCopy,
+			forceResync:      c.cfg.ForceResync,
+			copyPending:      copyPending,
+			explicitStartLSN: strings.TrimSpace(c.cfg.StartLSN) != "",
+			followsOtherSlot: otherSlot != "",
+		},
+		savedLSN:        savedLSN,
+		pendingTruncate: pendingTruncate,
+		otherSlot:       otherSlot,
+	}, nil
+}
+
+// decideStart runs decideStartAction on rec. A refusal records a lost slot for the status, marks a
+// slot the target has no record of so a stop does not drop it, and names the slot in its error.
+func (c *Consumer) decideStart(rec slotRecord) (startAction, error) {
+	action, err := decideStartAction(rec.inputs)
+	if err == nil {
+		return action, nil
+	}
+
 	if errors.Is(err, ErrSlotLostResyncRequired) {
 		c.tracker.RecordSample(SlotLagSnapshot{
 			SlotName:   c.cfg.SlotName,
@@ -148,11 +189,51 @@ func (c *Consumer) resolveStartPoint(
 		})
 	}
 
-	if err != nil {
-		return 0, "", false, false, fmt.Errorf("slot %q: %w", c.cfg.SlotName, err)
+	// a stop must not drop what this start would not.
+	c.slotUnrecorded = rec.inputs.slotExists && !rec.inputs.hasCheckpoint && !rec.inputs.copyPending
+
+	return action, startError(err, c.cfg.SlotName, rec.otherSlot)
+}
+
+// checkStartRefusal returns the error resolveStartPoint would refuse the start of pipe with, before
+// Prepare renames the target or saves its state. A held pipeline is not refused: it does not stream.
+func (c *Consumer) checkStartRefusal(ctx context.Context, pipe *Pipeline) error {
+	if pipe.IsHeld() {
+		return nil
 	}
 
-	if err := c.markCopyStart(ctx, c.targetConn, action, pendingTruncate); err != nil {
+	rec, err := c.readSlotRecord(ctx)
+	if err != nil {
+		return err
+	}
+
+	_, err = c.decideStart(rec)
+
+	return err
+}
+
+// resolveStartPoint decides where streaming starts and creates, recreates or keeps the slot. A held
+// pipeline returns ErrSnapshotPromotionHeld before it reads or changes anything: a force_resync
+// waiting on a hold must not leave a new slot behind the checkpoint of the old one. The slot record
+// is read again rather than taken from checkStartRefusal: it can change while Prepare waits on locks.
+func (c *Consumer) resolveStartPoint(
+	ctx context.Context,
+) (pglogrepl.LSN, string, bool, bool, error) {
+	if c.pipeline != nil && c.pipeline.IsHeld() {
+		return 0, "", false, false, ErrSnapshotPromotionHeld
+	}
+
+	rec, err := c.readSlotRecord(ctx)
+	if err != nil {
+		return 0, "", false, false, err
+	}
+
+	action, err := c.decideStart(rec)
+	if err != nil {
+		return 0, "", false, false, err
+	}
+
+	if err := c.markCopyStart(ctx, c.targetConn, action, rec.pendingTruncate); err != nil {
 		return 0, "", false, false, err
 	}
 
@@ -166,7 +247,7 @@ func (c *Consumer) resolveStartPoint(
 		return lsn, "", false, false, nil
 
 	case startActionResume:
-		return savedLSN, "", false, false, nil
+		return rec.savedLSN, "", false, false, nil
 
 	case startActionRecreateCopy, startActionRecreateNoCopy:
 		if dropErr := pglogrepl.DropReplicationSlot(
@@ -175,12 +256,7 @@ func (c *Consumer) resolveStartPoint(
 			return 0, "", false, false, fmt.Errorf("drop stale slot %q before resync: %w", c.cfg.SlotName, dropErr)
 		}
 
-		lsn, snapshot, created, runCopy, err := c.createLogicalSlot(ctx, action.copies())
-		if err == nil && !action.copies() {
-			c.resyncRecorded()
-		}
-
-		return lsn, snapshot, created, runCopy, err
+		return c.createLogicalSlot(ctx, action.copies())
 
 	case startActionCreateAndCopy:
 		return c.createLogicalSlot(ctx, true)
@@ -191,6 +267,38 @@ func (c *Consumer) resolveStartPoint(
 	default:
 		return 0, "", false, false, nil
 	}
+}
+
+const slotExistsQuery = `select exists(select 1 from pg_catalog.pg_replication_slots where slot_name = $1)`
+
+// startError adds to a refused start the slot it is about and what to do.
+func startError(err error, slot, otherSlot string) error {
+	switch {
+	case errors.Is(err, ErrTargetFollowsAnotherSlot):
+		return fmt.Errorf("slot %q: %w (the other slot is %q)", slot, err, otherSlot)
+	case errors.Is(err, ErrSlotNotRecorded):
+		return fmt.Errorf("slot %q: %w, so it may belong to another consumer: drop it on the source if it is yours, "+
+			"start with another slot_name, or stream it as it is with create_slot false and no initial copy", slot, err)
+	default:
+		return fmt.Errorf("slot %q: %w", slot, err)
+	}
+}
+
+// recordNewSlot writes the consistent point of a slot created without a copy as its checkpoint, so
+// later starts know the slot as this target's and resume from there. It runs once Prepare is done:
+// a start that fails drops the slot it created and leaves no record of it.
+func (c *Consumer) recordNewSlot(ctx context.Context, created bool, consistentLSN pglogrepl.LSN) error {
+	if !created {
+		return nil
+	}
+
+	if err := upsertCheckpoint(ctx, c.targetConn, c.cfg.SlotName, consistentLSN); err != nil {
+		return err
+	}
+
+	c.resyncRecorded()
+
+	return nil
 }
 
 // markCopyStart records, for an action that copies, that the copy is pending. exec must commit
@@ -253,13 +361,7 @@ func (c *Consumer) createLogicalSlot(
 func (c *Consumer) slotExists(ctx context.Context) (bool, error) {
 	var exists bool
 
-	err := c.sourceCtrlConn.QueryRow(
-		ctx,
-		`select exists(select 1 from pg_catalog.pg_replication_slots where slot_name = $1)`,
-		c.cfg.SlotName,
-	).Scan(&exists)
-
-	if err != nil {
+	if err := c.sourceCtrlConn.QueryRow(ctx, slotExistsQuery, c.cfg.SlotName).Scan(&exists); err != nil {
 		return false, fmt.Errorf("check replication slot %q: %w", c.cfg.SlotName, err)
 	}
 
@@ -281,12 +383,22 @@ func (c *Consumer) ensurePublication(ctx context.Context) error {
 		return nil
 	}
 
+	// for all tables covers every table, so each needs a replica identity before it exists.
+	unidentified, err := listUnidentifiedTables(ctx, c.sourceCtrlConn, c.cfg.PublicationName, true)
+	if err != nil {
+		return err
+	}
+
+	if len(unidentified) > 0 {
+		return noReplicaIdentityError(c.cfg.PublicationName, unidentified)
+	}
+
 	pubOptions := "publish = 'insert, update, delete, truncate'"
 	if c.sourceVerNum >= pgVersionPartitionRoot {
 		pubOptions += ", publish_via_partition_root = true"
 	}
 
-	_, err := RunWithLockTimeoutRetry(ctx, c.cfg.LockRetryConfig, func(rCtx context.Context, lt time.Duration) error {
+	_, err = RunWithLockTimeoutRetry(ctx, c.cfg.LockRetryConfig, func(rCtx context.Context, lt time.Duration) error {
 		tx, txErr := c.sourceCtrlConn.Begin(rCtx)
 		if txErr != nil {
 			return txErr
@@ -456,23 +568,23 @@ create schema if not exists _dblab_cdc;
 create table if not exists _dblab_cdc.checkpoint (
     slot_name text primary key,
     applied_lsn text not null,
-    updated_at timestamptz not null default now()
+    updated_at timestamptz not null default pg_catalog.now()
 );
 create table if not exists _dblab_cdc.copy_pending (
     slot_name text primary key,
     truncate_target boolean not null,
-    requested_at timestamptz not null default now()
+    requested_at timestamptz not null default pg_catalog.now()
 );
 create table if not exists _dblab_cdc.divergence (
     table_name text primary key,
     rows_not_found bigint not null,
-    updated_at timestamptz not null default now()
+    updated_at timestamptz not null default pg_catalog.now()
 );
 alter table _dblab_cdc.divergence add column if not exists skipped_changes bigint not null default 0;
 create table if not exists _dblab_cdc.masking_state (
     id boolean primary key default true check (id),
     state_json jsonb not null,
-    updated_at timestamptz not null default now()
+    updated_at timestamptz not null default pg_catalog.now()
 );
 `
 
@@ -508,6 +620,36 @@ func loadCheckpoint(ctx context.Context, conn *pgx.Conn, slotName string) (pglog
 	return lsn, true, nil
 }
 
+// followedSlotQuery names the slot whose checkpoint the target wrote after everything it holds for
+// the slot $1, or the newest other one when it holds nothing for $1: the slot its data follows.
+const followedSlotQuery = `
+select slot_name
+from _dblab_cdc.checkpoint
+where slot_name <> $1
+  and updated_at > coalesce(greatest(
+      (select updated_at from _dblab_cdc.checkpoint where slot_name = $1),
+      (select requested_at from _dblab_cdc.copy_pending where slot_name = $1)
+  ), '-infinity')
+order by updated_at desc
+limit 1
+`
+
+// followedSlot returns the slot followedSlotQuery names, empty when the target follows no other one.
+func followedSlot(ctx context.Context, conn *pgx.Conn, slotName string) (string, error) {
+	var other string
+
+	err := conn.QueryRow(ctx, followedSlotQuery, slotName).Scan(&other)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("find the slot the target follows: %w", err)
+	}
+
+	return other, nil
+}
+
 // loadCopyPending reports whether an initial copy for slotName was started and never committed,
 // and whether that copy truncates the target tables first.
 func loadCopyPending(ctx context.Context, conn *pgx.Conn, slotName string) (bool, bool, error) {
@@ -535,10 +677,10 @@ func loadCopyPending(ctx context.Context, conn *pgx.Conn, slotName string) (bool
 func markCopyPending(ctx context.Context, exec targetExecutor, slotName string, truncate bool) error {
 	const q = `
 insert into _dblab_cdc.copy_pending (slot_name, truncate_target, requested_at)
-values ($1, $2, now())
+values ($1, $2, pg_catalog.now())
 on conflict (slot_name) do update set
     truncate_target = _dblab_cdc.copy_pending.truncate_target or excluded.truncate_target,
-    requested_at = now()
+    requested_at = pg_catalog.now()
 `
 
 	if _, err := exec.Exec(ctx, q, slotName, truncate); err != nil {
@@ -610,11 +752,11 @@ func loadDivergence(ctx context.Context, conn *pgx.Conn) (map[string]tableDiverg
 func recordDivergence(ctx context.Context, exec targetExecutor, table string, d tableDivergence) error {
 	const q = `
 insert into _dblab_cdc.divergence (table_name, rows_not_found, skipped_changes, updated_at)
-values ($1, $2, $3, now())
+values ($1, $2, $3, pg_catalog.now())
 on conflict (table_name) do update set
     rows_not_found = _dblab_cdc.divergence.rows_not_found + excluded.rows_not_found,
     skipped_changes = _dblab_cdc.divergence.skipped_changes + excluded.skipped_changes,
-    updated_at = now()
+    updated_at = pg_catalog.now()
 `
 
 	if _, err := exec.Exec(ctx, q, table, d.RowsNotFound, d.SkippedChanges); err != nil {
@@ -640,10 +782,10 @@ func clearDivergence(ctx context.Context, exec targetExecutor, tables []string) 
 func upsertCheckpoint(ctx context.Context, exec targetExecutor, slotName string, lsn pglogrepl.LSN) error {
 	const q = `
 insert into _dblab_cdc.checkpoint (slot_name, applied_lsn, updated_at)
-values ($1, $2, now())
+values ($1, $2, pg_catalog.now())
 on conflict (slot_name) do update set
     applied_lsn = excluded.applied_lsn,
-    updated_at = now()
+    updated_at = pg_catalog.now()
 `
 
 	if _, err := exec.Exec(ctx, q, slotName, lsn.String()); err != nil {
@@ -690,7 +832,9 @@ func loadMaskingState(ctx context.Context, conn *pgx.Conn) (PipelineStateSnapsho
 func loadLegacyPipelineStates(ctx context.Context, conn *pgx.Conn) ([]PipelineStateSnapshot, error) {
 	var exists bool
 
-	if err := conn.QueryRow(ctx, `select to_regclass('_dblab_cdc.pipeline_state') is not null`).Scan(&exists); err != nil {
+	const q = `select pg_catalog.to_regclass('_dblab_cdc.pipeline_state') is not null`
+
+	if err := conn.QueryRow(ctx, q).Scan(&exists); err != nil {
 		return nil, fmt.Errorf("check legacy pipeline state table: %w", err)
 	}
 
@@ -843,10 +987,10 @@ func saveMaskingState(ctx context.Context, exec targetExecutor, snap PipelineSta
 
 	const q = `
 insert into _dblab_cdc.masking_state (id, state_json, updated_at)
-values (true, $1::jsonb, now())
+values (true, $1::jsonb, pg_catalog.now())
 on conflict (id) do update set
     state_json = excluded.state_json,
-    updated_at = now()
+    updated_at = pg_catalog.now()
 `
 
 	if _, err := exec.Exec(ctx, q, string(raw)); err != nil {

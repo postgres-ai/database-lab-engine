@@ -158,6 +158,10 @@ func (s *State) addAlert(telemetryAlert telemetry.Alert) {
 		return
 	}
 
+	if s.alerts == nil {
+		s.alerts = make(map[models.AlertType]models.Alert)
+	}
+
 	alert = models.Alert{
 		Level:    models.AlertLevelByType(telemetryAlert.Level),
 		Message:  telemetryAlert.Message,

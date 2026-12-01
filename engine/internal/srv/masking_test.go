@@ -288,6 +288,43 @@ rules:
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
 	})
 
+	t.Run("POST /masking/validate rejects a numeric precision or scale above 1000", func(t *testing.T) {
+		numeric := func(dataType string) *models.DatabaseSchema {
+			return &models.DatabaseSchema{Tables: []models.TableSchema{{Schema: "public", Name: "users",
+				Columns: []models.ColumnSchema{{Name: "score", DataType: dataType}}}}}
+		}
+		rule := func(params map[string]string) *models.MaskingConfig {
+			return &models.MaskingConfig{Version: "1", SaltEnv: "DBLAB_MASKING_SALT", Rules: []models.MaskingRule{
+				{Table: "public.users", Column: "score", Transform: models.TransformAutoObfuscate, Params: params}}}
+		}
+
+		cases := []struct {
+			name string
+			body maskingValidateRequest
+			want int
+		}{
+			{"within bounds", maskingValidateRequest{Config: rule(nil), Schema: numeric("numeric(1000,1000)")}, http.StatusOK},
+			{"schema column", maskingValidateRequest{Config: rule(nil), Schema: numeric("numeric(200000,200000)")},
+				http.StatusBadRequest},
+			{"rule param", maskingValidateRequest{Config: rule(map[string]string{"data_type": "numeric(200000,200000)"}),
+				Schema: numeric("")}, http.StatusBadRequest},
+			{"base type of a domain", maskingValidateRequest{Config: rule(nil), Schema: &models.DatabaseSchema{
+				Tables: []models.TableSchema{{Schema: "public", Name: "users", Columns: []models.ColumnSchema{
+					{Name: "score", DataType: "public.score", BaseType: "numeric(200000,200000)"}}}}}}, http.StatusBadRequest},
+		}
+
+		for _, tc := range cases {
+			body, err := json.Marshal(tc.body)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, "/masking/validate", bytes.NewReader(body))
+			req.Header.Set(mw.VerificationTokenHeader, "secret-token")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			assert.Equal(t, tc.want, rec.Code, tc.name)
+		}
+	})
+
 	t.Run("H3 & M6: masking endpoints reject schemas/configs exceeding table, FK, rule, and constraint caps", func(t *testing.T) {
 		// >500 tables -> 400.
 		manyTables := make([]models.TableSchema, maxMaskingTables+1)

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gorilla/mux"
@@ -412,4 +413,110 @@ func TestResumeCDCLeavesAManualStartRunning(t *testing.T) {
 	st := s.CDCRunner().Status()
 	assert.NotContains(t, st.LastError, "could not be started again")
 	assert.NotEqual(t, "stopped", st.State, "the running pipeline is what the stored state asked for")
+}
+
+func stopCDCRequest(t *testing.T, router *mux.Router, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	req := httptest.NewRequest(http.MethodPost, "/cdc/stop", strings.NewReader(body))
+	req.Header.Set(mw.VerificationTokenHeader, token)
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+
+	return rr
+}
+
+// unreachableCDCStart is a start request whose source refuses connections.
+func unreachableCDCStart() cdcStartRequest {
+	return cdcStartRequest{
+		SourceDSN:     "postgres://app@127.0.0.1:1/app?sslmode=disable",
+		TargetDSN:     "postgres://app@127.0.0.1:1/app?sslmode=disable",
+		SlotName:      "dblab_state_slot",
+		MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "DBLAB_CDC_STATE_SALT"},
+	}
+}
+
+func TestCDCStopTeardownAfterEngineRestart(t *testing.T) {
+	const dropBoth = `{"drop_slot":true,"drop_publication":true}`
+
+	cases := []struct {
+		name     string
+		stored   *cdcDesiredState
+		wantCode int
+		wantText string
+	}{
+		{"no stored start", nil, http.StatusBadRequest, "no stored CDC start"},
+		{"source_dsn was not stored", &cdcDesiredState{Running: true, OmittedSecrets: []string{"source_dsn"}},
+			http.StatusBadRequest, "source_dsn"},
+		{"source cannot be reached", &cdcDesiredState{Running: true, Start: unreachableCDCStart()},
+			http.StatusInternalServerError, "slot drop"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, router, token := newCDCStateTestServer(t)
+
+			if tc.stored != nil {
+				require.NoError(t, writeCDCDesiredState(s.cdcStatePath, *tc.stored))
+			}
+
+			rr := stopCDCRequest(t, router, token, dropBoth)
+			assert.Equal(t, tc.wantCode, rr.Code)
+			assert.Contains(t, rr.Body.String(), tc.wantText)
+
+			st, ok, err := loadCDCDesiredState(s.cdcStatePath)
+			require.NoError(t, err)
+			require.Equal(t, tc.stored != nil, ok, "a teardown that did not happen keeps the stored start")
+			assert.False(t, st.Running, "a stopped pipeline is not resumed")
+
+			s.resumeCDC()
+			assert.False(t, s.CDCRunner().Status().Running)
+		})
+	}
+
+	t.Run("a failed teardown of a running consumer keeps the stored start", func(t *testing.T) {
+		t.Setenv("DBLAB_CDC_STATE_SALT", "env-salt")
+
+		s, router, token := newCDCStateTestServer(t)
+		require.NoError(t, writeCDCDesiredState(s.cdcStatePath, cdcDesiredState{Running: true, Start: unreachableCDCStart()}))
+		s.resumeCDC()
+
+		assert.Equal(t, http.StatusInternalServerError, stopCDCRequest(t, router, token, dropBoth).Code)
+
+		st, ok, err := loadCDCDesiredState(s.cdcStatePath)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.False(t, st.Running)
+		assert.Equal(t, "dblab_state_slot", st.Start.SlotName)
+	})
+
+	t.Run("the record a stop leaves for the declarative section is not torn down from", func(t *testing.T) {
+		s, router, token := newCDCStateTestServer(t)
+		s.SetLogicalCDC(srvCfg.LogicalCDC{Enabled: true, SourceDSN: "postgres://user:leaked@db:5432/app"})
+
+		for range 2 {
+			rr := stopCDCRequest(t, router, token, dropBoth)
+			assert.Equal(t, http.StatusBadRequest, rr.Code)
+			assert.Contains(t, rr.Body.String(), "no stored CDC start")
+		}
+
+		st, ok, err := loadCDCDesiredState(s.cdcStatePath)
+		require.NoError(t, err)
+		require.True(t, ok, "a failed teardown still keeps the section from starting CDC again")
+		assert.False(t, st.Running)
+
+		s.resumeCDC()
+		assert.Empty(t, s.CDCRunner().Status().LastError)
+	})
+
+	t.Run("a stop without teardown forgets the stored start", func(t *testing.T) {
+		s, router, token := newCDCStateTestServer(t)
+		require.NoError(t, writeCDCDesiredState(s.cdcStatePath, cdcDesiredState{Running: true, Start: unreachableCDCStart()}))
+
+		assert.Equal(t, http.StatusOK, stopCDCRequest(t, router, token, "").Code)
+
+		_, ok, err := loadCDCDesiredState(s.cdcStatePath)
+		require.NoError(t, err)
+		assert.False(t, ok)
+	})
 }

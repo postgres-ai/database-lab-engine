@@ -38,4 +38,5 @@ type Config struct {
 	EmbeddedUI  embeddedui.Config `yaml:"embeddedUI"`
 	Diagnostic  diagnostic.Config `yaml:"diagnostic"`
 	Webhooks    webhooks.Config   `yaml:"webhooks"`
+	LogicalCDC  srvCfg.LogicalCDC `yaml:"logicalCDC,omitempty"`
 }

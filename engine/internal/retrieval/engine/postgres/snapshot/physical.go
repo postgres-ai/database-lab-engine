@@ -107,6 +107,7 @@ type PhysicalInitial struct {
 	schedulerMutex sync.Mutex
 	queryProcessor *query.Processor
 	tm             *telemetry.Agent
+	snapshotGate   func() error
 }
 
 // PhysicalOptions describes options for a physical initialization job.
@@ -177,6 +178,7 @@ func NewPhysicalInitialJob(
 		dbMark:       &dbmarker.Config{DataType: dbmarker.PhysicalDataType},
 		dockerClient: cfg.Docker,
 		tm:           tm,
+		snapshotGate: cfg.SnapshotGate,
 	}
 
 	if err := p.loadConfig(cfg.Spec.Options); err != nil {
@@ -299,6 +301,13 @@ func (p *PhysicalInitial) Run(ctx context.Context) (err error) {
 		log.Msg("Skip taking a snapshot at the start")
 
 		return nil
+	}
+
+	// a refused start snapshot still leaves the schedulers running, which take one once the gate opens.
+	if p.snapshotGate != nil {
+		if err := p.snapshotGate(); err != nil {
+			return err
+		}
 	}
 
 	return p.run(p.schedulerCtx)
@@ -551,6 +560,11 @@ func (p *PhysicalInitial) runAutoSnapshot(ctx context.Context) func() {
 	return func() {
 		p.schedulerMutex.Lock()
 		defer p.schedulerMutex.Unlock()
+
+		// the gate reports the reason itself.
+		if p.snapshotGate != nil && p.snapshotGate() != nil {
+			return
+		}
 
 		if err := p.run(ctx); err != nil {
 			log.Err(errors.Wrap(err, "failed to take a snapshot automatically"))
