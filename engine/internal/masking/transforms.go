@@ -100,6 +100,9 @@ type Engine struct {
 	ancestors map[string][]string
 	// partitionRoots maps a partition to its top partitioned table.
 	partitionRoots map[string]string
+
+	// permutations caches, by scope, the cipher keyed for the integer permutation of the scope.
+	permutations sync.Map
 }
 
 // NewEngine creates a deterministic masking Engine using an explicit salt string.
@@ -487,7 +490,7 @@ func (e *Engine) TransformValue(rule models.MaskingRule, val any) (any, error) {
 
 	switch rule.Transform {
 	case models.TransformDeterministicFKHash:
-		return e.applyDeterministicFKHash(rule, val), nil
+		return e.applyDeterministicFKHash(rule, val)
 
 	case models.TransformFormatPreservingEmail:
 		mac := e.columnMAC("email", rule.Table, rule.Column, raw)
@@ -543,7 +546,7 @@ func (e *Engine) TransformValue(rule models.MaskingRule, val any) (any, error) {
 		return rep, nil
 
 	case models.TransformUniqueGenerator:
-		return e.applyUniqueGenerator(rule, val, raw), nil
+		return e.applyUniqueGenerator(rule, val, raw)
 
 	case models.TransformCheckPreserving:
 		return e.applyCheckPreserving(rule, raw)
@@ -563,12 +566,17 @@ func (e *Engine) TransformValue(rule models.MaskingRule, val any) (any, error) {
 
 // AutoObfuscateTypedValue deterministically obfuscates val for a column whose PostgreSQL SQL
 // type is dataType, returning a value that PostgreSQL accepts without type conversion errors.
+// An integer is permuted (obfuscateInteger), so distinct values of a key stay distinct.
 func (e *Engine) AutoObfuscateTypedValue(table, column, dataType string, val any) any {
 	if val == nil {
 		return nil
 	}
 
 	dt := strings.ToLower(strings.TrimSpace(dataType))
+	if typ, isInt := integerTypeOf(dt, false); isInt {
+		return e.obfuscateInteger(table, column, typ, val)
+	}
+
 	mac := e.columnMAC("auto_obfuscate", table, column, canonicalString(val))
 
 	switch {
@@ -577,12 +585,6 @@ func (e *Engine) AutoObfuscateTypedValue(table, column, dataType string, val any
 	// an array type contains the name of its element type, so it is told apart first.
 	case strings.HasSuffix(dt, "[]"):
 		return "{}"
-	case dt == "smallint" || dt == "int2":
-		return boundedPositiveInt(mac, uint64(math.MaxInt16))
-	case dt == "integer" || dt == "int" || dt == "int4":
-		return boundedPositiveInt(mac, uint64(math.MaxInt32))
-	case dt == "bigint" || dt == "int8":
-		return boundedPositiveInt(mac, uint64(math.MaxInt64))
 	case dt == "boolean" || dt == "bool":
 		return (mac[0] & 1) == 1
 	case strings.HasPrefix(dt, "numeric") || strings.HasPrefix(dt, "decimal"):
@@ -751,7 +753,8 @@ func formatObfuscatedTime(secs int) string {
 }
 
 // AutoObfuscateValue deterministically obfuscates a value for an unmapped newly drifted column
-// while preserving its Go/SQL type family so inserts/updates do not fail type checks.
+// while preserving its Go/SQL type family so inserts/updates do not fail type checks. An integer
+// is permuted as AutoObfuscateTypedValue permutes one of the matching column type.
 func (e *Engine) AutoObfuscateValue(table, column string, val any) any {
 	if val == nil {
 		return nil
@@ -762,11 +765,11 @@ func (e *Engine) AutoObfuscateValue(table, column string, val any) any {
 
 	switch val.(type) {
 	case int8, int16, uint8:
-		return boundedPositiveInt(mac, uint64(math.MaxInt16))
+		return e.obfuscateInteger(table, column, smallintType, val)
 	case int32, uint16:
-		return boundedPositiveInt(mac, uint64(math.MaxInt32))
+		return e.obfuscateInteger(table, column, integerType32, val)
 	case int, int64, uint, uint32, uint64:
-		return boundedPositiveInt(mac, uint64(math.MaxInt64))
+		return e.obfuscateInteger(table, column, bigintType, val)
 	case float32, float64:
 		n := binary.BigEndian.Uint32(mac[:uint32Bytes]) % autoObfFloatMod
 
@@ -782,24 +785,27 @@ func (e *Engine) AutoObfuscateValue(table, column string, val any) any {
 	}
 }
 
-func (e *Engine) applyDeterministicFKHash(rule models.MaskingRule, val any) any {
-	// Key ONLY on fk_group (default "fk"), never on table/column name, so parent PK and child FK
-	// produce the exact same masked value and preserve referential integrity.
-	scope := strings.TrimSpace(rule.FKGroup)
-	if scope == "" {
-		scope = "fk"
+// applyDeterministicFKHash keys a value only on fk_group (default "fk"), never on the table or column,
+// so a parent key and every foreign key to it get the same masked value. Integers are permuted
+// (maskIntegerKey): distinct keys stay distinct, and a value keeps its sign and the narrowest integer
+// type that holds it, so smallint, integer and bigint columns of one group agree.
+func (e *Engine) applyDeterministicFKHash(rule models.MaskingRule, val any) (any, error) {
+	group := strings.TrimSpace(rule.FKGroup)
+	if group == "" {
+		group = "fk"
 	}
 
 	canonical, isInt := canonicalizeFKValue(val)
-	mac := e.hmacBytes("fk:"+scope, canonical)
 	outType := e.resolveFKOutputType(rule)
 
-	if maxInt, useInt := fkIntegerUpperBound(outType, isInt); useInt {
-		return boundedPositiveInt(mac, maxInt)
+	if typ, useInt := integerTypeOf(outType, isInt); useInt {
+		return e.maskIntegerKey(fkPermScope+group, canonical, typ, func() []byte { return e.hmacBytes("fk:"+group, canonical) })
 	}
 
+	mac := e.hmacBytes("fk:"+group, canonical)
+
 	if outType == typeFamilyUUID || (outType == "" && uuidRe.MatchString(canonical)) {
-		return formatUUIDFromBytes(mac[:uuidByteLen])
+		return formatUUIDFromBytes(mac[:uuidByteLen]), nil
 	}
 
 	out := rule.Prefix + hex.EncodeToString(mac[:fkHexMACBytes])
@@ -807,7 +813,7 @@ func (e *Engine) applyDeterministicFKHash(rule models.MaskingRule, val any) any 
 		out = out[:rule.MaxLength]
 	}
 
-	return out
+	return out, nil
 }
 
 func (e *Engine) resolveFKOutputType(rule models.MaskingRule) string {
@@ -822,36 +828,13 @@ func (e *Engine) resolveFKOutputType(rule models.MaskingRule) string {
 	return e.columnTypeFor(rule.Table, rule.Column)
 }
 
-func fkIntegerUpperBound(outType string, isInt bool) (uint64, bool) {
-	switch {
-	case outType == "smallint" || outType == "int2" || outType == "int16" || outType == "smallserial":
-		return uint64(math.MaxInt16), true
-
-	case outType == typeFamilyInteger || outType == "int" || outType == "int4" ||
-		outType == "int32" || outType == "serial":
-		return uint64(math.MaxInt32), true
-
-	case outType == "bigint" || outType == "int8" || outType == "int64" || outType == "bigserial":
-		return uint64(math.MaxInt64), true
-
-	case outType != "":
-		return 0, false
-
-	case isInt:
-		return uint64(math.MaxInt64), true
-
-	default:
-		return 0, false
-	}
-}
-
 func boundedPositiveInt(mac []byte, maxInclusive uint64) int64 {
 	// Map uniformly into [1, maxInclusive] so masked IDs are always strictly positive
 	// and never overflow smallint (32767), integer (2147483647), or bigint (MaxInt64).
 	return int64(binary.BigEndian.Uint64(mac[:uint64Bytes])%maxInclusive) + 1
 }
 
-func (e *Engine) applyUniqueGenerator(rule models.MaskingRule, val any, raw string) any {
+func (e *Engine) applyUniqueGenerator(rule models.MaskingRule, val any, raw string) (any, error) {
 	mac := e.columnMAC("uniq", rule.Table, rule.Column, raw)
 	info := e.columnInfoFor(rule.Table, rule.Column)
 
@@ -866,11 +849,11 @@ func (e *Engine) applyUniqueGenerator(rule models.MaskingRule, val any, raw stri
 			domain = defaultMaskEmailDomain
 		}
 
-		return fmt.Sprintf("u_%s@%s", hex.EncodeToString(mac[:uniqueEmailMACBytes]), domain)
+		return fmt.Sprintf("u_%s@%s", hex.EncodeToString(mac[:uniqueEmailMACBytes]), domain), nil
 	}
 
 	if format == typeFamilyUUID || uuidRe.MatchString(raw) {
-		return formatUUIDFromBytes(mac[:uuidByteLen])
+		return formatUUIDFromBytes(mac[:uuidByteLen]), nil
 	}
 
 	// values arrive as text, so the column type and not the Go type says what the column takes.
@@ -879,7 +862,7 @@ func (e *Engine) applyUniqueGenerator(rule models.MaskingRule, val any, raw stri
 	}
 
 	if format == "int64" || isIntegerValue(val) {
-		return boundedPositiveInt(mac, uint64(math.MaxInt64))
+		return e.uniqueInteger(rule, implicitBigint, mac, val)
 	}
 
 	prefix := rule.Prefix
@@ -898,7 +881,7 @@ func (e *Engine) applyUniqueGenerator(rule models.MaskingRule, val any, raw stri
 		out = out[:limit]
 	}
 
-	return out
+	return out, nil
 }
 
 func (e *Engine) applyCheckPreserving(rule models.MaskingRule, raw string) (any, error) {

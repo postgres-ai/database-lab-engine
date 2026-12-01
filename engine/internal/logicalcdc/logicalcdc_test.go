@@ -37,6 +37,11 @@ func TestDDL_EventTriggerSQLAndParser(t *testing.T) {
 	assert.NotContains(t, strings.ToLower(sql), "shared_preload_libraries")
 	assert.NotContains(t, strings.ToLower(sql), "create extension")
 
+	// the installed body is compared with emitDDLMessageBody to tell an outdated function.
+	assert.Contains(t, sql, "as $$"+emitDDLMessageBody+"$$;")
+	assert.Contains(t, emitDDLMessageBody, "raise warning")
+	assert.Contains(t, emitDDLMessageBody, "exception when others then")
+
 	uninstallSQL := BuildDDLEventTriggerUninstallSQL()
 	assert.Contains(t, uninstallSQL, "drop event trigger if exists dblab_ddl_capture;")
 	assert.Contains(t, uninstallSQL, "drop event trigger if exists dblab_ddl_drop_capture;")

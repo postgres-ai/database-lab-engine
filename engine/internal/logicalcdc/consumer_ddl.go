@@ -48,7 +48,7 @@ func (c *Consumer) syncSchemaDeltaToTarget(ctx context.Context, tx pgx.Tx) error
 	currSchema, err := IntrospectSchema(ctx, c.sourceCtrlConn)
 
 	if err == nil {
-		c.checkReplicaIdentity(ctx)
+		c.checkReplicaIdentity(ctx, c.sourceCtrlConn)
 	}
 
 	c.sourceCtrlMu.Unlock()
@@ -402,6 +402,9 @@ func (c *Consumer) pollSlotLagOnce(ctx context.Context) error {
 	return nil
 }
 
+// runCatalogPoller checks the replica identity of the published tables every catalog poll interval
+// in every DDL capture mode, so a table created without one is reported however far the stream lags
+// behind its DDL. In catalog_diff mode it also asks the stream to refresh the source schema.
 func (c *Consumer) runCatalogPoller(ctx context.Context) {
 	ticker := time.NewTicker(c.cfg.CatalogPollInterval)
 	defer ticker.Stop()
@@ -411,6 +414,8 @@ func (c *Consumer) runCatalogPoller(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			c.pollReplicaIdentity(ctx)
+
 			c.mu.RLock()
 			mode := c.ddlCaptureMode
 			c.mu.RUnlock()

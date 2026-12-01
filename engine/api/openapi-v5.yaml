@@ -1267,9 +1267,11 @@ paths:
         a last_error naming the reference to use. Errors never contain a connection string.
         An accepted start can still end in state failed. It does so before creating or dropping a slot when
         the target was last written through another slot_name and force_resync is false, and when the slot
-        exists, create_slot is true and the target has no record of it; neither applies with start_lsn. With
-        create_publication it does so, creating neither publication nor slot, when a table the publication
-        would publish has no replica identity. Every source and
+        exists, create_slot is true and the target has no record of it; neither applies with start_lsn. It also
+        does so, before creating the publication or a slot and before changing the target, when the target was
+        masked by another version of the masking algorithm and the start does not copy it again (force_resync
+        with run_initial_copy, without start_lsn). With create_publication it does so, creating neither publication nor slot, when a table the
+        publication would publish has no replica identity. Every source and
         target session runs with search_path "pg_catalog, pg_temp", so column types and the functions that
         partition keys use must exist on the target in the same schema as on the source.
         A table takes the rules and exclude_table of every partition or inheritance parent above it. The start
@@ -5114,6 +5116,9 @@ components:
         catalog_poll_seconds:
           type: integer
           default: 15
+          description: >-
+            Interval of the replica identity check of the published tables, in every DDL capture mode and while held,
+            and of the source schema refresh in catalog_diff mode.
         warn_lag_percent:
           type: number
           default: 60

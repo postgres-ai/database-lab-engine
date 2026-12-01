@@ -140,6 +140,46 @@ func TestAKeyOfANewColumnKeepsTheStreamRunning_Integration(t *testing.T) {
 	running.waitFor(t, dst, "select v from t order by v", "changed", "copied")
 }
 
+func TestAutoObfuscatedIntegerKeysStayDistinct_Integration(t *testing.T) {
+	ctx := context.Background()
+	cluster := startCDCPostgres(ctx, t)
+
+	// an earlier build hashed a new smallint column into 32,767 positive values: a few hundred keys already collided.
+	const (
+		manyRows = "insert into codes select g, g from generate_series(-2000, 2000) g"
+		signs    = "select count(*) filter (where code < 0) || ':' || count(*) filter (where code = 0) from codes"
+		allCodes = "select string_agg(code::text, ',' order by code) from codes"
+		hasCode  = "select count(*)::text from information_schema.columns where table_name = 'codes' and column_name = 'code'"
+	)
+
+	t.Run("the primary key of a table created mid-stream", func(t *testing.T) {
+		src, dst := newPair(ctx, t, cluster, "obfkey_table", "create table anchor (id int primary key)")
+
+		running := streamCDC(ctx, t, cdcTestConfig(src, dst, "obfkey_table"))
+		src.exec("create table codes (code smallint primary key, n int not null)", manyRows)
+
+		running.waitFor(t, dst, "select count(*)::text from codes", "4001")
+		assert.Equal(t, "2000:1", dst.scalar(signs), "a value keeps its sign")
+		assert.NotEqual(t, src.scalar(allCodes), dst.scalar(allCodes))
+	})
+
+	t.Run("a unique column added mid-stream", func(t *testing.T) {
+		src, dst := newPair(ctx, t, cluster, "obfkey_column", "create table codes (id int primary key)")
+
+		running := streamCDC(ctx, t, cdcTestConfig(src, dst, "obfkey_column"))
+		src.exec("alter table codes add column code smallint unique")
+		running.waitFor(t, dst, hasCode, "1")
+		// the unique index of an added column is not created on the target; this one makes a collision fail the insert.
+		dst.exec("create unique index on codes (code)")
+
+		src.exec(manyRows)
+
+		running.waitFor(t, dst, "select count(distinct code)::text from codes", "4001")
+		assert.Equal(t, "2000:1", dst.scalar(signs), "a value keeps its sign")
+		assert.NotEqual(t, src.scalar(allCodes), dst.scalar(allCodes))
+	})
+}
+
 var typedColumns = []string{
 	"create type mood as enum ('low', 'high')",
 	"create domain shortcode as varchar(4)",

@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/masking"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -49,6 +50,23 @@ var ErrTargetFollowsAnotherSlot = errors.New(
 // ErrSlotNotRecorded is returned instead of dropping or taking over a replication slot the target
 // has no checkpoint and no pending copy for: it may belong to another consumer.
 var ErrSlotNotRecorded = errors.New("the replication slot exists but this target has no record of it")
+
+// ErrMaskingAlgorithmChanged is returned when the target holds rows masked by another version of the
+// masking algorithm: rows masked now would not match them, so keys would collide or stop matching.
+var ErrMaskingAlgorithmChanged = errors.New("the target was masked by another version of the masking algorithm")
+
+// checkMaskingAlgorithm refuses a start into a target whose rows the masking algorithm version
+// stored masked, when that is not this build's version and the start does not empty every copied
+// table and copy it again (recopies). A state that records no version counts as another version.
+func checkMaskingAlgorithm(stored int, recopies bool) error {
+	if stored == masking.AlgorithmVersion || recopies {
+		return nil
+	}
+
+	return fmt.Errorf("%w: the target records version %d and this engine masks with version %d; start once with "+
+		"force_resync and run_initial_copy, without start_lsn, to copy every table again", ErrMaskingAlgorithmChanged,
+		stored, masking.AlgorithmVersion)
+}
 
 // errStartLSNWithPendingCopy refuses start_lsn while a copy for the slot never committed: the copy
 // has to be redone from a new snapshot, and a position chosen by hand would skip it.
@@ -173,12 +191,20 @@ func (c *Consumer) readSlotRecord(ctx context.Context) (slotRecord, error) {
 	}, nil
 }
 
+// recopies reports whether action empties every copied table of the target and copies it again: a
+// force_resync, or the retry of a truncating copy one started.
+func (r slotRecord) recopies(action startAction) bool {
+	return action.copies() && (r.inputs.forceResync || r.pendingTruncate)
+}
+
 // decideStart runs decideStartAction on rec. A refusal records a lost slot for the status, marks a
-// slot the target has no record of so a stop does not drop it, and names the slot in its error.
-func (c *Consumer) decideStart(rec slotRecord) (startAction, error) {
+// slot the target has no record of so a stop does not drop it, and names the slot in its error. An
+// action it allows is still refused for a target that pipe restored as masked by another version of
+// the masking algorithm, unless the action recopies the target.
+func (c *Consumer) decideStart(pipe *Pipeline, rec slotRecord) (startAction, error) {
 	action, err := decideStartAction(rec.inputs)
 	if err == nil {
-		return action, nil
+		return action, pipe.checkAlgorithm(rec.recopies(action))
 	}
 
 	if errors.Is(err, ErrSlotLostResyncRequired) {
@@ -207,7 +233,7 @@ func (c *Consumer) checkStartRefusal(ctx context.Context, pipe *Pipeline) error 
 		return err
 	}
 
-	_, err = c.decideStart(rec)
+	_, err = c.decideStart(pipe, rec)
 
 	return err
 }
@@ -228,7 +254,7 @@ func (c *Consumer) resolveStartPoint(
 		return 0, "", false, false, err
 	}
 
-	action, err := c.decideStart(rec)
+	action, err := c.decideStart(c.pipeline, rec)
 	if err != nil {
 		return 0, "", false, false, err
 	}
@@ -464,6 +490,8 @@ func (c *Consumer) configureDDLCapture(ctx context.Context) string {
 	}
 
 	if c.hasDDLEventTrigger(ctx) {
+		c.reportOutdatedDDLCapture(ctx)
+
 		return DDLCaptureModeEventTrigger
 	}
 
@@ -481,6 +509,25 @@ func (c *Consumer) hasDDLEventTrigger(ctx context.Context) bool {
 	).Scan(&exists)
 
 	return err == nil && exists
+}
+
+const ddlCaptureBodyQuery = `
+select prosrc from pg_catalog.pg_proc where oid = pg_catalog.to_regprocedure('_dblab_cdc.emit_ddl_message()')`
+
+// reportOutdatedDDLCapture alerts when the installed DDL capture function is not the one this build
+// installs, such as one from an earlier build that does not warn sessions about tables without a
+// replica identity. Only a start with install_ddl_trigger replaces it.
+func (c *Consumer) reportOutdatedDDLCapture(ctx context.Context) {
+	var body string
+
+	err := c.sourceCtrlConn.QueryRow(ctx, ddlCaptureBodyQuery).Scan(&body)
+	if err != nil || body == emitDDLMessageBody {
+		return
+	}
+
+	c.recordWarning("the DDL capture function _dblab_cdc.emit_ddl_message() on the source differs from the one this " +
+		"engine installs and may not warn sessions that create tables without a replica identity; start once with " +
+		"install_ddl_trigger to replace it")
 }
 
 func (c *Consumer) installDDLEventTrigger(ctx context.Context) error {
@@ -799,21 +846,11 @@ on conflict (slot_name) do update set
 // baseline columns, whatever slot wrote them. A target written before masking_state existed
 // keeps one row per slot name in _dblab_cdc.pipeline_state; while masking_state has no row,
 // every one of those rows is read and merged, and the next save writes the result to masking_state.
+// It creates nothing: a target without the state tables has no state.
 func loadMaskingState(ctx context.Context, conn *pgx.Conn) (PipelineStateSnapshot, bool, error) {
-	var raw []byte
-
-	err := conn.QueryRow(ctx, `select state_json from _dblab_cdc.masking_state where id`).Scan(&raw)
-	if err == nil {
-		snap, decErr := decodePipelineState(raw)
-		if decErr != nil {
-			return PipelineStateSnapshot{}, false, fmt.Errorf("decode masking state: %w", decErr)
-		}
-
-		return snap, true, nil
-	}
-
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return PipelineStateSnapshot{}, false, fmt.Errorf("load masking state: %w", err)
+	snap, found, err := loadMaskingStateRow(ctx, conn)
+	if err != nil || found {
+		return snap, found, err
 	}
 
 	legacy, err := loadLegacyPipelineStates(ctx, conn)
@@ -826,6 +863,39 @@ func loadMaskingState(ctx context.Context, conn *pgx.Conn) (PipelineStateSnapsho
 	}
 
 	return mergeLegacyPipelineStates(legacy), true, nil
+}
+
+// loadMaskingStateRow reads the single row of _dblab_cdc.masking_state, when the table and the row exist.
+func loadMaskingStateRow(ctx context.Context, conn *pgx.Conn) (PipelineStateSnapshot, bool, error) {
+	var exists bool
+
+	const q = `select pg_catalog.to_regclass('_dblab_cdc.masking_state') is not null`
+
+	if err := conn.QueryRow(ctx, q).Scan(&exists); err != nil {
+		return PipelineStateSnapshot{}, false, fmt.Errorf("check masking state table: %w", err)
+	}
+
+	if !exists {
+		return PipelineStateSnapshot{}, false, nil
+	}
+
+	var raw []byte
+
+	err := conn.QueryRow(ctx, `select state_json from _dblab_cdc.masking_state where id`).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PipelineStateSnapshot{}, false, nil
+	}
+
+	if err != nil {
+		return PipelineStateSnapshot{}, false, fmt.Errorf("load masking state: %w", err)
+	}
+
+	snap, err := decodePipelineState(raw)
+	if err != nil {
+		return PipelineStateSnapshot{}, false, fmt.Errorf("decode masking state: %w", err)
+	}
+
+	return snap, true, nil
 }
 
 // loadLegacyPipelineStates reads the per-slot rows of _dblab_cdc.pipeline_state, newest first.

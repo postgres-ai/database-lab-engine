@@ -63,6 +63,37 @@ func TestAMaskedKeyCollisionIsAnError_Integration(t *testing.T) {
 	})
 }
 
+func TestIntegerKeysOfEveryWidthStayDistinctAndJoined_Integration(t *testing.T) {
+	ctx := context.Background()
+	cluster := startCDCPostgres(ctx, t)
+
+	// an earlier build hashed smallint keys into 32,767 values: a few hundred rows already collided.
+	src, dst := newPair(ctx, t, cluster, "intkeys",
+		"create table accounts (id bigint primary key)",
+		"create table tags (id smallint primary key, account_id int not null references accounts (id))",
+		"insert into accounts select g from generate_series(-2000, 2000) g",
+		"insert into tags select g, g from generate_series(-2000, 2000) g")
+
+	fkRule := func(table, column, group string) models.MaskingRule {
+		return models.MaskingRule{Table: table, Column: column, Transform: models.TransformDeterministicFKHash, FKGroup: group}
+	}
+
+	cfg := cdcTestConfig(src, dst, "intkeys")
+	cfg.MaskingConfig.Rules = []models.MaskingRule{
+		fkRule("public.accounts", "id", "account"), fkRule("public.tags", "account_id", "account"), fkRule("public.tags", "id", "tag"),
+	}
+
+	const joined = "select count(*)::text from tags join accounts on accounts.id = tags.account_id"
+
+	running := streamCDC(ctx, t, cfg)
+	assert.Equal(t, "4001", dst.scalar(joined))
+	assert.Equal(t, "0", dst.scalar("select count(*)::text from tags where (id < 0) <> (account_id < 0)"))
+
+	src.exec("insert into accounts values (40000)", "update tags set account_id = 40000 where id = 0")
+	running.waitFor(t, dst, "select count(*)::text from tags where account_id = 0", "0")
+	assert.Equal(t, "4001", dst.scalar(joined), "a key above smallint joins its bigint parent and its integer child")
+}
+
 // textForms has, per source column type, a value whose output function text differs from a cast to text, or might.
 var textForms = []struct{ column, columnType, value string }{
 	{column: "c", columnType: "char(8)", value: "ab"},

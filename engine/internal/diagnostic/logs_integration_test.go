@@ -79,6 +79,7 @@ func TestContainerOutputCollection(t *testing.T) {
 
 	filterArgs := make(client.Filters)
 	filterArgs.Add("label", fmt.Sprintf("%s=%s", cont.DBLabSatelliteLabel, cont.DBLabEmbeddedUILabel))
+	filterArgs.Add("label", fmt.Sprintf("%s=%s", cont.DBLabInstanceIDLabel, id))
 	err = collectContainersOutput(ctx, docker, dir, filterArgs)
 	require.NoError(t, err)
 

@@ -104,10 +104,12 @@ func (p *Pipeline) leftRuledParentLocked(rec TableIdentity, table string) bool {
 }
 
 // recordIdentitiesLocked records, from schema, the identity of every table and column the masking
-// state names. Callers run renewChangedIdentitiesLocked first, so a recorded identity is replaced
-// only when it still matches. An entry without one (state written before identities existed, or a
-// column whose state was added from a row) adopts the live identity: that changes nothing about how
-// it is masked, which stays exactly what its stored state says.
+// state names, and of every column of those tables a configured rule covers: such a column is not in
+// the baseline, yet a drop and re-add of it leaves rows of the dropped column on the target.
+// Callers run renewChangedIdentitiesLocked first, so a recorded identity is replaced only when it
+// still matches. An entry without one (state written before identities existed, or a column whose
+// state was added from a row) adopts the live identity: that changes nothing about how it is masked,
+// which stays exactly what its stored state says.
 func (p *Pipeline) recordIdentitiesLocked(schema *models.DatabaseSchema) {
 	if schema == nil {
 		return
@@ -138,7 +140,9 @@ func (p *Pipeline) recordIdentitiesLocked(schema *models.DatabaseSchema) {
 
 		for _, col := range tbl.Columns {
 			name := strings.ToLower(strings.TrimSpace(col.Name))
-			if cols[name] && col.AttNum != 0 {
+			_, ruled := p.engine.RuleFor(key, name)
+
+			if (cols[name] || ruled) && col.AttNum != 0 {
 				next[name] = col.AttNum
 			}
 		}

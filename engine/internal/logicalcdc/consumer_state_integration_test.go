@@ -9,11 +9,14 @@ package logicalcdc
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/masking"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -135,6 +138,92 @@ func TestStartNeedsForceResyncOverExistingState_Integration(t *testing.T) {
 
 		require.NoError(t, startAndClose(ctx, t, cfg))
 		assert.Equal(t, []string{"2"}, dst.list(keylessRows))
+	})
+}
+
+// storedAlgorithm is the masking algorithm version the masking state of the target records.
+func storedAlgorithm(db *cdcDB) string {
+	db.t.Helper()
+
+	return db.scalar("select coalesce(state_json->>'masking_algorithm', '') from _dblab_cdc.masking_state")
+}
+
+func TestStartRefusesATargetOfAnotherMaskingAlgorithm_Integration(t *testing.T) {
+	ctx := context.Background()
+	cluster := startCDCPostgres(ctx, t)
+	src, dst := newKeylessPair(ctx, t, cluster, "algo")
+	current := strconv.Itoa(masking.AlgorithmVersion)
+
+	require.NoError(t, startAndClose(ctx, t, cdcTestConfig(src, dst, "algo_slot")))
+	require.Equal(t, current, storedAlgorithm(dst))
+
+	// what an earlier build wrote, then changes the target does not have yet.
+	dst.exec("update _dblab_cdc.masking_state set state_json = state_json - 'masking_algorithm'")
+	src.exec("insert into loose values (3)", "alter table loose rename to renamed")
+
+	t.Run("a resume is refused and changes neither the slot nor the target", func(t *testing.T) {
+		before := slotState(src, "algo_slot")
+		savedState := dst.scalar("select state_json::text from _dblab_cdc.masking_state")
+
+		err := startAndClose(ctx, t, cdcTestConfig(src, dst, "algo_slot"))
+
+		require.ErrorIs(t, err, ErrMaskingAlgorithmChanged)
+		assert.True(t, isPermanentError(err))
+		assert.Contains(t, err.Error(), "force_resync and run_initial_copy")
+		assert.Equal(t, before, slotState(src, "algo_slot"))
+		assert.Equal(t, []string{"loose"}, dst.list(publicTables), "the rename is not followed")
+		assert.Equal(t, []string{"1", "2"}, dst.list(keylessRows))
+		assert.Equal(t, savedState, dst.scalar("select state_json::text from _dblab_cdc.masking_state"))
+	})
+
+	t.Run("preflight refuses what the start refuses", func(t *testing.T) {
+		srcCfg, err := pgx.ParseConfig(src.dsn)
+		require.NoError(t, err)
+		dstCfg, err := pgx.ParseConfig(dst.dsn)
+		require.NoError(t, err)
+
+		startPosition := func(cfg ConsumerConfig) PreflightCheck {
+			report := &PreflightReport{OK: true}
+			checkStartPreflight(ctx, cfg, srcCfg, dstCfg, report)
+
+			for _, chk := range report.Checks {
+				if chk.Name == "start_position" {
+					return chk
+				}
+			}
+
+			return PreflightCheck{}
+		}
+
+		got := startPosition(cdcTestConfig(src, dst, "algo_slot"))
+		assert.Equal(t, preflightFail, got.Status)
+		assert.Contains(t, got.Detail, ErrMaskingAlgorithmChanged.Error())
+
+		cfg := cdcTestConfig(src, dst, "algo_slot")
+		cfg.ForceResync = true
+		assert.Equal(t, preflightPass, startPosition(cfg).Status)
+	})
+
+	t.Run("a failed force_resync copy is redone without force_resync", func(t *testing.T) {
+		dst.exec(
+			"create function refuse() returns trigger language plpgsql as $$ begin raise exception 'refused'; end $$",
+			"create trigger refuse before insert on loose for each row execute function public.refuse()",
+		)
+
+		cfg := cdcTestConfig(src, dst, "algo_slot")
+		cfg.ForceResync = true
+		require.ErrorContains(t, startAndClose(ctx, t, cfg), "refused")
+		assert.Empty(t, storedAlgorithm(dst))
+
+		dst.exec("drop trigger refuse on renamed")
+		cfg.ForceResync = false
+		require.NoError(t, startAndClose(ctx, t, cfg))
+		assert.Equal(t, []string{"1", "2", "3"}, dst.list("select v::text from renamed order by v"))
+		assert.Equal(t, current, storedAlgorithm(dst))
+	})
+
+	t.Run("the copied target resumes", func(t *testing.T) {
+		require.NoError(t, startAndClose(ctx, t, cdcTestConfig(src, dst, "algo_slot")))
 	})
 }
 
@@ -279,4 +368,64 @@ func TestAConfiguredRuleReplacesTheStoredDynamicRule_Integration(t *testing.T) {
 	running = streamCDC(ctx, t, cfg)
 	src.exec("insert into t values (3, '123-45-6789')")
 	running.waitFor(t, dst, "select (ssn is distinct from '123-45-6789')::text from t where id = 3", "true")
+}
+
+func TestARuleRemovedAfterTheFirstStartHoldsItsColumn_Integration(t *testing.T) {
+	ctx := context.Background()
+	cluster := startCDCPostgres(ctx, t)
+	src, dst := newPair(ctx, t, cluster, "unruled", usersSetup...)
+	const storedBaseline = "select jsonb_object_keys(state_json->'baseline_columns'->'public.users') " +
+		"from _dblab_cdc.masking_state order by 1"
+	const rawEmails = "select count(*)::text from users where email like '%@corp.io'"
+
+	cfg := cdcTestConfig(src, dst, "unruled")
+	cfg.MaskingConfig.NewColumnPolicy = models.NewColumnPolicyFailClosed
+	cfg.MaskingConfig.Rules = []models.MaskingRule{maskRule("public.users", "email", models.TransformRedact)}
+
+	running := streamCDC(ctx, t, cfg)
+	running.waitFor(t, dst, "select email from users order by id", "[REDACTED]", "[REDACTED]")
+	running.stop()
+	assert.Equal(t, []string{"id", "note"}, dst.list(storedBaseline), "the ruled column is not baseline")
+
+	cfg.RunInitialCopy = false
+	cfg.MaskingConfig.Rules = nil
+
+	resumed := streamCDC(ctx, t, cfg)
+	src.exec("insert into users values (3, 'c@corp.io', 'third')", "update users set email = 'a2@corp.io' where id = 1")
+
+	require.ErrorIs(t, resumed.ended(t), ErrSnapshotPromotionHeld)
+	assert.Equal(t, "2", dst.scalar("select count(*)::text from users"))
+	assert.Equal(t, "0", dst.scalar(rawEmails))
+
+	held, err := prepareCDC(ctx, t, cfg)
+
+	require.NoError(t, err)
+	assert.Equal(t, "held", held.Status().State, "the next start comes up held")
+	assert.Equal(t, "true", dst.scalar("select (state_json->'held_columns'->'public.users' ? 'email')::text "+
+		"from _dblab_cdc.masking_state"))
+	assert.Equal(t, "0", dst.scalar(rawEmails))
+}
+
+func TestAnExclusionRemovedAfterTheFirstStartHoldsTheTable_Integration(t *testing.T) {
+	ctx := context.Background()
+	cluster := startCDCPostgres(ctx, t)
+	setup := append(append([]string{}, usersSetup...), "create table audit (id int primary key, secret text)",
+		"insert into audit values (1, 'raw-secret')")
+	src, dst := newPair(ctx, t, cluster, "unexcluded", setup...)
+
+	cfg := cdcTestConfig(src, dst, "unexcluded")
+	cfg.MaskingConfig.NewColumnPolicy = models.NewColumnPolicyFailClosed
+	cfg.MaskingConfig.Rules = []models.MaskingRule{excludeRule("public.audit")}
+
+	streamCDC(ctx, t, cfg).stop()
+	assert.Equal(t, []string{"users"}, dst.list(publicTables))
+
+	cfg.RunInitialCopy = false
+	cfg.MaskingConfig.Rules = nil
+
+	held, err := prepareCDC(ctx, t, cfg)
+
+	require.NoError(t, err)
+	assert.Equal(t, "held", held.Status().State, "the table is new")
+	assert.Equal(t, []string{"users"}, dst.list(publicTables), "the hold comes before the table is created")
 }

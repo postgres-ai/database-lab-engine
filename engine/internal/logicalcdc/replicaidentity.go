@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -69,6 +70,10 @@ func listUnidentifiedTables(ctx context.Context, conn *pgx.Conn, publication str
 // unidentifiedPublishedTables returns the tables on which an existing publication makes UPDATE and
 // DELETE fail: none when there is no such publication or it publishes neither.
 func unidentifiedPublishedTables(ctx context.Context, conn *pgx.Conn, publication string) ([]string, error) {
+	if conn == nil {
+		return nil, errors.New("check the replica identity of the published tables: no source connection")
+	}
+
 	var allTables, publishesChanges bool
 
 	err := conn.QueryRow(ctx, publicationChangesQuery, publication).Scan(&allTables, &publishesChanges)
@@ -103,10 +108,14 @@ func noReplicaIdentityError(publication string, tables []string) error {
 }
 
 // checkReplicaIdentity remembers for Status the published tables whose UPDATE and DELETE fail on the
-// source, such as tables created after the publication. A check that fails is reported and leaves
-// the previous answer.
-func (c *Consumer) checkReplicaIdentity(ctx context.Context) {
-	tables, err := unidentifiedPublishedTables(ctx, c.sourceCtrlConn, c.cfg.PublicationName)
+// source, such as tables created after the publication, reading them through conn. A check that
+// fails is reported in alerts and leaves the previous answer; one that ctx cut short is not reported.
+func (c *Consumer) checkReplicaIdentity(ctx context.Context, conn *pgx.Conn) {
+	tables, err := unidentifiedPublishedTables(ctx, conn, c.cfg.PublicationName)
+	if err != nil && ctx.Err() != nil {
+		return
+	}
+
 	if err != nil {
 		c.recordWarning(err.Error())
 
@@ -116,6 +125,65 @@ func (c *Consumer) checkReplicaIdentity(ctx context.Context) {
 	c.mu.Lock()
 	c.unidentifiedTables = tables
 	c.mu.Unlock()
+}
+
+// pollReplicaIdentity runs checkReplicaIdentity on the source control connection under the lock the
+// stream takes to read the source schema; the replication connection is not used.
+func (c *Consumer) pollReplicaIdentity(ctx context.Context) {
+	c.sourceCtrlMu.Lock()
+	defer c.sourceCtrlMu.Unlock()
+
+	c.checkReplicaIdentity(ctx, c.sourceCtrlConn)
+}
+
+// watchReplicaIdentityWhileHeld runs checkReplicaIdentity at once and then every catalog poll
+// interval while the pipeline is held, on a source connection of its own: a held consumer has closed
+// its connections and polls nothing, yet a table created meanwhile rejects update and delete on the
+// source all the same. It returns once ctx ends or the hold is released.
+func (c *Consumer) watchReplicaIdentityWhileHeld(ctx context.Context) {
+	ticker := time.NewTicker(c.cfg.CatalogPollInterval)
+	defer ticker.Stop()
+
+	var conn *pgx.Conn
+
+	defer func() {
+		if conn != nil {
+			_ = conn.Close(context.Background())
+		}
+	}()
+
+	for c.pipeline != nil && c.pipeline.IsHeld() {
+		conn = c.openIdentityConn(ctx, conn)
+		if conn != nil {
+			c.checkReplicaIdentity(ctx, conn)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// openIdentityConn returns conn while it is open, otherwise a new source connection, or nil when the
+// source cannot be reached; that is reported in alerts unless ctx has ended.
+func (c *Consumer) openIdentityConn(ctx context.Context, conn *pgx.Conn) *pgx.Conn {
+	if conn != nil && !conn.IsClosed() {
+		return conn
+	}
+
+	conn, err := pgx.ConnectConfig(ctx, c.sourceConnCfg.Copy())
+	if err == nil {
+		return conn
+	}
+
+	if ctx.Err() == nil {
+		c.recordWarning(fmt.Sprintf("check the replica identity of the published tables: %v",
+			c.connectError(connSideSource, "source control DB", err)))
+	}
+
+	return nil
 }
 
 func replicaIdentityAlert(publication string, tables []string) string {

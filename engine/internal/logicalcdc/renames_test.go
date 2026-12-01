@@ -168,6 +168,34 @@ func TestARuleUnderTheNewNameReleasesAHoldWithoutApprovingTheColumn(t *testing.T
 	require.ErrorIs(t, err, ErrSnapshotPromotionHeld, "without the rule the column is new again, not raw")
 }
 
+func TestAColumnRuledAtTheFirstStartStaysOutOfTheBaselineWhenRenamed(t *testing.T) {
+	before := &models.DatabaseSchema{Tables: []models.TableSchema{namedTable("users", 1, "id", 2, "email")}}
+	after := &models.DatabaseSchema{Tables: []models.TableSchema{namedTable("users", 1, "id", 2, "contact")}}
+	config := func(rules ...models.MaskingRule) *models.MaskingConfig {
+		return &models.MaskingConfig{Version: "1", SaltEnv: "SALT", NewColumnPolicy: models.NewColumnPolicyFailClosed, Rules: rules}
+	}
+
+	first := renamePipeline(t, config(redactRule("public.users", "email")), before).ExportState()
+
+	pipe := renamePipeline(t, config(redactRule("public.users", "contact")), after)
+	pipe.RestoreState(first)
+
+	applied, err := pipe.applyRenames(after)
+	require.NoError(t, err)
+	require.Len(t, applied.renames, 1)
+
+	state := pipe.ExportState()
+	assert.Equal(t, map[string]map[string]bool{"public.users": {"id": true}}, state.BaselineColumns)
+	assert.Equal(t, map[string]int{"id": 1, "contact": 2}, state.Identities["public.users"].Columns)
+
+	removed := renamePipeline(t, config(), after)
+	removed.RestoreState(state)
+
+	row := map[string]any{"id": "1", "contact": "raw"}
+	_, err = removed.ProcessCDCEvent(CDCEvent{Operation: OpInsert, Table: "public.users", NewRow: row})
+	require.ErrorIs(t, err, ErrSnapshotPromotionHeld, "the renamed column is not baseline under its new name")
+}
+
 func TestRenamesOfAStateWithoutSourceTables(t *testing.T) {
 	cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}
 	live := &models.DatabaseSchema{Tables: []models.TableSchema{namedTable("Accounts", 1, "id", 2, "Memo")}}

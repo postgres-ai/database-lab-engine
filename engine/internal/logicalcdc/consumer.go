@@ -414,7 +414,7 @@ func (c *Consumer) Prepare(ctx context.Context) error {
 		}
 	}
 
-	c.checkReplicaIdentity(ctx)
+	c.checkReplicaIdentity(ctx, c.sourceCtrlConn)
 
 	if err := c.persistRestoredState(ctx, pipe, restored); err != nil {
 		return err
