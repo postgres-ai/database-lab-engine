@@ -23,7 +23,6 @@
 .shared_base: &shared_base
   image:
     name: node:lts-alpine
-    pull_policy: if-not-present
   allow_failure: true
   cache:
     key: "$CI_COMMIT_REF_SLUG"

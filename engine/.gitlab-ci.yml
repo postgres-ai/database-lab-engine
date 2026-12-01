@@ -10,7 +10,6 @@ workflow:
 default:
   image:
     name: golang:1.27
-    pull_policy: if-not-present
   interruptible: true  # All jobs can be cancelled by default
 
 # Publishing has to come after the tests that qualify the artifact, and `needs:` cannot point at a
@@ -122,8 +121,13 @@ variables:
     - job: build-binary-alpine
       artifacts: true
 
-# Go module, build, and linter caches under $CI_PROJECT_DIR/.cache/go for fastlane jobs.
+# Go module, build, and linter caches under $CI_PROJECT_DIR/.cache/go for fastlane jobs, which also keep
+# their Go image between jobs. Untagged jobs can land on shared runners that allow only `pull_policy: always`,
+# so the pull policy is set here rather than in `default`.
 .go_cache: &go_cache
+  image:
+    name: golang:1.27
+    pull_policy: if-not-present
   variables:
     GOPATH: "$CI_PROJECT_DIR/.cache/go"
     GOCACHE: "$CI_PROJECT_DIR/.cache/go/build"
@@ -169,7 +173,6 @@ build-binary-alpine:
   <<: *only_engine
   image:
     name: golang:1.27-alpine
-    pull_policy: if-not-present
   stage: build-binary
   artifacts:
     paths:

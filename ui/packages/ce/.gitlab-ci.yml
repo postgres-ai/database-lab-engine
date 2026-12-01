@@ -32,7 +32,6 @@
 .ui_cache: &ui_cache
   image:
     name: node:lts-alpine
-    pull_policy: if-not-present
   cache:
     key: "$CI_COMMIT_REF_SLUG"
     paths:

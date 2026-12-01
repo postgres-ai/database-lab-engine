@@ -120,7 +120,6 @@ e2e-ce-ui-test:
       allow_failure: true
   image:
     name: node:22
-    pull_policy: if-not-present
   stage: e2e
   variables:
     CYPRESS_CACHE_FOLDER: '$CI_PROJECT_DIR/cache/Cypress'
