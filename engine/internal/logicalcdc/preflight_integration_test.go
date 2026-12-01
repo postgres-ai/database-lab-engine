@@ -213,9 +213,31 @@ func TestPreflightStartChecks_Integration(t *testing.T) {
 
 	t.Run("a target without CDC state passes and is left without it", func(t *testing.T) {
 		assert.Equal(t, preflightPass, check(config("fresh_slot", "public.events"), "start_position").Status)
+		assert.Equal(t, preflightPass, check(config("fresh_slot", "public.events"), "target_masking_state").Status)
 
 		var exists bool
 		require.NoError(t, conn.QueryRow(ctx, "select to_regnamespace('_dblab_cdc') is not null").Scan(&exists))
+		assert.False(t, exists)
+	})
+
+	heldDay := `{"baseline_columns": {"public.events": {"id": true, "email": true}}, "held_promotion": true, ` +
+		`"held_columns": {"public.events": {"day": true}}}`
+
+	t.Run("a hold stored before masking_state existed fails and nothing is created", func(t *testing.T) {
+		exec("create schema _dblab_cdc")
+		defer exec("drop schema _dblab_cdc cascade")
+
+		exec("create table _dblab_cdc.pipeline_state (slot_name text primary key, state_json jsonb not null, " +
+			"updated_at timestamptz not null default now())")
+		exec("insert into _dblab_cdc.pipeline_state (slot_name, state_json) values ('old_slot', '" + heldDay + "')")
+
+		got := check(config("fresh_slot", "public.events"), "target_masking_state")
+
+		assert.Equal(t, preflightFail, got.Status)
+		assert.Contains(t, got.Detail, "public.events.day")
+
+		var exists bool
+		require.NoError(t, conn.QueryRow(ctx, "select to_regclass('_dblab_cdc.masking_state') is not null").Scan(&exists))
 		assert.False(t, exists)
 	})
 
@@ -240,6 +262,21 @@ func TestPreflightStartChecks_Integration(t *testing.T) {
 
 		cfg.ForceResync = true
 		assert.Equal(t, preflightPass, check(cfg, "start_position").Status)
+	})
+
+	t.Run("a stored hold fails until a rule covers the held column", func(t *testing.T) {
+		exec("insert into _dblab_cdc.masking_state (state_json) values ('" + heldDay + "')")
+		defer exec("delete from _dblab_cdc.masking_state")
+
+		cfg := config("followed_slot", "public.events")
+		got := check(cfg, "target_masking_state")
+
+		assert.Equal(t, preflightFail, got.Status)
+		assert.Contains(t, got.Detail, "1 held column(s): public.events.day")
+
+		cfg.MaskingConfig.Rules = append(cfg.MaskingConfig.Rules, models.MaskingRule{Table: "public.events", Column: "day",
+			Transform: models.TransformNullify})
+		assert.Equal(t, preflightPass, check(cfg, "target_masking_state").Status)
 	})
 
 	t.Run("the report of a whole preflight carries both start checks", func(t *testing.T) {
@@ -292,5 +329,185 @@ func TestPreflightStartChecks_Integration(t *testing.T) {
 		got := slotCheck(closed, "missing_slot")
 		assert.Equal(t, preflightFail, got.Status)
 		assert.Contains(t, got.Detail, "could not be checked")
+	})
+}
+
+func TestPreflightGradesTheStoredMaskingState_Integration(t *testing.T) {
+	ctx := context.Background()
+	cluster := startCDCPostgres(ctx, t)
+
+	preflight := func(t *testing.T, cfg ConsumerConfig) (*PreflightReport, map[string]PreflightCheck) {
+		t.Helper()
+
+		report, err := CheckPreflight(ctx, cfg)
+		require.NoError(t, err)
+
+		checks := make(map[string]PreflightCheck, len(report.Checks))
+		for _, chk := range report.Checks {
+			checks[chk.Name] = chk
+		}
+
+		return report, checks
+	}
+
+	t.Run("an offline rename no rule covers fails until a rule names the new identifiers", func(t *testing.T) {
+		src, dst := newPair(ctx, t, cluster, "pre_rename", usersSetup...)
+		cfg := cdcTestConfig(src, dst, "pre_rename")
+		cfg.MaskingConfig.Rules = []models.MaskingRule{maskRule("public.users", "email", models.TransformSaltedHash)}
+
+		streamCDC(ctx, t, cfg).stop()
+		src.exec("alter table users rename to accounts", "alter table accounts rename column email to contact",
+			"insert into accounts values (3, 'c@corp.io', 'third')")
+
+		report, checks := preflight(t, cfg)
+
+		assert.False(t, report.OK)
+		assert.Equal(t, preflightFail, checks[renamesCheck].Status)
+		assert.Contains(t, checks[renamesCheck].Detail, "the rule of public.users.email is not on public.accounts.contact")
+		assert.Equal(t, []string{"users"}, dst.list(publicTables), "the check renames nothing")
+
+		updated := cdcTestConfig(src, dst, "pre_rename")
+		updated.MaskingConfig.Rules = []models.MaskingRule{maskRule("public.accounts", "contact", models.TransformSaltedHash)}
+
+		report, checks = preflight(t, updated)
+
+		assert.True(t, report.OK, "%+v", report.Checks)
+		assert.Equal(t, preflightPass, checks[renamesCheck].Status)
+		assert.Contains(t, checks[renamesCheck].Detail, "public.accounts")
+		assert.Equal(t, preflightPass, checks[maskingStateCheck].Status)
+
+		streamCDC(ctx, t, updated).waitFor(t, dst, "select id::text from accounts order by id", "1", "2", "3")
+	})
+
+	t.Run("a rename onto a relation the target has fails", func(t *testing.T) {
+		src, dst := newPair(ctx, t, cluster, "pre_taken", usersSetup...)
+		cfg := cdcTestConfig(src, dst, "pre_taken")
+
+		streamCDC(ctx, t, cfg).stop()
+		dst.exec("create table accounts (id int)")
+		src.exec("alter table users rename to accounts")
+
+		report, checks := preflight(t, cfg)
+
+		assert.False(t, report.OK)
+		assert.Equal(t, preflightFail, checks[renamesCheck].Status)
+		assert.Contains(t, checks[renamesCheck].Detail, "the target has another relation named public.accounts")
+
+		_, err := prepareCDC(ctx, t, cfg)
+		require.ErrorIs(t, err, ErrRenameNotApplicable, "a start refuses it too")
+	})
+
+	t.Run("a column held while streaming fails until a rule covers it", func(t *testing.T) {
+		src, dst := newPair(ctx, t, cluster, "pre_held", usersSetup...)
+		cfg := cdcTestConfig(src, dst, "pre_held")
+		cfg.MaskingConfig.NewColumnPolicy = models.NewColumnPolicyFailClosed
+
+		running := streamCDC(ctx, t, cfg)
+		src.exec("alter table users add column secret text", "insert into users values (3, 'c', 'third', 'raw')")
+		require.ErrorIs(t, running.ended(t), ErrSnapshotPromotionHeld)
+
+		report, checks := preflight(t, cfg)
+
+		assert.False(t, report.OK)
+		assert.Equal(t, preflightFail, checks[maskingStateCheck].Status)
+		assert.Contains(t, checks[maskingStateCheck].Detail, "public.users.secret")
+
+		ruled := cdcTestConfig(src, dst, "pre_held")
+		ruled.MaskingConfig.NewColumnPolicy = models.NewColumnPolicyFailClosed
+		ruled.MaskingConfig.Rules = []models.MaskingRule{maskRule("public.users", "secret", models.TransformRedact)}
+
+		report, checks = preflight(t, ruled)
+
+		assert.True(t, report.OK, "%+v", report.Checks)
+		assert.Equal(t, preflightPass, checks[maskingStateCheck].Status)
+
+		masked := "select count(*)::text from users where secret is not null and secret <> 'raw'"
+		streamCDC(ctx, t, ruled).waitFor(t, dst, masked, "1")
+	})
+
+	t.Run("a column the target follows without a rule warns under fail_closed", func(t *testing.T) {
+		src, dst := newPair(ctx, t, cluster, "pre_unknown", usersSetup...)
+		cfg := cdcTestConfig(src, dst, "pre_unknown")
+		cfg.MaskingConfig.NewColumnPolicy = models.NewColumnPolicyFailClosed
+
+		streamCDC(ctx, t, cfg).stop()
+		src.exec("alter table users add column extra text")
+		dst.exec("alter table users add column extra text")
+
+		report, checks := preflight(t, cfg)
+
+		assert.True(t, report.OK, "%+v", report.Checks)
+		assert.Equal(t, preflightWarn, checks[maskingStateCheck].Status)
+		assert.Contains(t, checks[maskingStateCheck].Detail, "public.users.extra")
+
+		running := streamCDC(ctx, t, cfg)
+		src.exec("insert into users values (3, 'c', 'third', 'raw')")
+
+		require.ErrorIs(t, running.ended(t), ErrSnapshotPromotionHeld, "the first row holds")
+	})
+
+	t.Run("a column the target follows without a rule fails a start that copies under fail_closed", func(t *testing.T) {
+		src, dst := newPair(ctx, t, cluster, "pre_copy", usersSetup...)
+		cfg := cdcTestConfig(src, dst, "pre_copy")
+		cfg.MaskingConfig.NewColumnPolicy = models.NewColumnPolicyFailClosed
+
+		streamCDC(ctx, t, cfg).stop()
+		src.exec("alter table users add column extra text", "insert into users values (3, 'c', 'third', 'raw')")
+		dst.exec("alter table users add column extra text")
+
+		report, checks := preflight(t, cfg)
+
+		assert.True(t, report.OK, "%+v", report.Checks)
+		assert.Equal(t, preflightWarn, checks[maskingStateCheck].Status, "a start that streams only warns")
+
+		cfg.ForceResync = true
+		report, checks = preflight(t, cfg)
+
+		assert.False(t, report.OK)
+		assert.Equal(t, preflightPass, checks["start_position"].Status)
+		assert.Equal(t, preflightFail, checks[maskingStateCheck].Status)
+		assert.Contains(t, checks[maskingStateCheck].Detail, "the initial copy it runs (recreate_and_copy) holds")
+		assert.Contains(t, checks[maskingStateCheck].Detail, "public.users.extra")
+
+		consumer, err := prepareCDC(ctx, t, cfg)
+
+		require.ErrorIs(t, err, ErrSnapshotPromotionHeld, "the copy holds at its first row")
+		assert.Equal(t, cdcStateHeld, consumer.Status().State)
+		assert.Equal(t, []string{"1", "2"}, dst.list("select id::text from users order by id"), "the copy commits nothing")
+	})
+
+	t.Run("a column ruled at the first start warns under fail_closed once its rule is removed", func(t *testing.T) {
+		src, dst := newPair(ctx, t, cluster, "pre_unruled", usersSetup...)
+		cfg := cdcTestConfig(src, dst, "pre_unruled")
+		cfg.MaskingConfig.NewColumnPolicy = models.NewColumnPolicyFailClosed
+		cfg.MaskingConfig.Rules = []models.MaskingRule{maskRule("public.users", "email", models.TransformRedact)}
+
+		streamCDC(ctx, t, cfg).stop()
+
+		_, checks := preflight(t, cfg)
+		assert.Equal(t, preflightPass, checks[maskingStateCheck].Status, "%+v", checks[maskingStateCheck])
+
+		cfg.MaskingConfig.Rules = nil
+		report, checks := preflight(t, cfg)
+
+		assert.True(t, report.OK, "%+v", report.Checks)
+		assert.Equal(t, preflightWarn, checks[maskingStateCheck].Status)
+		assert.Contains(t, checks[maskingStateCheck].Detail, "public.users.email")
+	})
+
+	t.Run("a stored state the target role cannot read fails", func(t *testing.T) {
+		src, dst := newPair(ctx, t, cluster, "pre_denied", usersSetup...)
+		cfg := cdcTestConfig(src, dst, "pre_denied")
+
+		streamCDC(ctx, t, cfg).stop()
+		dst.exec("create role pre_denied login password '" + cdcTestPassword + "'")
+		cfg.TargetDSN = fmt.Sprintf("host=%s port=%s user=pre_denied password=%s dbname=pre_denied_dst sslmode=disable",
+			cluster.host, cluster.port, cdcTestPassword)
+
+		report, checks := preflight(t, cfg)
+
+		assert.False(t, report.OK)
+		assert.Equal(t, preflightFail, checks[maskingStateCheck].Status)
+		assert.Contains(t, checks[maskingStateCheck].Detail, "permission denied")
 	})
 }

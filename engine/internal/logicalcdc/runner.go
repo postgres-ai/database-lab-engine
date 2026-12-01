@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/masking"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -51,7 +52,8 @@ var permanentSQLStateClasses = map[string]bool{"0A": true, "22": true, "23": tru
 // would break writes on the source, a masking rule that cannot be applied to the source table
 // hierarchy, a replica identity that cannot find the target row, a copy or stream TRUNCATE that
 // cannot empty exactly its tables, a column type the target lacks, an exact key that matched several
-// target rows, a masked row that collides with another, a rename that cannot be followed, a DSN that
+// target rows, a masked row that collides with another, a value its masked type cannot hold, a target
+// masked by another version of the masking algorithm, a rename that cannot be followed, a DSN that
 // cannot be parsed, or a PostgreSQL error of a permanent class. 55000
 // (object not in prerequisite state) counts as permanent: it is what the source answers when
 // wal_level is below logical or the slot was invalidated. Connection, resource and
@@ -59,7 +61,8 @@ var permanentSQLStateClasses = map[string]bool{"0A": true, "22": true, "23": tru
 func isPermanentError(err error) bool {
 	for _, permanent := range []error{ErrSlotMissing, ErrInvalidConfig, ErrCopyNeedsNewSlot, ErrNoRowIdentity, ErrTruncateBlocked,
 		ErrStreamTruncateBlocked, ErrMissingTargetType, ErrKeyNotUnique, ErrNoReplicaIdentity, ErrTargetFollowsAnotherSlot,
-		ErrSlotNotRecorded, ErrRuleNotEnforceable, ErrRenameNotApplicable, ErrKeyCollision} {
+		ErrSlotNotRecorded, ErrRuleNotEnforceable, ErrRenameNotApplicable, ErrKeyCollision, ErrMaskingAlgorithmChanged,
+		masking.ErrValueOutOfRange} {
 		if errors.Is(err, permanent) {
 			return true
 		}
@@ -118,7 +121,9 @@ type cdcWorker interface {
 // exponential-backoff reconnect on errors that can heal. A permanent error, or
 // maxAttemptsWithoutProgress consecutive attempts that applied nothing, ends supervision in the
 // terminal "failed" state; the replication slot is left in place and keeps retaining WAL until
-// CDC is started again or stopped with drop_slot.
+// CDC is started again or stopped with drop_slot. A fail_closed hold ends supervision too, but the
+// held consumer keeps one source connection to check the replica identity of the published tables
+// until the hold is released, the next Start or a Stop.
 type Runner struct {
 	mu                 sync.Mutex
 	tracker            *StatusTracker
@@ -155,17 +160,14 @@ func NewRunner(tracker *StatusTracker) *Runner {
 // background on a runner-owned context so Stop and Server.Shutdown can cancel in-flight copies.
 func (r *Runner) Start(cfg ConsumerConfig) (models.CDCStatus, error) {
 	r.mu.Lock()
-	if r.cancel != nil {
-		select {
-		case <-r.done:
-			r.cancel = nil
-			r.done = nil
-		default:
-			r.mu.Unlock()
+	if r.supervisingLocked() {
+		r.mu.Unlock()
 
-			return models.CDCStatus{}, ErrConsumerAlreadyRunning
-		}
+		return models.CDCStatus{}, ErrConsumerAlreadyRunning
 	}
+
+	r.cancelRunLocked()
+	r.done = nil
 
 	resyncDone := &atomic.Bool{}
 	cfg = trackResync(cfg, resyncDone)
@@ -271,10 +273,19 @@ func (r *Runner) supervise(
 			ranFor = time.Since(runStarted)
 		}
 
+		// a held consumer keeps checking the replica identity of the published tables until the next
+		// Start or a Stop cancels ctx.
+		if errors.Is(err, ErrSnapshotPromotionHeld) && ctx.Err() == nil {
+			if cons, ok := worker.(*Consumer); ok {
+				go cons.watchReplicaIdentityWhileHeld(ctx)
+			}
+
+			return
+		}
+
 		if err == nil ||
 			ctx.Err() != nil ||
 			errors.Is(err, context.Canceled) ||
-			errors.Is(err, ErrSnapshotPromotionHeld) ||
 			errors.Is(err, ErrSlotLostResyncRequired) {
 			return
 		}
@@ -318,7 +329,6 @@ var ErrNoConsumer = errors.New("no CDC consumer has been started by this engine 
 // goroutine exit until ctx expires, and optionally tears down slot/publication/triggers.
 func (r *Runner) Stop(ctx context.Context, opts TeardownOptions) (models.CDCStatus, error) {
 	r.mu.Lock()
-	cancel := r.cancel
 	done := r.done
 	worker := r.worker
 
@@ -328,31 +338,27 @@ func (r *Runner) Stop(ctx context.Context, opts TeardownOptions) (models.CDCStat
 		return r.Status(), ErrNoConsumer
 	}
 
+	r.cancelRunLocked()
 	r.notice = ""
 	r.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
-
-		if done != nil {
-			select {
-			case <-done:
-				r.mu.Lock()
-				if r.done == done {
-					r.cancel = nil
-					r.done = nil
-				}
-				r.mu.Unlock()
-			case <-ctx.Done():
-				return r.Status(), ctx.Err()
+	if done != nil {
+		select {
+		case <-done:
+			r.mu.Lock()
+			if r.done == done {
+				r.done = nil
 			}
+			r.mu.Unlock()
+		case <-ctx.Done():
+			return r.Status(), ctx.Err()
 		}
 	}
 
 	// supervision is over: an explicit stop ends a failed run too, and the state reads stopped.
 	r.mu.Lock()
 	r.failure = ""
-	r.stopped = cancel != nil || worker != nil
+	r.stopped = done != nil || worker != nil
 	r.mu.Unlock()
 
 	if worker != nil {
@@ -468,6 +474,17 @@ func (r *Runner) Status() models.CDCStatus {
 	}
 
 	return st
+}
+
+// cancelRunLocked cancels the context of the last Start, once: it bounds the supervisor and what
+// outlives it, such as the replica identity check of a held consumer. r.mu is held.
+func (r *Runner) cancelRunLocked() {
+	if r.cancel == nil {
+		return
+	}
+
+	r.cancel()
+	r.cancel = nil
 }
 
 // supervisingLocked reports whether the supervisor of the last Start is still running. r.mu is held.

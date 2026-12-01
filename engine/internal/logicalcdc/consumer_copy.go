@@ -320,7 +320,8 @@ func (c *Consumer) copyPlanFromSnapshot(
 
 // commitCopyState writes, through exec (the copy transaction), the slot's consistent LSN as its
 // checkpoint, removes the pending-copy mark and the divergence of the copied tables, and saves the
-// masking state, so all of it commits or rolls back with the copied rows.
+// masking state with this build's masking algorithm version, so all of it commits or rolls back with
+// the copied rows. A start into a target of another version only copies after truncating.
 func (c *Consumer) commitCopyState(ctx context.Context, exec targetExecutor, consistentLSN pglogrepl.LSN, plan copyPlan) error {
 	if err := upsertCheckpoint(ctx, exec, c.cfg.SlotName, consistentLSN); err != nil {
 		return err
@@ -335,6 +336,7 @@ func (c *Consumer) commitCopyState(ctx context.Context, exec targetExecutor, con
 	}
 
 	c.pipeline.ClearRecreated(plan.names)
+	c.pipeline.recordCopiedAlgorithm()
 
 	return saveMaskingState(ctx, exec, c.pipeline.ExportState())
 }

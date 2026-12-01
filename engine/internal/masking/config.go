@@ -31,6 +31,11 @@ const (
 )
 
 const (
+	// AlgorithmVersion identifies how the transforms derive masked values from the salt. Rows masked
+	// under another version do not match what this one produces for the same values, so a target
+	// holding them has to be copied again before rows masked by this version are added to it.
+	AlgorithmVersion = 1
+
 	// MaxTransformStringLength caps rule min_length and max_length so transforms
 	// cannot allocate unbounded memory.
 	MaxTransformStringLength = 4096
@@ -261,13 +266,14 @@ func validateSubsettingStructure(sub *models.SubsettingConfig) error {
 }
 
 // ComputePolicySHA returns an immutable deterministic SHA-256 hex digest of the canonical
-// masking policy so snapshots can be stamped with provenance.
+// masking policy, AlgorithmVersion included, so snapshots can be stamped with provenance.
 func ComputePolicySHA(cfg *models.MaskingConfig) (string, error) {
 	if cfg == nil {
 		return "", fmt.Errorf("masking config is nil")
 	}
 
 	type canonicalConfig struct {
+		Algorithm       int                      `json:"algorithm"`
 		Version         string                   `json:"version"`
 		SaltEnv         string                   `json:"salt_env"`
 		NewColumnPolicy string                   `json:"new_column_policy"`
@@ -317,6 +323,7 @@ func ComputePolicySHA(cfg *models.MaskingConfig) (string, error) {
 	}
 
 	canon := canonicalConfig{
+		Algorithm:       AlgorithmVersion,
 		Version:         strings.TrimSpace(cfg.Version),
 		SaltEnv:         strings.TrimSpace(cfg.SaltEnv),
 		NewColumnPolicy: cfg.EffectiveNewColumnPolicy(),

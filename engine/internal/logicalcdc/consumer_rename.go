@@ -38,14 +38,19 @@ func (c *Consumer) sourceIdentity(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("identify the source cluster: %w", err)
 	}
 
+	return sourceDatabaseID(ctx, c.sourceCtrlConn, system.SystemID)
+}
+
+// sourceDatabaseID names the database conn is connected to, in the cluster with system identifier systemID.
+func sourceDatabaseID(ctx context.Context, conn *pgx.Conn, systemID string) (string, error) {
 	var database string
 
 	const query = `select oid::text from pg_catalog.pg_database where datname = pg_catalog.current_database()`
-	if err := c.sourceCtrlConn.QueryRow(ctx, query).Scan(&database); err != nil {
+	if err := conn.QueryRow(ctx, query).Scan(&database); err != nil {
 		return "", fmt.Errorf("identify the source database: %w", err)
 	}
 
-	return system.SystemID + "/" + database, nil
+	return systemID + "/" + database, nil
 }
 
 // followRenames brings the target, the masking state and the cached relations to the names the
@@ -167,38 +172,9 @@ func (c *Consumer) renameTarget(ctx context.Context, tx pgx.Tx, renames []tableR
 // renameTargetTables renames and moves the target tables. A table the target does not have under its
 // former name is left alone. A new name another target table has stops CDC: nothing is dropped.
 func renameTargetTables(ctx context.Context, exec targetExecutor, renames []tableRename) error {
-	var pending []tableRename
-
-	leaving := make(map[string]bool, len(renames))
-
-	for _, r := range renames {
-		if !r.moved() {
-			continue
-		}
-
-		exists, err := targetRelationExists(ctx, exec, quoteQualifiedTable(r.fromSchema, r.fromName))
-		if err != nil {
-			return err
-		}
-
-		if exists {
-			pending = append(pending, r)
-			leaving[quoteQualifiedTable(r.fromSchema, r.fromName)] = true
-		}
-	}
-
-	for _, r := range pending {
-		name := quoteQualifiedTable(r.toSchema, r.toName)
-
-		taken, err := targetRelationExists(ctx, exec, name)
-		if err != nil {
-			return err
-		}
-
-		if taken && !leaving[name] {
-			return fmt.Errorf("%w: the source renamed %s to %s, and the target has another relation named %s; drop or "+
-				"rename it on the target, then start again", ErrRenameNotApplicable, r.from(), r.to(), r.to())
-		}
+	pending, err := targetTableRenames(ctx, exec, renames)
+	if err != nil {
+		return err
 	}
 
 	var statements []string
@@ -215,6 +191,46 @@ func renameTargetTables(ctx context.Context, exec targetExecutor, renames []tabl
 	}
 
 	return execRenames(ctx, exec, statements)
+}
+
+// targetTableRenames returns the renames of the tables the target has under their former names, and
+// fails when another target relation has a new name. It changes nothing.
+func targetTableRenames(ctx context.Context, exec targetExecutor, renames []tableRename) ([]tableRename, error) {
+	var pending []tableRename
+
+	leaving := make(map[string]bool, len(renames))
+
+	for _, r := range renames {
+		if !r.moved() {
+			continue
+		}
+
+		exists, err := targetRelationExists(ctx, exec, quoteQualifiedTable(r.fromSchema, r.fromName))
+		if err != nil {
+			return nil, err
+		}
+
+		if exists {
+			pending = append(pending, r)
+			leaving[quoteQualifiedTable(r.fromSchema, r.fromName)] = true
+		}
+	}
+
+	for _, r := range pending {
+		name := quoteQualifiedTable(r.toSchema, r.toName)
+
+		taken, err := targetRelationExists(ctx, exec, name)
+		if err != nil {
+			return nil, err
+		}
+
+		if taken && !leaving[name] {
+			return nil, fmt.Errorf("%w: the source renamed %s to %s, and the target has another relation named %s; drop "+
+				"or rename it on the target, then start again", ErrRenameNotApplicable, r.from(), r.to(), r.to())
+		}
+	}
+
+	return pending, nil
 }
 
 // setSchemaStatements moves a temporarily named table to its new schema.
@@ -246,32 +262,9 @@ func renameTargetColumns(ctx context.Context, exec targetExecutor, r tableRename
 
 	table := quoteQualifiedTable(r.toSchema, r.toName)
 
-	rows, err := exec.Query(ctx, targetColumnNamesQuery, table)
+	pending, err := targetColumnRenames(ctx, exec, table, r)
 	if err != nil {
-		return fmt.Errorf("read target columns of %s: %w", r.to(), err)
-	}
-
-	existing := make(map[string]bool)
-
-	var name string
-
-	if _, err := pgx.ForEachRow(rows, []any{&name}, func() error {
-		existing[name] = true
-
-		return nil
-	}); err != nil {
-		return fmt.Errorf("read target columns of %s: %w", r.to(), err)
-	}
-
-	pending := slices.DeleteFunc(slices.Clone(r.columns), func(col columnRename) bool { return !existing[col.from] })
-
-	for _, col := range pending {
-		leaving := slices.ContainsFunc(pending, func(other columnRename) bool { return other.from == col.to })
-		if existing[col.to] && !leaving {
-			return fmt.Errorf("%w: the source renamed column %s of %s to %s, and the target table has another column "+
-				"of that name; drop or rename it on the target, then start again",
-				ErrRenameNotApplicable, col.from, r.to(), col.to)
-		}
+		return err
 	}
 
 	var statements []string
@@ -287,6 +280,40 @@ func renameTargetColumns(ctx context.Context, exec targetExecutor, r tableRename
 	}
 
 	return execRenames(ctx, exec, statements)
+}
+
+// targetColumnRenames returns the column renames of r that the target table, named table, has under
+// their former names, and fails when another of its columns has a new name. It changes nothing.
+func targetColumnRenames(ctx context.Context, exec targetExecutor, table string, r tableRename) ([]columnRename, error) {
+	rows, err := exec.Query(ctx, targetColumnNamesQuery, table)
+	if err != nil {
+		return nil, fmt.Errorf("read target columns of %s: %w", r.to(), err)
+	}
+
+	existing := make(map[string]bool)
+
+	var name string
+
+	if _, err := pgx.ForEachRow(rows, []any{&name}, func() error {
+		existing[name] = true
+
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("read target columns of %s: %w", r.to(), err)
+	}
+
+	pending := slices.DeleteFunc(slices.Clone(r.columns), func(col columnRename) bool { return !existing[col.from] })
+
+	for _, col := range pending {
+		leaving := slices.ContainsFunc(pending, func(other columnRename) bool { return other.from == col.to })
+		if existing[col.to] && !leaving {
+			return nil, fmt.Errorf("%w: the source renamed column %s of %s to %s, and the target table has another column "+
+				"of that name; drop or rename it on the target, then start again",
+				ErrRenameNotApplicable, col.from, r.to(), col.to)
+		}
+	}
+
+	return pending, nil
 }
 
 func buildRenameColumnSQL(quotedTable, from, to string) string {

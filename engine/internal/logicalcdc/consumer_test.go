@@ -995,6 +995,102 @@ func TestRestoreStateAutoReleasesHoldWhenGitOpsPRAddsMaskingRule(t *testing.T) {
 	}
 }
 
+// firstStartPipeline starts a pipeline over live without stored masking state.
+func firstStartPipeline(t *testing.T, live *models.DatabaseSchema, policy string, rules ...models.MaskingRule) *Pipeline {
+	t.Helper()
+
+	cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT", NewColumnPolicy: policy, Rules: rules}
+	eng, err := masking.NewEngine(cfg, "first-start-salt")
+	require.NoError(t, err)
+	pipe, err := NewPipeline(cfg, eng, live, nil, DDLCaptureModeEventTrigger)
+	require.NoError(t, err)
+
+	return pipe
+}
+
+func TestTheFirstStartLeavesRuledColumnsOutOfTheBaseline(t *testing.T) {
+	live := &models.DatabaseSchema{Tables: []models.TableSchema{
+		{Schema: "public", Name: "users", Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"},
+			{Name: "email", DataType: "text"}, {Name: "note", DataType: "text"}}},
+		{Schema: "public", Name: "orders", Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}}},
+	}}
+	row := CDCEvent{Operation: OpInsert, Table: "public.users",
+		NewRow: map[string]any{"id": "1", "email": "ada@corp.io", "note": "plain"}}
+
+	first := firstStartPipeline(t, live, models.NewColumnPolicyFailClosed, redactRule("public.users", "email"))
+	stored := first.ExportState()
+
+	assert.Equal(t, map[string]map[string]bool{"public.users": {"id": true, "note": true}, "public.orders": {"id": true}},
+		stored.BaselineColumns, "a configured rule is not a review")
+
+	res, err := first.ProcessCDCEvent(row)
+	require.NoError(t, err)
+	assert.False(t, first.IsHeld(), "nothing is held at the first start")
+	assert.Equal(t, "[REDACTED]", res.MaskedNewRow["email"])
+	assert.Equal(t, "plain", res.MaskedNewRow["note"])
+
+	for _, policy := range []string{models.NewColumnPolicyFailClosed, models.NewColumnPolicyAutoObfuscate} {
+		t.Run("the rule is removed, "+policy, func(t *testing.T) {
+			pipe := firstStartPipeline(t, live, policy)
+			restoreState(t, pipe, stored, true, live)
+			require.False(t, pipe.IsHeld())
+
+			res, err := pipe.ProcessCDCEvent(row)
+
+			if policy == models.NewColumnPolicyFailClosed {
+				require.ErrorIs(t, err, ErrSnapshotPromotionHeld)
+				assert.Equal(t, map[string]map[string]bool{"public.users": {"email": true}}, pipe.ExportState().HeldColumns)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.NotEqual(t, "ada@corp.io", res.MaskedNewRow["email"], "without the rule the column is new, not raw")
+			assert.Equal(t, "plain", res.MaskedNewRow["note"])
+
+			dynamic := pipe.ExportState().DynamicRules["public.users"]
+			assert.Contains(t, dynamic, "email")
+			assert.Len(t, dynamic, 1, "the other columns stay baseline")
+		})
+	}
+}
+
+func TestTheFirstStartGivesAnExcludedTableNoBaseline(t *testing.T) {
+	live := &models.DatabaseSchema{Tables: []models.TableSchema{
+		{Schema: "public", Name: "users", Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}}},
+		{Schema: "public", Name: "audit", Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"},
+			{Name: "secret", DataType: "text"}}},
+	}}
+	row := CDCEvent{Operation: OpInsert, Table: "public.audit", NewRow: map[string]any{"id": "1", "secret": "raw-secret"}}
+
+	first := firstStartPipeline(t, live, models.NewColumnPolicyFailClosed, excludeRule("public.audit"))
+	stored := first.ExportState()
+
+	assert.Equal(t, map[string]map[string]bool{"public.users": {"id": true}}, stored.BaselineColumns)
+
+	res, err := first.ProcessCDCEvent(row)
+	require.NoError(t, err)
+	assert.True(t, res.Excluded)
+	assert.False(t, first.IsHeld())
+
+	for _, policy := range []string{models.NewColumnPolicyFailClosed, models.NewColumnPolicyAutoObfuscate} {
+		t.Run("the exclusion is removed, "+policy, func(t *testing.T) {
+			pipe := firstStartPipeline(t, live, policy)
+			restoreState(t, pipe, stored, true, live)
+
+			res, err := pipe.ProcessCDCEvent(row)
+
+			if policy == models.NewColumnPolicyFailClosed {
+				require.ErrorIs(t, err, ErrSnapshotPromotionHeld, "the table is new")
+				return
+			}
+
+			require.NoError(t, err)
+			assert.NotEqual(t, "raw-secret", res.MaskedNewRow["secret"], "the table is new, not raw")
+		})
+	}
+}
+
 func TestAutoObfuscateBoundedVarcharNumericAndNetworkTypes(t *testing.T) {
 	cfg := &models.MaskingConfig{
 		Version: "1", SaltEnv: "SALT", NewColumnPolicy: models.NewColumnPolicyAutoObfuscate,
@@ -1428,6 +1524,8 @@ func TestIsPermanentErrorClassifiesSQLStatesAndConfigErrors(t *testing.T) {
 		{"slot the target has no record of", startError(ErrSlotNotRecorded, "taken_slot", ""), true},
 		{"masked rows that collide", rowWriteError(&pgconn.PgError{Code: "23505"}, "apply masked insert", "public.t"), true},
 		{"rename that cannot be followed", fmt.Errorf("%w: public.users", ErrRenameNotApplicable), true},
+		{"target masked by another algorithm version", checkMaskingAlgorithm(0, false), true},
+		{"value its masked type cannot hold", fmt.Errorf("mask public.t.id (deterministic_fk_hash): %w", masking.ErrValueOutOfRange), true},
 		{"copy refused by row-level security", sourceReadError(&pgconn.PgError{Code: "42501",
 			Message: `query would be affected by row-level security policy for table "t"`}, "public.t"), true},
 		{"table gone before the copy locked it", sourceReadError(&pgconn.PgError{Code: "42P01"}, "public.t"), false},
@@ -1906,6 +2004,76 @@ func TestCommitCopyStateRunsInTheCopyTransaction(t *testing.T) {
 	assert.Contains(t, fake.queries[3], "insert into _dblab_cdc.masking_state")
 }
 
+func TestACopyRecordsTheMaskingAlgorithmItRewroteTheTargetWith(t *testing.T) {
+	c, fake := newFakeTargetConsumer(t, &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, &models.DatabaseSchema{})
+	assert.Equal(t, masking.AlgorithmVersion, c.pipeline.ExportState().MaskingAlgorithm, "a target without a state")
+
+	c.pipeline.RestoreState(PipelineStateSnapshot{})
+	assert.Zero(t, c.pipeline.ExportState().MaskingAlgorithm, "a state that records no version keeps none")
+
+	require.NoError(t, c.commitCopyState(context.Background(), fake, 0x42, copyPlan{}))
+	assert.Equal(t, masking.AlgorithmVersion, c.pipeline.ExportState().MaskingAlgorithm)
+
+	saved := fake.args[len(fake.args)-1]
+	require.Len(t, saved, 1)
+	assert.Contains(t, saved[0], fmt.Sprintf(`"masking_algorithm":%d`, masking.AlgorithmVersion))
+}
+
+func TestStartRefusesATargetOfAnotherMaskingAlgorithm(t *testing.T) {
+	current := masking.AlgorithmVersion
+	resume := startInputs{hasCheckpoint: true, slotExists: true, createSlot: true, runInitialCopy: true}
+	resync := startInputs{hasCheckpoint: true, slotExists: true, createSlot: true, runInitialCopy: true, forceResync: true}
+	resyncNoSlot := startInputs{hasCheckpoint: true, createSlot: true, runInitialCopy: true, forceResync: true}
+	retry := startInputs{slotExists: true, createSlot: true, copyPending: true}
+	firstCopy := startInputs{createSlot: true, runInitialCopy: true}
+	resyncNoCopy := startInputs{hasCheckpoint: true, slotExists: true, createSlot: true, forceResync: true}
+	resyncAsIs := startInputs{slotExists: true, forceResync: true}
+	namedLSN := startInputs{hasCheckpoint: true, slotExists: true, runInitialCopy: true, forceResync: true, explicitStartLSN: true}
+
+	cases := []struct {
+		name            string
+		stored          int
+		in              startInputs
+		pendingTruncate bool
+		wantAction      startAction
+		wantErr         bool
+	}{
+		{"a resume of a target of this version", current, resume, false, startActionResume, false},
+		{"a resume of a target that records no version", 0, resume, false, startActionResume, true},
+		{"a resume of a target of a later version", current + 1, resume, false, startActionResume, true},
+		{"force_resync recreating the slot for a copy", 0, resync, false, startActionRecreateCopy, false},
+		{"force_resync creating a slot for a copy", 0, resyncNoSlot, false, startActionCreateAndCopy, false},
+		{"the retry of a copy a force_resync started", 0, retry, true, startActionRecreateCopy, false},
+		{"the retry of a copy that does not truncate first", 0, retry, false, startActionRecreateCopy, true},
+		{"a first copy that does not truncate first", 0, firstCopy, false, startActionCreateAndCopy, true},
+		{"force_resync without a copy", 0, resyncNoCopy, false, startActionRecreateNoCopy, true},
+		{"force_resync on the slot as it is", 0, resyncAsIs, false, startActionUseExistingRaw, true},
+		{"a named start_lsn", 0, namedLSN, false, startActionExplicitLSN, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newFakeTargetConsumer(t, &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, &models.DatabaseSchema{})
+			c.pipeline.RestoreState(PipelineStateSnapshot{MaskingAlgorithm: tc.stored})
+
+			action, err := c.decideStart(c.pipeline, slotRecord{inputs: tc.in, pendingTruncate: tc.pendingTruncate})
+
+			assert.Equal(t, tc.wantAction, action)
+			assert.False(t, c.slotUnrecorded)
+
+			if !tc.wantErr {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.ErrorIs(t, err, ErrMaskingAlgorithmChanged)
+			assert.True(t, isPermanentError(err))
+			assert.Contains(t, err.Error(), "force_resync and run_initial_copy")
+		})
+	}
+}
+
 func TestMarkCopyStartWritesThePendingMarkForCopiesOnly(t *testing.T) {
 	cases := []struct {
 		name         string
@@ -2319,6 +2487,67 @@ func TestConsumerStatusBeforeItStreams(t *testing.T) {
 			assert.Equal(t, tc.want, c.Status().State)
 		})
 	}
+}
+
+func TestCatalogPollerChecksReplicaIdentityInEveryMode(t *testing.T) {
+	for _, mode := range []string{DDLCaptureModeEventTrigger, DDLCaptureModeCatalogDiff} {
+		t.Run(mode, func(t *testing.T) {
+			c, err := NewConsumer(ConsumerConfig{SourceDSN: "postgres://src", TargetDSN: "postgres://dst", DDLCaptureMode: mode,
+				CatalogPollInterval: time.Millisecond, MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "SALT"},
+				MaskingSalt: "s"}, nil)
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+
+			go func() {
+				defer close(done)
+				c.runCatalogPoller(ctx)
+			}()
+
+			// without a source connection the check reports that it could not read the publication.
+			checked := func() bool {
+				return strings.Contains(strings.Join(c.Status().Alerts, "\n"), "check the replica identity")
+			}
+
+			require.Eventually(t, checked, 5*time.Second, time.Millisecond, "alerts: %q", c.Status().Alerts)
+			cancel()
+			<-done
+
+			assert.Equal(t, mode == DDLCaptureModeCatalogDiff, len(c.schemaRefreshCh) == 1, "schema refresh requested")
+		})
+	}
+}
+
+func TestRunnerStartCancelsTheContextOfAHeldRun(t *testing.T) {
+	runs := make(chan context.Context, 2)
+	runner := NewRunner(nil)
+	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (cdcWorker, error) {
+		return &stubWorker{state: cdcStateHeld, runFn: func(ctx context.Context) error {
+			runs <- ctx
+
+			return ErrSnapshotPromotionHeld
+		}}, nil
+	}
+
+	cfg := ConsumerConfig{SourceDSN: "postgres://src", TargetDSN: "postgres://dst",
+		MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, MaskingSalt: "s"}
+
+	_, err := runner.Start(cfg)
+	require.NoError(t, err)
+	waitSupervisorDone(t, runner)
+
+	held := <-runs
+	require.NoError(t, held.Err(), "a held run keeps its context until the next start")
+
+	_, err = runner.Start(cfg)
+	require.NoError(t, err)
+	waitSupervisorDone(t, runner)
+	require.ErrorIs(t, held.Err(), context.Canceled)
+
+	_, err = runner.Stop(context.Background(), TeardownOptions{})
+	require.NoError(t, err)
+	require.ErrorIs(t, (<-runs).Err(), context.Canceled)
 }
 
 func TestMadeProgressCountsACompletedCopy(t *testing.T) {

@@ -76,6 +76,9 @@ type PipelineStateSnapshot struct {
 	SourceID string `json:"source_id,omitempty"`
 	// HashScopes keys the deterministic values of renamed columns on their former names.
 	HashScopes map[string]map[string]masking.ColumnScope `json:"hash_scopes,omitempty"`
+	// MaskingAlgorithm is the masking.AlgorithmVersion the rows of the target were masked with. A
+	// state written before the version was recorded has none.
+	MaskingAlgorithm int `json:"masking_algorithm,omitempty"`
 }
 
 // Pipeline is the single production-boundary masking pipeline shared by BOTH initial copy
@@ -101,6 +104,8 @@ type Pipeline struct {
 	heldPromotion  bool
 	holdReasons    []string
 	provenance     *models.MaskingProvenance
+	// algorithm is the masking.AlgorithmVersion the rows of the target were masked with.
+	algorithm int
 }
 
 // NewPipeline creates a unified initial-copy + CDC masking pipeline.
@@ -132,39 +137,20 @@ func NewPipeline(
 		engine.SetSchema(schema)
 	}
 
-	knownCols := make(map[string]map[string]bool)
-
-	if schema != nil {
-		for _, tbl := range schema.Tables {
-			qn := engine.ResolveRootTable(tbl.QualifiedName())
-			// a table excluded through a parent has no baseline: once out of that tree its columns are new.
-			if engine.IsExcludedByAncestor(qn) {
-				continue
-			}
-
-			if knownCols[qn] == nil {
-				knownCols[qn] = make(map[string]bool, len(tbl.Columns))
-			}
-
-			for _, c := range tbl.Columns {
-				knownCols[qn][strings.ToLower(strings.TrimSpace(c.Name))] = true
-			}
-		}
-	}
-
 	p := &Pipeline{
 		cfg:            cfg,
 		engine:         engine,
 		guard:          guard,
 		ddlCaptureMode: ddlCaptureMode,
 		knownSchema:    schema,
-		knownColumns:   knownCols,
+		knownColumns:   seedBaseline(engine, schema),
 		dynamicRules:   make(map[string]map[string]models.MaskingRule),
 		heldColumns:    make(map[string]map[string]bool),
 		identities:     make(map[string]TableIdentity),
 		hashScopes:     make(map[string]map[string]masking.ColumnScope),
 		recreated:      make(map[string]bool),
 		pendingResync:  make(map[string]bool),
+		algorithm:      masking.AlgorithmVersion,
 		provenance: &models.MaskingProvenance{
 			MaskingPolicySHA: sha,
 			GitSHA:           cfg.GitSHA,
@@ -179,6 +165,41 @@ func NewPipeline(
 	engine.SetHashScopes(p.hashScopes)
 
 	return p, nil
+}
+
+// seedBaseline returns the baseline of a target without stored masking state: the columns of schema.
+// The baseline is what may stream raw, so it leaves out what the masking config covers. A column a
+// configured rule covers is left out, its table stays known, and once the rule is removed the column
+// is new. A table exclude_table covers, itself or through a table above it, has no entry, and once it
+// is no longer excluded it is a new table. Both then go through new_column_policy.
+func seedBaseline(engine *masking.Engine, schema *models.DatabaseSchema) map[string]map[string]bool {
+	known := make(map[string]map[string]bool)
+
+	if schema == nil {
+		return known
+	}
+
+	for _, tbl := range schema.Tables {
+		qn := engine.ResolveRootTable(tbl.QualifiedName())
+		if engine.IsTableExcluded(qn) {
+			continue
+		}
+
+		if known[qn] == nil {
+			known[qn] = make(map[string]bool, len(tbl.Columns))
+		}
+
+		for _, c := range tbl.Columns {
+			col := strings.ToLower(strings.TrimSpace(c.Name))
+			if _, ruled := engine.RuleFor(qn, col); ruled {
+				continue
+			}
+
+			known[qn][col] = true
+		}
+	}
+
+	return known
 }
 
 // ExportState returns a deep copy of the pipeline's baseline columns, dynamic auto-obfuscation
@@ -200,6 +221,8 @@ func (p *Pipeline) ExportState() PipelineStateSnapshot {
 		SourceTables:    cloneSourceTables(p.sourceTables),
 		SourceID:        p.sourceID,
 		HashScopes:      cloneScopes(p.hashScopes),
+
+		MaskingAlgorithm: p.algorithm,
 	}
 
 	if p.provenance != nil {
@@ -349,6 +372,8 @@ func (p *Pipeline) RestoreState(snap PipelineStateSnapshot) {
 	for _, tbl := range snap.RecreatedTables {
 		p.recreated[p.engine.ResolveRootTable(tbl)] = true
 	}
+
+	p.algorithm = snap.MaskingAlgorithm
 }
 
 // ClearRecreated forgets that tables were dropped and created again on the source: a copy of
@@ -360,6 +385,29 @@ func (p *Pipeline) ClearRecreated(tables []string) {
 	for _, tbl := range tables {
 		delete(p.recreated, tbl)
 	}
+}
+
+// checkAlgorithm refuses to add rows masked by this build to a target masked by another version of
+// the masking algorithm, unless the start empties every copied table and copies it again (recopies).
+// A consumer without a pipeline has restored no state to refuse.
+func (p *Pipeline) checkAlgorithm(recopies bool) error {
+	if p == nil {
+		return nil
+	}
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	return checkMaskingAlgorithm(p.algorithm, recopies)
+}
+
+// recordCopiedAlgorithm records that the target holds rows masked by this build: a copy that rewrote
+// it is committing.
+func (p *Pipeline) recordCopiedAlgorithm() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.algorithm = masking.AlgorithmVersion
 }
 
 // ApplyNewColumnPolicy runs the C6 new-column policy on columns about to be created on the
@@ -646,7 +694,8 @@ func (p *Pipeline) ReconcileWithSource(live *models.DatabaseSchema) bool {
 	return changed
 }
 
-// stateColumnsLocked lists every table and column the baseline, the dynamic rules or the holds name.
+// stateColumnsLocked lists every table and column the baseline, the dynamic rules or the holds name. A
+// table the baseline knows without any column (every column of it ruled, for example) is listed too.
 func (p *Pipeline) stateColumnsLocked() map[string]map[string]bool {
 	out := make(map[string]map[string]bool)
 
@@ -659,6 +708,10 @@ func (p *Pipeline) stateColumnsLocked() map[string]map[string]bool {
 	}
 
 	for table, cols := range p.knownColumns {
+		if out[table] == nil {
+			out[table] = make(map[string]bool)
+		}
+
 		for col := range cols {
 			add(table, col)
 		}

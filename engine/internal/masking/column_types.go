@@ -67,8 +67,9 @@ func (e *Engine) SetHashScopes(scopes map[string]map[string]ColumnScope) {
 	e.hashScopes = copied
 }
 
-// columnMAC returns the keyed hash of value for a transform of a column.
-func (e *Engine) columnMAC(transform, table, column, value string) []byte {
+// columnScope returns the table and column whose names key the values of a column: its own, or the
+// former ones of a renamed column.
+func (e *Engine) columnScope(table, column string) (string, string) {
 	qn := models.NormalizeTableName("", table)
 	col := strings.ToLower(strings.TrimSpace(column))
 
@@ -77,8 +78,15 @@ func (e *Engine) columnMAC(transform, table, column, value string) []byte {
 	e.schemaMu.RUnlock()
 
 	if renamed {
-		qn, col = scope.Table, scope.Column
+		return scope.Table, scope.Column
 	}
+
+	return qn, col
+}
+
+// columnMAC returns the keyed hash of value for a transform of a column.
+func (e *Engine) columnMAC(transform, table, column, value string) []byte {
+	qn, col := e.columnScope(table, column)
 
 	return e.hmacBytes(transform+":"+qn+":"+col, value)
 }
@@ -104,19 +112,54 @@ func (e *Engine) obfuscateColumn(table, column string, info columnType, val any)
 }
 
 // uniqueTypedValue is the unique_generator of a column that does not take text.
-func (e *Engine) uniqueTypedValue(rule models.MaskingRule, info columnType, mac []byte, val any) any {
-	if maxValue, isInt := fkIntegerUpperBound(info.dataType, false); isInt {
-		return boundedPositiveInt(mac, maxValue)
+func (e *Engine) uniqueTypedValue(rule models.MaskingRule, info columnType, mac []byte, val any) (any, error) {
+	if typ, isInt := integerTypeOf(info.dataType, false); isInt {
+		return e.uniqueInteger(rule, typ, mac, val)
 	}
 
 	switch {
 	case info.dataType == typeFamilyUUID:
-		return formatUUIDFromBytes(mac[:uuidByteLen])
+		return formatUUIDFromBytes(mac[:uuidByteLen]), nil
 	case strings.HasPrefix(info.dataType, "numeric") && !strings.HasSuffix(info.dataType, "[]"):
-		return formatObfuscatedNumeric(mac, info.dataType)
+		return formatObfuscatedNumeric(mac, info.dataType), nil
 	default:
-		return e.obfuscateColumn(rule.Table, rule.Column, info, val)
+		return e.obfuscateColumn(rule.Table, rule.Column, info, val), nil
 	}
+}
+
+// uniqueInteger is the unique_generator of an integer: the permutation keyed on the column (on its
+// former name once renamed), or mac for a value that is not an integer.
+func (e *Engine) uniqueInteger(rule models.MaskingRule, typ integerType, mac []byte, val any) (any, error) {
+	scope := e.columnPermScope(uniquePermScope, rule.Table, rule.Column)
+	canonical, _ := canonicalizeFKValue(val)
+
+	return e.maskIntegerKey(scope, canonical, typ, func() []byte { return mac })
+}
+
+// obfuscateInteger is the auto_obfuscate value of an integer: the permutation keyed on the column (on
+// its former name once renamed), apart from that of unique_generator, so distinct values stay
+// distinct. A value that is not an integer, or that typ cannot hold because the column type known
+// to the engine is stale, is hashed into the positive range of typ instead: auto_obfuscate always
+// returns a value the column takes.
+func (e *Engine) obfuscateInteger(table, column string, typ integerType, val any) any {
+	scope := e.columnPermScope(obfuscatePermScope, table, column)
+	canonical, _ := canonicalizeFKValue(val)
+	mac := func() []byte { return e.columnMAC("auto_obfuscate", table, column, canonicalString(val)) }
+
+	masked, err := e.maskIntegerKey(scope, canonical, typ, mac)
+	if err != nil {
+		return boundedPositiveInt(mac(), uint64(typ.max))
+	}
+
+	return masked
+}
+
+// columnPermScope returns the scope the integer permutation of a transform on a column is keyed
+// for: prefix and the table and column of the column, or its former ones once renamed.
+func (e *Engine) columnPermScope(prefix, table, column string) string {
+	qn, col := e.columnScope(table, column)
+
+	return prefix + qn + ":" + col
 }
 
 func isTextType(dt string) bool {

@@ -94,32 +94,15 @@ type CatalogDiffResult struct {
 	NewColumns   []NewColumnChange `json:"new_columns,omitempty"`
 }
 
-// BuildDDLEventTriggerSQL returns a pure-SQL DDL capture installer requiring zero C extensions
-// and zero shared_preload_libraries changes (compatible with RDS, Aurora, Supabase, Cloud SQL,
-// and self-managed PostgreSQL).
-//
-// Installs BOTH:
-//   - ddl_command_end (via pg_event_trigger_ddl_commands()) for CREATE/ALTER DDL;
-//   - sql_drop (via pg_event_trigger_dropped_objects()) for DROP TABLE / DROP COLUMN.
-//
-// Note: PostgreSQL event triggers do not fire for TRUNCATE; TRUNCATE events are handled via
-// logical replication publication settings (publish = 'insert, update, delete, truncate') and
-// catalog-diff resync fallback.
-func BuildDDLEventTriggerSQL() string {
-	return strings.TrimSpace(`
--- Pure-SQL DDL capture (ddl_command_end + sql_drop).
--- TRUNCATE is not emitted by PostgreSQL event triggers and is handled via
--- logical replication publication (publish = 'insert, update, delete, truncate')
--- and catalog-diff fallback.
-create schema if not exists _dblab_cdc;
-
-create or replace function _dblab_cdc.emit_ddl_message()
-returns event_trigger
-language plpgsql
-set search_path = pg_catalog, pg_temp
-as $$
+// emitDDLMessageBody is the body of _dblab_cdc.emit_ddl_message(), as pg_proc.prosrc stores it. Besides
+// emitting every DDL command, it warns the session whose CREATE TABLE or ALTER TABLE leaves a
+// permanent table without a usable replica identity while a publication publishes its updates or
+// deletes, which PostgreSQL then rejects on that table. The check runs in a block of its own, so it
+// never fails the DDL; it needs no privilege beyond reading the catalogs.
+const emitDDLMessageBody = `
 declare
     cmd record;
+    rel record;
 begin
     for cmd in
         select
@@ -143,8 +126,81 @@ begin
             )::text
         );
     end loop;
+
+    -- a partitioned table is not checked: update and delete check the identity of each partition.
+    begin
+        for rel in
+            select
+                c.oid::pg_catalog.regclass::text as name,
+                (
+                    select pg_catalog.string_agg(p.pubname::text, ', ' order by p.pubname)
+                    from pg_catalog.pg_publication p
+                    where (p.pubupdate or p.pubdelete)
+                      and case when p.puballtables then true else exists (
+                          select 1
+                          from pg_catalog.pg_get_publication_tables(p.pubname::text) pt
+                          where pt.relid = c.oid
+                             or pt.relid in (select a.relid from pg_catalog.pg_partition_ancestors(c.oid) a)
+                      ) end
+                ) as publications
+            from pg_catalog.pg_class c
+            where c.oid in (
+                select d.objid
+                from pg_catalog.pg_event_trigger_ddl_commands() d
+                where d.object_type = 'table'
+                  and d.command_tag in ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO', 'ALTER TABLE')
+            )
+              and c.relkind = 'r'
+              and c.relpersistence = 'p'
+              and (
+                  c.relreplident = 'n'
+                  or (c.relreplident = 'd' and not exists (
+                      select 1 from pg_catalog.pg_index i
+                      where i.indrelid = c.oid and i.indisprimary and i.indisvalid and i.indimmediate))
+                  or (c.relreplident = 'i' and not exists (
+                      select 1 from pg_catalog.pg_index i
+                      where i.indrelid = c.oid and i.indisreplident and i.indisvalid))
+              )
+        loop
+            continue when rel.publications is null;
+
+            raise warning 'update and delete on table % fail: it has no replica identity and is published by %',
+                rel.name, rel.publications
+                using hint = pg_catalog.format(
+                    'Add a primary key, or set the replica identity: alter table %s replica identity full.', rel.name);
+        end loop;
+    exception when others then
+        null;
+    end;
 end;
-$$;
+`
+
+// BuildDDLEventTriggerSQL returns a pure-SQL DDL capture installer requiring zero C extensions
+// and zero shared_preload_libraries changes (compatible with RDS, Aurora, Supabase, Cloud SQL,
+// and self-managed PostgreSQL).
+//
+// Installs BOTH:
+//   - ddl_command_end (via pg_event_trigger_ddl_commands()) for CREATE/ALTER DDL;
+//   - sql_drop (via pg_event_trigger_dropped_objects()) for DROP TABLE / DROP COLUMN.
+//
+// Functions are created with create or replace, so every install brings an earlier one up to date.
+//
+// Note: PostgreSQL event triggers do not fire for TRUNCATE; TRUNCATE events are handled via
+// logical replication publication settings (publish = 'insert, update, delete, truncate') and
+// catalog-diff resync fallback.
+func BuildDDLEventTriggerSQL() string {
+	return strings.TrimSpace(`
+-- Pure-SQL DDL capture (ddl_command_end + sql_drop).
+-- TRUNCATE is not emitted by PostgreSQL event triggers and is handled via
+-- logical replication publication (publish = 'insert, update, delete, truncate')
+-- and catalog-diff fallback.
+create schema if not exists _dblab_cdc;
+
+create or replace function _dblab_cdc.emit_ddl_message()
+returns event_trigger
+language plpgsql
+set search_path = pg_catalog, pg_temp
+as $$`+emitDDLMessageBody+`$$;
 
 create or replace function _dblab_cdc.emit_sql_drop_message()
 returns event_trigger

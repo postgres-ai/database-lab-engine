@@ -5,10 +5,12 @@
 package masking
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1210,4 +1212,302 @@ func TestHashScopesKeepAMaskAcrossARename(t *testing.T) {
 			assert.Equal(t, former, renamed)
 		})
 	}
+}
+
+func TestDeterministicFKHashPermutesIntegerKeys(t *testing.T) {
+	fkRule := func(table string, params map[string]string) models.MaskingRule {
+		return models.MaskingRule{Table: table, Column: "account_id", Transform: models.TransformDeterministicFKHash, FKGroup: "acct", Params: params}
+	}
+
+	cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT", Rules: []models.MaskingRule{
+		fkRule("public.accounts", nil), fkRule("public.orders", nil), fkRule("public.flags", nil),
+		fkRule("public.legacy", map[string]string{"output_type": "smallint"}), fkRule("public.untyped", nil),
+	}}
+
+	column := func(table, dataType string) models.TableSchema {
+		return models.TableSchema{Schema: "public", Name: table, Columns: []models.ColumnSchema{{Name: "account_id", DataType: dataType}}}
+	}
+
+	eng, err := NewEngine(cfg, "fk-permutation-salt")
+	require.NoError(t, err)
+	eng.SetSchema(&models.DatabaseSchema{Tables: []models.TableSchema{
+		column("accounts", "bigint"), column("orders", "integer"), column("flags", "smallint"), column("legacy", "bigint"),
+	}})
+
+	mask := func(t *testing.T, table string, val any) any {
+		t.Helper()
+
+		rule, ok := eng.RuleFor(table, "account_id")
+		require.True(t, ok)
+
+		got, err := eng.TransformValue(rule, val)
+		require.NoError(t, err)
+
+		return got
+	}
+
+	t.Run("ids of an integer column stay distinct", func(t *testing.T) {
+		seen := make(map[int64]bool, 100000)
+
+		for id := int64(1); id <= 100000; id++ {
+			got, ok := mask(t, "public.orders", strconv.FormatInt(id, 10)).(int64)
+			require.True(t, ok)
+			require.Positive(t, got)
+			require.LessOrEqual(t, got, int64(math.MaxInt32))
+			require.False(t, seen[got], "id %d collides", id)
+
+			seen[got] = true
+		}
+	})
+
+	t.Run("smallint, integer and bigint columns of a group agree", func(t *testing.T) {
+		for v := int64(math.MinInt16); v <= math.MaxInt16; v++ {
+			parent := mask(t, "public.accounts", strconv.FormatInt(v, 10))
+
+			require.Equal(t, parent, mask(t, "public.orders", strconv.FormatInt(v, 10)), "integer child of %d", v)
+			require.Equal(t, parent, mask(t, "public.flags", int16(v)), "smallint child of %d", v)
+		}
+
+		for _, v := range []int64{math.MinInt32, -32769, 32768, 100000, math.MaxInt32} {
+			assert.Equal(t, mask(t, "public.accounts", v), mask(t, "public.orders", strconv.FormatInt(v, 10)), "integer child of %d", v)
+		}
+	})
+
+	t.Run("a value its type cannot hold is an error", func(t *testing.T) {
+		cases := []struct {
+			table string
+			val   any
+		}{
+			{"public.legacy", "40000"}, {"public.legacy", int64(-32769)}, {"public.orders", "3000000000"},
+			{"public.accounts", "18446744073709551615"}, {"public.accounts", "-9223372036854775809"},
+		}
+
+		for _, tc := range cases {
+			rule, ok := eng.RuleFor(tc.table, "account_id")
+			require.True(t, ok)
+
+			_, err := eng.TransformValue(rule, tc.val)
+			require.ErrorIs(t, err, ErrValueOutOfRange, "%s %v", tc.table, tc.val)
+
+			_, _, err = eng.TransformRow(tc.table, map[string]any{"account_id": tc.val})
+			require.ErrorIs(t, err, ErrValueOutOfRange, "%s %v", tc.table, tc.val)
+		}
+
+		assert.Equal(t, mask(t, "public.accounts", "12345"), mask(t, "public.legacy", "12345"))
+	})
+
+	t.Run("an integer beyond int64 of no type is hashed", func(t *testing.T) {
+		got, ok := mask(t, "public.untyped", uint64(math.MaxUint64)).(int64)
+		require.True(t, ok)
+		assert.Positive(t, got)
+		assert.Equal(t, got, mask(t, "public.untyped", "18446744073709551615"))
+	})
+}
+
+func TestUniqueGeneratorPermutesIntegers(t *testing.T) {
+	eng, err := NewEngine(&models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, "unique-permutation-salt")
+	require.NoError(t, err)
+
+	eng.SetSchema(&models.DatabaseSchema{Tables: []models.TableSchema{{Schema: "public", Name: "t", Columns: []models.ColumnSchema{
+		{Name: "small", DataType: "smallint"}, {Name: "other", DataType: "smallint"},
+	}}}})
+
+	unique := func(t *testing.T, table, column string, val any) any {
+		t.Helper()
+
+		got, err := eng.TransformValue(models.MaskingRule{Table: table, Column: column, Transform: models.TransformUniqueGenerator}, val)
+		require.NoError(t, err)
+
+		return got
+	}
+
+	t.Run("every smallint stays distinct, in range and keeps its sign", func(t *testing.T) {
+		seen := make(map[int64]bool, math.MaxUint16+1)
+
+		for v := int64(math.MinInt16); v <= math.MaxInt16; v++ {
+			got, ok := unique(t, "public.t", "small", strconv.FormatInt(v, 10)).(int64)
+			require.True(t, ok)
+			require.Equal(t, v < 0, got < 0, "%d -> %d", v, got)
+			require.GreaterOrEqual(t, got, int64(math.MinInt16))
+			require.LessOrEqual(t, got, int64(math.MaxInt16))
+			require.False(t, seen[got], "%d collides", v)
+
+			seen[got] = true
+		}
+	})
+
+	t.Run("each column has its own permutation", func(t *testing.T) {
+		same := 0
+
+		for v := 1; v <= 1000; v++ {
+			if unique(t, "public.t", "small", v) == unique(t, "public.t", "other", v) {
+				same++
+			}
+		}
+
+		assert.Less(t, same, 10)
+	})
+
+	t.Run("an integer without a column type is permuted as a bigint", func(t *testing.T) {
+		rule := models.MaskingRule{Table: "public.free", Column: "n", Transform: models.TransformUniqueGenerator,
+			Params: map[string]string{"format": "int64"}}
+
+		first, err := eng.TransformValue(rule, "7")
+		require.NoError(t, err)
+		second, err := eng.TransformValue(rule, int64(7))
+		require.NoError(t, err)
+
+		assert.Equal(t, first, second)
+		assert.NotEqual(t, int64(7), first)
+	})
+
+	t.Run("a renamed column keeps its values", func(t *testing.T) {
+		former := unique(t, "public.t", "small", "42")
+
+		eng.SetHashScopes(map[string]map[string]ColumnScope{"public.t": {"other": {Table: "public.t", Column: "small"}}})
+		t.Cleanup(func() { eng.SetHashScopes(nil) })
+
+		assert.Equal(t, former, unique(t, "public.t", "other", "42"))
+	})
+}
+
+func TestAutoObfuscatePermutesIntegers(t *testing.T) {
+	const salt = "auto-obfuscate-salt"
+
+	cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}
+	eng, err := NewEngine(cfg, salt)
+	require.NoError(t, err)
+
+	inferred := func(t *testing.T, table, column, dataType string) models.MaskingRule {
+		t.Helper()
+
+		drift := HandleNewColumn(cfg, table, models.ColumnSchema{Name: column, DataType: dataType})
+		require.NotNil(t, drift.AppliedRule)
+		require.Equal(t, models.TransformAutoObfuscate, drift.AppliedRule.Transform)
+
+		return *drift.AppliedRule
+	}
+
+	obfuscate := func(t *testing.T, eng *Engine, rule models.MaskingRule, val any) any {
+		t.Helper()
+
+		got, err := eng.TransformValue(rule, val)
+		require.NoError(t, err)
+
+		return got
+	}
+
+	t.Run("every smallint stays distinct, in range and keeps its sign", func(t *testing.T) {
+		rule := inferred(t, "public.t", "small", "smallint")
+		seen := make(map[int64]bool, math.MaxUint16+1)
+
+		for v := int64(math.MinInt16); v <= math.MaxInt16; v++ {
+			got, ok := obfuscate(t, eng, rule, strconv.FormatInt(v, 10)).(int64)
+			require.True(t, ok)
+			require.Equal(t, cmp.Compare(v, 0), cmp.Compare(got, 0), "%d -> %d", v, got)
+			require.GreaterOrEqual(t, got, int64(math.MinInt16))
+			require.LessOrEqual(t, got, int64(math.MaxInt16))
+			require.False(t, seen[got], "%d collides", v)
+
+			seen[got] = true
+		}
+
+		assert.Len(t, seen, math.MaxUint16+1)
+	})
+
+	t.Run("ids of an integer column stay distinct", func(t *testing.T) {
+		rule := inferred(t, "public.t", "id", "integer")
+		seen := make(map[int64]bool, 100000)
+
+		for id := int64(1); id <= 100000; id++ {
+			got, ok := obfuscate(t, eng, rule, strconv.FormatInt(id, 10)).(int64)
+			require.True(t, ok)
+			require.Positive(t, got)
+			require.LessOrEqual(t, got, int64(math.MaxInt32))
+			require.False(t, seen[got], "id %d collides", id)
+
+			seen[got] = true
+		}
+	})
+
+	t.Run("another engine with the same salt masks alike", func(t *testing.T) {
+		other, err := NewEngine(cfg, salt)
+		require.NoError(t, err)
+
+		for _, dataType := range []string{"smallint", "integer", "bigint"} {
+			rule := inferred(t, "public.t", "n", dataType)
+
+			for _, v := range []any{"0", "1", "-1", "32767", "-32768", int64(12345), int16(-77)} {
+				assert.Equal(t, obfuscate(t, eng, rule, v), obfuscate(t, other, rule, v), "%s %v", dataType, v)
+			}
+		}
+	})
+
+	t.Run("a renamed column keeps its values", func(t *testing.T) {
+		former, renamed := inferred(t, "public.t", "code", "integer"), inferred(t, "public.accounts", "ref", "integer")
+
+		before := make([]any, 0, 100)
+		for v := 1; v <= 100; v++ {
+			before = append(before, obfuscate(t, eng, former, strconv.Itoa(v)))
+		}
+
+		eng.SetHashScopes(map[string]map[string]ColumnScope{"public.accounts": {"ref": {Table: "public.t", Column: "code"}}})
+		t.Cleanup(func() { eng.SetHashScopes(nil) })
+
+		for v := 1; v <= 100; v++ {
+			assert.Equal(t, before[v-1], obfuscate(t, eng, renamed, strconv.Itoa(v)), "%d", v)
+		}
+	})
+
+	t.Run("an integer of no column type is permuted as its Go type", func(t *testing.T) {
+		bigint, smallint := inferred(t, "public.t", "n", "bigint"), inferred(t, "public.t", "n", "smallint")
+
+		for v := int64(-1000); v <= 1000; v++ {
+			require.Equal(t, obfuscate(t, eng, bigint, strconv.FormatInt(v, 10)), eng.AutoObfuscateValue("public.t", "n", v), "%d", v)
+			require.Equal(t, obfuscate(t, eng, smallint, strconv.FormatInt(v, 10)), eng.AutoObfuscateValue("public.t", "n", int16(v)), "%d", v)
+		}
+	})
+
+	t.Run("unique_generator of the column has another permutation", func(t *testing.T) {
+		rule := inferred(t, "public.t", "n", "integer")
+		unique := models.MaskingRule{Table: "public.t", Column: "n", Transform: models.TransformUniqueGenerator}
+		same := 0
+
+		for v := 1; v <= 1000; v++ {
+			if obfuscate(t, eng, rule, v) == obfuscate(t, eng, unique, v) {
+				same++
+			}
+		}
+
+		assert.Less(t, same, 10)
+	})
+
+	t.Run("a value the column type cannot hold is hashed into its range", func(t *testing.T) {
+		got, ok := obfuscate(t, eng, inferred(t, "public.t", "small", "smallint"), "40000").(int64)
+		require.True(t, ok)
+		assert.Positive(t, got)
+		assert.LessOrEqual(t, got, int64(math.MaxInt16))
+	})
+
+	t.Run("values of other types are masked as before", func(t *testing.T) {
+		cases := []struct {
+			dataType, val string
+			want          any
+		}{
+			{"numeric(9,0)", "42", "82917674"}, {"numeric(10,2)", "12.5", "77404219.18"}, {"numeric", "7", 55.41},
+			{"double precision", "1.5", 69.52}, {"boolean", "t", false},
+			{"uuid", "11111111-1111-1111-1111-111111111111", "606a6bad-75dd-5bcc-bdf0-7c9cb498f6c0"},
+			{"date", "2026-01-01", "2006-08-04"}, {"timestamp with time zone", "2026-01-01 10:00:00+00", "2004-08-03T20:23:12Z"},
+			{"time without time zone", "10:00:00", "07:27:43"}, {"inet", "10.0.0.1", "198.51.100.167"},
+			{"jsonb", `{"a":1}`, `{"obfuscated":"62f442849e1604d4ab615554"}`},
+			{"bytea", `\x01`, []byte{0x30, 0x5c, 0xac, 0x78, 0x96, 0x65, 0x79, 0x0c}},
+			{"interval", "1 day", "19873274 seconds"}, {"money", "$1.00", "36833"}, {"oid", "16384", "19967495"},
+		}
+
+		for _, tc := range cases {
+			assert.Equal(t, tc.want, obfuscate(t, eng, inferred(t, "public.t", "c", tc.dataType), tc.val), tc.dataType)
+		}
+
+		assert.Equal(t, "obf_a797d7c544f8292aa95849be", eng.AutoObfuscateValue("public.t", "c", "42"))
+	})
 }

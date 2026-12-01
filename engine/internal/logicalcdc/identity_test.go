@@ -207,3 +207,80 @@ func TestCopyPlanTreatsAColumnRecreatedBeforeTheSnapshotAsNew(t *testing.T) {
 	assert.Contains(t, st.Alerts, "an earlier alert")
 	assert.Contains(t, strings.Join(st.Alerts, "\n"), "source table public.users, or a column of it, was dropped and created again")
 }
+
+func TestARuledColumnOutsideTheBaselineKeepsItsIdentity(t *testing.T) {
+	cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT", NewColumnPolicy: models.NewColumnPolicyAutoObfuscate,
+		Rules: []models.MaskingRule{redactRule("public.users", "email")}}
+	before := usersWith(100, col{"id", "bigint", 1}, col{"email", "text", 2})
+
+	cases := []struct {
+		name  string
+		after *models.DatabaseSchema
+	}{
+		{"the column is dropped and added again", usersWith(100, col{"id", "bigint", 1}, col{"email", "text", 3})},
+		{"the table is dropped and created again", usersWith(200, col{"id", "bigint", 1}, col{"email", "text", 2})},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, err := masking.NewEngine(cfg, "identity-salt")
+			require.NoError(t, err)
+			pipe, err := NewPipeline(cfg, eng, before, nil, DDLCaptureModeCatalogDiff)
+			require.NoError(t, err)
+
+			snap := pipe.ExportState()
+			require.NotContains(t, snap.BaselineColumns["public.users"], "email")
+			assert.Equal(t, TableIdentity{OID: 100, Columns: map[string]int{"id": 1, "email": 2}}, snap.Identities["public.users"])
+
+			_, _, err = pipe.HandleSchemaSnapshot(tc.after)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"public.users"}, pipe.ExportState().RecreatedTables)
+			assert.NotContains(t, pipe.ExportState().DynamicRules["public.users"], "email")
+
+			res, err := pipe.ProcessCDCEvent(CDCEvent{Operation: OpInsert, Table: "public.users",
+				NewRow: map[string]any{"id": "1", "email": "raw@corp.io"}})
+			require.NoError(t, err)
+			assert.Equal(t, "[REDACTED]", res.MaskedNewRow["email"])
+		})
+	}
+}
+
+func TestATableWithEveryColumnRuledStaysInTheState(t *testing.T) {
+	tokens := func(oid uint32) *models.DatabaseSchema {
+		return &models.DatabaseSchema{Tables: []models.TableSchema{{Schema: "public", Name: "tokens", OID: oid,
+			Columns: []models.ColumnSchema{{Name: "secret", DataType: "text", AttNum: 1}}}}}
+	}
+	cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT", NewColumnPolicy: models.NewColumnPolicyFailClosed,
+		Rules: []models.MaskingRule{redactRule("public.tokens", "secret")}}
+	start := func(t *testing.T) *Pipeline {
+		t.Helper()
+
+		eng, err := masking.NewEngine(cfg, "identity-salt")
+		require.NoError(t, err)
+		pipe, err := NewPipeline(cfg, eng, tokens(100), nil, DDLCaptureModeCatalogDiff)
+		require.NoError(t, err)
+
+		return pipe
+	}
+
+	t.Run("it is known and keeps its identity", func(t *testing.T) {
+		pipe := start(t)
+		snap := pipe.ExportState()
+
+		assert.Equal(t, map[string]map[string]bool{"public.tokens": {}}, snap.BaselineColumns)
+		assert.Equal(t, TableIdentity{OID: 100, Columns: map[string]int{"secret": 1}}, snap.Identities["public.tokens"])
+
+		_, _, err := pipe.HandleSchemaSnapshot(tokens(200))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"public.tokens"}, pipe.ExportState().RecreatedTables)
+		assert.False(t, pipe.IsHeld())
+	})
+
+	t.Run("it is forgotten once dropped while CDC was down", func(t *testing.T) {
+		pipe := start(t)
+
+		assert.True(t, pipe.ReconcileWithSource(&models.DatabaseSchema{}))
+		assert.Empty(t, pipe.ExportState().BaselineColumns)
+		assert.Empty(t, pipe.ExportState().Identities)
+	})
+}
