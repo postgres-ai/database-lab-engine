@@ -514,6 +514,14 @@ func (s *Server) approveCDCColumn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	status, err := s.CDCRunner().ApproveColumn(r.Context(), req.Table, req.Column)
+
+	// a start that has not loaded the masking state of its target yet accepts the same request shortly.
+	if errors.Is(err, logicalcdc.ErrConsumerNotPrepared) {
+		_ = api.WriteJSON(w, http.StatusServiceUnavailable, models.New(models.ErrCodeBadRequest, err.Error()))
+
+		return
+	}
+
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
 

@@ -420,21 +420,25 @@ func (r *Runner) fail(err error) {
 	}
 }
 
-// ApproveColumn explicitly approves a held column and persists the updated state.
+// ApproveColumn explicitly approves a held column and persists the updated state. It returns
+// ErrConsumerNotPrepared only while supervision runs: a consumer that is no longer supervised never
+// loads the masking state of its target.
 func (r *Runner) ApproveColumn(ctx context.Context, table, column string) (models.CDCStatus, error) {
 	r.mu.Lock()
 	worker := r.worker
+	supervising := r.supervisingLocked()
 	r.mu.Unlock()
 
 	if worker == nil {
 		return models.CDCStatus{}, fmt.Errorf("no CDC consumer has been started")
 	}
 
-	if err := worker.ApproveColumn(ctx, table, column); err != nil {
-		return r.Status(), err
+	err := worker.ApproveColumn(ctx, table, column)
+	if errors.Is(err, ErrConsumerNotPrepared) && !supervising {
+		err = errors.New("no active CDC pipeline to approve column on")
 	}
 
-	return r.Status(), nil
+	return r.Status(), err
 }
 
 // Status returns live CDC status from the active Consumer if present, otherwise from StatusTracker.

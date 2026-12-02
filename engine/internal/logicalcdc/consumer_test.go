@@ -2468,10 +2468,15 @@ func TestRunnerReportsStartingWhileAWorkerHasNoStateYet(t *testing.T) {
 func TestConsumerStatusBeforeItStreams(t *testing.T) {
 	cases := []struct {
 		name, phase, lastError, want string
+		earlierHold                  bool
 	}{
 		{name: "never prepared", phase: "stopped", want: "stopped"},
 		{name: "prepare failed before the error is recorded", phase: "error", want: "error"},
 		{name: "error recorded", phase: "error", lastError: "connection refused", want: "error"},
+		{name: "loading the masking state", phase: "initial_copy", want: "starting"},
+		{name: "never prepared after a held start", phase: "stopped", earlierHold: true, want: "stopped"},
+		{name: "loading the masking state after a held start", phase: "initial_copy", earlierHold: true, want: "starting"},
+		{name: "error after a held start", phase: "error", lastError: "connection refused", earlierHold: true, want: "error"},
 	}
 
 	for _, tc := range cases {
@@ -2482,11 +2487,128 @@ func TestConsumerStatusBeforeItStreams(t *testing.T) {
 			}, nil)
 			require.NoError(t, err)
 
+			if tc.earlierHold {
+				c.tracker.AttachPipeline(heldPipeline(t, c, "held by an earlier start"))
+			}
+
 			c.phase, c.lastError = tc.phase, tc.lastError
 
-			assert.Equal(t, tc.want, c.Status().State)
+			st := c.Status()
+			assert.Equal(t, tc.want, st.State)
+			assert.Equal(t, tc.earlierHold, st.HeldPromotion)
 		})
 	}
+}
+
+// heldPipeline returns a pipeline of c restored from a masking state held for reason.
+func heldPipeline(t *testing.T, c *Consumer, reason string) *Pipeline {
+	t.Helper()
+
+	pipe, err := NewPipeline(c.cfg.MaskingConfig, c.engine, &models.DatabaseSchema{}, c.guard, DDLCaptureModeEventTrigger)
+	require.NoError(t, err)
+
+	pipe.RestoreState(PipelineStateSnapshot{HeldPromotion: true, HoldReasons: []string{reason}})
+
+	return pipe
+}
+
+// preparingConsumer is a Consumer whose Prepare stops where the real one loads the masking state of
+// the target until release is closed, and then attaches own.
+type preparingConsumer struct {
+	*Consumer
+	own              *Pipeline
+	entered, release chan struct{}
+}
+
+func (w *preparingConsumer) Prepare(ctx context.Context) error {
+	w.setPhase(cdcStateInitialCopy)
+	close(w.entered)
+
+	select {
+	case <-w.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	w.attachPipeline(w.own)
+
+	return nil
+}
+
+func TestRunnerReportsStartingUntilTheConsumerLoadsItsOwnHold(t *testing.T) {
+	cfg := ConsumerConfig{SourceDSN: "postgres://src", TargetDSN: "postgres://dst", MaskingSalt: "s",
+		MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "SALT", NewColumnPolicy: models.NewColumnPolicyFailClosed}}
+	tracker := NewStatusTracker(SlotGuardConfig{}, DDLCaptureModeEventTrigger)
+
+	earlier, err := NewConsumer(cfg, tracker)
+	require.NoError(t, err)
+	earlier.attachPipeline(heldPipeline(t, earlier, "public.profiles.bio is held"))
+
+	worker := &preparingConsumer{entered: make(chan struct{}), release: make(chan struct{})}
+	runner := NewRunner(tracker)
+	runner.workerFactory = func(cfg ConsumerConfig, tr *StatusTracker) (cdcWorker, error) {
+		c, err := NewConsumer(cfg, tr)
+		if err != nil {
+			return nil, err
+		}
+
+		worker.Consumer, worker.own = c, heldPipeline(t, c, "public.users.ssn_unmapped is held")
+
+		return worker, nil
+	}
+
+	t.Cleanup(func() { _, _ = runner.Stop(context.Background(), TeardownOptions{}) })
+
+	st, err := runner.Start(cfg)
+	require.NoError(t, err)
+	assert.Equal(t, cdcStateStarting, st.State)
+
+	<-worker.entered
+
+	st = runner.Status()
+	assert.Equal(t, cdcStateStarting, st.State, "the hold of the earlier start is not the state of this one")
+	assert.True(t, st.HeldPromotion, "the hold of the earlier start keeps gating promotion")
+	assert.Equal(t, []string{"public.profiles.bio is held"}, st.HoldReasons)
+	assert.True(t, runner.HoldLoaded())
+
+	close(worker.release)
+	waitSupervisorDone(t, runner)
+
+	st = runner.Status()
+	assert.Equal(t, cdcStateHeld, st.State)
+	assert.True(t, st.HeldPromotion)
+	assert.Equal(t, []string{"public.users.ssn_unmapped is held"}, st.HoldReasons)
+}
+
+func TestRunnerApproveColumnWaitsOnlyForASupervisedConsumer(t *testing.T) {
+	cfg := ConsumerConfig{SourceDSN: "postgres://src", TargetDSN: "postgres://dst", MaskingSalt: "s",
+		MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}}
+	worker := &preparingConsumer{entered: make(chan struct{}), release: make(chan struct{})}
+	runner := NewRunner(nil)
+	runner.workerFactory = func(cfg ConsumerConfig, tr *StatusTracker) (cdcWorker, error) {
+		c, err := NewConsumer(cfg, tr)
+		if err != nil {
+			return nil, err
+		}
+
+		worker.Consumer = c
+
+		return worker, nil
+	}
+
+	_, err := runner.Start(cfg)
+	require.NoError(t, err)
+	<-worker.entered
+
+	_, err = runner.ApproveColumn(context.Background(), "public.users", "ssn_unmapped")
+	require.ErrorIs(t, err, ErrConsumerNotPrepared, "a start that is preparing loads the masking state shortly")
+
+	_, err = runner.Stop(context.Background(), TeardownOptions{})
+	require.NoError(t, err)
+
+	_, err = runner.ApproveColumn(context.Background(), "public.users", "ssn_unmapped")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrConsumerNotPrepared, "a stopped start never loads it")
 }
 
 func TestCatalogPollerChecksReplicaIdentityInEveryMode(t *testing.T) {
