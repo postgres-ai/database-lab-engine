@@ -83,6 +83,10 @@ var ErrSubsettingNotSupported = errors.New(
 // ErrConsumerAlreadyRunning is returned by Runner.Start when a consumer is already active.
 var ErrConsumerAlreadyRunning = errors.New("logical CDC consumer is already running")
 
+// ErrConsumerNotPrepared is returned by ApproveColumn before the consumer has loaded the masking state
+// of its target; the same request succeeds once a start that is still preparing has loaded it.
+var ErrConsumerNotPrepared = errors.New("CDC is starting and has not loaded the masking state of the target yet")
+
 // TeardownOptions controls optional cleanup actions performed when stopping CDC.
 type TeardownOptions struct {
 	DropSlot            bool
@@ -430,8 +434,7 @@ func (c *Consumer) Prepare(ctx context.Context) error {
 	c.mu.Unlock()
 
 	// the pipeline is the consumer's only once the target follows it: ApproveColumn saves its state.
-	c.pipeline = pipe
-	c.tracker.AttachPipeline(pipe)
+	c.attachPipeline(pipe)
 
 	startLSN, snapshotName, slotCreated, runCopy, err := c.resolveStartPoint(ctx)
 	if errors.Is(err, ErrSnapshotPromotionHeld) {
@@ -597,15 +600,20 @@ func (c *Consumer) Run(ctx context.Context) error {
 }
 
 // ApproveColumn marks a held column approved in the pipeline and persists the updated state
-// into _dblab_cdc.masking_state on the target database.
+// into _dblab_cdc.masking_state on the target database. Before Prepare has loaded the masking state
+// of the target it returns ErrConsumerNotPrepared.
 func (c *Consumer) ApproveColumn(ctx context.Context, table, column string) error {
-	if c.pipeline == nil {
-		return fmt.Errorf("no active CDC pipeline to approve column on")
+	c.mu.RLock()
+	pipe := c.pipeline
+	c.mu.RUnlock()
+
+	if pipe == nil {
+		return fmt.Errorf("approve column %s of %s: %w", column, table, ErrConsumerNotPrepared)
 	}
 
-	c.pipeline.ApproveColumn(table, column)
+	pipe.ApproveColumn(table, column)
 
-	if !c.pipeline.IsHeld() {
+	if !pipe.IsHeld() {
 		c.mu.Lock()
 		if c.phase == cdcStateHeld {
 			c.phase = cdcStateStopped
@@ -626,7 +634,17 @@ func (c *Consumer) ApproveColumn(ctx context.Context, table, column string) erro
 		return err
 	}
 
-	return saveMaskingState(ctx, conn, c.pipeline.ExportState())
+	return saveMaskingState(ctx, conn, pipe.ExportState())
+}
+
+// attachPipeline makes pipe the pipeline of the consumer and the one the tracker reports. Status and
+// ApproveColumn read the pipeline under c.mu, as they run while Prepare does.
+func (c *Consumer) attachPipeline(pipe *Pipeline) {
+	c.mu.Lock()
+	c.pipeline = pipe
+	c.mu.Unlock()
+
+	c.tracker.AttachPipeline(pipe)
 }
 
 // holdAtStart reports a fail_closed hold restored from the masking state without touching the
@@ -813,13 +831,19 @@ func (c *Consumer) Status() models.CDCStatus {
 		st.Alerts = append(st.Alerts, replicaIdentityAlert(c.cfg.PublicationName, c.unidentifiedTables))
 	}
 
+	// until Prepare attaches the pipeline of this consumer, the tracker reports the one of an earlier
+	// start: its hold keeps gating promotion but is not the state of this consumer, which is starting.
+	prepared := c.pipeline != nil
+
 	// a hold is what a held pipeline shows, even when its slot is missing: it does not stream.
 	switch {
-	case st.HeldPromotion || c.phase == cdcStateHeld:
+	case (prepared && st.HeldPromotion) || c.phase == cdcStateHeld:
 		st.State = cdcStateHeld
 		st.HeldPromotion = true
 	case st.SlotLost:
 		st.State = cdcStateCritical
+	case !prepared && c.phase == cdcStateInitialCopy:
+		st.State = cdcStateStarting
 	case c.phase == cdcStateInitialCopy || c.phase == cdcStateStarting:
 		st.State = c.phase
 	case c.running && (lagState == cdcStateWarning || lagState == cdcStateCritical):

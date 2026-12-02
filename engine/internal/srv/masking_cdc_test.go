@@ -130,6 +130,48 @@ func TestCDCRoutesEnforceAdminOnlyAndSanitizePersonalStatus(t *testing.T) {
 	assert.Contains(t, rr.Body.String(), `"alerts"`)
 }
 
+func TestApproveCDCColumnAsksToRetryWhileCDCIsStarting(t *testing.T) {
+	const approveSSN = `{"table":"public.users","column":"ssn_unmapped"}`
+
+	s, router, token := newCDCStateTestServer(t)
+	approve := func(body string) int {
+		req := httptest.NewRequest(http.MethodPost, "/cdc/approve-column", strings.NewReader(body))
+		req.Header.Set(mw.VerificationTokenHeader, token)
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+
+		return rr.Code
+	}
+
+	// the source refuses connections, so the start keeps retrying and never loads the masking state.
+	cfg, err := cdcConsumerConfig(cdcStartRequest{
+		SourceDSN: "postgres://app@127.0.0.1:1/app?sslmode=disable", TargetDSN: "postgres://app@127.0.0.1:1/app?sslmode=disable",
+		MaskingSalt: "salt", MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "UNUSED"},
+	})
+	require.NoError(t, err)
+	_, err = s.CDCRunner().Start(cfg)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name, body string
+		want       int
+	}{
+		{name: "the start has not loaded the masking state", body: approveSSN, want: http.StatusServiceUnavailable},
+		{name: "no column", body: `{"table":"public.users"}`, want: http.StatusBadRequest},
+		{name: "no table", body: `{"column":"ssn_unmapped"}`, want: http.StatusBadRequest},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, approve(tc.body))
+		})
+	}
+
+	_, err = s.CDCRunner().Stop(context.Background(), logicalcdc.TeardownOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusBadRequest, approve(approveSSN), "a stopped start never loads the masking state")
+}
+
 func TestCDCOpenAPISchemasMatchGoStructs(t *testing.T) {
 	raw, err := os.ReadFile("../../api/openapi-v5.yaml")
 	require.NoError(t, err)
