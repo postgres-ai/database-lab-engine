@@ -95,7 +95,40 @@ Chosen DBLab 5 foundation:
 - **Fallbacks, preflight, and slot protection**: `CatalogDiffFallback` detects column additions, drops, renames, type changes, dropped tables, and `replica identity` downgrades (`full` to `default` or `nothing`) and triggers table resync or full logical refresh when event triggers are unavailable. `POST /cdc/check` runs read-only graded prerequisite checks (PostgreSQL version, `wal_level`, replication slots, `max_slot_wal_keep_size`, role privileges, publication/slot state, replica identity of published tables, `IDENTIFY_SYSTEM`, and target writability) before creating or modifying anything. `SlotGuard` reports a warning at 60% of `max_slot_wal_keep_size` and a critical state at 80% without stopping consumption, and treats `null` `restart_lsn` as a critical lost slot that stops CDC until an explicit resync.
 - **Snapshot promotion gating and declarative startup**: snapshot routes return HTTP 409, scheduled physical snapshots are skipped and full refreshes are not started whenever CDC reports `held_promotion = true`, for the pool named by `pool` in the CDC start request, or for every pool without it. The engine records the hold in `cdc_hold.json`, so it applies across an engine restart until CDC has read the target's state again; an explicit `POST /cdc/stop` releases it. CDC does not stamp `masked = true` provenance: that needs a verifiable binding between a snapshot and the database CDC writes to. Operators can also configure CDC declaratively via `logicalCDC` in `server.yml` (referencing `DBLAB_CDC_SOURCE_*` / `DBLAB_CDC_TARGET_*` password env vars and a GitOps `maskingConfigPath`).
 
-## 7. Review checklist for Artyom and Denis
+## 7. Moving from 4.2 to DBLab 5
+
+This section covers replacing a 4.2 engine with a DBLab 5 engine on the same host and state. In [CONTEXT.md](../CONTEXT.md), "upgrade" means the major upgrade of one clone, which is a different operation.
+
+A DBLab 5 engine started over the state a 4.2.2 engine left behind keeps every clone, snapshot and branch, destroys nothing, and keeps working. There is no migration step: DBLab 5 reads the 4.2 `meta/` files, ZFS datasets and properties, and clone containers as they are. The files that only DBLab 5 writes (`cdc.json`, `cdc_hold.json`, `governance_policy.json` and the pull remotes) do not exist yet, and a missing file means that the feature is not configured.
+
+Before you start:
+
+- Make sure the pool is ZFS. DBLab 5 supports ZFS pools only: on an LVM pool the engine exits with code 1 and does not start. Move the instance to ZFS first, as described in [Upgrading an instance that used LVM](v5-agent-quickstart.md#8-upgrading-an-instance-that-used-lvm).
+- Copy the `meta/` and `configs/` directories. Rollback from DBLab 5 to 4.2 on the same state is not supported. If you need a way back for the data, keep a copy of the pool outside it, for example with `zfs send`. A snapshot taken inside the pool is not a safe rollback point: the engine lists it with its own snapshots, and a refresh can destroy it.
+- Plan to set `retrieval.refresh.skipStartRefresh: true` for the first DBLab 5 start (step 2 below), and check that `retrieval.refresh.timetable` does not fire before you have verified the instance. With `skipStartRefresh: false`, the first start runs retrieval and takes a new snapshot, as 4.2 does on every restart. In logical mode, a refresh also cleans up snapshots: it can destroy, with `zfs destroy -R`, any snapshot that is not a branch head, the origin of a branch head's dataset, or protected, together with everything that depends on it, including clones made from it, their snapshots, and branches created from those. Protecting a snapshot does not keep it when a snapshot it depends on is destroyed. 4.2 behaves the same way, but the first start should not change the state that you are about to verify.
+
+Procedure:
+
+1. Stop the 4.2 engine container with a stop timeout above the engine's built-in 30-second shutdown timeout (a constant, not a configuration option), for example `docker stop --time 60`, so that the engine saves its clone sessions. The container must exit with code 0 (`docker inspect --format '{{.State.ExitCode}}'`). Then remove the container.
+2. While no engine is running, set `retrieval.refresh.skipStartRefresh: true` in `server.yml`, and adjust the refresh timetable if needed. Leave the rest of the file unchanged.
+3. Start the DBLab 5 image (`postgresai/dblab-server:<DBLab 5 version>`) with the same `docker run` options as the 4.2 container: the same mounts (`configs`, `meta`, `logs`, the pool mount directory, and the Docker socket), port mapping, network settings and environment variables.
+4. Check the start in the engine log (`docker logs`). With `skipStartRefresh: true`, retrieval has initialised when the log shows `Continue without performing initial data refresh`. If the log shows `failed to run data retrieval service:` followed by the error, retrieval did not start: the engine keeps serving the API and the clones, but sets no refresh schedule, so fix the cause and restart the engine. A `retrieval.refresh.timetable` that is set but cannot be parsed fails differently: the log shows `failed to parse schedule timetable` after the `Continue without` line, and no schedule is set. When the timetable is set and valid, `GET /status` reports `retrieving.nextRefresh`, which the engine sets as the last step of the start. Do not rely on `retrieving.status: inactive` and `GET /clones` alone: they show only that the engine restored its clones and serves the API, and look the same after a failed retrieval start.
+
+Clone containers keep running through the switch. Each clone keeps its container, port, connection string and data.
+
+What differs from 4.2 after the switch:
+
+- `GET /status` reports the DBLab 5 `engine.version`.
+- Checkpoint snapshots (`@cp_`) and internal clones, which exist only in DBLab 5, are not listed by the 4.2 routes, and retention does not touch them. A 4.2 instance has none.
+- `dle:branch`, `dle:child`, `dle:root` and `clones` lists drop blank and duplicate items. A single value keeps its edge dashes, whereas 4.2 read a branch named `x-` as `x`.
+- A failed ZFS read now aborts the operation that needed it, whereas 4.2 counted it as "missing". A malformed line in a ZFS listing fails the whole listing instead of being skipped.
+- Snapshots created with `POST /snapshot` and `POST /snapshot/clone` carry new ZFS properties: `dle:provenance_*`, `dle:pg_version`, `dle:parent_branch` and related ones. Snapshots that 4.2 created do not get them.
+
+Verification: `engine/test/12.v42_upgrade.sh` (see [engine/test/README.md](../engine/test/README.md)) covers logical mode with the 4.2.2 example configuration (`config.example.logical_generic.yml`). It builds state on the real 4.2.2 image, switches to the DBLab 5 image on the same mounts, and compares the API responses, the ZFS datasets and properties, the identity of each clone container, and the data in each clone with the 4.2.2 state. It then runs everyday operations on DBLab 5 and restarts it.
+
+Out of scope: rollback from DBLab 5 to 4.2, physical mode with a running sync instance, and 4.2.0 and 4.2.1. Only 4.2.2 is tested.
+
+## 8. Review checklist for Artyom and Denis
 
 - [ ] **Architecture and module seams**: verify `CONTEXT.md` alignment, `internal/srv` boundary rules from `ADR-0001`, and that LVM removal leaves no broken config or startup paths.
 - [ ] **GitLab workflow regressions**: confirm every 4.x root endpoint used by GitLab CI, `dblab` CLI, and Platform UI keeps identical status codes and JSON payloads.

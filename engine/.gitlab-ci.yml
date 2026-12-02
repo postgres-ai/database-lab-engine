@@ -772,6 +772,18 @@ publish-binary-client-rc:
         exit 1
       fi
     - bash engine/test/7.gitlab_42_compat.sh
+    # Runs the 4.2.2 -> 5 upgrade for a supported POSTGRES_VERSION and prints a V42_UPGRADE_RESULT
+    # line; pipefail as in the 6.clone_upgrade.sh step above. Like the v5 scripts below, its marker
+    # is asserted under V5_MIGRATION_LOOP_REQUIRED: the jobs that set it run 17 and 18, the majors
+    # these scripts cover.
+    - |
+      set -o pipefail
+      bash engine/test/12.v42_upgrade.sh 2>&1 | tee v42_upgrade.log
+    - |
+      if [ "${V5_MIGRATION_LOOP_REQUIRED}" = "true" ] && ! grep -q "V42_UPGRADE_RESULT: executed" v42_upgrade.log; then
+        echo "ERROR: this job must run the 4.2 upgrade E2E, but no V42_UPGRADE_RESULT: executed was reported" >&2
+        exit 1
+      fi
     # Runs for a POSTGRES_VERSION listed in V5_MIGRATION_LOOP_MAJORS (17 and 18) and reports a skip
     # for the rest; either way it prints a V5_MIGRATION_LOOP_RESULT line, asserted like the upgrade
     # marker above in the jobs that must run it.
