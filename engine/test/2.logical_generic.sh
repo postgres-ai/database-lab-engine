@@ -76,8 +76,7 @@ if [[ "${SOURCE_HOST}" = "172.17.0.1" ]]; then
   # each, about 17,500 relations with TOAST) needs more locks than the lock table of a clone with
   # default settings can hold: max_locks_per_transaction = 64 multiplied by about 120 backends gives
   # roughly 7,800 slots. The types and functions make the types and functions loops cross a commit
-  # batch too. PostgreSQL 10 cannot index a partitioned table, and the ownership template reads
-  # pg_proc.prokind, which appeared in PostgreSQL 11.
+  # batch too. PostgreSQL 10 cannot index a partitioned table.
   if [[ "${POSTGRES_VERSION}" -ge 11 ]]; then
     sudo docker exec -i postgres"${POSTGRES_VERSION}" psql -U postgres -d "${SOURCE_DBNAME}" -q -v ON_ERROR_STOP=1 <<'SQL'
 create table many_parts (id bigint, a int, b int, c text) partition by range (id);

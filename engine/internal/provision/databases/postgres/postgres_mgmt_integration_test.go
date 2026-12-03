@@ -34,11 +34,16 @@ const (
 create table measurements (id int, region int) partition by list (region);
 create table measurements_1 (id serial, region int);
 alter table measurements attach partition measurements_1 for values in (1);
-create table measurements_2 partition of measurements for values in (2);`
+create table measurements_2 partition of measurements for values in (2);
+create function measurements_total() returns bigint language sql as 'select count(*) from measurements';
+create aggregate measurements_sum(int) (sfunc = int4pl, stype = int);`
 
 	restrictionTestNotOwnedQuery = `
 select count(*) from pg_class
 where relname like 'measurements%' and relkind in ('r', 'p', 'S') and relowner <> $1::regrole`
+
+	restrictionTestNotOwnedFunctionsQuery = `
+select count(*) from pg_proc where proname like 'measurements%' and proowner <> $1::regrole`
 
 	restrictionTestAttachedQuery = `select count(*) from pg_inherits where inhparent = 'measurements'::regclass`
 
@@ -115,6 +120,7 @@ func TestCreateUser_RestrictedOwnsPartitions_Integration(t *testing.T) {
 		pendingDetach bool
 		attached      int
 	}{
+		{name: "version without prokind", image: "postgres:10", pendingDetach: false, attached: 2},
 		{name: "version without concurrent detach", image: "postgres:13", pendingDetach: false, attached: 2},
 		{name: "oldest version with concurrent detach", image: "postgres:14", pendingDetach: true, attached: 1},
 		{name: "recent version with concurrent detach", image: "postgres:17", pendingDetach: true, attached: 1},
@@ -145,10 +151,13 @@ func TestCreateUser_RestrictedOwnsPartitions_Integration(t *testing.T) {
 			user := resources.EphemeralUser{Name: restrictionTestUser, Password: "restriction-test-pw", Restricted: true}
 			require.NoError(t, CreateUser(appConfig, user))
 
-			var notOwned, attached int
+			var notOwned, notOwnedFunctions, attached int
 
 			require.NoError(t, db.QueryRowContext(ctx, restrictionTestNotOwnedQuery, restrictionTestUser).Scan(&notOwned))
 			assert.Zero(t, notOwned, "every table and sequence must belong to the restricted user")
+
+			require.NoError(t, db.QueryRowContext(ctx, restrictionTestNotOwnedFunctionsQuery, restrictionTestUser).Scan(&notOwnedFunctions))
+			assert.Zero(t, notOwnedFunctions, "every function and aggregate must belong to the restricted user")
 
 			require.NoError(t, db.QueryRowContext(ctx, restrictionTestAttachedQuery).Scan(&attached))
 			assert.Equal(t, tc.attached, attached)
