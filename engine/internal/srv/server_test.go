@@ -7,6 +7,7 @@ package srv
 import (
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
@@ -65,4 +66,12 @@ func TestSetGlobalReplacesTheGlobalConfig(t *testing.T) {
 
 	s.SetGlobal(global.Config{Database: global.Database{DBName: "after"}})
 	assert.Equal(t, "after", s.GlobalConfig().Database.DBName)
+}
+
+func TestJoeStatementTimeoutFollowsReload(t *testing.T) {
+	s := &Server{Config: &srvCfg.Config{}}
+	require.Zero(t, s.joeStatementTimeout())
+
+	s.Reload(srvCfg.Config{Joe: srvCfg.Joe{StatementTimeout: 5 * time.Second}})
+	assert.Equal(t, 5*time.Second, s.joeStatementTimeout())
 }

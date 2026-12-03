@@ -5,6 +5,8 @@
 // Package config contains configuration options of HTTP server.
 package config
 
+import "time"
+
 // SyncAlerts configures WAL replay lag/backlog thresholds and webhook notifications.
 type SyncAlerts struct {
 	WarnLagSeconds       float64 `yaml:"warnLagSeconds,omitempty" json:"-"`
@@ -15,6 +17,12 @@ type SyncAlerts struct {
 	WebhookURL           string  `yaml:"webhookUrl,omitempty" json:"-"`
 }
 
+// Joe configures the embedded Joe query API.
+type Joe struct {
+	// StatementTimeout bounds one statement run by /joe/explain or /joe/exec; zero keeps the default of 5 minutes.
+	StatementTimeout time.Duration `yaml:"statementTimeout,omitempty" json:"-"`
+}
+
 // Config provides configuration management via DLE API
 type Config struct {
 	VerificationToken         string     `yaml:"verificationToken" json:"-"`
@@ -22,6 +30,7 @@ type Config struct {
 	Port                      uint       `yaml:"port"`
 	DisableConfigModification bool       `yaml:"disableConfigModification" json:"-"`
 	SyncAlerts                SyncAlerts `yaml:"syncAlerts,omitempty" json:"-"`
+	Joe                       Joe        `yaml:"joe,omitempty" json:"-"`
 }
 
 // Retention configures background auto-deletion of unused branches and snapshots.

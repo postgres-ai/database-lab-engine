@@ -6,8 +6,12 @@ set -euxo pipefail
 # - G1: ZFS checkpoint & rewind preserving exact DSN + recorded latency bound
 # - G3: POST /diff (clone vs ZFS checkpoint) with zero leaked containers/datasets
 # - G4: /api/v5/clone/{id}/verify-migration (pass + rollback verification, HTTP 422
-#       CHECK_FAILED rewrite rollback preserving user checkpoints, zero pre-verify-* leaks)
-# - E1: embedded Joe (/joe/sessions, /joe/explain, /joe/exec, /joe/format)
+#       CHECK_FAILED rewrite rollback preserving user checkpoints, zero pre-verify-* leaks,
+#       AccessExclusiveLock held 3.1 s reported as >= 3000 ms with the rewrite and no lock named by a
+#       bare oid, a table created inside the migration's transaction passing, DELETE without WHERE
+#       failing as data loss, a concurrent verification refused with HTTP 409)
+# - E1: embedded Joe (/joe/sessions, /joe/explain, /joe/exec, /joe/format; a statement cancelled by Postgres at
+#       server.joe.statementTimeout, set to 5s here)
 # - AuthZ: restricted clone returns HTTP 403 on /joe/explain and /verify-migration
 # - Failure injection: SIGKILL dblab-server mid-rewind (gated on the pending-rewind marker) and
 #   while a checkpoint create request is racing the kill, restart, and verify the clone is never
@@ -147,6 +151,7 @@ yq eval -i '
   .embeddedUI.enabled = false |
   .server.port = env(DLE_SERVER_PORT) |
   .server.verificationToken = "${DBLAB_VERIFICATION_TOKEN}" |
+  .server.joe.statementTimeout = "5s" |
   .provision.portPool.from = env(DLE_PORT_POOL_FROM) |
   .provision.portPool.to = env(DLE_PORT_POOL_TO) |
   .poolManager.mountDir = env(DLE_TEST_MOUNT_DIR) |
@@ -297,7 +302,8 @@ test "${RESTORED_COUNT}" -eq 500
 TEMP_EXISTS=$(PGPASSWORD="${CLONE_PASS}" psql -tAc "select to_regclass('public.temp_mut') is not null" "host=localhost port=${CLONE_PORT} user=${CLONE_USER} dbname=postgres")
 test "${TEMP_EXISTS}" = "f"
 
-### Step 8. G4 — /api/v5/clone/{id}/verify-migration (safe pass + rollback, rewrite 422 + rollback, zero pre-verify-* leaks)
+### Step 8. G4 — /api/v5/clone/{id}/verify-migration (safe pass + rollback, rewrite 422 + rollback, zero pre-verify-* leaks,
+### lock duration, DELETE without WHERE, concurrent verification 409)
 SAFE_HTTP=$(curl -s -o /tmp/v5_safe.json -w '%{http_code}' -X POST \
   -H "Verification-Token: ${VERIFICATION_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -330,7 +336,98 @@ test "${COL_TYPE}" = "integer"
 CP_LIST=$(curl -fsS -H "Verification-Token: ${VERIFICATION_TOKEN}" "${BASE_URL}/clone/${CLONE_ID}/checkpoints")
 echo "${CP_LIST}" | jq -e 'any(.[]; .name == "base_cp") and (all(.[]; (.name | startswith("pre-verify-")) | not))' > /dev/null
 
-### Step 9. E1 — Embedded Joe (/joe/sessions, /joe/explain, /joe/exec, /joe/format)
+clone_sql() {
+  PGPASSWORD="${CLONE_PASS}" psql -tAc "$1" "host=localhost port=${CLONE_PORT} user=${CLONE_USER} dbname=postgres"
+}
+
+verify_migration() {
+  curl -s -o "$2" -w '%{http_code}' -X POST \
+    -H "Verification-Token: ${VERIFICATION_TOKEN}" \
+    -H "Content-Type: application/json" \
+    -d "$1" \
+    "${BASE_URL}/api/v5/clone/${CLONE_ID}/verify-migration"
+}
+
+# A transaction holding AccessExclusiveLock for 3.1 s reports at least 3000 ms on public.orders and the rewrite. The
+# lock sampler polls every 20 ms; the extra 100 ms keeps the bound clear of that granularity.
+LOCK_HTTP=$(verify_migration \
+  '{"sql":"begin; alter table public.orders alter column user_id type bigint; select pg_sleep(3.1); commit;","reset_after":true}' \
+  /tmp/v5_lock.json)
+if [[ "${LOCK_HTTP}" -ne 422 ]]; then
+  cat /tmp/v5_lock.json >&2
+  exit 1
+fi
+# The rewrite's transient heap and toast exist only inside the migration's transaction, so no lock may be reported by
+# a bare oid.
+jq -e '.data.verdict == "fail"
+  and any(.data.locks[]; .relation == "public.orders" and .lock_mode == "AccessExclusiveLock" and .max_duration_ms >= 3000)
+  and all(.data.locks[]; .relation | test("^[0-9]+$") | not)
+  and any(.data.rewrites[]; .schema == "public" and .table == "orders")' /tmp/v5_lock.json > /dev/null \
+  || { cat /tmp/v5_lock.json >&2; exit 1; }
+echo "V5_SLICE1_LOCK_MS=$(jq -r '[.data.locks[] | select(.relation == "public.orders" and .lock_mode == "AccessExclusiveLock") | .max_duration_ms] | max' /tmp/v5_lock.json)"
+test "$(clone_sql "select data_type from information_schema.columns where table_schema='public' and table_name='orders' and column_name='user_id'")" = "integer"
+
+# A table created inside the migration's transaction is invisible to every other session, so holding its lock for a
+# second blocks nobody and the verdict passes.
+NEW_TABLE_HTTP=$(verify_migration \
+  '{"sql":"begin; create table public.g4_new (id int); select pg_sleep(1); commit;","reset_after":true}' \
+  /tmp/v5_new_table.json)
+if [[ "${NEW_TABLE_HTTP}" -ne 200 ]]; then
+  cat /tmp/v5_new_table.json >&2
+  exit 1
+fi
+jq -e '.ok == true and .data.verdict == "pass"' /tmp/v5_new_table.json > /dev/null || { cat /tmp/v5_new_table.json >&2; exit 1; }
+test "$(clone_sql "select to_regclass('public.g4_new') is null")" = "t"
+
+# DELETE without WHERE is a data-loss hazard: the verdict fails, and reset_after brings every row back.
+DELETE_HTTP=$(verify_migration '{"sql":"delete from public.orders;","reset_after":true}' /tmp/v5_delete.json)
+if [[ "${DELETE_HTTP}" -ne 422 ]]; then
+  cat /tmp/v5_delete.json >&2
+  exit 1
+fi
+jq -e '.data.verdict == "fail"
+  and any(.data.hazards[]; .code == "DELETE_WITHOUT_WHERE" and .relation == "public.orders" and .severity == "error")' \
+  /tmp/v5_delete.json > /dev/null || { cat /tmp/v5_delete.json >&2; exit 1; }
+test "$(clone_sql "select count(*) from public.orders")" -eq 500
+
+# One verification runs on a clone at a time. A second request while the first is inside its migration answers 409
+# and runs nothing; the first still returns its verdict and rewinds the clone to its pre-verify state.
+rm -f /tmp/v5_slow.json /tmp/v5_slow.http
+verify_migration '{"sql":"update public.orders set amount = 0 where id = 1; select pg_sleep(5);","reset_after":true}' \
+  /tmp/v5_slow.json > /tmp/v5_slow.http &
+SLOW_VERIFY_PID=$!
+
+SLOW_RUNNING=0
+for _ in {1..300}; do
+  if [[ "$(clone_sql "select count(*) from pg_stat_activity where application_name = 'dblab_migration_verifier' and state = 'active' and query like '%pg_sleep%'" 2>/dev/null)" == "1" ]]; then
+    SLOW_RUNNING=1
+    break
+  fi
+  sleep 0.1
+done
+if [[ "${SLOW_RUNNING}" -ne 1 ]]; then
+  echo "ERROR: the first verification never reached its pg_sleep statement" >&2
+  wait "${SLOW_VERIFY_PID}" || true
+  cat /tmp/v5_slow.json >&2 || true
+  exit 1
+fi
+
+BUSY_HTTP=$(verify_migration '{"sql":"update public.orders set amount = 0 where id = 2;"}' /tmp/v5_busy.json)
+if [[ "${BUSY_HTTP}" -ne 409 ]]; then
+  cat /tmp/v5_busy.json >&2
+  exit 1
+fi
+jq -e '.ok == false and .error.code == "CONFLICT"' /tmp/v5_busy.json > /dev/null || { cat /tmp/v5_busy.json >&2; exit 1; }
+
+wait "${SLOW_VERIFY_PID}"
+test "$(cat /tmp/v5_slow.http)" -eq 200 || { cat /tmp/v5_slow.json >&2; exit 1; }
+jq -e '.ok == true and .data.verdict == "pass"' /tmp/v5_slow.json > /dev/null || { cat /tmp/v5_slow.json >&2; exit 1; }
+test "$(clone_sql "select amount from public.orders where id = 1")" -eq 1
+test "$(clone_sql "select amount from public.orders where id = 2")" -eq 2
+CP_LIST=$(curl -fsS -H "Verification-Token: ${VERIFICATION_TOKEN}" "${BASE_URL}/clone/${CLONE_ID}/checkpoints")
+echo "${CP_LIST}" | jq -e 'any(.[]; .name == "base_cp") and (all(.[]; (.name | startswith("pre-verify-")) | not))' > /dev/null
+
+### Step 9. E1 — Embedded Joe (/joe/sessions, /joe/explain, /joe/exec, /joe/format, statement timeout)
 JOE_SESS=$(curl -fsS -X POST \
   -H "Verification-Token: ${VERIFICATION_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -351,6 +448,25 @@ JOE_EXEC=$(curl -fsS -X POST \
   -d "{\"session_id\":\"${JOE_SESS_ID}\",\"clone_id\":\"${CLONE_ID}\",\"query\":\"analyze public.orders\"}" \
   "${BASE_URL}/joe/exec")
 echo "${JOE_EXEC}" | jq -e '.status == "ok"' > /dev/null
+
+# server.joe.statementTimeout is 5s in this config, so Postgres cancels a 30 s statement after about 5 s. The message
+# says "statement timeout": a cancel by the engine's context deadline would say "user request" and come 10 s later.
+JOE_TIMEOUT_START=$(date +%s%3N)
+JOE_TIMEOUT_HTTP=$(curl -s -o /tmp/v5_joe_timeout.json -w '%{http_code}' -X POST \
+  -H "Verification-Token: ${VERIFICATION_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{\"session_id\":\"${JOE_SESS_ID}\",\"clone_id\":\"${CLONE_ID}\",\"query\":\"select pg_sleep(30)\"}" \
+  "${BASE_URL}/joe/exec")
+JOE_TIMEOUT_MS=$(( $(date +%s%3N) - JOE_TIMEOUT_START ))
+if [[ "${JOE_TIMEOUT_HTTP}" -ne 400 ]]; then
+  cat /tmp/v5_joe_timeout.json >&2
+  exit 1
+fi
+jq -e '.code == "BAD_REQUEST" and (.message | contains("statement timeout") and contains("SQLSTATE 57014"))' \
+  /tmp/v5_joe_timeout.json > /dev/null || { cat /tmp/v5_joe_timeout.json >&2; exit 1; }
+echo "V5_SLICE1_JOE_TIMEOUT_MS=${JOE_TIMEOUT_MS}"
+test "${JOE_TIMEOUT_MS}" -ge 4900
+test "${JOE_TIMEOUT_MS}" -lt 14000
 
 JOE_PLAN_JSON=$(echo "${JOE_EXPLAIN}" | jq -c '.plan_json')
 JOE_FMT=$(curl -fsS -X POST \
@@ -543,7 +659,7 @@ curl -fsS -X POST \
 POST_RESTART_COUNT=$(PGPASSWORD="${CLONE_PASS}" psql -tAc "select count(*) from public.orders" "host=localhost port=${CLONE_PORT} user=${CLONE_USER} dbname=postgres")
 test "${POST_RESTART_COUNT}" -eq 500
 
-echo "SUCCESS: V5 Slice 1 E2E (checkpoints, rewind ${REWIND_MS}ms, diff, verify-migration, Joe explain/exec/format, restricted 403, mid-rewind SIGKILL recovery, SIGKILL racing a checkpoint create: ${MID_KILL_CP_STATE}) passed!"
+echo "SUCCESS: V5 Slice 1 E2E (checkpoints, rewind ${REWIND_MS}ms, diff, verify-migration with lock duration, data loss and concurrency, Joe explain/exec/format and timeout ${JOE_TIMEOUT_MS}ms, restricted 403, mid-rewind SIGKILL recovery, SIGKILL racing a checkpoint create: ${MID_KILL_CP_STATE}) passed!"
 report_migration_loop_test "executed"
 
 stop_log_follower

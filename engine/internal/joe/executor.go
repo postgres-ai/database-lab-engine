@@ -107,26 +107,40 @@ func (p ConnectionPlan) fallbackRoleStatement(command string) (string, error) {
 // PGXExecutor is the default QueryExecutor backed by pgx/v5.
 type PGXExecutor struct {
 	connector        CloneConnector
-	statementTimeout time.Duration
+	statementTimeout func() time.Duration
 }
 
 // NewPGXExecutor builds a pgx/v5 executor. When provider implements CloneConnector (as
 // *cloning.Base does), every clone is reached through the engine's own local connection.
 func NewPGXExecutor(provider CloneProvider) *PGXExecutor {
 	var connector CloneConnector
-	if c, ok := provider.(CloneConnector); ok {
+	if c, ok := provider.(CloneConnector); ok && !isNilInterface(provider) {
 		connector = c
 	}
 
-	return &PGXExecutor{connector: connector, statementTimeout: defaultStatementTimeout}
+	return &PGXExecutor{connector: connector}
 }
 
-// WithStatementTimeout overrides the limit applied to every statement the executor runs. The whole
-// call is also bound by a context deadline slightly above it.
-func (e *PGXExecutor) WithStatementTimeout(timeout time.Duration) *PGXExecutor {
-	e.statementTimeout = timeout
+// WithStatementTimeout makes the executor ask limit for the statement timeout at the start of every
+// call, so a reloaded configuration applies to the next statement. A non-positive value keeps the
+// default of 5 minutes. The whole call is also bound by a context deadline slightly above it.
+func (e *PGXExecutor) WithStatementTimeout(limit func() time.Duration) *PGXExecutor {
+	e.statementTimeout = limit
 
 	return e
+}
+
+// currentStatementTimeout returns the limit for the call that is starting.
+func (e *PGXExecutor) currentStatementTimeout() time.Duration {
+	if e.statementTimeout == nil {
+		return defaultStatementTimeout
+	}
+
+	if timeout := e.statementTimeout(); timeout > 0 {
+		return timeout
+	}
+
+	return defaultStatementTimeout
 }
 
 // statementTimeoutSQL builds the session setting that makes Postgres cancel a long statement.
@@ -138,10 +152,12 @@ func statementTimeoutSQL(timeout time.Duration) string {
 // statements (such as role switching and request.jwt.claims) and DML explain analyze calls leave
 // clone state intact.
 func (e *PGXExecutor) QueryExplain(ctx context.Context, clone *models.Clone, input ExplainQueryInput) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, e.statementTimeout+deadlineGrace)
+	timeout := e.currentStatementTimeout()
+
+	ctx, cancel := context.WithTimeout(ctx, timeout+deadlineGrace)
 	defer cancel()
 
-	conn, plan, err := e.connect(ctx, clone, input.Username)
+	conn, plan, err := e.connect(ctx, clone, input.Username, timeout)
 	if err != nil {
 		return "", err
 	}
@@ -197,10 +213,12 @@ func (e *PGXExecutor) QueryExplain(ctx context.Context, clone *models.Clone, inp
 
 // ExecQuery executes a DDL/DML statement against the target clone.
 func (e *PGXExecutor) ExecQuery(ctx context.Context, clone *models.Clone, input ExecQueryInput) (ExecQueryResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, e.statementTimeout+deadlineGrace)
+	timeout := e.currentStatementTimeout()
+
+	ctx, cancel := context.WithTimeout(ctx, timeout+deadlineGrace)
 	defer cancel()
 
-	conn, plan, err := e.connect(ctx, clone, input.Username)
+	conn, plan, err := e.connect(ctx, clone, input.Username, timeout)
 	if err != nil {
 		return ExecQueryResult{}, err
 	}
@@ -241,7 +259,8 @@ func closeConn(conn *pgx.Conn) {
 	_ = conn.Close(ctx)
 }
 
-func (e *PGXExecutor) connect(ctx context.Context, clone *models.Clone, requestedUser string) (*pgx.Conn, ConnectionPlan, error) {
+func (e *PGXExecutor) connect(ctx context.Context, clone *models.Clone, requestedUser string,
+	timeout time.Duration) (*pgx.Conn, ConnectionPlan, error) {
 	plan, err := PlanCloneConnection(clone, requestedUser, e.connector != nil)
 	if err != nil {
 		return nil, ConnectionPlan{}, err
@@ -252,7 +271,7 @@ func (e *PGXExecutor) connect(ctx context.Context, clone *models.Clone, requeste
 		return nil, ConnectionPlan{}, fmt.Errorf("failed to connect to clone %q: %w", clone.ID, err)
 	}
 
-	if _, err := conn.Exec(ctx, statementTimeoutSQL(e.statementTimeout)); err != nil {
+	if _, err := conn.Exec(ctx, statementTimeoutSQL(timeout)); err != nil {
 		closeConn(conn)
 
 		return nil, ConnectionPlan{}, fmt.Errorf("failed to set statement timeout on clone %q: %w", clone.ID, err)

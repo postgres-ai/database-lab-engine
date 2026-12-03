@@ -166,13 +166,13 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 		metricsRegistry:   metricsRegistry,
 		imageRegistry:     probe.NewRegistry(),
 		syncMonitor:       syncMonitor,
-		joeService:        newJoeService(cloning, nil),
 		cdcTracker:        cdcTracker,
 		cdcRunner:         logicalcdc.NewRunner(cdcTracker),
 		cdcStatePath:      defaultCDCStatePath(),
 		supabaseStateRoot: supabase.DefaultStateRoot,
 	}
 
+	server.joeService = newJoeService(cloning, joe.NewPGXExecutor(cloning).WithStatementTimeout(server.joeStatementTimeout))
 	server.cdcHoldStored = loadCDCHold(cdcHoldPath(server.cdcStatePath))
 
 	collector, err := metrics.NewCollector(m, cloning, retrievalSvc, pm, engineProps, dockerClient, startedAt)
@@ -303,6 +303,15 @@ func (s *Server) verificationToken() string {
 	defer s.configMu.RUnlock()
 
 	return s.Config.VerificationToken
+}
+
+// joeStatementTimeout returns the configured limit for one embedded Joe statement, read under the
+// config lock so a value changed by Reload applies to the next statement.
+func (s *Server) joeStatementTimeout() time.Duration {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+
+	return s.Config.Joe.StatementTimeout
 }
 
 // configModificationDisabled reports whether the config-modification endpoints are disabled,

@@ -20,6 +20,8 @@ const (
 	HazardDropTable                 = "DROP_TABLE"
 	HazardDropColumn                = "DROP_COLUMN"
 	HazardTruncateTable             = "TRUNCATE_TABLE"
+	HazardDeleteWithoutWhere        = "DELETE_WITHOUT_WHERE"
+	HazardUpdateWithoutWhere        = "UPDATE_WITHOUT_WHERE"
 	HazardAlterColumnType           = "ALTER_COLUMN_TYPE"
 	HazardAddColumnDefaultNotNull   = "ADD_COLUMN_DEFAULT_NOT_NULL"
 	HazardAddConstraintWithoutNotV  = "ADD_CONSTRAINT_WITHOUT_NOT_VALID"
@@ -695,7 +697,12 @@ func AnalyzeMigrationSQL(statements []string, req models.VerifyMigrationRequest)
 				Message:        "CLUSTER rewrites the table under AccessExclusiveLock and blocks all reads and writes.",
 				Suggestion:     "Use pg_repack instead of CLUSTER on production tables.",
 			})
+
+			continue
 		}
+
+		// 8. DELETE or UPDATE without WHERE, as the statement itself or in a data-modifying CTE.
+		hazards = append(hazards, checkUnboundedDML(stmt, idx, dataLossSeverity, tempTables, createdTables)...)
 	}
 
 	return hazards

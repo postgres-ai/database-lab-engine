@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/rs/xid"
 	"github.com/stretchr/testify/suite"
@@ -311,6 +312,8 @@ func (s *ConfigSuite) TestLoadConfigurationExpandsTypedFields() {
 
 	configData := []byte(`server:
   port: ${DBLAB_PORT}
+  joe:
+    statementTimeout: 5s
 global:
   debug: ${DBLAB_DEBUG}
 `)
@@ -319,6 +322,7 @@ global:
 	cfg, err := LoadConfiguration()
 	s.Require().NoError(err)
 	s.Equal(uint(3000), cfg.Server.Port)
+	s.Equal(5*time.Second, cfg.Server.Joe.StatementTimeout)
 	s.True(cfg.Global.Debug)
 }
 

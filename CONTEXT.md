@@ -155,7 +155,7 @@ _Avoid_: capability (that is the report as a whole), module, plugin.
 
 > **Dev:** The agent broke the schema in its clone. Should it reset?
 >
-> **Engine maintainer:** No, a reset recreates the container, which takes longer and loses the session. It took a checkpoint before the migration, so it rewinds to it. Same DSN, under a second.
+> **Engine maintainer:** No, a reset recreates the container, which takes longer and loses the session. It took a checkpoint before the migration, so it rewinds to it. Same DSN, in a couple of seconds.
 >
 > **Dev:** And if it wants to keep the result for the team?
 >

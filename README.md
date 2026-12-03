@@ -27,7 +27,7 @@ So the test has to run on real data, at real size, and it has to be cheap enough
 - **Seconds, not hours.** A clone of a 1 TiB database is ready in about 10 seconds.
 - **Dozens on one machine.** Clones share unchanged blocks, so 30 clones of 1 TiB do not need 30 TiB.
 - **Isolated.** A clone cannot change the snapshot, another clone or the source.
-- **Undo.** Take a checkpoint, try, rewind in under a second, try again with the same connection string.
+- **Undo.** Take a checkpoint, try, rewind in a couple of seconds, try again with the same connection string.
 
 ## Status of DBLab 5
 
@@ -124,32 +124,37 @@ curl -s "${h[@]}" -X POST $DBLAB/clone/task-42/checkpoint -d '{"name":"before"}'
 
 # 2 + 3. run the migration on real data and get a verdict
 curl -s "${h[@]}" -H 'X-Request-Id: task-42-step-3' -X POST $DBLAB/clone/task-42/verify-migration \
-  -d '{"sql":"alter table orders alter column total type numeric(12,2);","rewind":false}'
+  -d '{"sql":"alter table orders alter column total type numeric(12,2);"}'
 
-# 4. see what changed
-curl -s "${h[@]}" -X POST $DBLAB/diff \
-  -d '{"from":{"cloneId":"task-42","checkpoint":"before"},"to":{"cloneId":"task-42"}}'
+# 4. compare the clone with the checkpoint
+curl -s "${h[@]}" -X POST $DBLAB/diff -d '{"sourceCloneId":"task-42","checkpointName":"before"}'
 
 # 5. rewind and try the next idea; the connection string does not change
 curl -s "${h[@]}" -X POST $DBLAB/clone/task-42/checkpoint/before/rewind
 ```
 
-A verdict that fails comes back as HTTP 422, `exitCode: 4`, with the evidence in `data`:
+A verdict that fails comes back as HTTP 422, `exitCode: 4`, with the evidence in `data` (abridged here; each entry of `data.hazards` carries a code and a suggestion):
 
 ```json
 {
   "ok": false,
   "requestId": "task-42-step-3",
   "exitCode": 4,
-  "error": { "code": "CHECK_FAILED", "message": "the migration holds AccessExclusiveLock on public.orders for 42 s (limit: 10 s)" },
+  "error": {
+    "code": "CHECK_FAILED",
+    "message": "Migration failed policy checks: 1 table rewrite(s), 2 AccessExclusiveLock violation(s), 4 error hazard(s) (1 statement(s), 42310ms)."
+  },
   "data": {
     "verdict": "fail",
-    "maxAccessExclusiveLockMs": 42000,
-    "rewrites": [{ "table": "public.orders", "sizeBytes": 81604378624 }],
-    "nonConcurrentIndexes": [],
-    "dataLossHazards": []
+    "exit_code": 4,
+    "execution_time_ms": 42310,
+    "locks": [
+      { "relation": "public.orders", "lock_mode": "AccessExclusiveLock", "duration_ms": 41870, "max_duration_ms": 41870 },
+      { "relation": "public.orders_pkey", "lock_mode": "AccessExclusiveLock", "duration_ms": 29540, "max_duration_ms": 29540 }
+    ],
+    "rewrites": [{ "schema": "public", "table": "orders", "size_bytes": 81604378624 }]
   },
-  "meta": { "apiVersion": "v5", "durationMs": 42310 }
+  "meta": { "apiVersion": "v5", "durationMs": 42350 }
 }
 ```
 
@@ -161,7 +166,7 @@ Step 0 works on any engine, while steps 1 to 5 are in progress (see [Status](#st
 
 - **Clone**: a writable Postgres from a snapshot, in seconds. Reset it, protect it from deletion, or let it expire when idle.
 - **Branch**: a named line of snapshots, as in Git. Apply a migration in a clone, commit, and the team creates clones from the result.
-- **Checkpoint and rewind** (in progress): a crash-consistent point inside a clone and a way back to it in under a second. Host, port and DSN stay the same, so a dev server and an ORM reconnect and continue.
+- **Checkpoint and rewind** (in progress): a crash-consistent point inside a clone and a way back to it in a couple of seconds. Host, port and DSN stay the same, so a dev server and an ORM reconnect and continue.
 - **Subclones** (in progress; PostgreSQL 18+, ZFS): many databases inside one clone, copied with `file_copy_method = clone`. Parallel agents get separate schemas without paying for `shared_buffers` N times.
 
 ### Change verification

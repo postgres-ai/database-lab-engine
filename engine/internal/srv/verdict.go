@@ -193,8 +193,12 @@ func (s *Server) verifyMigration(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// a verification changes the clone and may rewind it, so two of them must not overlap.
+	// the refusal is a 409 so a caller can tell "retry once the other run finishes" from a bad request.
 	if _, busy := s.verifyInFlight.LoadOrStore(cloneID, struct{}{}); busy {
-		api.SendBadRequestError(w, r, errVerifyInProgress)
+		if err := api.WriteJSON(w, http.StatusConflict, models.New(models.ErrCodeBadRequest, errVerifyInProgress)); err != nil {
+			api.SendError(w, r, err)
+		}
+
 		return
 	}
 

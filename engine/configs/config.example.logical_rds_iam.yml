@@ -14,6 +14,8 @@ server:
   verificationToken: "${DBLAB_VERIFICATION_TOKEN}" # Primary auth token; can be empty (not recommended); for multi-user mode, use DBLab EE
   port: 2345 # API server port; default: "2345"
   disableConfigModification: false # When true, configuration changes via API/CLI/UI are disabled; default: "false"
+  # joe:
+  #   statementTimeout: 5m # Limit for one statement run by the embedded Joe API (/joe/explain, /joe/exec); default: "5m"
 
 retention: # Background auto-deletion of unused branches/snapshots; safe-only (never force-deletes dependents)
   unusedSnapshotMinutes: 0 # Auto-delete a snapshot with no clones/children after N minutes unused; 0 = disabled (default)
