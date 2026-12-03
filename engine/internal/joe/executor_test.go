@@ -342,6 +342,41 @@ func TestStatementTimeoutSQL(t *testing.T) {
 	assert.Equal(t, "set statement_timeout = 1500", statementTimeoutSQL(1500*time.Millisecond))
 }
 
+func TestPGXExecutor_CurrentStatementTimeout(t *testing.T) {
+	limit := func(d time.Duration) func() time.Duration { return func() time.Duration { return d } }
+
+	tests := []struct {
+		name  string
+		limit func() time.Duration
+		want  time.Duration
+	}{
+		{name: "unset keeps the default", limit: nil, want: defaultStatementTimeout},
+		{name: "zero keeps the default", limit: limit(0), want: defaultStatementTimeout},
+		{name: "negative keeps the default", limit: limit(-time.Second), want: defaultStatementTimeout},
+		{name: "configured value is used", limit: limit(5 * time.Second), want: 5 * time.Second},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			exec := NewPGXExecutor(newFakeCloneProvider()).WithStatementTimeout(tt.limit)
+			assert.Equal(t, tt.want, exec.currentStatementTimeout())
+		})
+	}
+
+	t.Run("a changed value applies to the next call", func(t *testing.T) {
+		current := time.Minute
+		exec := NewPGXExecutor(newFakeCloneProvider()).WithStatementTimeout(func() time.Duration { return current })
+		require.Equal(t, time.Minute, exec.currentStatementTimeout())
+
+		current = 5 * time.Second
+		assert.Equal(t, 5*time.Second, exec.currentStatementTimeout())
+	})
+}
+
+func TestNewPGXExecutor_TypedNilProviderHasNoConnector(t *testing.T) {
+	assert.Nil(t, NewPGXExecutor((*stubConnectorProvider)(nil)).connector)
+}
+
 func TestClassifyPGError(t *testing.T) {
 	assert.NoError(t, ClassifyPGError(nil))
 

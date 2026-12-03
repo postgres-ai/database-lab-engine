@@ -88,52 +88,89 @@ Postgres keeps running and no connection drops.
 ```bash
 dblab POST /clone/task-42/verify-migration '{
   "sql": "alter table orders alter column total type numeric(12,2);",
-  "maxAccessExclusiveLockMs": 10000,
-  "rewind": false
+  "max_access_exclusive_ms": 10000
 }'
 ```
 
-The engine runs the SQL on the clone under the observer. A `pass` or a `warn` returns `exitCode` 0, while a `fail` returns HTTP 422 with `exitCode` 4 and the verdict in `data`:
+The engine runs the SQL on the clone under the observer. A `pass` or a `warn` returns `exitCode` 0. A `fail` returns HTTP 422 with `exitCode` 4, the verdict in `data` and its `summary` in `error.message`:
 
 ```json
 {
   "ok": false,
   "exitCode": 4,
-  "error": { "code": "CHECK_FAILED", "message": "the migration holds AccessExclusiveLock on public.orders for 42 s (limit: 10 s)" },
+  "error": {
+    "code": "CHECK_FAILED",
+    "message": "Migration failed policy checks: 1 table rewrite(s), 2 AccessExclusiveLock violation(s), 4 error hazard(s) (1 statement(s), 42310ms)."
+  },
   "data": {
     "verdict": "fail",
-    "durationMs": 42310,
-    "maxAccessExclusiveLockMs": 42000,
-    "locks": [{ "object": "public.orders", "mode": "AccessExclusiveLock", "heldMs": 42000, "statementIndex": 0 }],
-    "rewrites": [{ "table": "public.orders", "sizeBytes": 81604378624 }],
-    "nonConcurrentIndexes": [],
-    "dataLossHazards": [],
-    "invalidConstraints": [],
-    "checks": [{ "id": "access-exclusive-lock", "status": "fail", "message": "42 s under AccessExclusiveLock, limit 10 s" }],
-    "rewound": false
+    "exit_code": 4,
+    "execution_time_ms": 42310,
+    "succeeded": true,
+    "locks": [
+      { "relation": "public.orders", "lock_mode": "AccessExclusiveLock", "duration_ms": 41870, "max_duration_ms": 41870 },
+      { "relation": "public.orders", "lock_mode": "ShareLock", "duration_ms": 29540, "max_duration_ms": 29540 },
+      { "relation": "public.orders_pkey", "lock_mode": "AccessExclusiveLock", "duration_ms": 29540, "max_duration_ms": 29540 }
+    ],
+    "rewrites": [
+      { "schema": "public", "table": "orders", "old_relfilenode": 16385, "new_relfilenode": 16393, "size_bytes": 81604378624 }
+    ],
+    "hazards": [
+      {
+        "code": "ALTER_COLUMN_TYPE", "severity": "error", "statement_index": 0, "relation": "orders",
+        "message": "Altering column total type on orders may rewrite the table under AccessExclusiveLock or narrow existing values.",
+        "suggestion": "Consider adding a new column, backfilling in batches, and swapping columns."
+      },
+      {
+        "code": "LOCK_DURATION_EXCEEDED", "severity": "error", "statement_index": -1, "relation": "public.orders",
+        "message": "AccessExclusiveLock on public.orders held for 41870ms (max contiguous 41870ms), exceeding threshold of 10000ms.",
+        "suggestion": "Break the migration into smaller online steps or avoid operations that hold AccessExclusiveLock."
+      },
+      {
+        "code": "LOCK_DURATION_EXCEEDED", "severity": "error", "statement_index": -1, "relation": "public.orders_pkey",
+        "message": "AccessExclusiveLock on public.orders_pkey held for 29540ms (max contiguous 29540ms), exceeding threshold of 10000ms.",
+        "suggestion": "Break the migration into smaller online steps or avoid operations that hold AccessExclusiveLock."
+      },
+      {
+        "code": "TABLE_REWRITE", "severity": "error", "statement_index": -1, "relation": "public.orders",
+        "message": "Table public.orders was rewritten (relfilenode 16385 -> 16393, size 81604378624 bytes).",
+        "suggestion": "Avoid full table rewrites on production tables; use an expand-and-contract migration."
+      }
+    ],
+    "invalid_constraints": [],
+    "summary": "Migration failed policy checks: 1 table rewrite(s), 2 AccessExclusiveLock violation(s), 4 error hazard(s) (1 statement(s), 42310ms)."
   }
 }
 ```
 
 How to read it:
 
-- `rewrites` is not empty: the statement rewrote the table, and the lock time grows with the table size. Look for a form that does not rewrite, or split the change (add a column, backfill in batches, switch).
-- `nonConcurrentIndexes` is not empty: use `create index concurrently` and run it outside a transaction.
-- `dataLossHazards` is not empty: ask a human before you go on.
-- `invalidConstraints` is not empty: the migration left a `not valid` constraint or an invalid index; add the `validate constraint` step or rebuild the index.
+- Act on `hazards`, by `code`. A hazard with `severity` `error` fails the verdict, a `warning` makes it `warn`, and an `info` changes nothing. `statement_index` is the position of the statement, or -1 for a finding from the run as a whole.
+- `TABLE_REWRITE` (and `rewrites` is not empty): the statement rewrote the table, and the lock time grows with the table size. Look for a form that does not rewrite, or split the change (add a column, backfill in batches, switch).
+- `LOCK_DURATION_EXCEEDED`: an `AccessExclusiveLock` was held longer than `max_access_exclusive_ms`. `locks` lists every strong lock the migration held, with its total and its longest contiguous time.
+- `NON_CONCURRENT_INDEX`: use `create index concurrently` and run it outside a transaction.
+- `DROP_TABLE`, `DROP_COLUMN`, `TRUNCATE_TABLE`, `DELETE_WITHOUT_WHERE`: the migration loses data; ask a human before you go on. `UPDATE_WITHOUT_WHERE` is only a warning, because a backfill updates every row on purpose.
+- `INVALID_CONSTRAINT` (and `invalid_constraints` is not empty): the migration left a `not valid` constraint; add the `validate constraint` step.
+- `succeeded` is false: a statement failed, and `error` holds its `statement_index`, `sqlstate` and message.
 
-With `"rewind": true` (the default) the engine takes its own checkpoint, runs the SQL and puts the clone back, which is what you want when you only need the verdict. Use `"rewind": false` when you want to look at the result, as here.
+The limits have defaults: `max_access_exclusive_ms` 500, `lock_timeout` `2s`, `statement_timeout` `5m`. A rewrite, a data-loss statement and a non-concurrent index fail the verdict unless you set `fail_on_rewrite`, `fail_on_data_loss` or `fail_on_non_concurrent_index` to `false`; an invalid constraint fails it only with `fail_on_invalid_constraint`. The engine ignores request fields it does not know, so check the spelling of every field you send.
+
+The clone keeps the migration, which is what you want when you go on to diff it, as here. With `"reset_after": true` the engine takes its own checkpoint, runs the SQL and rewinds the clone to it, which is what you want when you only need the verdict.
+
+One verification runs on a clone at a time. A second request for the same clone gets HTTP 409 with `error.code` `CONFLICT` and runs nothing. Unlike other answers with `exitCode` 2, the same request succeeds once the first verification ends.
 
 Fallback when `migration-verdicts` is unavailable: run the SQL yourself with `psql` on the clone with `set lock_timeout`, and time it. That gives you the duration and the errors, but no lock and rewrite evidence.
 
 ### Diff
 
 ```bash
-dblab POST /diff '{"from":{"cloneId":"task-42","checkpoint":"before"},"to":{"cloneId":"task-42"}}' \
-  | jq '.data.schema.changes[] | {kind, object, breaking}'
+dblab POST /diff '{"sourceCloneId":"task-42","checkpointName":"before"}' \
+  | jq '.data.schemaDiff.tables[] | {schema, name, change}'
 ```
 
-`data.schema.migrationSql` is idempotent SQL for the same change. `data.postgrest.breakingChanges` lists what breaks the generated REST API of a Supabase project.
+The engine starts a short-lived clone from the checkpoint and compares `task-42` with it. The clone is the source and the checkpoint is the target, so the diff reads from now back to `before`: a table you created after the checkpoint is listed as `dropped`, and `data.migrationSQL` is idempotent SQL that turns the clone back into the checkpoint.
+
+To compare two clones, send `sourceCloneId` and `targetCloneId`; to compare running clones of two branches, send `sourceBranch` and `targetBranch`. `"includeData": true` adds per-table row and size deltas in `data.dataDeltas`. With `"includePostgREST": true`, `data.postgrestWarnings` lists the changes that matter to the generated REST API of a Supabase project, and `data.hasBreakingPostgREST` says whether one of them breaks it.
 
 ### Rewind
 
@@ -158,19 +195,19 @@ The engine deletes an idle clone after its idle time, but do not rely on that in
 The goal is evidence: the same query, before and after, on the same data.
 
 ```bash
-sid=$(dblab POST /joe/sessions '{"cloneId":"task-42"}' | jq -r '.data.id')
+sid=$(dblab POST /joe/sessions '{"clone_id":"task-42"}' | jq -r '.data.id')
 q='select * from orders where customer_id = 42 order by created_at desc limit 20'
+measure='.data.summary | {total_time_ms, total_buffer_blocks, shared_hit_blocks, shared_read_blocks}'
 
 # 1. baseline: the query really runs
-dblab POST /joe/explain "$(jq -n --arg s "$sid" --arg q "$q" '{sessionId:$s, sql:$q}')" \
-  | jq '.data | {timing, buffers}'
+dblab POST /joe/explain "$(jq -n --arg s "$sid" --arg q "$q" '{session_id:$s, query:$q}')" | jq "$measure"
 
 # 2. candidate
-dblab POST /joe/exec "$(jq -n --arg s "$sid" '{sessionId:$s, sql:"create index on orders (customer_id, created_at desc)"}')"
+dblab POST /joe/exec "$(jq -n --arg s "$sid" '{session_id:$s, query:"create index on orders (customer_id, created_at desc)"}')"
 
 # 3. measure again, twice: the first run after a change reads from disk
-dblab POST /joe/explain "$(jq -n --arg s "$sid" --arg q "$q" '{sessionId:$s, sql:$q}')" | jq '.data | {timing, buffers}'
-dblab POST /joe/explain "$(jq -n --arg s "$sid" --arg q "$q" '{sessionId:$s, sql:$q}')" | jq '.data | {timing, buffers}'
+dblab POST /joe/explain "$(jq -n --arg s "$sid" --arg q "$q" '{session_id:$s, query:$q}')" | jq "$measure"
+dblab POST /joe/explain "$(jq -n --arg s "$sid" --arg q "$q" '{session_id:$s, query:$q}')" | jq "$measure"
 
 # 4. next idea: back to the same starting point
 dblab POST /clone/task-42/checkpoint/before/rewind
@@ -178,11 +215,11 @@ dblab POST /clone/task-42/checkpoint/before/rewind
 
 Rules that keep the numbers honest:
 
-- Compare `buffers` first and timing second. Buffer numbers do not depend on the load of the machine.
+- Compare buffers (`total_buffer_blocks`, split into `shared_hit_blocks` and `shared_read_blocks`) first and timing second. Buffer numbers do not depend on the load of the machine.
 - Report cold and warm runs separately.
 - One experiment per clone. Two indexes tested on one clone change the buffer pool for each other. For a second idea in parallel, start a second session on a second clone.
 - On the clone, a plain `create index` is fine and faster. In the SQL you propose for production, write `create index concurrently`.
-- Each Joe statement is cancelled after 5 minutes. An index build on a large table can pass that limit; build it over a direct connection to the clone instead.
+- Each Joe statement is cancelled after `server.joe.statementTimeout` in the engine config, 5 minutes by default, and the error carries SQLSTATE 57014. An index build on a large table can pass that limit; build it over a direct connection to the clone instead.
 - Joe and `verify-migration` refuse a clone created with a restricted user (`--restricted`). Connect to such a clone as its own user.
 - Use `POST /joe/plan` when you only need the plan shape. It does not run the query.
 

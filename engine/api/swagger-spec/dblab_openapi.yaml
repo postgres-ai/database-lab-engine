@@ -2014,28 +2014,6 @@ paths:
         listed as snapshots, are never removed by snapshot retention, and are destroyed with the
         clone. Supported on ZFS pools only."
       operationId: createCheckpoint
-  /diff:
-      summary: Compare the schema and data of two clones
-      description: "Compares the source clone (baseline) with the target clone (changed side).
-        The response lists structural differences (schemas, tables, columns, indexes, constraints,
-        row level security policies, views, functions, enums), idempotent migration SQL that turns
-        the source schema into the target schema, and optionally PostgREST breaking-change warnings
-        and per-table row and size deltas. Both clones must be in the OK state; they are read in
-        read-only transactions. System schemas are always excluded, and so are objects that belong
-        to extensions. Small tables (up to 10000 estimated rows, at most 100 per clone) are counted
-        exactly; larger ones use planner estimates."
-      operationId: diffClones
-  /clone/{id}/upgrade/preflight:
-      summary: Run skip-release upgrade preflight checks
-      description: Validate multi-major PostgreSQL upgrade readiness, extension compatibility, glibc changes, strategy selection, and clone dataset isolation.
-      operationId: upgradeClonePreflight
-  /clone/{id}/verify-migration:
-      summary: Execute and verify a database migration on a clone
-      description: "Executes migration SQL against the specified clone while sampling pg_locks and comparing
-        pre- and post-migration pg_class and pg_constraint snapshots. Returns a machine-readable MigrationVerdict
-        with CLI-compatible exit codes: 0 (pass or warn), 2 (invalid request), and 4 (policy failure,
-        lock threshold breach, SQL execution error, or post-migration check failure)."
-      operationId: verifyCloneMigration
       parameters:
       - in: header
         name: Verification-Token
@@ -2049,8 +2027,6 @@ paths:
           type: string
         description: Clone ID
       requestBody:
-        description: Diff request
-        description: Migration verification request
         required: true
         content:
           application/json:
@@ -2114,23 +2090,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/Checkpoint'
-              $ref: '#/components/schemas/DiffRequest'
-          description: Successful operation
-                $ref: '#/components/schemas/DiffResponse'
-        required: false
-              $ref: '#/components/schemas/SkipReleaseUpgradeRequest'
-          description: Preflight evaluation result
-                $ref: '#/components/schemas/UpgradePreflightResult'
         400:
           description: Bad request
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-              $ref: '#/components/schemas/VerifyMigrationRequest'
-          description: Migration verification completed (check verdict and exit_code for pass, warn, or fail)
-                $ref: '#/components/schemas/MigrationVerdict'
-          description: "Bad request: malformed JSON or invalid SQL/timeout (returns MigrationVerdict with exit_code 2 for validation errors)"
         401:
           description: Unauthorized access
           content:
@@ -2139,7 +2104,6 @@ paths:
                 $ref: '#/components/schemas/Error'
         404:
           description: Not found
-          description: A clone was not found
           content:
             application/json:
               schema:
@@ -2150,6 +2114,183 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /diff:
+    post:
+      tags:
+      - Clones
+      summary: Compare the schema and data of two clones
+      description: "Compares the source clone (baseline) with the target clone (changed side).
+        The response lists structural differences (schemas, tables, columns, indexes, constraints,
+        row level security policies, views, functions, enums), idempotent migration SQL that turns
+        the source schema into the target schema, and optionally PostgREST breaking-change warnings
+        and per-table row and size deltas. Both clones must be in the OK state; they are read in
+        read-only transactions. System schemas are always excluded, and so are objects that belong
+        to extensions. Small tables (up to 10000 estimated rows, at most 100 per clone) are counted
+        exactly; larger ones use planner estimates."
+      operationId: diffClones
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      requestBody:
+        description: Diff request
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiffRequest'
+      responses:
+        200:
+          description: Successful operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiffResponse'
+        400:
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: A clone was not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        500:
+          description: A clone could not be inspected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /clone/{id}/upgrade/preflight:
+    post:
+      tags:
+      - Clones
+      summary: Run skip-release upgrade preflight checks
+      description: Validate multi-major PostgreSQL upgrade readiness, extension compatibility, glibc changes, strategy selection, and clone dataset isolation.
+      operationId: upgradeClonePreflight
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
+        description: Clone ID
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SkipReleaseUpgradeRequest'
+      responses:
+        200:
+          description: Preflight evaluation result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradePreflightResult'
+        400:
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Clone not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /clone/{id}/verify-migration:
+    post:
+      tags:
+      - Clones
+      summary: Execute and verify a database migration on a clone
+      description: "Executes migration SQL against the specified clone while sampling pg_locks and comparing
+        pre- and post-migration pg_class and pg_constraint snapshots. Returns a machine-readable MigrationVerdict
+        with CLI-compatible exit codes: 0 (pass or warn), 2 (invalid request), and 4 (policy failure,
+        lock threshold breach, SQL execution error, or post-migration check failure)."
+      operationId: verifyCloneMigration
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
+        description: Clone ID
+      requestBody:
+        description: Migration verification request
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyMigrationRequest'
+      responses:
+        200:
+          description: Migration verification completed (check verdict and exit_code for pass, warn, or fail)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MigrationVerdict'
+        400:
+          description: "Bad request: malformed JSON or invalid SQL/timeout (returns MigrationVerdict with exit_code 2 for validation errors)"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MigrationVerdict'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Clone not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        409:
+          description: Another migration verification is running on this clone; nothing was run
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        500:
+          description: Internal error or unable to connect to the clone database
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /clone/{id}/checkpoints:
     get:
       tags:
@@ -2314,80 +2455,284 @@ paths:
                 $ref: '#/components/schemas/Error'
         500:
           description: Internal server error
-          description: A clone could not be inspected
-          description: Clone not found
-
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /clone/{id}/upgrade/skip-release:
+    post:
+      tags:
+      - Clones
       summary: Plan or start a skip-release PostgreSQL upgrade
       description: Generate a multi-major upgrade plan (dryRun) or start an in-place pg_upgrade through the engine.
       operationId: upgradeCloneSkipRelease
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
+        description: Clone ID
       requestBody:
         required: false
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/SkipReleaseUpgradeRequest'
+      responses:
+        200:
           description: Dry-run upgrade plan
+          content:
+            application/json:
+              schema:
                 $ref: '#/components/schemas/SkipReleaseUpgradeResponse'
         202:
           description: Upgrade accepted and started in the background
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SkipReleaseUpgradeResponse'
+        400:
           description: Bad request or preflight blocked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Clone not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /clone/{id}/upgrade/verify:
+    post:
+      tags:
+      - Clones
       summary: Verify an upgraded clone with amcheck and query plan comparison
       description: Run optional glibc reindex, amcheck B-tree index verification (leaf indexes only), and read-only side-by-side EXPLAIN plan regression checks against a baseline clone.
       operationId: verifyCloneUpgrade
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      - in: path
+        required: true
+        name: id
+        schema:
+          type: string
         description: Upgraded clone ID
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
               $ref: '#/components/schemas/UpgradeVerifyRequest'
+      responses:
+        200:
           description: Structured upgrade verification report
+          content:
+            application/json:
+              schema:
                 $ref: '#/components/schemas/UpgradeVerificationReport'
+        400:
           description: Bad request or clone not running
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        404:
+          description: Clone not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /cloud/plan-config:
+    post:
+      tags:
       - DBLab
       summary: Plan a Cloud DBLab deployment configuration
       description: Validate a Cloud DBLab profile and generate instance selection, ZFS/NVMe storage layout, private connectivity templates, and zero-customer-SSH access policy.
       operationId: planCloudConfig
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
               $ref: '#/components/schemas/CloudProfileConfig'
+      responses:
+        200:
           description: Generated cloud deployment plan
+          content:
+            application/json:
+              schema:
                 type: object
+        400:
           description: Invalid profile or bounds exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /plans/history:
+    get:
+      tags:
+      - DBLab
       summary: List recorded query plan history entries
       operationId: listPlanHistory
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
       - in: query
         name: fingerprint
+        schema:
+          type: string
         description: Normalized query fingerprint
+      - in: query
         name: query
+        schema:
+          type: string
         description: Raw SQL query to fingerprint and filter by
+      - in: query
         name: limit
+        schema:
           type: integer
           minimum: 0
         description: Maximum number of entries to return
+      responses:
+        200:
           description: Matching plan history entries, newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
                   $ref: '#/components/schemas/LinkedPlanEntry'
+        400:
           description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      tags:
+      - DBLab
       summary: Record a before/after query plan entry
       operationId: recordPlanHistory
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
               $ref: '#/components/schemas/PlanHistoryRecordInput'
+      responses:
         201:
           description: Recorded plan history entry
+          content:
+            application/json:
+              schema:
                 $ref: '#/components/schemas/LinkedPlanEntry'
+        400:
           description: Invalid payload or size cap exceeded
-          description: Internal error or unable to connect to the clone database
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /verify-migration/analyze:
+    post:
+      tags:
       - Observation
       summary: Statically analyze migration SQL without executing against a database
       description: "Runs offline static hazard analysis on migration SQL and returns a machine-readable
         MigrationVerdict with exit_code 0 (pass or warn), 2 (invalid request), or 4 (policy failure)."
       operationId: analyzeMigration
+      parameters:
+      - in: header
+        name: Verification-Token
+        schema:
+          type: string
+        required: true
+      requestBody:
         description: Migration analysis request
+        required: true
+        content:
+          application/json:
+            schema:
               $ref: '#/components/schemas/VerifyMigrationRequest'
+      responses:
+        200:
           description: Static analysis completed
+          content:
+            application/json:
+              schema:
                 $ref: '#/components/schemas/MigrationVerdict'
+        400:
           description: "Bad request: empty or invalid SQL (returns MigrationVerdict with exit_code 2)"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MigrationVerdict'
+        401:
+          description: Unauthorized access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        500:
           description: Internal error
           content:
             application/json:
@@ -3299,19 +3644,22 @@ components:
         status:
           $ref: '#/components/schemas/Status'
     DiffRequest:
-      - sourceCloneId
-      - targetCloneId
+      type: object
+      properties:
         sourceCloneId:
-          description: Baseline clone
-        targetCloneId:
-          description: Changed clone
+          type: string
           description: Baseline clone ID (alternative to sourceBranch)
+        targetCloneId:
+          type: string
           description: Changed clone ID (alternative to targetBranch or checkpointName)
         sourceBranch:
+          type: string
           description: Baseline branch name; resolves to a running clone on that branch
         targetBranch:
+          type: string
           description: Changed branch name; resolves to a running clone on that branch
         checkpointName:
+          type: string
           description: Target checkpoint/snapshot name, suffix, or message; resolves to a running clone
         schemas:
           type: array
@@ -3320,23 +3668,36 @@ components:
           items:
             type: string
         includeData:
+          type: boolean
           description: Report per-table row and size deltas
         includePostgREST:
+          type: boolean
           description: Detect changes that break a PostgREST API
         postgrestSchemas:
+          type: array
           description: Schemas exposed by PostgREST; defaults to ["public"]
+          items:
+            type: string
     DiffResponse:
       type: object
       properties:
         sourceCloneId:
           type: string
         targetCloneId:
+          type: string
         sourceBranch:
+          type: string
         targetBranch:
+          type: string
         checkpointName:
+          type: string
         generatedAt:
+          type: string
+          format: date-time
         hasSchemaChanges:
+          type: boolean
         hasBreakingPostgREST:
+          type: boolean
         schemaDiff:
           type: object
           description: "Differences grouped by object kind; every entry carries a change of
@@ -3347,34 +3708,64 @@ components:
               items:
                 type: object
             tables:
+              type: array
+              items:
+                type: object
             views:
+              type: array
+              items:
+                type: object
             functions:
+              type: array
+              items:
+                type: object
             enums:
+              type: array
+              items:
+                type: object
         migrationSQL:
+          type: string
           description: "Idempotent migration from the source to the target schema; empty when the
             schemas match. Destructive statements are preceded by a warning comment."
         postgrestWarnings:
+          type: array
+          items:
             type: object
             properties:
               severity:
                 type: string
                 enum: [breaking, warning]
               code:
+                type: string
               object:
+                type: string
               message:
+                type: string
         dataDeltas:
+          type: array
+          items:
+            type: object
+            properties:
               schema:
+                type: string
               table:
+                type: string
               sourceRows:
                 type: integer
               targetRows:
+                type: integer
               rowDelta:
+                type: integer
               sourceBytes:
+                type: integer
               targetBytes:
+                type: integer
               byteDelta:
+                type: integer
               exact:
                 type: boolean
         summary:
+          type: object
           additionalProperties:
             type: integer
     Error:
@@ -3686,16 +4077,6 @@ components:
           type: string
         target_glibc_version:
           type: string
-    SkipReleaseUpgradeRequest:
-        cloneId:
-        sourcePgMajor:
-        targetPgMajor:
-        sourceGlibc:
-        targetGlibc:
-        strategy:
-          enum: [pg_upgrade, logical, auto]
-        transferMode:
-          enum: [link, clone]
         extensions:
           type: array
           items:
@@ -3713,6 +4094,33 @@ components:
           type: string
         pinned_digest:
           type: string
+    SkipReleaseUpgradeRequest:
+      type: object
+      properties:
+        cloneId:
+          type: string
+        sourcePgMajor:
+          type: integer
+        targetPgMajor:
+          type: integer
+        sourceGlibc:
+          type: string
+        targetGlibc:
+          type: string
+        strategy:
+          type: string
+          enum: [pg_upgrade, logical, auto]
+        transferMode:
+          type: string
+          enum: [link, clone]
+        extensions:
+          type: array
+          items:
+            type: string
+        runVerification:
+          type: boolean
+        dryRun:
+          type: boolean
     ParityCheckResponse:
       type: object
       properties:
@@ -3756,59 +4164,122 @@ components:
             type: object
         tuning_recommendation:
           type: object
-        runVerification:
-        dryRun:
     UpgradePreflightResult:
+      type: object
+      properties:
         ready:
+          type: boolean
         strategy:
+          type: string
         extensionChecks:
+          type: array
+          items:
+            type: object
         warnings:
+          type: array
+          items:
             type: string
         blockers:
+          type: array
+          items:
+            type: string
         glibcChanged:
+          type: boolean
     SkipReleaseUpgradeResponse:
+      type: object
+      properties:
         plan:
+          type: object
         started:
+          type: boolean
         upgrade:
           $ref: '#/components/schemas/CloneUpgradePlan'
         notes:
+          type: array
+          items:
+            type: string
     UpgradeVerifyRequest:
+      type: object
+      properties:
         baselineCloneId:
+          type: string
         sourceVersion:
+          type: integer
         targetVersion:
+          type: integer
         sourceGlibc:
+          type: string
         targetGlibc:
+          type: string
+        glibcChanged:
+          type: boolean
         parentCheck:
+          type: boolean
         skipAmcheck:
+          type: boolean
         queries:
+          type: array
+          items:
+            type: object
             properties:
               queryId:
                 type: string
               query:
+                type: string
               params:
                 type: array
                 items:
                   type: string
     UpgradeVerificationReport:
+      type: object
+      properties:
         cloneId:
+          type: string
+        baselineCloneId:
+          type: string
+        sourceVersion:
+          type: integer
+        targetVersion:
+          type: integer
+        glibcChanged:
+          type: boolean
         amcheck:
+          type: object
         planRegressions:
+          type: array
+          items:
+            type: object
         hasRegressions:
+          type: boolean
         exitCode:
+          type: integer
     CloudProfileConfig:
+      type: object
+      properties:
+        provider:
+          type: string
           enum: [aws, gcp, hetzner]
         region:
+          type: string
+        arch:
+          type: string
           enum: [amd64, arm64]
         minVcpu:
+          type: integer
         minMemoryGib:
+          type: integer
         nvmeMode:
+          type: string
           enum: [reseed, l2arc_slog, none]
         backupTool:
+          type: string
           enum: [walg, pgbackrest]
         dataSizeTiB:
+          type: number
           minimum: 0
           maximum: 10000
         multiDiskVdevs:
+          type: object
           properties:
             layout:
               type: string
@@ -3817,104 +4288,213 @@ components:
               type: number
               maximum: 10000
             diskSizeTiB:
+              type: number
               minimum: 0.1
             vdevWidth:
               type: integer
               maximum: 32
         privateNetwork:
+          type: string
           enum: [privatelink, psc, tunnel]
         noCustomerSsh:
+          type: boolean
     MonitoringMacroMetrics:
+      type: object
+      properties:
         callsPerSec:
+          type: number
         totalTimeMs:
+          type: number
         meanTimeMs:
+          type: number
         sharedBlksHit:
+          type: integer
         sharedBlksRead:
+          type: integer
         topWaitEvent:
+          type: string
         pgssRank:
+          type: integer
         stats_reset_detected:
+          type: boolean
     PlanHistoryRecordInput:
+      type: object
       required: [query]
+      properties:
         query:
+          type: string
         beforePlan:
+          type: object
         afterPlan:
+          type: object
         label:
+          type: string
         metrics:
           $ref: '#/components/schemas/MonitoringMacroMetrics'
     LinkedPlanEntry:
+      type: object
+      properties:
         fingerprint:
+          type: string
         normalizedSql:
+          type: string
+        beforePlan:
+          type: object
+        afterPlan:
+          type: object
+        label:
+          type: string
         capturedAt:
+          type: string
+          format: date-time
+        metrics:
+          $ref: '#/components/schemas/MonitoringMacroMetrics'
     VerifyMigrationRequest:
+      type: object
       description: Request payload for executing or statically analyzing a database migration.
+      properties:
         sql:
+          type: string
           description: Raw SQL script (may contain multiple statements).
         statements:
+          type: array
+          items:
+            type: string
           description: Explicit list of SQL statements to execute in order.
         db_name:
+          type: string
           description: Optional target database name override on the clone.
         lock_timeout:
+          type: string
           default: 2s
           description: Session lock_timeout applied to the migration connection.
         statement_timeout:
+          type: string
           default: 5m
           description: Session statement_timeout applied to the migration connection.
         max_access_exclusive_ms:
+          type: integer
+          format: int64
           default: 500
           description: Maximum allowed AccessExclusiveLock hold duration in milliseconds.
         fail_on_rewrite:
+          type: boolean
           default: true
           description: Fail verdict when a table relfilenode rewrite is detected.
         fail_on_data_loss:
-          description: Fail verdict on destructive data-loss statements (DROP TABLE, DROP COLUMN, TRUNCATE, narrowing ALTER TYPE).
+          type: boolean
+          default: true
+          description: Fail verdict on destructive data-loss statements (DROP TABLE, DROP COLUMN, TRUNCATE, DELETE without WHERE, narrowing ALTER TYPE). UPDATE without WHERE stays a warning.
         fail_on_non_concurrent_index:
+          type: boolean
+          default: true
           description: Fail verdict on CREATE [UNIQUE] INDEX without CONCURRENTLY on existing tables.
         fail_on_invalid_constraint:
+          type: boolean
           default: false
           description: Fail verdict when new unvalidated constraints (convalidated = false) remain after execution.
         reset_after:
+          type: boolean
+          default: false
           description: Reset the clone back to its snapshot after verification finishes.
     MigrationVerdict:
+      type: object
       description: Machine-readable migration verification result.
+      properties:
         verdict:
+          type: string
           enum: [pass, warn, fail]
         exit_code:
+          type: integer
           enum: [0, 2, 4]
           description: "0 = pass or warn; 2 = invalid request; 4 = policy failure, lock violation, SQL error, or post-check failure."
         execution_time_ms:
+          type: integer
+          format: int64
         succeeded:
+          type: boolean
         error:
           $ref: '#/components/schemas/MigrationError'
         locks:
+          type: array
+          items:
             $ref: '#/components/schemas/MigrationLock'
         rewrites:
+          type: array
+          items:
             $ref: '#/components/schemas/TableRewrite'
         hazards:
+          type: array
+          items:
             $ref: '#/components/schemas/MigrationHazard'
         invalid_constraints:
+          type: array
+          items:
             $ref: '#/components/schemas/InvalidConstraint'
         summary:
+          type: string
     MigrationError:
+      type: object
+      properties:
         statement_index:
+          type: integer
         sqlstate:
+          type: string
         message:
+          type: string
         detail:
+          type: string
         hint:
+          type: string
     MigrationLock:
+      type: object
+      properties:
         relation:
+          type: string
         lock_mode:
+          type: string
         duration_ms:
+          type: integer
+          format: int64
         max_duration_ms:
+          type: integer
+          format: int64
     TableRewrite:
+      type: object
+      properties:
         schema:
+          type: string
         table:
+          type: string
         old_relfilenode:
+          type: integer
         new_relfilenode:
+          type: integer
         size_bytes:
+          type: integer
+          format: int64
     MigrationHazard:
+      type: object
+      properties:
         code:
+          type: string
         severity:
+          type: string
           enum: [error, warning, info]
+        statement_index:
+          type: integer
+        message:
+          type: string
+        relation:
+          type: string
         suggestion:
+          type: string
     InvalidConstraint:
+      type: object
+      properties:
+        schema:
+          type: string
+        table:
+          type: string
         constraint_name:
+          type: string

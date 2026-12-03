@@ -285,6 +285,13 @@ func TestStaticHazard_DataLoss(t *testing.T) {
 		{name: "truncate shorthand", sql: "TRUNCATE audit_events RESTART IDENTITY;", wantCode: HazardTruncateTable, wantRel: "audit_events"},
 		{name: "alter column narrowing type", sql: "ALTER TABLE orders ALTER COLUMN notes TYPE varchar(100);", wantCode: HazardAlterColumnType, wantRel: "orders"},
 		{name: "alter column set data type", sql: "ALTER TABLE orders ALTER total SET DATA TYPE integer USING total::integer;", wantCode: HazardAlterColumnType, wantRel: "orders"},
+		{name: "delete without where", sql: "DELETE FROM public.users;", wantCode: HazardDeleteWithoutWhere, wantRel: "public.users"},
+		{
+			name:     "delete without where in a cte",
+			sql:      "WITH gone AS (DELETE FROM events RETURNING *) SELECT count(*) FROM gone;",
+			wantCode: HazardDeleteWithoutWhere,
+			wantRel:  "events",
+		},
 	}
 
 	for _, tc := range tests {
@@ -347,6 +354,52 @@ func TestStaticHazard_DataLoss(t *testing.T) {
 		assert.Equal(t, models.ExitCodeOK, verdict.ExitCode)
 		require.Len(t, verdict.Hazards, 1)
 		assert.Equal(t, models.HazardSeverityWarning, verdict.Hazards[0].Severity)
+	})
+
+	t.Run("fail_on_data_loss false downgrades delete without where to warning", func(t *testing.T) {
+		verdict := verifier.AnalyzeOnly(models.VerifyMigrationRequest{SQL: "DELETE FROM users;", FailOnDataLoss: pointer.ToBool(false)})
+
+		assert.Equal(t, models.VerdictWarn, verdict.Verdict)
+		require.Len(t, verdict.Hazards, 1)
+		assert.Equal(t, HazardDeleteWithoutWhere, verdict.Hazards[0].Code)
+		assert.Equal(t, models.HazardSeverityWarning, verdict.Hazards[0].Severity)
+	})
+
+	t.Run("update without where is a warning even under fail_on_data_loss", func(t *testing.T) {
+		verdict := verifier.AnalyzeOnly(models.VerifyMigrationRequest{SQL: "UPDATE users SET email_lower = lower(email);"})
+
+		assert.Equal(t, models.VerdictWarn, verdict.Verdict)
+		assert.Equal(t, models.ExitCodeOK, verdict.ExitCode)
+		require.Len(t, verdict.Hazards, 1)
+		assert.Equal(t, HazardUpdateWithoutWhere, verdict.Hazards[0].Code)
+		assert.Equal(t, models.HazardSeverityWarning, verdict.Hazards[0].Severity)
+		assert.Equal(t, "users", verdict.Hazards[0].Relation)
+	})
+
+	t.Run("bounded delete and update pass", func(t *testing.T) {
+		verdict := verifier.AnalyzeOnly(models.VerifyMigrationRequest{
+			SQL: `
+				DELETE FROM sessions WHERE expires_at < now();
+				UPDATE users SET active = false WHERE last_seen < now() - interval '1 year';
+			`,
+		})
+
+		assert.Equal(t, models.VerdictPass, verdict.Verdict)
+		assert.Empty(t, verdict.Hazards)
+	})
+
+	t.Run("delete and update on tables without existing data are not flagged", func(t *testing.T) {
+		verdict := verifier.AnalyzeOnly(models.VerifyMigrationRequest{
+			SQL: `
+				CREATE TEMP TABLE scratch (id int);
+				DELETE FROM scratch;
+				CREATE TABLE users_copy (id int, active bool);
+				UPDATE users_copy SET active = true;
+			`,
+		})
+
+		assert.Equal(t, models.VerdictPass, verdict.Verdict)
+		assert.Empty(t, verdict.Hazards)
 	})
 }
 

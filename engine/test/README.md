@@ -16,7 +16,7 @@ on one host destroy each other, so the `dle-e2e` runner on each host is configur
 | `4.physical_basebackup.sh` | physical restore via `pg_basebackup` | `.bash-test-base` |
 | `6.clone_upgrade.sh` | clone major-version upgrade | `.bash-test-base` |
 | `7.gitlab_42_compat.sh` | DBLab 4.2 API/CLI compatibility checks on DBLab 5 | `.bash-test-base` |
-| `8.v5_migration_loop.sh` | DBLab 5 Slice 1: checkpoints/rewind, diff, verify-migration, Joe, SIGKILL mid-rewind and racing a checkpoint create; PostgreSQL 17 and 18 only, reports a skip for other versions | `.bash-test-base` |
+| `8.v5_migration_loop.sh` | DBLab 5 Slice 1: checkpoints/rewind, diff, verify-migration (lock duration, DELETE without WHERE, concurrent 409), Joe (statement timeout set to 5s), SIGKILL mid-rewind and racing a checkpoint create; PostgreSQL 17 and 18 only, reports a skip for other versions | `.bash-test-base` |
 | `9.v5_logical_cdc.sh` | continuous `pgoutput` CDC with unified masking, partitions, DDL, and restart recovery | `.bash-test-base` |
 | `10.v5_pull_push.sh` | DBLab 5 ZFS pull/push: manifest/stream, full and incremental receive, native OpenZFS resume token + `POST /pull/abort-receive`, `dle:received` `postgresql.auto.conf` cleanup, replication-stream refusal (also wrapped in an `-I` package), `dle:received` carried into a branch, and `requireMaskedForPull` rejection of self-declared headers; PostgreSQL 17 and 18 only | `.bash-test-base` |
 | `11.v5_supabase_isolation.sh` | DBLab 5 `piiIsolated` zero-egress Docker network isolation, persistence across checkpoint rewind, clone reset, and engine restart, and clean stack teardown; PostgreSQL 17 and 18 only | `.bash-test-base` |

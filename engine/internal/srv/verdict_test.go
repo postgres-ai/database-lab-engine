@@ -479,7 +479,7 @@ func TestVerdictRoutes_CloneVerifyMigrationEndpoint(t *testing.T) {
 		<-started
 
 		refused := verify("clone-busy")
-		require.Equal(t, http.StatusBadRequest, refused.Code)
+		require.Equal(t, http.StatusConflict, refused.Code)
 		assert.Contains(t, refused.Body.String(), errVerifyInProgress)
 
 		assert.Equal(t, http.StatusOK, verify("clone-other").Code, "a run on another clone must not be refused")

@@ -797,7 +797,9 @@ paths:
 
         `pass` and `warn` return 200. `fail` returns 422 `CHECK_FAILED` with exit code 4 and the full verdict in `data`.
 
-        By default the clone is rewound after the run.
+        One verification runs on a clone at a time; another request for the same clone answers 409 `CONFLICT` and runs nothing.
+
+        The clone keeps the migration unless `reset_after` is set.
 
         '
       parameters:
@@ -828,6 +830,8 @@ paths:
                   properties:
                     data:
                       $ref: '#/components/schemas/MigrationVerdict'
+        '409':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
   /diff:
@@ -4168,7 +4172,7 @@ components:
           default: true
         fail_on_data_loss:
           type: boolean
-          description: Fail the verdict on DROP TABLE/COLUMN or TRUNCATE hazards.
+          description: Fail the verdict on DROP TABLE/COLUMN, TRUNCATE or DELETE without WHERE hazards. UPDATE without WHERE stays a warning.
           default: true
         fail_on_non_concurrent_index:
           type: boolean

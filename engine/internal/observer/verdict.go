@@ -66,17 +66,19 @@ where con.conrelid <> 0
   and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')
   and n.nspname not like 'pg_temp_%'`
 
+	// the inner joins keep only relations the sampler session can see. a relation the migration creates inside its
+	// open transaction (a new table, or the transient heap and toast of a rewrite) is invisible to every other session,
+	// so its lock cannot block anyone; it would only appear as a bare oid and fail the verdict on a harmless create.
 	querySampleBackendLocks = `select
-  coalesce(n.nspname || '.' || c.relname, l.relation::regclass::text) as relation,
+  n.nspname || '.' || c.relname as relation,
   l.mode
 from pg_locks l
 join pg_stat_activity a on a.pid = l.pid
-left join pg_class c on c.oid = l.relation
-left join pg_namespace n on n.oid = c.relnamespace
+join pg_class c on c.oid = l.relation
+join pg_namespace n on n.oid = c.relnamespace
 where l.pid = $1
   and l.granted = true
   and l.locktype = 'relation'
-  and l.relation is not null
   and l.mode in (
     'AccessExclusiveLock',
     'ExclusiveLock',
@@ -84,13 +86,8 @@ where l.pid = $1
     'ShareLock',
     'ShareUpdateExclusiveLock'
   )
-  and (
-    n.nspname is null
-    or (
-      n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')
-      and n.nspname not like 'pg_temp_%'
-    )
-  )`
+  and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')
+  and n.nspname not like 'pg_temp_%'`
 )
 
 // RelationSnapshot captures pg_class metadata for a single table or materialized view.
