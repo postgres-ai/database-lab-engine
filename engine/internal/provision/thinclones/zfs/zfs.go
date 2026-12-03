@@ -1096,40 +1096,52 @@ func (m *Manager) getEmptyDatasets(origins []datasetOrigin) []string {
 	return datasetsToRemove
 }
 
+// getBusySnapshotList returns the snapshots that clones and branches depend on. Starting at the origin of
+// every dataset other than a system pre-clone, it walks the origin chain upward (snapshot, its dataset,
+// that dataset's origin) and marks every snapshot on the path busy. A system pre-clone is a dataset under
+// <pool>/branch/main/clone_pre_* (<pool>/clone_pre_* on pools created before data branching) whose origin
+// is a pre-snapshot. The origin check keeps a user clone whose ID starts with clone_pre_ a dependent.
+// A pre-clone on the path leads to its own pre-snapshot, so a pre-snapshot is busy only while a clone
+// or branch depends on it, and one without dependents stays eligible for retention.
 func (m *Manager) getBusySnapshotList(origins []datasetOrigin) []string {
-	systemClones := make(map[string]string)
-	branchingSnapshotDatasets := []string{}
-
 	systemDatasetPrefix := fmt.Sprintf("%s/%s/%s/clone_pre_", m.Pool().Name, branching.BranchDir, branching.DefaultBranch)
+	legacySystemDatasetPrefix := m.Pool().Name + "/clone_pre_"
+
+	originByDataset := make(map[string]string, len(origins))
+	dependentDatasets := []string{}
 
 	for _, entry := range origins {
 		if entry.origin == empty {
 			continue
 		}
 
-		// Make dataset-snapshot map for system snapshots.
-		if strings.HasPrefix(entry.dataset, systemDatasetPrefix) {
-			systemClones[entry.dataset] = entry.origin
-			continue
-		}
+		originByDataset[entry.dataset] = entry.origin
 
-		// Keep snapshots related to the user-defined datasets.
-		if strings.HasPrefix(entry.origin, systemDatasetPrefix) {
-			systemDataset, _, found := strings.Cut(entry.origin, "@")
-			if found {
-				branchingSnapshotDatasets = append(branchingSnapshotDatasets, systemDataset)
-			}
+		hasSystemName := strings.HasPrefix(entry.dataset, systemDatasetPrefix) ||
+			strings.HasPrefix(entry.dataset, legacySystemDatasetPrefix)
+		isSystemDataset := hasSystemName && strings.HasSuffix(entry.origin, physicalSnapshotSuffix)
 
-			continue
+		if !isSystemDataset {
+			dependentDatasets = append(dependentDatasets, entry.dataset)
 		}
 	}
 
-	busySnapshots := make([]string, 0, len(branchingSnapshotDatasets))
+	visited := make(map[string]struct{})
+	busySnapshots := []string{}
 
-	for _, busyDataset := range branchingSnapshotDatasets {
-		busySnapshot, ok := systemClones[busyDataset]
-		if ok {
-			busySnapshots = append(busySnapshots, busySnapshot)
+	for _, dataset := range dependentDatasets {
+		snapshot, ok := originByDataset[dataset]
+
+		for ok {
+			if _, seen := visited[snapshot]; seen {
+				break
+			}
+
+			busySnapshots = append(busySnapshots, snapshot)
+			visited[snapshot] = struct{}{}
+
+			originDataset, _, _ := strings.Cut(snapshot, "@")
+			snapshot, ok = originByDataset[originDataset]
 		}
 	}
 
