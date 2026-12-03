@@ -263,10 +263,79 @@ func TestFailedListClones(t *testing.T) {
 }
 
 func TestBusySnapshotList(t *testing.T) {
-	const preSnapshotSuffix = "_pre"
-	m := Manager{config: Config{Pool: &resources.Pool{Name: "test_dblab_pool"}, PreSnapshotSuffix: preSnapshotSuffix}}
+	m := Manager{config: Config{Pool: &resources.Pool{Name: "test_dblab_pool"}, PreSnapshotSuffix: "_pre"}}
 
-	out := `test_dblab_pool	-
+	testCases := []struct {
+		name     string
+		output   string
+		expected []string
+	}{
+		{name: "empty output", output: "", expected: []string{}},
+		{
+			name: "datasets without origins",
+			output: `test_dblab_pool	-
+test_dblab_pool/branch	-
+test_dblab_pool/branch/main	-
+`,
+			expected: []string{},
+		},
+		{
+			name: "unused pre-snapshot chain",
+			output: `test_dblab_pool	-
+test_dblab_pool/branch	-
+test_dblab_pool/branch/main	-
+test_dblab_pool/branch/main/clone_pre_20250101000000	-
+test_dblab_pool/branch/main/clone_pre_20250101000000/r0	test_dblab_pool@snapshot_20250101000000_pre
+`,
+			expected: []string{},
+		},
+		{
+			name: "unused legacy pre-snapshot chain",
+			output: `test_dblab_pool	-
+test_dblab_pool/clone_pre_20210729130000	test_dblab_pool@snapshot_20210729130000_pre
+`,
+			expected: []string{},
+		},
+		{
+			name: "legacy pre-snapshot chain with a clone",
+			output: `test_dblab_pool	-
+test_dblab_pool/clone_pre_20210729130000	test_dblab_pool@snapshot_20210729130000_pre
+test_dblab_pool/clone_pre_20210730130000	test_dblab_pool@snapshot_20210730130000_pre
+test_dblab_pool/dblab_clone_6000	test_dblab_pool/clone_pre_20210729130000@snapshot_20210729130000
+`,
+			expected: []string{
+				"test_dblab_pool/clone_pre_20210729130000@snapshot_20210729130000",
+				"test_dblab_pool@snapshot_20210729130000_pre",
+			},
+		},
+		{
+			name: "pre-snapshot chains with a clone and a branch",
+			output: `test_dblab_pool	-
+test_dblab_pool/branch	-
+test_dblab_pool/branch/main	-
+test_dblab_pool/branch/main/clone_pre_20250101000000	-
+test_dblab_pool/branch/main/clone_pre_20250101000000/r0	test_dblab_pool@snapshot_20250101000000_pre
+test_dblab_pool/branch/main/clone_pre_20250102000000	-
+test_dblab_pool/branch/main/clone_pre_20250102000000/r0	test_dblab_pool@snapshot_20250102000000_pre
+test_dblab_pool/branch/main/clone_pre_20250103000000	-
+test_dblab_pool/branch/main/clone_pre_20250103000000/r0	test_dblab_pool@snapshot_20250103000000_pre
+test_dblab_pool/branch/main/c1	-
+test_dblab_pool/branch/main/c1/r0	test_dblab_pool/branch/main/clone_pre_20250101000000/r0@snapshot_20250101000000
+test_dblab_pool/branch/b1	test_dblab_pool/branch/main/clone_pre_20250102000000/r0@snapshot_20250102000000
+test_dblab_pool/branch/b1/c2	-
+test_dblab_pool/branch/b1/c2/r0	test_dblab_pool/branch/b1@20250102010000
+`,
+			expected: []string{
+				"test_dblab_pool/branch/main/clone_pre_20250101000000/r0@snapshot_20250101000000",
+				"test_dblab_pool@snapshot_20250101000000_pre",
+				"test_dblab_pool/branch/main/clone_pre_20250102000000/r0@snapshot_20250102000000",
+				"test_dblab_pool@snapshot_20250102000000_pre",
+				"test_dblab_pool/branch/b1@20250102010000",
+			},
+		},
+		{
+			name: "pre-snapshot chain with a clone, a branch and its clones",
+			output: `test_dblab_pool	-
 test_dblab_pool/branch	-
 test_dblab_pool/branch/main	-
 test_dblab_pool/branch/main/clone_pre_20250403061908	-
@@ -284,14 +353,60 @@ test_dblab_pool/branch/main/cvn2kdon9i6s73as3ka0/r0	test_dblab_pool/branch/new00
 test_dblab_pool/branch/new001	test_dblab_pool/branch/main/cvn2j50n9i6s73as3k9g/r0@20250403062503
 test_dblab_pool/branch/new001/cvn4n38n9i6s73as3kag	-
 test_dblab_pool/branch/new001/cvn4n38n9i6s73as3kag/r0	test_dblab_pool/branch/new001@20250403062641
-`
-	expected := []string{
-		"test_dblab_pool@snapshot_20250403061908_pre",
+`,
+			expected: []string{
+				"test_dblab_pool/branch/main/clone_pre_20250403061908/r0@snapshot_20250403061908",
+				"test_dblab_pool@snapshot_20250403061908_pre",
+				"test_dblab_pool/branch/new001@20250403062641",
+				"test_dblab_pool/branch/main/cvn2j50n9i6s73as3k9g/r0@20250403062503",
+			},
+		},
+		{
+			name: "clone from an older main snapshot",
+			output: `test_dblab_pool	-
+test_dblab_pool/branch	-
+test_dblab_pool/branch/main	-
+test_dblab_pool/branch/main/c1	-
+test_dblab_pool/branch/main/c1/r0	test_dblab_pool@snapshot_20250101000000
+`,
+			expected: []string{"test_dblab_pool@snapshot_20250101000000"},
+		},
+		{
+			name: "two-level branch chain",
+			output: `test_dblab_pool	-
+test_dblab_pool/branch	-
+test_dblab_pool/branch/main	-
+test_dblab_pool/branch/b1	test_dblab_pool@snapshot_20250101000000
+test_dblab_pool/branch/b1/c1	-
+test_dblab_pool/branch/b1/c1/r0	test_dblab_pool/branch/b1@20250101010000
+test_dblab_pool/branch/b1/c2	-
+test_dblab_pool/branch/b1/c2/r0	test_dblab_pool/branch/b1/c1/r0@20250101020000
+`,
+			expected: []string{
+				"test_dblab_pool/branch/b1@20250101010000",
+				"test_dblab_pool/branch/b1/c1/r0@20250101020000",
+				"test_dblab_pool@snapshot_20250101000000",
+			},
+		},
+		{
+			name: "user clone whose ID starts with clone_pre_",
+			output: `test_dblab_pool	-
+test_dblab_pool/branch	-
+test_dblab_pool/branch/main	-
+test_dblab_pool/branch/main/clone_pre_20250101000000	-
+test_dblab_pool/branch/main/clone_pre_20250101000000/r0	test_dblab_pool@snapshot_20250101000000_pre
+test_dblab_pool/branch/main/clone_pre_x	-
+test_dblab_pool/branch/main/clone_pre_x/r0	test_dblab_pool@snapshot_20250102000000
+`,
+			expected: []string{"test_dblab_pool@snapshot_20250102000000"},
+		},
 	}
 
-	list := m.getBusySnapshotList(parseOrigins(t, out))
-	require.Len(t, list, len(expected))
-	assert.ElementsMatch(t, list, expected)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.ElementsMatch(t, tc.expected, m.getBusySnapshotList(parseOrigins(t, tc.output)))
+		})
+	}
 }
 
 func TestSelectExpiredSnapshots(t *testing.T) {
@@ -390,6 +505,26 @@ func TestCleanupSnapshots(t *testing.T) {
 		for _, cmd := range runner.cmds {
 			assert.NotContains(t, cmd, "|", "cleanup must not build a shell pipeline")
 		}
+	})
+
+	t.Run("keeps every snapshot on the origin chain of a two-level branch", func(t *testing.T) {
+		runner := newRecordingRunner()
+		runner.outputs[originsCmd] = "pool\t-\npool/branch\t-\npool/branch/main\t-\npool/branch/b1\tpool@snapshot_1\n" +
+			"pool/branch/b1/c1\t-\npool/branch/b1/c1/r0\tpool/branch/b1@20250101010000\n" +
+			"pool/branch/b1/c2\t-\npool/branch/b1/c2/r0\tpool/branch/b1/c1/r0@20250101020000\n"
+		runner.outputs[branchesCmd] = "-\tpool@snapshot_1\n-\tpool@snapshot_2\nmain\tpool@snapshot_3\n" +
+			"b1\tpool/branch/b1/c2/r0@20250101030000\n"
+		runner.outputs[snapshotsCmd] = "pool@snapshot_1\npool/branch/b1@20250101010000\npool/branch/b1/c1/r0@20250101020000\n" +
+			"pool/branch/b1/c2/r0@20250101030000\npool@snapshot_2\npool@snapshot_3\n"
+		runner.props["pool/branch/b1/c2/r0:origin"] = "pool/branch/b1/c1/r0@20250101020000"
+
+		m := NewFSManager(runner, Config{Pool: resources.NewPool("pool"), PreSnapshotSuffix: "_pre"})
+
+		destroyed, err := m.CleanupSnapshots(1, models.Logical)
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{"pool@snapshot_2"}, destroyed)
+		assert.NotContains(t, destroyed, "pool/branch/b1@20250101010000")
 	})
 
 	t.Run("a failed listing destroys nothing", func(t *testing.T) {
