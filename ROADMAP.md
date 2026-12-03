@@ -18,3 +18,8 @@ Planned directions, not a delivery sequence. Platform roadmap: [platform-all/ROA
 - Optimization loops in PostgresAI (via Joe MCP)
 - Improved local experience (MacOS including Silicon, Ubuntu)
 - pull/push
+
+## Ideas for DBLab 5.1
+
+- Red / green clones (clones with raw production data alongside clones with obfuscated/masked data)
+- Arbitrary PITR by timestamp or LSN
