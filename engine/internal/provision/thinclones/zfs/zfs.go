@@ -34,6 +34,9 @@ const (
 	dataStateAtLabel    = "dblab:datastateat"
 	isRoughStateAtLabel = "dblab:isroughdsa"
 
+	// physicalSnapshotSuffix ends the names of the pre-snapshots that system pre-clones are created from.
+	physicalSnapshotSuffix = "_pre"
+
 	// PoolMode defines the zfs filesystem name.
 	PoolMode = "zfs"
 
@@ -853,11 +856,20 @@ func (m *Manager) getEmptyDatasets(clonesOutput string) []string {
 	return datasetsToRemove
 }
 
+// getBusySnapshotList returns the snapshots that clones and branches depend on, parsed from
+// "name origin" lines of `zfs list -o name,origin`. Starting at the origin of every dataset other than
+// a system pre-clone, it walks the origin chain upward (snapshot, its dataset, that dataset's origin)
+// and marks every snapshot on the path busy. A system pre-clone is a dataset under
+// <pool>/branch/main/clone_pre_* (<pool>/clone_pre_* on pools created before data branching) whose origin
+// is a pre-snapshot. The origin check keeps a user clone whose ID starts with clone_pre_ a dependent.
+// A pre-clone on the path leads to its own pre-snapshot, so a pre-snapshot is busy only while a clone or
+// branch depends on it, and one without dependents stays eligible for retention.
 func (m *Manager) getBusySnapshotList(clonesOutput string) []string {
-	systemClones := make(map[string]string)
-	branchingSnapshotDatasets := []string{}
-
 	systemDatasetPrefix := fmt.Sprintf("%s/%s/%s/clone_pre_", m.Pool().Name, branching.BranchDir, branching.DefaultBranch)
+	legacySystemDatasetPrefix := m.Pool().Name + "/clone_pre_"
+
+	origins := make(map[string]string)
+	dependentDatasets := []string{}
 
 	for _, line := range strings.Split(clonesOutput, "\n") {
 		cloneLine := strings.FieldsFunc(line, unicode.IsSpace)
@@ -866,29 +878,33 @@ func (m *Manager) getBusySnapshotList(clonesOutput string) []string {
 			continue
 		}
 
-		// Make dataset-snapshot map for system snapshots.
-		if strings.HasPrefix(cloneLine[0], systemDatasetPrefix) {
-			systemClones[cloneLine[0]] = cloneLine[1]
-			continue
-		}
+		origins[cloneLine[0]] = cloneLine[1]
 
-		// Keep snapshots related to the user-defined datasets.
-		if strings.HasPrefix(cloneLine[1], systemDatasetPrefix) {
-			systemDataset, _, found := strings.Cut(cloneLine[1], "@")
-			if found {
-				branchingSnapshotDatasets = append(branchingSnapshotDatasets, systemDataset)
-			}
+		hasSystemName := strings.HasPrefix(cloneLine[0], systemDatasetPrefix) ||
+			strings.HasPrefix(cloneLine[0], legacySystemDatasetPrefix)
+		isSystemDataset := hasSystemName && strings.HasSuffix(cloneLine[1], physicalSnapshotSuffix)
 
-			continue
+		if !isSystemDataset {
+			dependentDatasets = append(dependentDatasets, cloneLine[0])
 		}
 	}
 
-	busySnapshots := make([]string, 0, len(branchingSnapshotDatasets))
+	visited := make(map[string]struct{})
+	busySnapshots := []string{}
 
-	for _, busyDataset := range branchingSnapshotDatasets {
-		busySnapshot, ok := systemClones[busyDataset]
-		if ok {
-			busySnapshots = append(busySnapshots, busySnapshot)
+	for _, dataset := range dependentDatasets {
+		snapshot, ok := origins[dataset]
+
+		for ok {
+			if _, seen := visited[snapshot]; seen {
+				break
+			}
+
+			busySnapshots = append(busySnapshots, snapshot)
+			visited[snapshot] = struct{}{}
+
+			originDataset, _, _ := strings.Cut(snapshot, "@")
+			snapshot, ok = origins[originDataset]
 		}
 	}
 
