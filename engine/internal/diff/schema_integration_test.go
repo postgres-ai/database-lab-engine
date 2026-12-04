@@ -9,14 +9,18 @@ package diff
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/wait"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
@@ -54,6 +58,41 @@ create table app.orders (id int generated always as identity primary key, user_i
 create table public.open_table (id int);
 create table public.tags (id serial primary key, label text);
 `
+
+const diffTestPassword = "diff-test-pw"
+
+// diffTestDSN points the test at DIFF_TEST_DSN when it is set, and otherwise at a disposable
+// PostgreSQL 17 container.
+func diffTestDSN(ctx context.Context, t *testing.T) string {
+	t.Helper()
+
+	if dsn := os.Getenv("DIFF_TEST_DSN"); dsn != "" {
+		return dsn
+	}
+
+	pg, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:        "postgres:17",
+			ExposedPorts: []string{"5432/tcp"},
+			Env:          map[string]string{"POSTGRES_PASSWORD": diffTestPassword},
+			WaitingFor: wait.ForLog("database system is ready to accept connections").
+				WithOccurrence(2).
+				WithStartupTimeout(time.Minute),
+		},
+		Started: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pg.Terminate(context.Background()) })
+
+	host, err := pg.Host(ctx)
+	require.NoError(t, err)
+
+	port, err := pg.MappedPort(ctx, "5432/tcp")
+	require.NoError(t, err)
+
+	return fmt.Sprintf("host=%s port=%s user=postgres password=%s dbname=postgres sslmode=disable",
+		host, port.Port(), diffTestPassword)
+}
 
 func connectDB(t *testing.T, dsn, dbName string) *pgx.Conn {
 	cfg, err := pgx.ParseConfig(dsn)
@@ -130,12 +169,8 @@ func splitStatements(migration string) []string {
 }
 
 func TestDiffIntegration_MigrationConverges(t *testing.T) {
-	dsn := os.Getenv("DIFF_TEST_DSN")
-	if dsn == "" {
-		t.Skip("DIFF_TEST_DSN is not set")
-	}
-
 	ctx := context.Background()
+	dsn := diffTestDSN(ctx, t)
 	admin := connectDB(t, dsn, "postgres")
 
 	src := freshDB(t, admin, dsn, "dblab_diff_it_src", baseSchemaSQL)

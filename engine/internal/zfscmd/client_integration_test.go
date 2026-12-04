@@ -246,10 +246,15 @@ func TestClient_AgainstRealZFS(t *testing.T) {
 			assert.True(t, exists, name)
 		}
 
+		// zfs send -R needs the snapshot on every descendant, and source has a child without it.
+		replicated := root + "/replicated@r1"
+		require.NoError(t, client.Create(ctx, root+"/replicated", CreateOptions{}))
+		require.NoError(t, client.Snapshot(ctx, replicated, nil))
+
 		for _, flag := range []string{"-R", "-p"} {
 			var replication bytes.Buffer
 
-			_, err = client.stream(ctx, zfsBinary, []string{"send", flag, first}, runners.StreamOptions{Stdout: &replication})
+			_, err = client.stream(ctx, zfsBinary, []string{"send", flag, replicated}, runners.StreamOptions{Stdout: &replication})
 			require.NoError(t, err, flag)
 			assert.True(t, isReplicationStreamHeader(replication.Bytes()[:streamHeaderLen]), flag)
 
