@@ -234,10 +234,79 @@ func TestFailedListClones(t *testing.T) {
 }
 
 func TestBusySnapshotList(t *testing.T) {
-	const preSnapshotSuffix = "_pre"
-	m := Manager{config: Config{Pool: &resources.Pool{Name: "test_dblab_pool"}, PreSnapshotSuffix: preSnapshotSuffix}}
+	m := Manager{config: Config{Pool: &resources.Pool{Name: "test_dblab_pool"}, PreSnapshotSuffix: "_pre"}}
 
-	out := `test_dblab_pool	-
+	testCases := []struct {
+		name     string
+		output   string
+		expected []string
+	}{
+		{name: "empty output", output: "", expected: []string{}},
+		{
+			name: "datasets without origins",
+			output: `test_dblab_pool	-
+test_dblab_pool/branch	-
+test_dblab_pool/branch/main	-
+`,
+			expected: []string{},
+		},
+		{
+			name: "unused pre-snapshot chain",
+			output: `test_dblab_pool	-
+test_dblab_pool/branch	-
+test_dblab_pool/branch/main	-
+test_dblab_pool/branch/main/clone_pre_20250101000000	-
+test_dblab_pool/branch/main/clone_pre_20250101000000/r0	test_dblab_pool@snapshot_20250101000000_pre
+`,
+			expected: []string{},
+		},
+		{
+			name: "unused legacy pre-snapshot chain",
+			output: `test_dblab_pool	-
+test_dblab_pool/clone_pre_20210729130000	test_dblab_pool@snapshot_20210729130000_pre
+`,
+			expected: []string{},
+		},
+		{
+			name: "legacy pre-snapshot chain with a clone",
+			output: `test_dblab_pool	-
+test_dblab_pool/clone_pre_20210729130000	test_dblab_pool@snapshot_20210729130000_pre
+test_dblab_pool/clone_pre_20210730130000	test_dblab_pool@snapshot_20210730130000_pre
+test_dblab_pool/dblab_clone_6000	test_dblab_pool/clone_pre_20210729130000@snapshot_20210729130000
+`,
+			expected: []string{
+				"test_dblab_pool/clone_pre_20210729130000@snapshot_20210729130000",
+				"test_dblab_pool@snapshot_20210729130000_pre",
+			},
+		},
+		{
+			name: "pre-snapshot chains with a clone and a branch",
+			output: `test_dblab_pool	-
+test_dblab_pool/branch	-
+test_dblab_pool/branch/main	-
+test_dblab_pool/branch/main/clone_pre_20250101000000	-
+test_dblab_pool/branch/main/clone_pre_20250101000000/r0	test_dblab_pool@snapshot_20250101000000_pre
+test_dblab_pool/branch/main/clone_pre_20250102000000	-
+test_dblab_pool/branch/main/clone_pre_20250102000000/r0	test_dblab_pool@snapshot_20250102000000_pre
+test_dblab_pool/branch/main/clone_pre_20250103000000	-
+test_dblab_pool/branch/main/clone_pre_20250103000000/r0	test_dblab_pool@snapshot_20250103000000_pre
+test_dblab_pool/branch/main/c1	-
+test_dblab_pool/branch/main/c1/r0	test_dblab_pool/branch/main/clone_pre_20250101000000/r0@snapshot_20250101000000
+test_dblab_pool/branch/b1	test_dblab_pool/branch/main/clone_pre_20250102000000/r0@snapshot_20250102000000
+test_dblab_pool/branch/b1/c2	-
+test_dblab_pool/branch/b1/c2/r0	test_dblab_pool/branch/b1@20250102010000
+`,
+			expected: []string{
+				"test_dblab_pool/branch/main/clone_pre_20250101000000/r0@snapshot_20250101000000",
+				"test_dblab_pool@snapshot_20250101000000_pre",
+				"test_dblab_pool/branch/main/clone_pre_20250102000000/r0@snapshot_20250102000000",
+				"test_dblab_pool@snapshot_20250102000000_pre",
+				"test_dblab_pool/branch/b1@20250102010000",
+			},
+		},
+		{
+			name: "pre-snapshot chain with a clone, a branch and its clones",
+			output: `test_dblab_pool	-
 test_dblab_pool/branch	-
 test_dblab_pool/branch/main	-
 test_dblab_pool/branch/main/clone_pre_20250403061908	-
@@ -255,14 +324,60 @@ test_dblab_pool/branch/main/cvn2kdon9i6s73as3ka0/r0	test_dblab_pool/branch/new00
 test_dblab_pool/branch/new001	test_dblab_pool/branch/main/cvn2j50n9i6s73as3k9g/r0@20250403062503
 test_dblab_pool/branch/new001/cvn4n38n9i6s73as3kag	-
 test_dblab_pool/branch/new001/cvn4n38n9i6s73as3kag/r0	test_dblab_pool/branch/new001@20250403062641
-`
-	expected := []string{
-		"test_dblab_pool@snapshot_20250403061908_pre",
+`,
+			expected: []string{
+				"test_dblab_pool/branch/main/clone_pre_20250403061908/r0@snapshot_20250403061908",
+				"test_dblab_pool@snapshot_20250403061908_pre",
+				"test_dblab_pool/branch/new001@20250403062641",
+				"test_dblab_pool/branch/main/cvn2j50n9i6s73as3k9g/r0@20250403062503",
+			},
+		},
+		{
+			name: "clone from an older main snapshot",
+			output: `test_dblab_pool	-
+test_dblab_pool/branch	-
+test_dblab_pool/branch/main	-
+test_dblab_pool/branch/main/c1	-
+test_dblab_pool/branch/main/c1/r0	test_dblab_pool@snapshot_20250101000000
+`,
+			expected: []string{"test_dblab_pool@snapshot_20250101000000"},
+		},
+		{
+			name: "two-level branch chain",
+			output: `test_dblab_pool	-
+test_dblab_pool/branch	-
+test_dblab_pool/branch/main	-
+test_dblab_pool/branch/b1	test_dblab_pool@snapshot_20250101000000
+test_dblab_pool/branch/b1/c1	-
+test_dblab_pool/branch/b1/c1/r0	test_dblab_pool/branch/b1@20250101010000
+test_dblab_pool/branch/b1/c2	-
+test_dblab_pool/branch/b1/c2/r0	test_dblab_pool/branch/b1/c1/r0@20250101020000
+`,
+			expected: []string{
+				"test_dblab_pool/branch/b1@20250101010000",
+				"test_dblab_pool/branch/b1/c1/r0@20250101020000",
+				"test_dblab_pool@snapshot_20250101000000",
+			},
+		},
+		{
+			name: "user clone whose ID starts with clone_pre_",
+			output: `test_dblab_pool	-
+test_dblab_pool/branch	-
+test_dblab_pool/branch/main	-
+test_dblab_pool/branch/main/clone_pre_20250101000000	-
+test_dblab_pool/branch/main/clone_pre_20250101000000/r0	test_dblab_pool@snapshot_20250101000000_pre
+test_dblab_pool/branch/main/clone_pre_x	-
+test_dblab_pool/branch/main/clone_pre_x/r0	test_dblab_pool@snapshot_20250102000000
+`,
+			expected: []string{"test_dblab_pool@snapshot_20250102000000"},
+		},
 	}
 
-	list := m.getBusySnapshotList(out)
-	require.Len(t, list, len(expected))
-	assert.ElementsMatch(t, list, expected)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.ElementsMatch(t, tc.expected, m.getBusySnapshotList(tc.output))
+		})
+	}
 }
 
 func TestExcludingBusySnapshots(t *testing.T) {
