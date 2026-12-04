@@ -62,6 +62,9 @@ build-ci-checker: ## Build the Database Lab CI Checker binary
 build-rds-refresh: ## Build the RDS Refresh binary
 	${GOBUILD} -o bin/${RDS_REFRESH_BINARY} ./cmd/rds-refresh/main.go
 
+build-zfscmd-test: ## Build the real-ZFS client test binary the e2e runners execute against a scratch pool
+	CGO_ENABLED=0 go test -c -tags=integration -o bin/zfscmd.test ./internal/zfscmd
+
 build-joe: ## Build the Joe Bot binary
 	${GOBUILD} -o bin/${JOE_BINARY} ./joe/cmd/joe/main.go
 

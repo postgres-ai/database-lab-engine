@@ -181,6 +181,8 @@ build-binary-alpine:
     - apk add --update --no-cache make git
     - cd engine
     - make build
+    # Run by engine/test/13.zfscmd_client.sh on the dle-e2e runners, the only ones with ZFS.
+    - make build-zfscmd-test
 
 build-binary-client-dev:
   <<: *only_feature
@@ -754,6 +756,13 @@ publish-binary-client-rc:
   before_script:
     - bash engine/test/_cleanup.sh
   script:
+    # The zfscmd client test does not depend on the PostgreSQL major, so it runs once per pipeline, in
+    # the jobs that set ZFSCMD_TEST_REQUIRED. It goes first: the scripts below fill the 4 MiB job log
+    # limit, and GitLab drops whatever a later step prints.
+    - |
+      if [ "${ZFSCMD_TEST_REQUIRED}" = "true" ]; then
+        bash engine/test/13.zfscmd_client.sh
+      fi
     - bash engine/test/1.synthetic.sh
     - bash engine/test/2.logical_generic.sh
     - bash engine/test/4.physical_basebackup.sh
@@ -856,6 +865,19 @@ publish-binary-client-rc:
     - if: $CI_COMMIT_TAG =~ /^v[0-9.]+$/
     - if: $CI_COMMIT_TAG =~ /^v[0-9.]+[\-_]*[a-zA-Z]+[a-zA-Z0-9.\-_]*[a-zA-Z0-9]+$/
 
+# PG 10-16 also on the MR from an integration branch such as v5/integration. That branch gets no
+# branch pipelines, so the MR pipeline is the only one that tests its tip, and like every MR pipeline
+# it runs 17 and 18 only. The older majors are offered there as manual jobs: run them on the commit
+# about to be tagged, before the tag pipeline does. Automatic runs would occupy the two dle-e2e
+# runners for about 80 minutes on every merge into the branch.
+.bash-test-older: &bash_test_older
+  <<: *bash_test_base
+  rules:
+    - !reference [.bash-test-main, rules]
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH == $CI_PROJECT_PATH && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^v[0-9]+\/integration$/'
+      when: manual
+      allow_failure: true
+
 # MR jobs - only PG 17 and PG 18 (latest stable versions)
 bash-test-17:
   <<: *bash_test_mr
@@ -866,6 +888,7 @@ bash-test-17:
     UPGRADE_TEST_REQUIRED: "true"
     # 17 and 18 are the majors 8.v5_migration_loop.sh covers, so these jobs fail instead of skipping it.
     V5_MIGRATION_LOOP_REQUIRED: "true"
+    ZFSCMD_TEST_REQUIRED: "true"
 
 bash-test-18:
   <<: *bash_test_mr
@@ -875,37 +898,37 @@ bash-test-18:
 
 # Main branch jobs - full matrix (all PostgreSQL versions)
 bash-test-main-10:
-  <<: *bash_test_main
+  <<: *bash_test_older
   variables:
     POSTGRES_VERSION: 10
 
 bash-test-main-11:
-  <<: *bash_test_main
+  <<: *bash_test_older
   variables:
     POSTGRES_VERSION: 11
 
 bash-test-main-12:
-  <<: *bash_test_main
+  <<: *bash_test_older
   variables:
     POSTGRES_VERSION: 12
 
 bash-test-main-13:
-  <<: *bash_test_main
+  <<: *bash_test_older
   variables:
     POSTGRES_VERSION: 13
 
 bash-test-main-14:
-  <<: *bash_test_main
+  <<: *bash_test_older
   variables:
     POSTGRES_VERSION: 14
 
 bash-test-main-15:
-  <<: *bash_test_main
+  <<: *bash_test_older
   variables:
     POSTGRES_VERSION: 15
 
 bash-test-main-16:
-  <<: *bash_test_main
+  <<: *bash_test_older
   variables:
     POSTGRES_VERSION: 16
 
@@ -915,6 +938,7 @@ bash-test-main-17:
     POSTGRES_VERSION: 17
     UPGRADE_TEST_REQUIRED: "true"
     V5_MIGRATION_LOOP_REQUIRED: "true"
+    ZFSCMD_TEST_REQUIRED: "true"
 
 bash-test-main-18:
   <<: *bash_test_main
