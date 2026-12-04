@@ -325,18 +325,34 @@ begin
     end loop;
   end loop;
 
-  -- Functions and Procedures, 
-  for r in 
+  -- Functions and Procedures,
+  -- legacy, PG10 only: prokind exists from PG11, while PG10 marks aggregates and window functions
+  -- with proisagg and proiswindow. all three are read through to_jsonb, so the query parses on
+  -- every version. when PG10 support is dropped, select p.prokind directly and remove both
+  -- lateral joins. to_jsonb is schema-qualified because a to_jsonb(pg_proc) in a user schema is
+  -- an exact match and would be called instead of the polymorphic built-in.
+  for r in
     select
-      p.prokind,
+      k.prokind,
       p.proname,
       n.nspname,
       pg_catalog.pg_get_function_identity_arguments(p.oid) as args
     from pg_catalog.pg_namespace as n
     join pg_catalog.pg_proc as p on p.pronamespace = n.oid
+    cross join lateral (select pg_catalog.to_jsonb(p) as proc) as j
+    cross join lateral (
+      select coalesce(
+        j.proc ->> 'prokind',
+        case
+          when (j.proc ->> 'proisagg')::boolean then 'a'
+          when (j.proc ->> 'proiswindow')::boolean then 'w'
+          else 'f'
+        end
+      ) as prokind
+    ) as k
     where not n.nspname in ('pg_catalog', 'information_schema', '_timescaledb_internal')
     and p.proname not ilike 'dblink%' -- We do not want dblink to be involved (exclusion)
-    and p.prokind in ('f', 'p', 'a', 'w')
+    and k.prokind in ('f', 'p', 'a', 'w')
   loop
     raise debug 'Changing ownership of function %.%(%) to %', 
                 r.nspname, r.proname, r.args, new_owner;
