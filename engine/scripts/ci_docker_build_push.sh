@@ -8,11 +8,33 @@ tags=${TAGS:-""}
 # (Dockerfile.pg-upgrade takes the extended-postgres base it derives from).
 build_args=${BUILD_ARGS:-""}
 
-registry_user=${REGISTRY_USER:-"${CI_REGISTRY_USER}"}
-registry_password=${REGISTRY_PASSWORD:-"${CI_REGISTRY_PASSWORD}"}
-registry=${REGISTRY:-"${CI_REGISTRY}"}
+# Feature jobs derive image tags from the ref slug, so an unprotected ref slugged "master" or
+# "latest" would overwrite the tags protected pipelines own, suffixed ones such as
+# pg-upgrade:17-master included.
+if [ "${CI_COMMIT_REF_PROTECTED:-false}" != "true" ]; then
+  case "${CI_COMMIT_REF_SLUG:-}" in
+    master|latest)
+      echo "ERROR: refusing to push images from unprotected ref '${CI_COMMIT_REF_NAME:-unknown}'" >&2
+      exit 1
+      ;;
+  esac
+fi
 
-docker login --username $registry_user --password "${registry_password}" $registry
+if [ -n "${REGISTRY:-}" ]; then
+  if [ -z "${REGISTRY_USER:-}" ] || [ -z "${REGISTRY_PASSWORD:-}" ]; then
+    echo "ERROR: REGISTRY_USER and REGISTRY_PASSWORD must be set when REGISTRY is configured" >&2
+    exit 1
+  fi
+  registry_user="$REGISTRY_USER"
+  registry_password="$REGISTRY_PASSWORD"
+  registry="$REGISTRY"
+else
+  registry_user="${CI_REGISTRY_USER}"
+  registry_password="${CI_REGISTRY_PASSWORD}"
+  registry="${CI_REGISTRY}"
+fi
+
+printf '%s' "${registry_password}" | docker login --username "$registry_user" --password-stdin "$registry"
 
 tags_build=""
 tags_push=""
@@ -22,8 +44,9 @@ $tags
 EOF
 
 for tag in "${ADDR[@]}"; do
-  tags_build="${tags_build} --tag $(echo $tag | tr '[:upper:]' '[:lower:]')"
-  tags_push="${tags_push}$(echo $tag | tr '[:upper:]' '[:lower:]')\n"
+  lower_tag=$(printf '%s' "$tag" | tr '[:upper:]' '[:lower:]')
+  tags_build="${tags_build} --tag ${lower_tag}"
+  tags_push="${tags_push}${lower_tag}\n"
 done
 
 set -x
