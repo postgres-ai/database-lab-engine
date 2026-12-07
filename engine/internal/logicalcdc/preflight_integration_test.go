@@ -476,6 +476,137 @@ func TestPreflightGradesTheStoredMaskingState_Integration(t *testing.T) {
 		assert.Equal(t, []string{"1", "2"}, dst.list("select id::text from users order by id"), "the copy commits nothing")
 	})
 
+	t.Run("an unreviewed empty table warns instead of failing a start that copies under fail_closed", func(t *testing.T) {
+		src, dst := newPair(ctx, t, cluster, "pre_empty_copy", usersSetup...)
+		cfg := cdcTestConfig(src, dst, "pre_empty_copy")
+		cfg.MaskingConfig.NewColumnPolicy = models.NewColumnPolicyFailClosed
+
+		streamCDC(ctx, t, cfg).stop()
+		src.exec("create table audit_empty (id int primary key, note text)")
+		dst.exec("create table audit_empty (id int primary key, note text)")
+
+		cfg.ForceResync = true
+		report, checks := preflight(t, cfg)
+
+		assert.True(t, report.OK, "%+v", report.Checks)
+		assert.Equal(t, preflightPass, checks["start_position"].Status)
+		assert.Equal(t, preflightWarn, checks[maskingStateCheck].Status)
+		assert.Contains(t, checks[maskingStateCheck].Detail, "no rows to copy")
+		assert.Contains(t, checks[maskingStateCheck].Detail, "public.audit_empty")
+
+		running := streamCDC(ctx, t, cfg)
+		src.exec("insert into audit_empty values (1, 'first-row')")
+
+		require.ErrorIs(t, running.ended(t), ErrSnapshotPromotionHeld, "the first streamed row into the empty table holds")
+	})
+
+	t.Run("unreviewed partitioned table handles zero, excluded, and non-empty partitions", func(t *testing.T) {
+		src, dst := newPair(ctx, t, cluster, "pre_empty_part", usersSetup...)
+		cfg := cdcTestConfig(src, dst, "pre_empty_part")
+		cfg.MaskingConfig.NewColumnPolicy = models.NewColumnPolicyFailClosed
+
+		streamCDC(ctx, t, cfg).stop()
+
+		ddl := []string{
+			"create table events (id int not null, bucket int not null, primary key (id, bucket)) partition by list (bucket)",
+		}
+		src.exec(ddl...)
+		dst.exec(ddl...)
+
+		cfg.ForceResync = true
+
+		// a partitioned table with zero partitions has no rows to copy -> warns.
+		report, checks := preflight(t, cfg)
+		assert.True(t, report.OK, "%+v", report.Checks)
+		assert.Equal(t, preflightWarn, checks[maskingStateCheck].Status)
+		assert.Contains(t, checks[maskingStateCheck].Detail, "no rows to copy")
+
+		// with publish_via_partition_root = false, add an excluded partition with rows and an empty partition -> warns.
+		partDDL := []string{
+			"create table events_p1 partition of events for values in (1)",
+			"create table events_p2 partition of events for values in (2)",
+		}
+		src.exec(partDDL...)
+		src.exec("alter publication pre_empty_part_pub set (publish_via_partition_root = false)")
+		dst.exec(partDDL...)
+		src.exec("insert into events_p1 values (1, 1)")
+
+		cfg.MaskingConfig.Rules = []models.MaskingRule{
+			{Table: "public.events_p1", Transform: models.TransformExcludeTable},
+		}
+
+		report, checks = preflight(t, cfg)
+		assert.True(t, report.OK, "%+v", report.Checks)
+		assert.Equal(t, preflightWarn, checks[maskingStateCheck].Status)
+
+		// a row in the non-excluded partition -> fails closed.
+		src.exec("insert into events_p2 values (2, 2)")
+
+		report, checks = preflight(t, cfg)
+		assert.False(t, report.OK, "%+v", report.Checks)
+		assert.Equal(t, preflightFail, checks[maskingStateCheck].Status)
+		assert.Contains(t, checks[maskingStateCheck].Detail, "public.events")
+	})
+
+	t.Run("an unreviewed partition tree wider than a probe batch warns until its last partition has a row", func(t *testing.T) {
+		src, dst := newPair(ctx, t, cluster, "pre_empty_wide", usersSetup...)
+		cfg := cdcTestConfig(src, dst, "pre_empty_wide")
+		cfg.MaskingConfig.NewColumnPolicy = models.NewColumnPolicyFailClosed
+
+		streamCDC(ctx, t, cfg).stop()
+
+		partitions := 2*emptyProbeBatch + 1
+		ddl := []string{"create table wide (id int not null, bucket int not null, primary key (id, bucket)) partition by list (bucket)"}
+
+		for i := 1; i <= partitions; i++ {
+			ddl = append(ddl, fmt.Sprintf("create table wide_p%03d partition of wide for values in (%d)", i, i))
+		}
+
+		src.exec(ddl...)
+		dst.exec(ddl...)
+
+		cfg.ForceResync = true
+
+		report, checks := preflight(t, cfg)
+		assert.True(t, report.OK, "%+v", report.Checks)
+		assert.Equal(t, preflightWarn, checks[maskingStateCheck].Status)
+
+		src.exec(fmt.Sprintf("insert into wide values (1, %d)", partitions))
+
+		report, checks = preflight(t, cfg)
+		assert.False(t, report.OK, "%+v", report.Checks)
+		assert.Equal(t, preflightFail, checks[maskingStateCheck].Status)
+		assert.Contains(t, checks[maskingStateCheck].Detail, "add masking rules for them: public.wide")
+	})
+
+	t.Run("a probe error on one unreviewed table leaves the next one probed", func(t *testing.T) {
+		src, dst := newPair(ctx, t, cluster, "pre_empty_lock", usersSetup...)
+		cfg := cdcTestConfig(src, dst, "pre_empty_lock")
+		cfg.MaskingConfig.NewColumnPolicy = models.NewColumnPolicyFailClosed
+
+		streamCDC(ctx, t, cfg).stop()
+
+		ddl := []string{"create table aaa_locked (id int primary key)", "create table zzz_rows (id int primary key)"}
+		src.exec(ddl...)
+		dst.exec(ddl...)
+		src.exec("insert into zzz_rows values (1)")
+
+		locker, err := cluster.connect(ctx, t, src.dsn).Begin(ctx)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = locker.Rollback(context.Background()) })
+
+		_, err = locker.Exec(ctx, "lock table aaa_locked in access exclusive mode")
+		require.NoError(t, err)
+
+		cfg.ForceResync = true
+		report, checks := preflight(t, cfg)
+
+		assert.False(t, report.OK, "%+v", report.Checks)
+		assert.Equal(t, preflightFail, checks[maskingStateCheck].Status)
+		assert.Contains(t, checks[maskingStateCheck].Detail, "add masking rules for them: public.zzz_rows")
+		assert.NotContains(t, checks[maskingStateCheck].Detail, "public.aaa_locked")
+	})
+
 	t.Run("a column ruled at the first start warns under fail_closed once its rule is removed", func(t *testing.T) {
 		src, dst := newPair(ctx, t, cluster, "pre_unruled", usersSetup...)
 		cfg := cdcTestConfig(src, dst, "pre_unruled")

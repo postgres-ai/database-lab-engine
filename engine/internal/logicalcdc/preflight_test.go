@@ -155,6 +155,70 @@ func TestGradeStoredState(t *testing.T) {
 	}
 }
 
+func TestGradeUnreviewed(t *testing.T) {
+	items := []unreviewedItem{
+		{table: "public.users", label: "public.users.note"},
+		{table: "public.empty_audit", label: "public.empty_audit"},
+	}
+
+	t.Run("streaming warns regardless of empty tables", func(t *testing.T) {
+		chk := gradeUnreviewed(items[:1], startActionResume, nil, nil)
+
+		assert.Equal(t, preflightWarn, chk.Status)
+		assert.Contains(t, chk.Detail, "first row holds CDC: public.users.note")
+	})
+
+	t.Run("copy with all empty tables warns", func(t *testing.T) {
+		chk := gradeUnreviewed(items, startActionRecreateCopy,
+			map[string]bool{"public.users": true, "public.empty_audit": true}, nil)
+
+		assert.Equal(t, preflightWarn, chk.Status)
+		assert.Contains(t, chk.Detail, "no rows to copy so the initial copy (recreate_and_copy) skips them")
+		assert.Contains(t, chk.Detail, "public.users.note")
+	})
+
+	t.Run("copy with mixed empty and non-empty tables fails on non-empty", func(t *testing.T) {
+		chk := gradeUnreviewed(items, startActionRecreateCopy,
+			map[string]bool{"public.empty_audit": true}, nil)
+
+		assert.Equal(t, preflightFail, chk.Status)
+		assert.Contains(t, chk.Detail, "add masking rules for them: public.users.note")
+		assert.NotContains(t, chk.Detail, "public.empty_audit")
+	})
+
+	t.Run("copy with probe error fails with query error instead of masking guidance", func(t *testing.T) {
+		chk := gradeUnreviewed(items, startActionRecreateCopy,
+			map[string]bool{"public.empty_audit": true},
+			map[string]error{"public.users": errors.New("permission denied for table users")})
+
+		assert.Equal(t, preflightFail, chk.Status)
+		assert.Contains(t, chk.Detail, "could not check whether 1 unreviewed table(s) are empty")
+		assert.Contains(t, chk.Detail, "public.users: permission denied for table users")
+		assert.NotContains(t, chk.Detail, "add masking rules")
+	})
+}
+
+func TestAnyRowQuery(t *testing.T) {
+	testCases := []struct {
+		name   string
+		tables []models.TableSchema
+		want   string
+	}{
+		{name: "one table", tables: []models.TableSchema{{Schema: "public", Name: "events_p1"}},
+			want: `select exists (select 1 from only "public"."events_p1")`},
+		{name: "tables in order", tables: []models.TableSchema{{Schema: "public", Name: "a"}, {Schema: "app", Name: "b"}},
+			want: `select exists (select 1 from only "public"."a" union all select 1 from only "app"."b")`},
+		{name: "quoted identifiers", tables: []models.TableSchema{{Schema: "My Schema", Name: `we"ird`}},
+			want: `select exists (select 1 from only "My Schema"."we""ird")`},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, anyRowQuery(tc.tables))
+		})
+	}
+}
+
 func TestRenameTargetSchemaFindsTablesByName(t *testing.T) {
 	target := &models.DatabaseSchema{Tables: []models.TableSchema{
 		{Schema: "public", Name: "a", OID: 501, Columns: columnsAt(1, "id", 2, "email", 3, "note")},

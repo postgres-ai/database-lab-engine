@@ -8,9 +8,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -19,8 +21,15 @@ import (
 )
 
 const (
-	renamesCheck      = "source_renames"
-	maskingStateCheck = "target_masking_state"
+	renamesCheck          = "source_renames"
+	maskingStateCheck     = "target_masking_state"
+	emptyProbeTimeout     = 5 * time.Second
+	emptyProbeLockTimeout = "1s"
+	emptyProbeStmtTimeout = "3s"
+	emptyProbeSavepoint   = "sp_empty_probe"
+	// emptyProbeBatch is how many tables one probe statement reads: the union all of a statement nests one
+	// level per table in the parser, and thousands of them exceed the default max_stack_depth.
+	emptyProbeBatch = 100
 )
 
 // targetRecordTablesQuery tells which tables that record replication slots the target has.
@@ -240,6 +249,13 @@ func (s storedState) readSides(ctx context.Context, source, target *pgx.Conn, sy
 	return s
 }
 
+// unreviewedItem pairs a normalized state-key table name with the human-readable entry reported
+// when fail_closed detects a table or column without a masking rule, baseline entry, or dynamic rule.
+type unreviewedItem struct {
+	table string
+	label string
+}
+
 // storedStateGrade is what a start makes of the masking state stored on the target. A check without a
 // name is not reported.
 type storedStateGrade struct {
@@ -247,6 +263,10 @@ type storedStateGrade struct {
 	holds   PreflightCheck
 	// pending are the renames the target follows; only the target can tell whether it can take them.
 	pending []tableRename
+	// unreviewed lists tables/columns that hold under fail_closed so checkStoredState can check
+	// whether their source tables are currently empty when action.copies() is true.
+	unreviewed []unreviewedItem
+	engine     *masking.Engine
 }
 
 // checkStoredState fails where a start would refuse to follow what the source renamed (source_renames)
@@ -254,12 +274,18 @@ type storedStateGrade struct {
 func checkStoredState(
 	ctx context.Context, source, target *pgx.Conn, cfg ConsumerConfig, stored storedState, report *PreflightReport,
 ) {
-	grade := gradeStoredState(cfg, stored.readSides(ctx, source, target, report.SystemID))
+	in := stored.readSides(ctx, source, target, report.SystemID)
+	grade := gradeStoredState(cfg, in)
 
 	if grade.renames.Status != preflightFail && len(grade.pending) > 0 {
 		if err := checkTargetRenames(ctx, target, grade.pending); err != nil {
 			grade.renames = PreflightCheck{Name: renamesCheck, Status: preflightFail, Detail: err.Error()}
 		}
+	}
+
+	if in.action.copies() && len(grade.unreviewed) > 0 && in.source != nil && grade.engine != nil {
+		emptyTables, probeErrs := detectEmptySourceTables(ctx, source, grade.engine, in.source, grade.unreviewed)
+		grade.holds = gradeUnreviewed(grade.unreviewed, in.action, emptyTables, probeErrs)
 	}
 
 	for _, chk := range []PreflightCheck{grade.renames, grade.holds} {
@@ -314,10 +340,14 @@ func gradeStoredState(cfg ConsumerConfig, in storedState) storedStateGrade {
 	renames := restored.renames.renames
 	failClosed := cfg.MaskingConfig.EffectiveNewColumnPolicy() == models.NewColumnPolicyFailClosed
 
+	holds, unreviewed := gradeHolds(pipe, renameTargetSchema(in.target, renames), in.source, failClosed, in.action)
+
 	return storedStateGrade{
-		renames: gradeRenames(restored.renames),
-		holds:   gradeHolds(pipe, renameTargetSchema(in.target, renames), in.source, failClosed, in.action),
-		pending: renames,
+		renames:    gradeRenames(restored.renames),
+		holds:      holds,
+		pending:    renames,
+		unreviewed: unreviewed,
+		engine:     engine,
 	}
 }
 
@@ -350,40 +380,242 @@ func gradeRenames(applied appliedRenames) PreflightCheck {
 // Under fail_closed it grades what holds CDC at its first row (gradeUnreviewed).
 func gradeHolds(
 	pipe *Pipeline, target, source *models.DatabaseSchema, failClosed bool, action startAction,
-) PreflightCheck {
+) (PreflightCheck, []unreviewedItem) {
 	pipe.ApplyNewColumnPolicy(CatalogDiffFallback(target, source).NewColumns)
 
 	if pipe.IsHeld() {
-		return PreflightCheck{Name: maskingStateCheck, Status: preflightFail, Detail: heldDetail(pipe.ExportState())}
+		return PreflightCheck{Name: maskingStateCheck, Status: preflightFail, Detail: heldDetail(pipe.ExportState())}, nil
 	}
 
-	var unreviewed []string
+	var unreviewed []unreviewedItem
 	if failClosed {
 		unreviewed = pipe.unreviewedColumns(source)
 	}
 
 	if len(unreviewed) == 0 {
 		return PreflightCheck{Name: maskingStateCheck, Status: preflightPass,
-			Detail: "a start restores the stored masking state without a hold"}
+			Detail: "a start restores the stored masking state without a hold"}, nil
 	}
 
-	return gradeUnreviewed(unreviewed, action)
+	return gradeUnreviewed(unreviewed, action, nil, nil), unreviewed
 }
 
 // gradeUnreviewed grades what holds CDC at its first row under fail_closed. A start that copies comes
-// up held: the first row is a copied one, and the copy stops before it commits anything. A start that
-// streams, or one whose action is not known, comes up and holds once such a row arrives.
-func gradeUnreviewed(unreviewed []string, action startAction) PreflightCheck {
-	if action.copies() {
+// up held when any unreviewed table has rows: the first row is a copied one, and the copy stops before
+// it commits anything. Tables confirmed to have no rows to copy on the source are skipped by the copy,
+// so like a start that streams they warn that the first replicated row holds CDC. Probe errors fail
+// closed with the query error rather than misdirecting the operator to masking rules.
+func gradeUnreviewed(
+	unreviewed []unreviewedItem,
+	action startAction,
+	emptyTables map[string]bool,
+	probeErrs map[string]error,
+) PreflightCheck {
+	if !action.copies() {
+		labels := unreviewedLabels(unreviewed)
+
+		return PreflightCheck{Name: maskingStateCheck, Status: preflightWarn, Detail: fmt.Sprintf(
+			"%d table(s) or column(s) have no masking rule, baseline entry or dynamic rule, so under fail_closed their "+
+				"first row holds CDC: %s", len(labels), firstOf(labels))}
+	}
+
+	var blocking, deferred, unchecked []string
+
+	seenErrTable := make(map[string]bool)
+
+	for _, item := range unreviewed {
+		if err, hasErr := probeErrs[item.table]; hasErr && err != nil {
+			if !seenErrTable[item.table] {
+				seenErrTable[item.table] = true
+
+				unchecked = append(unchecked, fmt.Sprintf("%s: %v", item.table, err))
+			}
+
+			continue
+		}
+
+		if emptyTables[item.table] {
+			deferred = append(deferred, item.label)
+			continue
+		}
+
+		blocking = append(blocking, item.label)
+	}
+
+	if len(blocking) > 0 {
 		return PreflightCheck{Name: maskingStateCheck, Status: preflightFail, Detail: fmt.Sprintf(
 			"a start comes up held: under fail_closed the initial copy it runs (%s) holds at its first row of %d table(s) "+
 				"or column(s) without a masking rule, baseline entry or dynamic rule, and commits nothing; add masking "+
-				"rules for them: %s", action, len(unreviewed), firstOf(unreviewed))}
+				"rules for them: %s", action, len(blocking), firstOf(blocking))}
+	}
+
+	if len(unchecked) > 0 {
+		sort.Strings(unchecked)
+
+		return PreflightCheck{Name: maskingStateCheck, Status: preflightFail, Detail: fmt.Sprintf(
+			"could not check whether %d unreviewed table(s) are empty before the initial copy (%s): %s",
+			len(unchecked), action, strings.Join(unchecked[:min(len(unchecked), preflightMaxTables)], "; "))}
 	}
 
 	return PreflightCheck{Name: maskingStateCheck, Status: preflightWarn, Detail: fmt.Sprintf(
-		"%d table(s) or column(s) have no masking rule, baseline entry or dynamic rule, so under fail_closed their "+
-			"first row holds CDC: %s", len(unreviewed), firstOf(unreviewed))}
+		"%d table(s) or column(s) have no masking rule, baseline entry or dynamic rule; their source tables currently "+
+			"have no rows to copy so the initial copy (%s) skips them, and under fail_closed the first replicated row "+
+			"holds CDC: %s",
+		len(deferred), action, firstOf(deferred))}
+}
+
+func unreviewedLabels(items []unreviewedItem) []string {
+	labels := make([]string, len(items))
+	for i, item := range items {
+		labels[i] = item.label
+	}
+
+	return labels
+}
+
+// detectEmptySourceTables tells which state-key tables of unreviewed have no row on source in the concrete
+// tables the initial copy reads for them. A key the copy reads no table for is empty without a query. The
+// others are probed in one read-only transaction bounded by emptyProbeTimeout, lock_timeout and
+// statement_timeout, with one statement per emptyProbeBatch tables, so a partition tree costs a few round
+// trips rather than several per partition. Errors are returned per key, so the caller fails closed with the
+// query error.
+func detectEmptySourceTables(
+	ctx context.Context,
+	source *pgx.Conn,
+	engine *masking.Engine,
+	schema *models.DatabaseSchema,
+	unreviewed []unreviewedItem,
+) (map[string]bool, map[string]error) {
+	concrete := concreteTablesByKey(engine, schema, unreviewed)
+	empty := make(map[string]bool, len(concrete))
+	probeErrs := make(map[string]error)
+
+	var probed []string
+
+	for _, key := range slices.Sorted(maps.Keys(concrete)) {
+		if len(concrete[key]) == 0 {
+			empty[key] = true
+			continue
+		}
+
+		probed = append(probed, key)
+	}
+
+	if len(probed) == 0 {
+		return empty, probeErrs
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, emptyProbeTimeout)
+	defer cancel()
+
+	tx, err := beginEmptyProbe(probeCtx, source)
+	if err != nil {
+		for _, key := range probed {
+			probeErrs[key] = err
+		}
+
+		return empty, probeErrs
+	}
+
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	for _, key := range probed {
+		hasRows, err := probeHasRows(probeCtx, tx, concrete[key])
+		if err != nil {
+			probeErrs[key] = err
+			continue
+		}
+
+		if !hasRows {
+			empty[key] = true
+		}
+	}
+
+	return empty, probeErrs
+}
+
+// concreteTablesByKey maps every state-key table of unreviewed to the tables the initial copy reads for it:
+// not partitioned, not excluded, and with a writable column. A key the copy reads no table for maps to nil.
+func concreteTablesByKey(
+	engine *masking.Engine, schema *models.DatabaseSchema, unreviewed []unreviewedItem,
+) map[string][]models.TableSchema {
+	concrete := make(map[string][]models.TableSchema, len(unreviewed))
+	for _, item := range unreviewed {
+		concrete[item.table] = nil
+	}
+
+	for _, tbl := range schema.Tables {
+		qn := tbl.QualifiedName()
+		if tbl.IsPartitioned || engine.IsTableExcluded(qn) ||
+			len(filterWritableColumns(engine.FilterActiveColumns(qn, tbl.Columns))) == 0 {
+			continue
+		}
+
+		key := engine.ResolveRootTable(qn)
+		if tables, needed := concrete[key]; needed {
+			concrete[key] = append(tables, tbl)
+		}
+	}
+
+	return concrete
+}
+
+// beginEmptyProbe begins the read-only transaction of the probe and sets its lock and statement timeouts.
+func beginEmptyProbe(ctx context.Context, source *pgx.Conn) (pgx.Tx, error) {
+	tx, err := source.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+
+	timeouts := fmt.Sprintf("set local lock_timeout = '%s'; set local statement_timeout = '%s'",
+		emptyProbeLockTimeout, emptyProbeStmtTimeout)
+
+	if _, err := tx.Exec(ctx, timeouts); err != nil {
+		_ = tx.Rollback(context.Background())
+
+		return nil, err
+	}
+
+	return tx, nil
+}
+
+// probeHasRows reports whether any of tables has a row. Each statement reads up to emptyProbeBatch tables
+// in order and stops at the first row. The statements run under one savepoint, so an error leaves the
+// transaction usable for the next key, and its release keeps the probe of every key at one subtransaction.
+func probeHasRows(ctx context.Context, tx pgx.Tx, tables []models.TableSchema) (bool, error) {
+	if _, err := tx.Exec(ctx, "savepoint "+emptyProbeSavepoint); err != nil {
+		return false, err
+	}
+
+	for batch := range slices.Chunk(tables, emptyProbeBatch) {
+		var hasRows bool
+
+		if err := tx.QueryRow(ctx, anyRowQuery(batch)).Scan(&hasRows); err != nil {
+			_, _ = tx.Exec(ctx, "rollback to savepoint "+emptyProbeSavepoint)
+
+			return false, err
+		}
+
+		if hasRows {
+			_, _ = tx.Exec(ctx, "release savepoint "+emptyProbeSavepoint)
+
+			return true, nil
+		}
+	}
+
+	_, _ = tx.Exec(ctx, "release savepoint "+emptyProbeSavepoint)
+
+	return false, nil
+}
+
+// anyRowQuery returns a statement that tells whether any of tables, each read without its children, has a row.
+func anyRowQuery(tables []models.TableSchema) string {
+	reads := make([]string, len(tables))
+	for i, tbl := range tables {
+		reads[i] = "select 1 from only " + quoteQualifiedTable(tbl.Schema, tbl.Name)
+	}
+
+	return "select exists (" + strings.Join(reads, " union all ") + ")"
 }
 
 func heldDetail(state PipelineStateSnapshot) string {
@@ -479,11 +711,11 @@ func checkTargetRenames(ctx context.Context, target *pgx.Conn, renames []tableRe
 // of schema the masking state has no baseline entry for, and every column of the others without a
 // configured rule, baseline entry or dynamic rule. Excluded tables, partitions, which take the state of
 // their root, and generated columns, which no copied or streamed row carries, are left out.
-func (p *Pipeline) unreviewedColumns(schema *models.DatabaseSchema) []string {
+func (p *Pipeline) unreviewedColumns(schema *models.DatabaseSchema) []unreviewedItem {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	var out []string
+	var out []unreviewedItem
 
 	for _, tbl := range schema.Tables {
 		key, isKey := p.stateKeyOf(tbl)
@@ -493,7 +725,10 @@ func (p *Pipeline) unreviewedColumns(schema *models.DatabaseSchema) []string {
 
 		known, tableKnown := p.knownColumns[key]
 		if !tableKnown {
-			out = append(out, key+" (a table the masking state does not know)")
+			out = append(out, unreviewedItem{
+				table: key,
+				label: key + " (a table the masking state does not know)",
+			})
 
 			continue
 		}
@@ -508,12 +743,17 @@ func (p *Pipeline) unreviewedColumns(schema *models.DatabaseSchema) []string {
 			_, dynamic := p.dynamicRules[key][name]
 
 			if !ruled && !dynamic && !known[name] {
-				out = append(out, key+"."+name)
+				out = append(out, unreviewedItem{
+					table: key,
+					label: key + "." + name,
+				})
 			}
 		}
 	}
 
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].label < out[j].label
+	})
 
 	return out
 }
