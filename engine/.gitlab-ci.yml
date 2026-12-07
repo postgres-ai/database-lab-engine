@@ -140,6 +140,7 @@ build-binary-alpine:
     - cd engine
     - make build
 
+# MR pipelines keep the CLI binaries as job artifacts and read no release credentials.
 build-binary-client-dev:
   <<: *only_feature
   stage: build-binary
@@ -150,30 +151,6 @@ build-binary-client-dev:
     - cd engine
     - make build-client
 
-build-binary-client-branch:
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH == $CI_PROJECT_PATH'
-      changes:
-        - engine/**/*
-  stage: build-binary
-  artifacts:
-    paths:
-      - engine/bin
-  script:
-    - cd engine
-    - make build-client
-
-    # Install google-cloud-cli.
-    - curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg
-    - echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] http://packages.cloud.google.com/apt cloud-sdk main" | tee -a /etc/apt/sources.list.d/google-cloud-sdk.list
-    - apt-get update && apt-get install -y google-cloud-cli
-
-    # Authenticate.
-    - GCP_KEY_FILE=$(mktemp) && trap "rm -f \"$GCP_KEY_FILE\"" EXIT && printf '%s' "${GCP_SERVICE_KEY}" > "$GCP_KEY_FILE" && gcloud auth activate-service-account --key-file="$GCP_KEY_FILE" && rm -f "$GCP_KEY_FILE"
-
-    # Upload artifacts using MR IID to prevent cross-branch overwrites.
-    - gsutil -m cp -r bin/cli/* gs://database-lab-cli/mr-${CI_MERGE_REQUEST_IID}/
-
 build-binary-client-master:
   <<: *only_master
   stage: build-binary
@@ -181,6 +158,7 @@ build-binary-client-master:
     paths:
       - engine/bin
   script:
+    - 'if [ -z "${GCP_SERVICE_KEY:-}" ]; then echo "ERROR: GCP_SERVICE_KEY is empty (branch must be protected)"; exit 1; fi'
     - cd engine
     - make build-client
 
@@ -655,6 +633,7 @@ build-image-swagger-release:
 .gcs_cli_upload: &gcs_cli_upload
   stage: publish
   script:
+    - 'if [ -z "${GCP_SERVICE_KEY:-}" ]; then echo "ERROR: GCP_SERVICE_KEY is empty (tag must be protected)"; exit 1; fi'
     # Install google-cloud-cli.
     - curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg
     - echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] http://packages.cloud.google.com/apt cloud-sdk main" | tee -a /etc/apt/sources.list.d/google-cloud-sdk.list
