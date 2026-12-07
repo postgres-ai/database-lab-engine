@@ -2,12 +2,14 @@ package models
 
 // ConnectionTest defines a connection test model.
 type ConnectionTest struct {
-	Host     string   `json:"host"`
-	Port     string   `json:"port"`
-	DBName   string   `json:"dbname"`
-	Username string   `json:"username"`
-	Password string   `json:"password"`
-	DBList   []string `json:"db_list"`
+	Host        string   `json:"host"`
+	Port        string   `json:"port"`
+	DBName      string   `json:"dbname"`
+	Username    string   `json:"username"`
+	Password    string   `json:"password"`
+	SSLMode     string   `json:"sslmode"`
+	SSLRootCert string   `json:"sslrootcert"`
+	DBList      []string `json:"db_list"`
 }
 
 // ConfigProjection is a projection of the configuration.

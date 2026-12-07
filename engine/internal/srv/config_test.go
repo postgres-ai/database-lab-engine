@@ -2,13 +2,19 @@ package srv
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,8 +22,11 @@ import (
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval"
+	retrievalConfig "gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/config"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/logical"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/telemetry"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/config/global"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/projection"
 	yamlUtils "gitlab.com/postgres-ai/database-lab/v3/pkg/util/yaml"
@@ -893,4 +902,177 @@ func TestRestoreMaskedEnvs(t *testing.T) {
 		assert.Equal(t, envs, proj.PhysicalEnvs)
 		require.NoError(t, restoreMaskedEnvs(&models.ConfigProjection{}, node))
 	})
+}
+
+func isolateLibpqEnv(t *testing.T) {
+	t.Helper()
+
+	for _, env := range []string{"PGPASSWORD", "PGSSLMODE", "PGSSLROOTCERT", "PGSERVICE", "PGHOST"} {
+		t.Setenv(env, "")
+	}
+}
+
+func TestTestDBSource_ValidatesEffectiveSourceTLS(t *testing.T) {
+	isolateLibpqEnv(t)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = ln.Close() })
+
+	accepted := make(chan struct{}, 16)
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+
+			accepted <- struct{}{}
+			_ = conn.Close()
+		}
+	}()
+
+	request := `{"host":"127.0.0.1","port":"` + strconv.Itoa(ln.Addr().(*net.TCPAddr).Port) + `","username":"app","password":"p"`
+
+	tests := []struct {
+		name   string
+		source map[string]interface{}
+		body   string
+		want   string
+	}{
+		{name: "verify-full without sslrootcert", source: map[string]interface{}{}, body: request + `,"sslmode":"verify-full"}`,
+			want: "sslmode verify-full requires sslrootcert"},
+		{name: "sslrootcert system in the request", source: map[string]interface{}{}, body: request + `,"sslmode":"verify-full","sslrootcert":"system"}`,
+			want: `sslrootcert \"system\" is not supported`},
+		{name: "configured verify-full without sslrootcert", body: request + `}`,
+			source: map[string]interface{}{"connection": map[string]interface{}{"sslmode": "verify-full"}}, want: "requires sslrootcert"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newProbeTestServer(t, false)
+			srv.Retrieval = &retrieval.Retrieval{}
+			srv.Retrieval.Reload(context.Background(), &retrievalConfig.Config{
+				Jobs: []string{logical.DumpJobType},
+				JobsSpec: map[string]retrievalConfig.JobSpec{logical.DumpJobType: {Options: map[string]interface{}{
+					"source": tc.source,
+				}}},
+			}, global.Config{})
+			srv.Retrieval.State.SetMode(models.Logical)
+
+			req := httptest.NewRequest(http.MethodPost, "/admin/test-db-source", strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+
+			srv.testDBSource(rec, req)
+
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+			assert.Contains(t, rec.Body.String(), tc.want)
+
+			select {
+			case <-accepted:
+				t.Fatal("the source check connected before the validation")
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
+	}
+}
+
+func TestTestDBSource_UsesConfiguredSourceTLS(t *testing.T) {
+	isolateLibpqEnv(t)
+
+	const request = `{"host":"127.0.0.1","port":"1","username":"app","password":"p"`
+
+	tlsPort, caFile := startWrongNameTLSSource(t)
+
+	verifyFull := map[string]interface{}{"connection": map[string]interface{}{
+		"sslmode": "verify-full", "sslrootcert": "/nonexistent/configured-ca.pem"}}
+	connString := map[string]interface{}{"connectionString": "host=db.example.com sslmode=verify-full sslrootcert=/nonexistent/string-ca.pem"}
+
+	tests := []struct {
+		name    string
+		source  map[string]interface{}
+		body    string
+		want    string
+		wantNot string
+	}{
+		{name: "request without tls fields uses the configured source", source: verifyFull, body: request + `}`,
+			want: "/nonexistent/configured-ca.pem"},
+		{name: "request tls fields win", source: verifyFull, body: request + `,"sslmode":"disable","sslrootcert":"` + caFile + `"}`,
+			want: "refused", wantNot: "configured-ca.pem"},
+		{name: "request with only sslmode keeps the configured sslrootcert", source: verifyFull,
+			body: request + `,"sslmode":"verify-ca"}`, want: "/nonexistent/configured-ca.pem"},
+		{name: "request with only sslrootcert keeps the configured sslmode", source: verifyFull,
+			body: `{"host":"localhost","port":"` + tlsPort + `","username":"app","password":"p","sslrootcert":"` + caFile + `"}`,
+			want: "not localhost"},
+		{name: "connectionString source is used as on master", source: connString, body: request + `}`, wantNot: "string-ca.pem"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newProbeTestServer(t, false)
+			srv.Retrieval = &retrieval.Retrieval{}
+			srv.Retrieval.Reload(context.Background(), &retrievalConfig.Config{
+				Jobs: []string{logical.DumpJobType},
+				JobsSpec: map[string]retrievalConfig.JobSpec{logical.DumpJobType: {Options: map[string]interface{}{
+					"source": tc.source,
+				}}},
+			}, global.Config{})
+			srv.Retrieval.State.SetMode(models.Logical)
+
+			req := httptest.NewRequest(http.MethodPost, "/admin/test-db-source", strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+
+			srv.testDBSource(rec, req)
+
+			if tc.want != "" {
+				assert.Contains(t, rec.Body.String(), tc.want)
+			}
+
+			if tc.wantNot != "" {
+				assert.NotContains(t, rec.Body.String(), tc.wantNot)
+			}
+		})
+	}
+}
+
+// startWrongNameTLSSource starts a source that answers the postgres SSLRequest with a certificate for 127.0.0.1 and
+// example.com, not for localhost. It returns the port and a CA file that trusts the certificate.
+func startWrongNameTLSSource(t *testing.T) (port, caFile string) {
+	t.Helper()
+
+	certSrv := httptest.NewTLSServer(http.NotFoundHandler())
+	cert := certSrv.TLS.Certificates[0]
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certSrv.Certificate().Raw})
+	certSrv.Close()
+
+	caFile = filepath.Join(t.TempDir(), "ca.pem")
+	require.NoError(t, os.WriteFile(caFile, caPEM, 0o600))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+			if _, err := io.ReadFull(conn, make([]byte, 8)); err == nil {
+				if _, err := conn.Write([]byte("S")); err == nil {
+					_ = tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}).Handshake()
+				}
+			}
+
+			_ = conn.Close()
+		}
+	}()
+
+	return strconv.Itoa(ln.Addr().(*net.TCPAddr).Port), caFile
 }

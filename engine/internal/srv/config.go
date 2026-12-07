@@ -15,6 +15,7 @@ import (
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/logical"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/physical"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools/db"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/probe"
@@ -125,6 +126,16 @@ func (s *Server) testDBSource(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := connectionPassword(&connection); err != nil {
+		api.SendBadRequestError(w, r, err.Error())
+		return
+	}
+
+	if err := s.configuredSourceTLS(&connection); err != nil {
+		api.SendBadRequestError(w, r, err.Error())
+		return
+	}
+
+	if err := logical.ValidateSourceTLS(connection.SSLMode, connection.SSLRootCert); err != nil {
 		api.SendBadRequestError(w, r, err.Error())
 		return
 	}
@@ -369,6 +380,37 @@ func validateSourceConnectionString(connStr *string) error {
 	default:
 		return errors.New("invalid source connection string")
 	}
+}
+
+// configuredSourceTLS takes each of sslmode and sslrootcert that the request does not set from the configured source,
+// so that the check does not connect with weaker settings than the retrieval job.
+func (s *Server) configuredSourceTLS(connection *models.ConnectionTest) error {
+	if connection.SSLMode != "" && connection.SSLRootCert != "" {
+		return nil
+	}
+
+	var dumpOptions logical.DumpOptions
+
+	err := s.Retrieval.JobConfig(logical.DumpJobType, &dumpOptions)
+	if errors.Is(err, retrieval.ErrStageNotFound) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("failed to read the source configuration: %w", err)
+	}
+
+	sslMode, sslRootCert := logical.ConfiguredSourceTLS(dumpOptions)
+
+	if connection.SSLMode == "" {
+		connection.SSLMode = sslMode
+	}
+
+	if connection.SSLRootCert == "" {
+		connection.SSLRootCert = sslRootCert
+	}
+
+	return nil
 }
 
 func connectionPassword(connection *models.ConnectionTest) error {
