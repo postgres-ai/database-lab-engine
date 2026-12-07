@@ -184,8 +184,7 @@ build-binary-alpine:
     # Run by engine/test/13.zfscmd_client.sh on the dle-e2e runners, the only ones with ZFS.
     - make build-zfscmd-test
 
-# MR pipelines build CLI binaries as GitLab job artifacts only — no GCS upload or release
-# credentials (#831).
+# MR pipelines keep the CLI binaries as job artifacts and read no release credentials.
 build-binary-client-dev:
   <<: *only_feature
   stage: build-binary

@@ -5,6 +5,17 @@ set -euo pipefail
 docker_file=${DOCKER_FILE:-""}
 tags=${TAGS:-""}
 
+# The dev image is tagged with the ref slug, so an unprotected ref slugged "master" or "latest"
+# would overwrite the tags protected pipelines own.
+if [ "${CI_COMMIT_REF_PROTECTED:-false}" != "true" ]; then
+  case "${CI_COMMIT_REF_SLUG:-}" in
+    master|latest)
+      echo "ERROR: refusing to push images from unprotected ref '${CI_COMMIT_REF_NAME:-unknown}'" >&2
+      exit 1
+      ;;
+  esac
+fi
+
 registry_user=${REGISTRY_USER:-"${CI_REGISTRY_USER}"}
 registry_password=${REGISTRY_PASSWORD:-"${CI_REGISTRY_PASSWORD}"}
 registry=${REGISTRY:-"${CI_REGISTRY}"}
