@@ -7,11 +7,13 @@ package db
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/mod/semver"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
@@ -95,6 +97,60 @@ func ConnectionString(host, port, username, dbname, password string) string {
 		EscapeLibpqValue(username),
 		EscapeLibpqValue(dbname),
 		EscapeLibpqValue(password))
+}
+
+// ConnInfo builds a password-free libpq connection string. Every value is quoted, so a value with spaces or "="
+// stays one literal value. Empty values are left out, so that libpq and pgx use their defaults for them.
+func ConnInfo(host, port, user, dbname, sslMode, sslRootCert string) string {
+	var parts []string
+
+	for _, setting := range [][2]string{{"host", host}, {"port", port}, {"user", user}, {"dbname", dbname},
+		{"sslmode", sslMode}, {"sslrootcert", sslRootCert}} {
+		if setting[1] != "" {
+			parts = append(parts, setting[0]+"='"+EscapeLibpqValue(setting[1])+"'")
+		}
+	}
+
+	return strings.Join(parts, " ")
+}
+
+// ParseConfig parses a password-free connInfo and sets the password afterwards, so that a parse error cannot
+// contain the password. The explicit empty password keeps PGPASSWORD of the engine out of the connection, and lets
+// pgx take the password from the password file when password is empty.
+func ParseConfig(connInfo, password string) (*pgx.ConnConfig, error) {
+	cfg, err := pgx.ParseConfig(connInfo + " password=''")
+	if err != nil {
+		return nil, err
+	}
+
+	if password != "" {
+		cfg.Password = password
+	}
+
+	return cfg, nil
+}
+
+// TLSVerified reports whether every connection attempt that cfg describes verifies the certificate
+// chain of the server.
+func TLSVerified(cfg *pgconn.Config) bool {
+	if !tlsConfigVerified(cfg.TLSConfig) {
+		return false
+	}
+
+	for _, fallback := range cfg.Fallbacks {
+		if !tlsConfigVerified(fallback.TLSConfig) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// tlsConfigVerified reports whether c checks the certificate chain: pgx sets InsecureSkipVerify for every sslmode
+// below verify-full and adds VerifyPeerCertificate only when it checks the chain itself (verify-ca, and require with
+// sslrootcert).
+func tlsConfigVerified(c *tls.Config) bool {
+	return c != nil && (!c.InsecureSkipVerify || c.VerifyPeerCertificate != nil)
 }
 
 // GetDatabaseListQuery provides the query to get the list of databases available for user.
@@ -328,9 +384,13 @@ func buildErrorMessage(errors map[string]string) string {
 }
 
 func checkConnection(ctx context.Context, conf *models.ConnectionTest, dbName string) (*pgx.Conn, *models.TestConnection) {
-	connStr := ConnectionString(conf.Host, conf.Port, conf.Username, dbName, conf.Password)
+	var conn *pgx.Conn
 
-	conn, err := pgx.Connect(ctx, connStr)
+	cfg, err := ParseConfig(ConnInfo(conf.Host, conf.Port, conf.Username, dbName, conf.SSLMode, conf.SSLRootCert), conf.Password)
+	if err == nil {
+		conn, err = pgx.ConnectConfig(ctx, cfg)
+	}
+
 	if err != nil {
 		log.Dbg("failed to test database connection:", err)
 

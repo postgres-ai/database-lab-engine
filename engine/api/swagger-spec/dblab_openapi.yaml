@@ -2742,6 +2742,12 @@ components:
           type: string
         password:
           type: string
+        sslmode:
+          type: string
+          description: libpq sslmode for the source connection, for example verify-full. If not set, the value of source.connection of the configured logical source applies; not for a source with connectionString or RDS IAM.
+        sslrootcert:
+          type: string
+          description: Path to the CA file that verifies the source certificate. If not set, the same rule as for sslmode applies.
         db_list:
           type: array
           items:
