@@ -584,7 +584,8 @@ func TestSetupConnectionOptions_WarnsOncePerUnverifiedSource(t *testing.T) {
 		{name: "connection string with sslmode in a value", wantFix: stringFix,
 			connStr: `host=db.example.com sslmode=require sslrootcert=` + caFile + ` application_name=a\ sslmode=verify-full`},
 		{name: "connection string with a uri fragment", wantFix: stringFix,
-			connStr: "postgres://alice@db.example.com:5433/shop?sslmode=verify-full&sslrootcert=" + caFile + "#&sslmode=disable"},
+			connStr: "postgres://alice@db.example.com:5433/shop?sslmode=verify-full&sslrootcert=" + caFile +
+				"&application_name=a#&sslmode=disable"},
 		{name: "connection string with requiressl", wantFix: stringFix,
 			connStr: "host=db.example.com sslmode=verify-full sslrootcert=" + caFile + " requiressl=1"},
 		{name: "connection string with a raw space in a uri", wantFix: stringFix,

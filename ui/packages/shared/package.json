@@ -54,7 +54,7 @@
     "@testing-library/jest-dom": "^6",
     "@testing-library/react": "^12",
     "eslint": "^9.27.0",
-    "glob": "^11.1.0",
+    "glob": "^14.0.7",
     "globals": "^16.2.0",
     "happy-dom": "^21.0.4",
     "vite-tsconfig-paths": "^5.1.4",
