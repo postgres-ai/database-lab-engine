@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -846,7 +845,7 @@ rules:
 	assert.Len(t, s, MaxTransformStringLength)
 }
 
-func TestSecurity_H3_DenseCyclicFKGraphCompletesFast(t *testing.T) {
+func TestSecurity_H3_DenseCyclicFKGraphStaysWithinBudgets(t *testing.T) {
 	const numTables = 14
 	tables := make([]models.TableSchema, 0, numTables)
 
@@ -888,14 +887,11 @@ func TestSecurity_H3_DenseCyclicFKGraphCompletesFast(t *testing.T) {
 		FKClosure:  true,
 	}
 
-	start := time.Now()
 	plan, err := BuildSubsetPlan(subCfg, schema, nil)
-	elapsed := time.Since(start)
 
-	require.NoError(t, err)
+	require.NoError(t, err, "copying visited per branch walks every simple path and exceeds MaxSubsetVisitSteps on this graph")
 	assert.True(t, plan.HasCycle)
 	assert.Len(t, plan.ExtractQueries, numTables)
-	assert.Less(t, elapsed, 50*time.Millisecond, "dense 14-table cyclic FK graph must complete in <50ms, took %v", elapsed)
 
 	totalSQL := 0
 	for _, q := range plan.ExtractQueries {
