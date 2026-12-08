@@ -5,9 +5,11 @@
 package api
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,6 +62,37 @@ func TestNewServer_ReadTimeoutClosesASilentClient(t *testing.T) {
 
 	_, err = conn.Read(make([]byte, 1))
 	assert.ErrorIs(t, err, io.EOF, "a client that never sends its request line is dropped")
+}
+
+func TestNewServer_ReadTimeoutKeepsTheContextOfAWaitingHandler(t *testing.T) {
+	const timeout = 200 * time.Millisecond
+
+	ctxErr := make(chan error, 1)
+
+	waiting := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+
+		// wait past the read timeout, as a handler that waits for a new clone does
+		time.Sleep(3 * timeout)
+
+		ctxErr <- r.Context().Err()
+
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	addr := serveWithShortTimeouts(t, waiting, timeout)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://"+addr.String()+"/joe/sessions",
+		strings.NewReader(`{"branch":"main"}`))
+	require.NoError(t, err)
+
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+
+	defer resp.Body.Close()
+
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+	assert.NoError(t, <-ctxErr, "the server clears the read deadline once the body is read, so the request context stays live")
 }
 
 func TestNewServer_ReadTimeoutDoesNotCutAHijackedWebsocket(t *testing.T) {

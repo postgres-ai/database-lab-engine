@@ -13,6 +13,12 @@ set -euxo pipefail
 # - E1: embedded Joe (/joe/sessions, /joe/explain, /joe/exec, /joe/format; a statement cancelled by Postgres at
 #       server.joe.statementTimeout, set to 5s here)
 # - AuthZ: restricted clone returns HTTP 403 on /joe/explain and /verify-migration
+# - E6: with platform.bindClonesToUser on, a clone and a Joe session created under a forwarded identity answer
+#       HTTP 403 to another forwarded identity, and stay open to their owner and to the bare shared token; the
+#       session survives a SIGKILL of dblab-server with its owner and clone, and goes away with its clone; a
+#       session switched to branch b2 explains on a new clone of b2, a SIGKILL mid-switch leaves it on that clone
+#       with no clone behind, a session clone no session holds after a restart is destroyed, and deleting the
+#       session deletes the clone the engine created for it
 # - Failure injection: SIGKILL dblab-server mid-rewind (gated on the pending-rewind marker) and
 #   while a checkpoint create request is racing the kill, restart, and verify the clone is never
 #   FATAL and opens via the same DSN with consistent data. A checkpoint create is one atomic
@@ -148,6 +154,7 @@ cp "${DIR}/../configs/config.example.logical_generic.yml" "${configDir}/server.y
 yq eval -i '
   .global.debug = true |
   .platform.enableTelemetry = false |
+  .platform.bindClonesToUser = true |
   .embeddedUI.enabled = false |
   .server.port = env(DLE_SERVER_PORT) |
   .server.verificationToken = "${DBLAB_VERIFICATION_TOKEN}" |
@@ -244,6 +251,13 @@ wait_engine_ok() {
   return 1
 }
 
+# seconds_to_ms turns curl's %{time_total} into whole milliseconds. Durations come from curl, which reads a monotonic
+# clock: the difference of two `date` readings is not one, since the CI host's wall clock is stepped by up to a second
+# while a job runs.
+seconds_to_ms() {
+  LC_ALL=C awk -v seconds="$1" 'BEGIN { printf "%d", seconds * 1000 }'
+}
+
 ### Step 4. Create unrestricted clone and wait for OK
 curl -fsS -X POST \
   -H "Verification-Token: ${VERIFICATION_TOKEN}" \
@@ -285,13 +299,11 @@ LEAKED_DIFF_ZFS=$(printf '%s\n' "${ZFS_DATASETS}" | grep -c 'diff-cp-' || true)
 test "${LEAKED_DIFF_ZFS}" -eq 0
 
 ### Step 7. G1 — Rewind to base_cp, assert latency bound, DSN stability, and restored data
-REWIND_START_MS=$(date +%s%3N)
-curl -fsS -X POST \
+REWIND_TIME=$(curl -fsS -o /dev/null -w '%{time_total}' -X POST \
   -H "Verification-Token: ${VERIFICATION_TOKEN}" \
   -H "Content-Type: application/json" \
-  "${BASE_URL}/clone/${CLONE_ID}/checkpoint/base_cp/rewind" > /dev/null
-REWIND_END_MS=$(date +%s%3N)
-REWIND_MS=$((REWIND_END_MS - REWIND_START_MS))
+  "${BASE_URL}/clone/${CLONE_ID}/checkpoint/base_cp/rewind")
+REWIND_MS=$(seconds_to_ms "${REWIND_TIME}")
 echo "V5_SLICE1_REWIND_MS=${REWIND_MS}"
 test "${REWIND_MS}" -lt 5000
 
@@ -451,13 +463,13 @@ echo "${JOE_EXEC}" | jq -e '.status == "ok"' > /dev/null
 
 # server.joe.statementTimeout is 5s in this config, so Postgres cancels a 30 s statement after about 5 s. The message
 # says "statement timeout": a cancel by the engine's context deadline would say "user request" and come 10 s later.
-JOE_TIMEOUT_START=$(date +%s%3N)
-JOE_TIMEOUT_HTTP=$(curl -s -o /tmp/v5_joe_timeout.json -w '%{http_code}' -X POST \
+JOE_TIMEOUT_RESULT=$(curl -s -o /tmp/v5_joe_timeout.json -w '%{http_code} %{time_total}' -X POST \
   -H "Verification-Token: ${VERIFICATION_TOKEN}" \
   -H "Content-Type: application/json" \
   -d "{\"session_id\":\"${JOE_SESS_ID}\",\"clone_id\":\"${CLONE_ID}\",\"query\":\"select pg_sleep(30)\"}" \
   "${BASE_URL}/joe/exec")
-JOE_TIMEOUT_MS=$(( $(date +%s%3N) - JOE_TIMEOUT_START ))
+JOE_TIMEOUT_HTTP=${JOE_TIMEOUT_RESULT%% *}
+JOE_TIMEOUT_MS=$(seconds_to_ms "${JOE_TIMEOUT_RESULT##* }")
 if [[ "${JOE_TIMEOUT_HTTP}" -ne 400 ]]; then
   cat /tmp/v5_joe_timeout.json >&2
   exit 1
@@ -501,7 +513,221 @@ test "${RESTR_VERIFY_HTTP}" -eq 403
 
 curl -fsS -X DELETE -H "Verification-Token: ${VERIFICATION_TOKEN}" "${BASE_URL}/clone/${RESTRICTED_CLONE_ID}" > /dev/null
 
-### Step 11. Failure injection — SIGKILL mid-rewind and SIGKILL racing a checkpoint create, verify recovery on same DSN
+### Step 11. E6 — Per-user isolation. A forwarded identity (shared token plus X-Forwarded-User-Email) owns what it
+### creates; another identity gets 403, and the bare shared token acts as engine admin. Joe sessions survive an
+### engine crash and are removed with their clone. A branch switch gives the session a new clone of the branch.
+E6_ALICE="alice@example.com"
+E6_BOB="bob@example.com"
+E6_CLONE_ID="v5-e6-alice-clone"
+
+# e6_http_code METHOD PATH IDENTITY [BODY] prints the HTTP status; an empty IDENTITY sends the bare shared token.
+e6_http_code() {
+  local method="$1" path="$2" identity="$3" body="${4:-}"
+  local args=(-s -o /tmp/v5_e6_response.json -w '%{http_code}' -X "${method}" -H "Verification-Token: ${VERIFICATION_TOKEN}")
+
+  if [[ -n "${identity}" ]]; then
+    args+=(-H "X-Forwarded-User-Email: ${identity}")
+  fi
+
+  if [[ -n "${body}" ]]; then
+    args+=(-H "Content-Type: application/json" -d "${body}")
+  fi
+
+  curl "${args[@]}" "${BASE_URL}${path}"
+}
+
+expect_e6_status() {
+  local want="$1" got
+  shift
+  got=$(e6_http_code "$@")
+  if [[ "${got}" != "${want}" ]]; then
+    echo "ERROR: E6 $1 $2 as '${3}' returned ${got}, want ${want}" >&2
+    cat /tmp/v5_e6_response.json >&2 || true
+    exit 1
+  fi
+}
+
+expect_e6_status 201 POST /clone "${E6_ALICE}" \
+  "{\"id\":\"${E6_CLONE_ID}\",\"db\":{\"username\":\"${CLONE_USER}\",\"password\":\"${CLONE_PASS}\"}}"
+wait_clone_ok "${E6_CLONE_ID}" | jq -e --arg owner "${E6_ALICE}" '.db.ownerUser == $owner' > /dev/null
+
+expect_e6_status 201 POST /joe/sessions "${E6_ALICE}" "{\"clone_id\":\"${E6_CLONE_ID}\"}"
+E6_SESS_ID=$(jq -er --arg owner "${E6_ALICE}" 'select(.user == $owner) | .id' /tmp/v5_e6_response.json)
+E6_EXPLAIN_BODY="{\"session_id\":\"${E6_SESS_ID}\",\"query\":\"select count(*) from public.orders\"}"
+expect_e6_status 200 POST /joe/explain "${E6_ALICE}" "${E6_EXPLAIN_BODY}"
+
+expect_e6_status 403 GET "/clone/${E6_CLONE_ID}" "${E6_BOB}"
+expect_e6_status 403 PATCH "/clone/${E6_CLONE_ID}" "${E6_BOB}" '{"protected":false}'
+expect_e6_status 403 POST "/clone/${E6_CLONE_ID}/reset" "${E6_BOB}" '{"latest":true}'
+expect_e6_status 403 DELETE "/clone/${E6_CLONE_ID}" "${E6_BOB}"
+expect_e6_status 403 POST /joe/explain "${E6_BOB}" "{\"clone_id\":\"${E6_CLONE_ID}\",\"query\":\"select 1\"}"
+expect_e6_status 403 GET "/joe/sessions/${E6_SESS_ID}" "${E6_BOB}"
+expect_e6_status 403 POST /joe/explain "${E6_BOB}" "${E6_EXPLAIN_BODY}"
+expect_e6_status 403 GET "/joe/history?session_id=${E6_SESS_ID}" "${E6_BOB}"
+expect_e6_status 200 GET /joe/sessions "${E6_BOB}"
+jq -e --arg id "${E6_SESS_ID}" 'all(.[]; .id != $id)' /tmp/v5_e6_response.json > /dev/null
+
+expect_e6_status 200 GET "/clone/${E6_CLONE_ID}" "${E6_ALICE}"
+expect_e6_status 200 GET "/clone/${E6_CLONE_ID}" ""
+expect_e6_status 200 GET "/joe/sessions/${E6_SESS_ID}" ""
+
+expect_e6_status 201 POST /joe/sessions "${E6_ALICE}" "{\"clone_id\":\"${E6_CLONE_ID}\"}"
+E6_DELETED_SESS_ID=$(jq -er '.id' /tmp/v5_e6_response.json)
+expect_e6_status 204 DELETE "/joe/sessions/${E6_DELETED_SESS_ID}" "${E6_ALICE}"
+
+# SIGKILL skips the graceful shutdown, so only what the engine wrote at each session change can bring it back.
+sudo docker kill "${DLE_SERVER_NAME}"
+sudo docker start "${DLE_SERVER_NAME}"
+start_log_follower
+wait_engine_ok
+wait_clone_ok "${E6_CLONE_ID}" > /dev/null
+
+expect_e6_status 200 GET "/joe/sessions/${E6_SESS_ID}" "${E6_ALICE}"
+jq -e --arg owner "${E6_ALICE}" --arg clone "${E6_CLONE_ID}" '.user == $owner and .clone_id == $clone' \
+  /tmp/v5_e6_response.json > /dev/null
+expect_e6_status 200 POST /joe/explain "${E6_ALICE}" "${E6_EXPLAIN_BODY}"
+expect_e6_status 403 GET "/joe/sessions/${E6_SESS_ID}" "${E6_BOB}"
+expect_e6_status 404 GET "/joe/sessions/${E6_DELETED_SESS_ID}" "${E6_ALICE}"
+
+expect_e6_status 200 DELETE "/clone/${E6_CLONE_ID}" "${E6_ALICE}"
+E6_SESS_CODE=""
+for _ in {1..60}; do
+  E6_SESS_CODE=$(e6_http_code GET "/joe/sessions/${E6_SESS_ID}" "${E6_ALICE}")
+  if [[ "${E6_SESS_CODE}" == "404" ]]; then
+    break
+  fi
+  sleep 1
+done
+if [[ "${E6_SESS_CODE}" != "404" ]]; then
+  echo "ERROR: Joe session ${E6_SESS_ID} still answers ${E6_SESS_CODE} after its clone was destroyed" >&2
+  exit 1
+fi
+
+# wait_clone_gone CLONE_ID waits until /clones answers without the clone; a failed request is not an answer.
+wait_clone_gone() {
+  local clones
+  for _ in {1..60}; do
+    if clones=$(curl -fsS -H "Verification-Token: ${VERIFICATION_TOKEN}" "${BASE_URL}/clones") \
+      && jq -e --arg id "$1" 'all(.[]; .id != $id)' <<< "${clones}" > /dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "ERROR: clone $1 is still listed" >&2
+  return 1
+}
+
+# expect_no_dataset CLONE_ID fails when a dataset of the clone is still in the pool after 30 seconds: the
+# engine drops a clone from /clones before it destroys the dataset.
+expect_no_dataset() {
+  local datasets
+  for _ in {1..30}; do
+    datasets=$(sudo zfs list -H -o name -r "${DLE_TEST_POOL_NAME}")
+    if ! grep -q "/$1\(/\|$\)" <<< "${datasets}"; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "ERROR: dataset of clone $1 is still present" >&2
+  exit 1
+}
+
+# A session switched to branch b2 runs on a new clone of b2, whose head has a table main does not have.
+E6_BRANCH="b2"
+E6_SEED_CLONE_ID="v5-e6-b2-seed"
+expect_e6_status 200 POST /branch "" "{\"branchName\":\"${E6_BRANCH}\",\"baseBranch\":\"main\"}"
+expect_e6_status 201 POST /clone "" \
+  "{\"id\":\"${E6_SEED_CLONE_ID}\",\"branch\":\"${E6_BRANCH}\",\"db\":{\"username\":\"${CLONE_USER}\",\"password\":\"${CLONE_PASS}\"}}"
+E6_SEED_PORT=$(wait_clone_ok "${E6_SEED_CLONE_ID}" | jq -er '.db.port')
+PGPASSWORD="${CLONE_PASS}" psql "host=localhost port=${E6_SEED_PORT} user=${CLONE_USER} dbname=postgres" -v ON_ERROR_STOP=1 \
+  -c "create table public.e6_b2_marker (id int); insert into public.e6_b2_marker values (1);"
+# the seed clone stays: its dataset holds the head of b2.
+expect_e6_status 200 POST /branch/snapshot "" "{\"cloneID\":\"${E6_SEED_CLONE_ID}\",\"message\":\"e6 b2 marker\"}"
+
+expect_e6_status 201 POST /joe/sessions "${E6_ALICE}" '{"branch":"main"}'
+E6_BRANCH_SESS_ID=$(jq -er '.id' /tmp/v5_e6_response.json)
+E6_MAIN_SESS_CLONE=$(jq -er 'select(.clone_created and .branch == "main") | .clone_id' /tmp/v5_e6_response.json)
+E6_MARKER_EXPLAIN="{\"session_id\":\"${E6_BRANCH_SESS_ID}\",\"query\":\"select * from public.e6_b2_marker\"}"
+# the main clone has no e6_b2_marker: undefined_table, SQLSTATE 42P01.
+expect_e6_status 400 POST /joe/explain "${E6_ALICE}" "${E6_MARKER_EXPLAIN}"
+jq -e '.message | contains("SQLSTATE 42P01")' /tmp/v5_e6_response.json > /dev/null
+
+expect_e6_status 200 PATCH "/joe/sessions/${E6_BRANCH_SESS_ID}" "${E6_ALICE}" "{\"branch\":\"${E6_BRANCH}\"}"
+E6_B2_CLONE=$(jq -er --arg branch "${E6_BRANCH}" --arg old "${E6_MAIN_SESS_CLONE}" \
+  'select(.clone_created and .branch == $branch and .clone_id != $old) | .clone_id' /tmp/v5_e6_response.json)
+expect_e6_status 200 GET "/clone/${E6_B2_CLONE}" "${E6_ALICE}"
+jq -e --arg owner "${E6_ALICE}" --arg branch "${E6_BRANCH}" '.branch == $branch and .db.ownerUser == $owner' \
+  /tmp/v5_e6_response.json > /dev/null
+expect_e6_status 200 POST /joe/explain "${E6_ALICE}" "${E6_MARKER_EXPLAIN}"
+expect_e6_status 403 GET "/clone/${E6_B2_CLONE}" "${E6_BOB}"
+wait_clone_gone "${E6_MAIN_SESS_CLONE}"
+
+# A session clone that no session holds, as a crash between creating the clone and saving its session
+# leaves it, is destroyed at the next start. The session is taken out of the file while the engine is down.
+expect_e6_status 201 POST /joe/sessions "${E6_ALICE}" '{"branch":"main"}'
+E6_UNUSED_SESS_ID=$(jq -er '.id' /tmp/v5_e6_response.json)
+E6_UNUSED_CLONE=$(jq -er 'select(.clone_created) | .clone_id' /tmp/v5_e6_response.json)
+
+# SIGKILL while a switch creates its clone: after the restart the session is still on its b2 clone, and
+# the clone being created is gone from the engine and from ZFS.
+curl -s -o /dev/null -X PATCH -H "Verification-Token: ${VERIFICATION_TOKEN}" -H "X-Forwarded-User-Email: ${E6_ALICE}" \
+  -H "Content-Type: application/json" -d '{"branch":"main"}' "${BASE_URL}/joe/sessions/${E6_BRANCH_SESS_ID}" &
+E6_SWITCH_PID=$!
+
+E6_PENDING_CLONE=""
+for _ in {1..300}; do
+  E6_PENDING_CLONE=$(curl -fsS -H "Verification-Token: ${VERIFICATION_TOKEN}" "${BASE_URL}/clones" \
+    | jq -r --arg cur "${E6_B2_CLONE}" \
+      'first(.[] | select((.id | startswith("joe-clone-")) and .id != $cur and .status.code == "CREATING") | .id) // empty')
+  if [[ -n "${E6_PENDING_CLONE}" ]]; then
+    break
+  fi
+  sleep 0.05
+done
+if [[ -z "${E6_PENDING_CLONE}" ]]; then
+  echo "ERROR: the clone of the switch to main was never observed in CREATING before SIGKILL" >&2
+  wait "${E6_SWITCH_PID}" || true
+  exit 1
+fi
+
+sudo docker kill "${DLE_SERVER_NAME}"
+wait "${E6_SWITCH_PID}" || true
+sudo cat "${metaDir}/joe_sessions.json" | jq --arg id "${E6_UNUSED_SESS_ID}" '.sessions |= map(select(.id != $id))' \
+  > /tmp/v5_e6_sessions.json
+jq -e --arg clone "${E6_UNUSED_CLONE}" '.session_clones | index($clone) != null' /tmp/v5_e6_sessions.json > /dev/null
+sudo cp /tmp/v5_e6_sessions.json "${metaDir}/joe_sessions.json"
+sudo docker start "${DLE_SERVER_NAME}"
+start_log_follower
+wait_engine_ok
+wait_clone_ok "${E6_B2_CLONE}" > /dev/null
+
+expect_e6_status 200 GET "/joe/sessions/${E6_BRANCH_SESS_ID}" "${E6_ALICE}"
+jq -e --arg clone "${E6_B2_CLONE}" --arg branch "${E6_BRANCH}" '.clone_id == $clone and .branch == $branch' \
+  /tmp/v5_e6_response.json > /dev/null
+wait_clone_gone "${E6_PENDING_CLONE}"
+expect_no_dataset "${E6_PENDING_CLONE}"
+wait_clone_gone "${E6_UNUSED_CLONE}"
+expect_no_dataset "${E6_UNUSED_CLONE}"
+# the record goes once the clone is destroyed, which saves the file after /clones stops listing the clone.
+E6_UNUSED_FORGOTTEN=""
+for _ in {1..30}; do
+  if sudo cat "${metaDir}/joe_sessions.json" \
+    | jq -e --arg clone "${E6_UNUSED_CLONE}" '.session_clones | index($clone) == null' > /dev/null; then
+    E6_UNUSED_FORGOTTEN="yes"
+    break
+  fi
+  sleep 1
+done
+if [[ -z "${E6_UNUSED_FORGOTTEN}" ]]; then
+  echo "ERROR: the Joe sessions file still records the destroyed session clone ${E6_UNUSED_CLONE}" >&2
+  exit 1
+fi
+expect_e6_status 200 POST /joe/explain "${E6_ALICE}" "${E6_MARKER_EXPLAIN}"
+
+expect_e6_status 204 DELETE "/joe/sessions/${E6_BRANCH_SESS_ID}" "${E6_ALICE}"
+wait_clone_gone "${E6_B2_CLONE}"
+
+### Step 12. Failure injection — SIGKILL mid-rewind and SIGKILL racing a checkpoint create, verify recovery on same DSN
 PGPASSWORD="${CLONE_PASS}" psql "host=localhost port=${CLONE_PORT} user=${CLONE_USER} dbname=postgres" -v ON_ERROR_STOP=1 \
   -c "delete from public.orders where id <= 50;"
 
@@ -659,7 +885,7 @@ curl -fsS -X POST \
 POST_RESTART_COUNT=$(PGPASSWORD="${CLONE_PASS}" psql -tAc "select count(*) from public.orders" "host=localhost port=${CLONE_PORT} user=${CLONE_USER} dbname=postgres")
 test "${POST_RESTART_COUNT}" -eq 500
 
-echo "SUCCESS: V5 Slice 1 E2E (checkpoints, rewind ${REWIND_MS}ms, diff, verify-migration with lock duration, data loss and concurrency, Joe explain/exec/format and timeout ${JOE_TIMEOUT_MS}ms, restricted 403, mid-rewind SIGKILL recovery, SIGKILL racing a checkpoint create: ${MID_KILL_CP_STATE}) passed!"
+echo "SUCCESS: V5 Slice 1 E2E (checkpoints, rewind ${REWIND_MS}ms, diff, verify-migration with lock duration, data loss and concurrency, Joe explain/exec/format and timeout ${JOE_TIMEOUT_MS}ms, restricted 403, per-user 403 on clones and Joe sessions, Joe sessions across SIGKILL, Joe branch switch with SIGKILL mid-switch, mid-rewind SIGKILL recovery, SIGKILL racing a checkpoint create: ${MID_KILL_CP_STATE}) passed!"
 report_migration_loop_test "executed"
 
 stop_log_follower

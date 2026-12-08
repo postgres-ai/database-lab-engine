@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -797,6 +798,34 @@ func assertPolicyDenialBody(t *testing.T, body []byte) {
 	require.NoError(t, json.Unmarshal(body, &apiErr))
 	assert.Equal(t, models.ErrCodeForbidden, apiErr.Code)
 	assert.NotEmpty(t, apiErr.Message)
+}
+
+func TestSendProvisionError(t *testing.T) {
+	denial := governance.Decision{ExitCode: 4, Rule: "max_clones_per_user", Reason: "quota reached"}
+
+	testCases := []struct {
+		name   string
+		err    error
+		status int
+		rule   string
+	}{
+		{name: "a policy denial keeps its denial body", err: &policyDeniedError{decision: denial}, status: http.StatusForbidden, rule: "max_clones_per_user"},
+		{name: "a wrapped policy denial keeps its denial body", err: fmt.Errorf("create: %w", &policyDeniedError{decision: denial}), status: http.StatusForbidden, rule: "max_clones_per_user"},
+		{name: "a model error keeps its status", err: models.New(models.ErrCodeBadRequest, "branch not found"), status: http.StatusBadRequest},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			sendProvisionError(rec, httptest.NewRequest(http.MethodPost, "/clone", nil), tc.err)
+
+			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+
+			var body policyDenial
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+			assert.Equal(t, tc.rule, body.Rule)
+		})
+	}
 }
 
 func TestNewPolicyDenial(t *testing.T) {

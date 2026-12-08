@@ -213,13 +213,6 @@ func (s *Server) newGovernanceAPI() *governanceAPI {
 		now:         time.Now,
 	}
 
-	if s.Cloning != nil {
-		s.Cloning.SetOnCloneDestroyed(func(cloneID string) {
-			g.onCloneDestroyed(cloneID)
-			s.cleanupSupabaseStackForClone(cloneID)
-		})
-	}
-
 	return g
 }
 
@@ -1160,6 +1153,28 @@ func newPolicyDenial(decision governance.Decision) policyDenial {
 		Rule:     decision.Rule,
 		Reason:   decision.Reason,
 	}
+}
+
+// policyDeniedError carries a governance denial out of provisionClone, so that every caller answers
+// with the denial body of sendPolicyDenied.
+type policyDeniedError struct {
+	decision governance.Decision
+}
+
+func (e *policyDeniedError) Error() string {
+	return fmt.Sprintf("denied by policy rule %s: %s", e.decision.Rule, e.decision.Reason)
+}
+
+// sendProvisionError answers a provisionClone error: a policy denial with its denial body, anything
+// else as api.SendError does.
+func sendProvisionError(w http.ResponseWriter, r *http.Request, err error) {
+	var denied *policyDeniedError
+	if errors.As(err, &denied) {
+		sendPolicyDenied(w, r, denied.decision)
+		return
+	}
+
+	api.SendError(w, r, err)
 }
 
 func sendPolicyDenied(w http.ResponseWriter, r *http.Request, decision governance.Decision) {

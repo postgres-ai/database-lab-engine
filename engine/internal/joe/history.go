@@ -6,13 +6,10 @@ package joe
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/rs/xid"
-
-	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
 const (
@@ -45,11 +42,11 @@ func (s *Service) History(ctx context.Context, filter HistoryFilter) (HistoryRes
 
 	s.mu.RLock()
 
-	if hasCaller && sessionID != "" {
-		if sess, ok := s.sessions[sessionID]; ok && !strings.EqualFold(sess.User, caller) {
+	if sess, ok := s.sessions[sessionID]; ok {
+		if err := checkSessionOwnership(ctx, sess); err != nil {
 			s.mu.RUnlock()
 
-			return HistoryResponse{}, models.New(models.ErrCodeUnauthorized, fmt.Sprintf("access denied to joe session %q", sessionID))
+			return HistoryResponse{}, err
 		}
 	}
 

@@ -99,6 +99,9 @@ func toStatusCode(err models.Error) int {
 	case models.ErrCodeNotFound:
 		return http.StatusNotFound
 
+	case models.ErrCodeConflict:
+		return http.StatusConflict
+
 	case models.ErrCodePayloadTooLarge:
 		return http.StatusRequestEntityTooLarge
 

@@ -98,6 +98,43 @@ func TestReadJSON(t *testing.T) {
 	}
 }
 
+func TestReadStrictJSON(t *testing.T) {
+	type payload struct {
+		Name string `json:"name"`
+		ID   int    `json:"id"`
+	}
+
+	testCases := []struct {
+		name    string
+		body    string
+		want    payload
+		wantErr string
+	}{
+		{name: "valid json", body: `{"name":"test","id":1}`, want: payload{Name: "test", ID: 1}},
+		{name: "trailing whitespace", body: "{\"id\":1}\n", want: payload{ID: 1}},
+		{name: "unknown field", body: `{"name":"test","extra":true}`, wantErr: `unknown field "extra"`},
+		{name: "two values", body: `{"id":1}{"id":2}`, wantErr: "more than one JSON value"},
+		{name: "empty body", body: ``, wantErr: "failed to unmarshal json"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/test", strings.NewReader(tc.body))
+			var got payload
+
+			err := ReadStrictJSON(req, &got)
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestWriteData(t *testing.T) {
 	rec := httptest.NewRecorder()
 	data := []byte(`{"status":"ok"}`)

@@ -1,6 +1,6 @@
 # ADR-0003: Consolidate Joe into dblab-server and define its auth model
 
-- Status: proposed for review (direction agreed in 2026-11-26 sync, `postgres-ai/internal#486`)
+- Status: accepted for `v5/integration` (direction agreed in 2026-11-26 sync, `postgres-ai/internal#486`; amended 2026-12-07: the identity rule below is the decision, and session denials are 403)
 - Date: 2026-11-26
 - Language: [CONTEXT.md](../../CONTEXT.md)
 - Related: [ADR-0001](ADR-0001-v5-agent-first-architecture.md) (modules and seams), [ADR-0002](ADR-0002-v5-security-and-isolation.md) (security and isolation), [v5 Specification](../v5-specification.md)
@@ -67,9 +67,11 @@ For a thin Slack Joe proxy, giving the proxy the engine's shared verification to
 Whether the caller identity arrives from a personal token or a trusted forwarded header, the engine enforces isolation in two places:
 
 - **Clone routes (`authorizeCloneAccess` in `engine/internal/srv/clone_auth.go`)**: when `clone.DB.OwnerUser` is set and the request carries a `mw.UserIdentityFromContext` identity, any non-owner receives HTTP 403 (`ErrCodeForbidden`).
-- **Embedded Joe (`checkSessionOwnership` in `engine/internal/joe/sessions.go`, and the engine's `authorizeCloneForContext` installed through `Service.SetCloneAuthorizer`)**: every `GET`/`PATCH`/`DELETE /joe/sessions/{id}`, `explain`, `plan`, `exec`, `reset`, and `history` call scopes results to `CallerFromContext(ctx)` and rejects access to another user's session or owned clone. Clones are checked by the same function as every other clone route.
+- **Embedded Joe (`checkSessionOwnership` in `engine/internal/joe/sessions.go`, and the engine's `authorizeCloneForContext` installed through `Service.SetCloneAuthorizer`)**: every `GET`/`PATCH`/`DELETE /joe/sessions/{id}`, `explain`, `plan`, `exec`, `reset`, and `history` call scopes results to `CallerFromContext(ctx)` and rejects another user's session or owned clone with HTTP 403 (`ErrCodeForbidden`). Clones are checked by the same function as every other clone route.
 
-Current boundary to note: a caller using the raw shared verification token with no forwarded user identity acts as an engine admin on clone routes (`authorizeCloneAccess` allows it). The same holds for clones accessed through Joe: a shared-token caller is an admin there too. Sessions are different: a session created under a forwarded identity is visible only to that identity.
+**Identity rule (decided 2026-12-04).** A caller using the raw shared verification token with no forwarded user identity acts as engine admin: it may use every clone and every Joe session, on clone routes and through Joe alike. Per-user isolation applies whenever a personal token or a forwarded identity is present. A clone has an owner only when `platform.bindClonesToUser` is on; a clone without an owner stays open to every caller, as in 4.2, until a user permission system exists. A Joe session always has an owner: the caller that created it, or for an admin the `user` it names (`anonymous` when it names none). Joe routes refuse a personal token whose user has no email with 403, since there is no owner to bind its sessions to.
+
+**Session clones.** `POST /joe/sessions` without a clone and `PATCH /joe/sessions/{id}` with `branch` alone make the engine create a clone for the session. The clone takes the path of `POST /clone` for the same request (`provisionClone`: billing, validation, owner binding, governance), so it is owned and limited like any clone its caller creates. The engine records the clone in `meta/joe_sessions.json` before it creates it and destroys it once no session uses it; after a crash, the next start destroys a recorded clone that no session uses. A failed switch leaves the session on its previous clone.
 
 ## Consequences
 
@@ -81,12 +83,11 @@ Good:
 
 Costs:
 
-- `dblab-server` now owns in-memory Joe session and history state (bounded by `maxSessions` and `maxHistoryBytes`), so restarts clear active Joe sessions until persistent storage is added if needed.
+- `dblab-server` now owns Joe session and history state (bounded by `maxSessions`, `maxUserSessions` per owner, both set in `server.joe` of the engine config, and `maxHistoryBytes`). At a session cap the caller's own least recently active session is evicted, never another user's, because eviction destroys a session clone; a caller with no session to evict gets 409, before the engine creates a clone for the new session. A session attaches only to a running clone, never to one being created, removed or failed, and never to a session clone the engine has decided to destroy. Sessions are written to `meta/joe_sessions.json` on every change and come back after a restart, except those whose clone did not survive it. A file that cannot be read is left in place and not written, so that run keeps sessions in memory and creates no session clone, which it could not record; a file that cannot be decoded is moved aside under a name of its own, and the session clones it lists are logged for an operator rather than destroyed. Command history stays in memory and a restart clears it.
 - The thin Slack proxy still needs a small HTTP client update to talk to `/api/v5/joe/*`.
 
 ## Open decisions for Artyom and team review
 
 1. **Proxy credential scope**: should the thin Slack Joe proxy reuse the shared verification token + `X-Forwarded-User-Email` (matching Console today), or should we add a dedicated non-admin proxy token with HMAC-signed `X-DBLab-User` headers?
-2. **Error code alignment**: a clone denial is `ErrCodeForbidden` (403) on every route, Joe included. `checkSessionOwnership` still returns `ErrCodeUnauthorized` (401) for another user's session. Should session denials move to 403 as well?
-3. **`exec` gating**: should `POST /joe/exec` obey a separate per-role or governance flag (for example, read-only Joe sessions that allow `explain`/`plan` but block `exec`)?
-4. **Standalone `engine/joe` retirement**: confirm the release window for removing the legacy `engine/joe` binary once the thin Slack proxy switches to `/api/v5/joe/*`.
+2. **`exec` gating**: should `POST /joe/exec` obey a separate per-role or governance flag (for example, read-only Joe sessions that allow `explain`/`plan` but block `exec`)?
+3. **Standalone `engine/joe` retirement**: confirm the release window for removing the legacy `engine/joe` binary once the thin Slack proxy switches to `/api/v5/joe/*`.

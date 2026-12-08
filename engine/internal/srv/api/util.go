@@ -5,6 +5,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
@@ -53,14 +54,9 @@ func WriteJSON(w http.ResponseWriter, httpStatusCode int, v interface{}) error {
 // one yields ErrBodyTooLarge. A decode failure names the JSON error only, never the body, which
 // may hold a credential.
 func ReadJSON(r *http.Request, v interface{}) error {
-	reqBody, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, MaxRequestBodyBytes))
+	reqBody, err := readBody(r)
 	if err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if stderrors.As(err, &maxBytesErr) {
-			return fmt.Errorf("%w: %w", ErrBodyTooLarge, maxBytesErr)
-		}
-
-		return fmt.Errorf("failed to read a request body: %w", err)
+		return err
 	}
 
 	if err = json.Unmarshal(reqBody, v); err != nil {
@@ -68,6 +64,42 @@ func ReadJSON(r *http.Request, v interface{}) error {
 	}
 
 	return nil
+}
+
+// ReadStrictJSON is ReadJSON that also refuses a field v does not declare. It is for a body in which
+// a misspelled field would change what the request does rather than fail it.
+func ReadStrictJSON(r *http.Request, v interface{}) error {
+	reqBody, err := readBody(r)
+	if err != nil {
+		return err
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(reqBody))
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("failed to unmarshal json: %w", err)
+	}
+
+	if _, err := dec.Token(); !stderrors.Is(err, io.EOF) {
+		return stderrors.New("failed to unmarshal json: the body holds more than one JSON value")
+	}
+
+	return nil
+}
+
+func readBody(r *http.Request) ([]byte, error) {
+	reqBody, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, MaxRequestBodyBytes))
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if stderrors.As(err, &maxBytesErr) {
+			return nil, fmt.Errorf("%w: %w", ErrBodyTooLarge, maxBytesErr)
+		}
+
+		return nil, fmt.Errorf("failed to read a request body: %w", err)
+	}
+
+	return reqBody, nil
 }
 
 // WriteData responds with JSON.

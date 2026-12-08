@@ -7,22 +7,22 @@ package joe
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/rs/xid"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/branching"
 )
 
 const (
-	defaultMaxSessions = 500
-	defaultSessionUser = "anonymous"
-	maxBranchLength    = 255
+	defaultMaxSessions     = 500
+	defaultMaxUserSessions = 50
+	defaultSessionUser     = "anonymous"
+	maxBranchLength        = 255
+	maxTextLength          = 255
 )
-
-var validBranchRe = regexp.MustCompile(`^[a-zA-Z0-9._/-]+$`)
 
 type callerContextKey struct{}
 
@@ -57,12 +57,15 @@ func (s *Service) CreateSession(ctx context.Context, req CreateSessionRequest) (
 		return nil, models.New(models.ErrCodeBadRequest, "clone_id is required")
 	}
 
-	branch := strings.TrimSpace(req.Branch)
-	if branch != "" {
-		if err := validateBranchName(branch); err != nil {
-			return nil, err
-		}
+	if strings.TrimSpace(req.SnapshotID) != "" {
+		return nil, models.New(models.ErrCodeBadRequest, "snapshot_id applies only when the engine creates the clone")
 	}
+
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+
+	branch := strings.TrimSpace(req.Branch)
 
 	if s.cloning != nil {
 		clone, err := s.resolveClone(ctx, cloneID)
@@ -95,18 +98,49 @@ func (s *Service) CreateSession(ctx context.Context, req CreateSessionRequest) (
 		HistoryCount: 0,
 	}
 
-	s.mu.Lock()
-
-	if s.maxSessions > 0 && len(s.sessions) >= s.maxSessions {
-		s.evictOldestSessionLocked(user)
+	created, release, err := s.addSession(sess)
+	if err != nil {
+		return nil, err
 	}
 
-	s.sessions[id] = sess
-	cp := *sess
+	s.discard(release)
 
-	s.mu.Unlock()
+	return created, nil
+}
 
-	return &cp, nil
+// addSession stores sess, making room for it at a session cap, and returns a copy of it and the session
+// clone the eviction left unused.
+func (s *Service) addSession(sess *Session) (*Session, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.refuseUnattachableLocked(sess.CloneID); err != nil {
+		return nil, "", err
+	}
+
+	evicted, err := s.makeRoomLocked(sess.User)
+	if err != nil {
+		return nil, "", err
+	}
+
+	s.sessions[sess.ID] = sess
+
+	if err := s.saveLocked(); err != nil {
+		delete(s.sessions, sess.ID)
+
+		if evicted != nil {
+			s.sessions[evicted.ID] = evicted
+		}
+
+		return nil, "", err
+	}
+
+	release := ""
+	if evicted != nil {
+		release = s.releaseLocked(evicted.CloneID)
+	}
+
+	return s.sessionCopyLocked(sess), release, nil
 }
 
 // ListSessions returns active sessions, scoped to the authenticated caller when present,
@@ -126,8 +160,7 @@ func (s *Service) ListSessions(ctx context.Context, userFilter string) []*Sessio
 			continue
 		}
 
-		cp := *sess
-		result = append(result, &cp)
+		result = append(result, s.sessionCopyLocked(sess))
 	}
 
 	s.mu.RUnlock()
@@ -159,121 +192,225 @@ func (s *Service) GetSession(ctx context.Context, id string) (*Session, error) {
 		return nil, models.New(models.ErrCodeNotFound, fmt.Sprintf("joe session %q not found", id))
 	}
 
-	cp := *sess
+	cp := s.sessionCopyLocked(sess)
 
 	s.mu.RUnlock()
 
-	if err := checkSessionOwnership(ctx, &cp); err != nil {
+	if err := checkSessionOwnership(ctx, cp); err != nil {
 		return nil, err
 	}
 
-	return &cp, nil
+	return cp, nil
+}
+
+// Validate checks the fields of a new session that do not depend on its clone.
+func (req CreateSessionRequest) Validate() error {
+	if err := validateTextLength("name", req.Name); err != nil {
+		return err
+	}
+
+	if err := validateTextLength("user", req.User); err != nil {
+		return err
+	}
+
+	if branch := strings.TrimSpace(req.Branch); branch != "" {
+		return validateBranchName(branch)
+	}
+
+	return nil
+}
+
+// Validate checks the fields of a session update without looking at the session.
+func (req UpdateSessionRequest) Validate() error {
+	if req.CloneID == nil && req.Branch == nil && req.Name == nil {
+		return models.New(models.ErrCodeBadRequest, "at least one of clone_id, branch, or name must be specified")
+	}
+
+	if req.Name != nil && strings.TrimSpace(*req.Name) == "" {
+		return models.New(models.ErrCodeBadRequest, "name cannot be empty")
+	}
+
+	if req.Name != nil {
+		if err := validateTextLength("name", *req.Name); err != nil {
+			return err
+		}
+	}
+
+	if req.Branch != nil {
+		if err := validateBranchName(strings.TrimSpace(*req.Branch)); err != nil {
+			return err
+		}
+	}
+
+	if req.CloneID != nil && strings.TrimSpace(*req.CloneID) == "" {
+		return models.New(models.ErrCodeBadRequest, "clone_id cannot be empty")
+	}
+
+	return nil
 }
 
 // UpdateSession atomically validates all PATCH fields and switches a session's target clone_id,
-// branch, or name. Rejected requests leave the session completely unchanged.
+// branch, or name. Rejected requests leave the session completely unchanged. A session clone the
+// switch leaves unused goes to the clone discarder.
 func (s *Service) UpdateSession(ctx context.Context, id string, req UpdateSessionRequest) (*Session, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, models.New(models.ErrCodeBadRequest, "session id is required")
 	}
 
-	if req.CloneID == nil && req.Branch == nil && req.Name == nil {
-		return nil, models.New(models.ErrCodeBadRequest, "at least one of clone_id, branch, or name must be specified")
+	if err := req.Validate(); err != nil {
+		return nil, err
 	}
 
-	var (
-		newName       string
-		newBranch     string
-		newCloneID    string
-		resolvedClone *models.Clone
-	)
+	var resolvedClone *models.Clone
 
-	if req.Name != nil {
-		newName = strings.TrimSpace(*req.Name)
-		if newName == "" {
-			return nil, models.New(models.ErrCodeBadRequest, "name cannot be empty")
-		}
-	}
-
-	if req.Branch != nil {
-		newBranch = strings.TrimSpace(*req.Branch)
-		if err := validateBranchName(newBranch); err != nil {
+	if req.CloneID != nil && s.cloning != nil {
+		clone, err := s.resolveClone(ctx, strings.TrimSpace(*req.CloneID))
+		if err != nil {
 			return nil, err
 		}
+
+		resolvedClone = clone
 	}
 
-	if req.CloneID != nil {
-		newCloneID = strings.TrimSpace(*req.CloneID)
-		if newCloneID == "" {
-			return nil, models.New(models.ErrCodeBadRequest, "clone_id cannot be empty")
-		}
-
-		if s.cloning != nil {
-			clone, err := s.resolveClone(ctx, newCloneID)
-			if err != nil {
-				return nil, err
-			}
-
-			resolvedClone = clone
-		}
+	updated, release, err := s.applySessionUpdate(ctx, id, req, resolvedClone)
+	if err != nil {
+		return nil, err
 	}
 
+	s.discard(release)
+
+	return updated, nil
+}
+
+// applySessionUpdate changes the session under s.mu and returns a copy of it and the session clone the
+// change left unused.
+func (s *Service) applySessionUpdate(
+	ctx context.Context, id string, req UpdateSessionRequest, resolvedClone *models.Clone,
+) (*Session, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	sess, ok := s.sessions[id]
 	if !ok {
-		return nil, models.New(models.ErrCodeNotFound, fmt.Sprintf("joe session %q not found", id))
+		return nil, "", models.New(models.ErrCodeNotFound, fmt.Sprintf("joe session %q not found", id))
 	}
 
 	if err := checkSessionOwnership(ctx, sess); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	if req.CloneID != nil {
-		sess.CloneID = newCloneID
+		if err := s.refuseUnattachableLocked(strings.TrimSpace(*req.CloneID)); err != nil {
+			return nil, "", err
+		}
+	}
+
+	previous := *sess
+
+	if req.CloneID != nil {
+		sess.CloneID = strings.TrimSpace(*req.CloneID)
 		if req.Branch == nil && resolvedClone != nil && resolvedClone.Branch != "" {
 			sess.Branch = resolvedClone.Branch
 		}
 	}
 
 	if req.Branch != nil {
-		sess.Branch = newBranch
+		sess.Branch = strings.TrimSpace(*req.Branch)
 	}
 
 	if req.Name != nil {
-		sess.Name = newName
+		sess.Name = strings.TrimSpace(*req.Name)
 	}
 
 	sess.LastActiveAt = s.nowFn()
-	cp := *sess
 
-	return &cp, nil
+	if err := s.saveLocked(); err != nil {
+		*sess = previous
+
+		return nil, "", err
+	}
+
+	release := ""
+	if previous.CloneID != sess.CloneID {
+		release = s.releaseLocked(previous.CloneID)
+	}
+
+	return s.sessionCopyLocked(sess), release, nil
 }
 
-// DeleteSession removes a Joe session after verifying caller ownership.
+// DeleteSession removes a Joe session after verifying caller ownership. A session clone no other
+// session uses goes to the clone discarder.
 func (s *Service) DeleteSession(ctx context.Context, id string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return models.New(models.ErrCodeBadRequest, "session id is required")
 	}
 
+	release, err := s.removeSession(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	s.discard(release)
+
+	return nil
+}
+
+func (s *Service) removeSession(ctx context.Context, id string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	sess, ok := s.sessions[id]
 	if !ok {
-		return models.New(models.ErrCodeNotFound, fmt.Sprintf("joe session %q not found", id))
+		return "", models.New(models.ErrCodeNotFound, fmt.Sprintf("joe session %q not found", id))
 	}
 
 	if err := checkSessionOwnership(ctx, sess); err != nil {
-		return err
+		return "", err
 	}
 
 	delete(s.sessions, id)
 
-	return nil
+	if err := s.saveLocked(); err != nil {
+		s.sessions[id] = sess
+
+		return "", err
+	}
+
+	return s.releaseLocked(sess.CloneID), nil
+}
+
+// ForgetClone drops every session bound to cloneID, and the record of it as a session clone, for a
+// clone the engine has removed. The sessions are gone from memory even when the file cannot be
+// written; the next start leaves them out too, because their clone no longer exists.
+func (s *Service) ForgetClone(cloneID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	forgotten := 0
+
+	delete(s.discarding, cloneID)
+
+	if _, ok := s.sessionClones[cloneID]; ok {
+		delete(s.sessionClones, cloneID)
+
+		forgotten++
+	}
+
+	for id, sess := range s.sessions {
+		if sess.CloneID == cloneID {
+			delete(s.sessions, id)
+
+			forgotten++
+		}
+	}
+
+	if forgotten == 0 {
+		return nil
+	}
+
+	return s.saveLocked()
 }
 
 func (s *Service) resolveTarget(ctx context.Context, sessionID, cloneID string) (string, string, *models.Clone, error) {
@@ -333,32 +470,67 @@ func (s *Service) resolveClone(ctx context.Context, cloneID string) (*models.Clo
 	return clone, nil
 }
 
-func (s *Service) evictOldestSessionLocked(preferredUser string) {
+// CheckRoom refuses with 409 when the caller could not open one more session: the service is at
+// maxSessions and the caller has no session of its own to give up. The engine asks before it creates a
+// clone for a new session, so a request the cap refuses creates no clone.
+func (s *Service) CheckRoom(ctx context.Context, requestedUser string) error {
+	user := resolveSessionOwner(ctx, requestedUser)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	_, err := s.roomForLocked(user)
+
+	return err
+}
+
+// makeRoomLocked removes the session roomForLocked picks and returns it.
+func (s *Service) makeRoomLocked(user string) (*Session, error) {
+	evict, err := s.roomForLocked(user)
+	if err != nil || evict == nil {
+		return nil, err
+	}
+
+	delete(s.sessions, evict.ID)
+
+	return evict, nil
+}
+
+// roomForLocked returns the least recently active session of user when user is at maxUserSessions or the
+// service is at maxSessions, and nil when there is room. A session of another user is never picked:
+// evicting it would destroy that user's session clone, so a user with no session to give up is refused
+// at the maxSessions cap.
+func (s *Service) roomForLocked(user string) (*Session, error) {
 	var (
-		victimSameUser *Session
-		victimAny      *Session
+		oldest *Session
+		owned  int
 	)
 
 	for _, sess := range s.sessions {
-		if victimAny == nil || isOlderSession(sess, victimAny) {
-			victimAny = sess
+		if !strings.EqualFold(sess.User, user) {
+			continue
 		}
 
-		if preferredUser != "" && strings.EqualFold(sess.User, preferredUser) {
-			if victimSameUser == nil || isOlderSession(sess, victimSameUser) {
-				victimSameUser = sess
-			}
+		owned++
+
+		if oldest == nil || isOlderSession(sess, oldest) {
+			oldest = sess
 		}
 	}
 
-	victim := victimSameUser
-	if victim == nil {
-		victim = victimAny
+	atUserCap := s.maxUserSessions > 0 && owned >= s.maxUserSessions
+	atCap := s.maxSessions > 0 && len(s.sessions) >= s.maxSessions
+
+	if !atUserCap && !atCap {
+		return nil, nil
 	}
 
-	if victim != nil {
-		delete(s.sessions, victim.ID)
+	if oldest == nil {
+		return nil, models.New(models.ErrCodeConflict,
+			fmt.Sprintf("the engine already holds its limit of %d joe sessions; retry once other sessions end", s.maxSessions))
 	}
+
+	return oldest, nil
 }
 
 func isOlderSession(candidate, current *Session) bool {
@@ -389,7 +561,17 @@ func checkSessionOwnership(ctx context.Context, sess *Session) error {
 	}
 
 	if !strings.EqualFold(sess.User, caller) {
-		return models.New(models.ErrCodeUnauthorized, fmt.Sprintf("access denied to joe session %q", sess.ID))
+		return models.New(models.ErrCodeForbidden, fmt.Sprintf("access denied to joe session %q", sess.ID))
+	}
+
+	return nil
+}
+
+// validateTextLength bounds a free-text field, since every session is written to the sessions file on
+// each change.
+func validateTextLength(field, value string) error {
+	if len(strings.TrimSpace(value)) > maxTextLength {
+		return models.New(models.ErrCodeBadRequest, fmt.Sprintf("%s is longer than %d bytes", field, maxTextLength))
 	}
 
 	return nil
@@ -400,7 +582,7 @@ func validateBranchName(branch string) error {
 		return models.New(models.ErrCodeBadRequest, "branch cannot be empty")
 	}
 
-	if len(branch) > maxBranchLength || !validBranchRe.MatchString(branch) {
+	if len(branch) > maxBranchLength || !branching.IsValidBranchName(branch) {
 		return models.New(models.ErrCodeBadRequest, fmt.Sprintf("invalid branch name %q", branch))
 	}
 

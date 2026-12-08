@@ -40,6 +40,10 @@ func TestErrorCodeStatuses(t *testing.T) {
 			code:  404,
 		},
 		{
+			error: "CONFLICT",
+			code:  409,
+		},
+		{
 			error: "INTERNAL_ERROR",
 			code:  500,
 		},

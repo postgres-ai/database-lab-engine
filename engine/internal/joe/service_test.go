@@ -53,7 +53,16 @@ func (f *fakeCloneProvider) GetClone(id string) (*models.Clone, error) {
 		return nil, errors.New("clone not found")
 	}
 
-	return c, nil
+	cp := *c
+
+	return &cp, nil
+}
+
+func (f *fakeCloneProvider) setStatus(id string, code models.StatusCode) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.clones[id].Status = models.Status{Code: code}
 }
 
 func (f *fakeCloneProvider) ResetClone(cloneID string, opts types.ResetCloneRequest) error {
@@ -299,39 +308,45 @@ func TestEmbeddedJoeCallerOwnershipAndCloneIsolation(t *testing.T) {
 
 	var modelErr *models.Error
 
-	// Bob cannot GET, PATCH, DELETE, Explain, Plan, Exec, Reset, or read History of Alice's session.
-	_, err = svc.GetSession(bobCtx, aliceSess.ID)
-	require.ErrorAs(t, err, &modelErr)
-	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
-
 	newName := "hijacked"
-	_, err = svc.UpdateSession(bobCtx, aliceSess.ID, UpdateSessionRequest{Name: &newName})
-	require.ErrorAs(t, err, &modelErr)
-	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+	sessionOps := []struct {
+		name string
+		call func(ctx context.Context) error
+	}{
+		{name: "get", call: func(ctx context.Context) error { _, err := svc.GetSession(ctx, aliceSess.ID); return err }},
+		{name: "patch", call: func(ctx context.Context) error {
+			_, err := svc.UpdateSession(ctx, aliceSess.ID, UpdateSessionRequest{Name: &newName})
+			return err
+		}},
+		{name: "explain", call: func(ctx context.Context) error {
+			_, err := svc.Explain(ctx, ExplainRequest{SessionID: aliceSess.ID, Query: "select 1"})
+			return err
+		}},
+		{name: "plan", call: func(ctx context.Context) error {
+			_, err := svc.Plan(ctx, PlanRequest{SessionID: aliceSess.ID, Query: "select 1"})
+			return err
+		}},
+		{name: "exec", call: func(ctx context.Context) error {
+			_, err := svc.Exec(ctx, ExecRequest{SessionID: aliceSess.ID, Query: "analyze"})
+			return err
+		}},
+		{name: "reset", call: func(ctx context.Context) error {
+			_, err := svc.Reset(ctx, ResetRequest{SessionID: aliceSess.ID})
+			return err
+		}},
+		{name: "history", call: func(ctx context.Context) error {
+			_, err := svc.History(ctx, HistoryFilter{SessionID: aliceSess.ID})
+			return err
+		}},
+		{name: "delete", call: func(ctx context.Context) error { return svc.DeleteSession(ctx, aliceSess.ID) }},
+	}
 
-	err = svc.DeleteSession(bobCtx, aliceSess.ID)
-	require.ErrorAs(t, err, &modelErr)
-	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
-
-	_, err = svc.Explain(bobCtx, ExplainRequest{SessionID: aliceSess.ID, Query: "select 1"})
-	require.ErrorAs(t, err, &modelErr)
-	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
-
-	_, err = svc.Plan(bobCtx, PlanRequest{SessionID: aliceSess.ID, Query: "select 1"})
-	require.ErrorAs(t, err, &modelErr)
-	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
-
-	_, err = svc.Exec(bobCtx, ExecRequest{SessionID: aliceSess.ID, Query: "analyze"})
-	require.ErrorAs(t, err, &modelErr)
-	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
-
-	_, err = svc.Reset(bobCtx, ResetRequest{SessionID: aliceSess.ID})
-	require.ErrorAs(t, err, &modelErr)
-	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
-
-	_, err = svc.History(bobCtx, HistoryFilter{SessionID: aliceSess.ID})
-	require.ErrorAs(t, err, &modelErr)
-	assert.Equal(t, models.ErrCodeUnauthorized, modelErr.Code)
+	for _, op := range sessionOps {
+		t.Run("another caller is forbidden to "+op.name, func(t *testing.T) {
+			require.ErrorAs(t, op.call(bobCtx), &modelErr)
+			assert.Equal(t, models.ErrCodeForbidden, modelErr.Code)
+		})
+	}
 
 	// Bob listing sessions (even passing alice as user filter) sees 0 sessions.
 	assert.Empty(t, svc.ListSessions(bobCtx, "alice@example.com"))
@@ -363,6 +378,34 @@ func TestEmbeddedJoeCallerOwnershipAndCloneIsolation(t *testing.T) {
 	aliceHist, err := svc.History(aliceCtx, HistoryFilter{})
 	require.NoError(t, err)
 	assert.Equal(t, 1, aliceHist.Total)
+}
+
+func TestEmbeddedJoeCallerlessContextActsAsAdminOnSessions(t *testing.T) {
+	svc := NewService(newFakeCloneProvider(&models.Clone{ID: "clone-1", Branch: "main"}), &fakeExecutor{})
+	admin := context.Background()
+
+	sess, err := svc.CreateSession(WithCaller(admin, "alice@example.com"), CreateSessionRequest{CloneID: "clone-1"})
+	require.NoError(t, err)
+
+	got, err := svc.GetSession(admin, sess.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "alice@example.com", got.User)
+
+	newName := "renamed-by-admin"
+	updated, err := svc.UpdateSession(admin, sess.ID, UpdateSessionRequest{Name: &newName})
+	require.NoError(t, err)
+	assert.Equal(t, newName, updated.Name)
+
+	_, err = svc.Explain(admin, ExplainRequest{SessionID: sess.ID, Query: "select 1"})
+	require.NoError(t, err)
+
+	hist, err := svc.History(admin, HistoryFilter{SessionID: sess.ID})
+	require.NoError(t, err)
+	assert.Equal(t, 1, hist.Total)
+	assert.Len(t, svc.ListSessions(admin, ""), 1)
+
+	require.NoError(t, svc.DeleteSession(admin, sess.ID))
+	assert.Empty(t, svc.ListSessions(admin, ""))
 }
 
 func TestEmbeddedJoeCapsForSessionsAndHistoryRingBuffer(t *testing.T) {

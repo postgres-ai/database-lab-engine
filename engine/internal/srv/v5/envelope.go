@@ -241,6 +241,8 @@ func codeForModel(code models.ErrorCode) Code {
 		return CodeUnauthorized
 	case models.ErrCodeNotFound:
 		return CodeNotFound
+	case models.ErrCodeConflict:
+		return CodeConflict
 	case models.ErrCodePayloadTooLarge:
 		return CodePayloadTooLarge
 	default:

@@ -703,109 +703,58 @@ func (s *Server) clones(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createClone(w http.ResponseWriter, r *http.Request) {
-	if s.engProps.GetEdition() == global.StandardEdition {
-		if err := s.engProps.CheckBilling(); err != nil {
-			api.SendBadRequestError(w, r, err.Error())
-			return
-		}
-	}
-
 	var cloneRequest *types.CloneCreateRequest
 	if err := api.ReadJSON(r, &cloneRequest); err != nil {
 		api.SendDecodeError(w, r, err)
 		return
 	}
 
-	if err := s.validator.ValidateCloneRequest(cloneRequest); err != nil {
-		api.SendBadRequestError(w, r, err.Error())
+	newClone, err := s.provisionClone(r, cloneRequest)
+	if err != nil {
+		sendProvisionError(w, r, err)
 		return
+	}
+
+	if err := api.WriteJSON(w, http.StatusCreated, newClone); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+}
+
+// provisionClone creates a clone for the caller of r. It is the one path every clone the engine creates
+// for a request takes: billing, request validation, owner binding, source resolution, governance and
+// telemetry. The clone comes back in CREATING; the cloning service provisions it in the background.
+func (s *Server) provisionClone(r *http.Request, cloneRequest *types.CloneCreateRequest) (*models.Clone, error) {
+	if s.engProps.GetEdition() == global.StandardEdition {
+		if err := s.engProps.CheckBilling(); err != nil {
+			return nil, models.New(models.ErrCodeBadRequest, err.Error())
+		}
+	}
+
+	if err := s.validator.ValidateCloneRequest(cloneRequest); err != nil {
+		return nil, models.New(models.ErrCodeBadRequest, err.Error())
 	}
 
 	if s.Platform != nil && s.Platform.BindClonesToUser() {
 		cloneRequest.DB.OwnerUser = ownerFromContext(r.Context())
 	}
 
-	if cloneRequest.Snapshot != nil && cloneRequest.Snapshot.ID != "" {
-		fsm, err := s.getFSManagerForSnapshot(cloneRequest.Snapshot.ID)
-		if err != nil {
-			api.SendBadRequestError(w, r, err.Error())
-			return
-		}
-
-		if fsm == nil {
-			api.SendBadRequestError(w, r, "no pool manager found")
-			return
-		}
-
-		branch := branching.ParseBranchNameFromSnapshot(cloneRequest.Snapshot.ID, fsm.Pool().Name)
-		if branch == "" {
-			branch = branching.DefaultBranch
-		}
-
-		// Snapshot ID takes precedence over the branch name.
-		cloneRequest.Branch = branch
-	} else {
-		if cloneRequest.Branch == "" {
-			cloneRequest.Branch = branching.DefaultBranch
-		}
-
-		fsm, err := s.getFSManagerForBranch(cloneRequest.Branch)
-		if err != nil {
-			api.SendBadRequestError(w, r, err.Error())
-			return
-		}
-
-		if fsm == nil {
-			api.SendBadRequestError(w, r, "no pool manager found")
-			return
-		}
-
-		branches, err := fsm.ListBranches()
-		if err != nil {
-			api.SendBadRequestError(w, r, err.Error())
-			return
-		}
-
-		snapshotID, ok := branches[cloneRequest.Branch]
-		if !ok {
-			api.SendBadRequestError(w, r, "branch not found")
-			return
-		}
-
-		cloneRequest.Snapshot = &types.SnapshotCloneFieldRequest{ID: snapshotID}
-	}
-
-	if cloneRequest.ID != "" {
-		fsm, err := s.getFSManagerForBranch(cloneRequest.Branch)
-		if err != nil {
-			api.SendBadRequestError(w, r, err.Error())
-			return
-		}
-
-		// Check if there is any clone revision under the dataset.
-		cloneRequest.Revision = findMaxCloneRevision(fsm.Pool().CloneRevisionLocation(cloneRequest.Branch, cloneRequest.ID))
+	if err := s.resolveCloneSource(cloneRequest); err != nil {
+		return nil, models.New(models.ErrCodeBadRequest, err.Error())
 	}
 
 	if decision := s.getGovernance().evaluateCloneCreate(
 		r, cloneRequest.Snapshot.ID, cloneRequest.DB.OwnerUser,
 	); !decision.Allowed {
-		sendPolicyDenied(w, r, decision)
-
-		return
+		return nil, &policyDeniedError{decision: decision}
 	}
 
 	newClone, err := s.Cloning.CreateClone(cloneRequest)
 	if err != nil {
-		api.SendError(w, r, errors.Wrap(err, "failed to create clone"))
-		return
+		return nil, errors.Wrap(err, "failed to create clone")
 	}
 
 	s.getGovernance().recordCloneCreated(r, newClone)
-
-	if err := api.WriteJSON(w, http.StatusCreated, newClone); err != nil {
-		api.SendError(w, r, err)
-		return
-	}
 
 	s.tm.SendEvent(context.Background(), telemetry.CloneCreatedEvent, telemetry.CloneCreated{
 		ID:          util.HashID(newClone.ID),
@@ -814,6 +763,78 @@ func (s *Server) createClone(w http.ResponseWriter, r *http.Request) {
 	})
 
 	log.Dbg(fmt.Sprintf("Clone ID=%s is being created", newClone.ID))
+
+	return newClone, nil
+}
+
+// resolveCloneSource fills the branch, snapshot and revision of a clone request.
+func (s *Server) resolveCloneSource(cloneRequest *types.CloneCreateRequest) error {
+	if err := s.resolveCloneStart(cloneRequest); err != nil {
+		return err
+	}
+
+	if cloneRequest.ID == "" {
+		return nil
+	}
+
+	fsm, err := s.getFSManagerForBranch(cloneRequest.Branch)
+	if err != nil {
+		return err
+	}
+
+	// check if there is any clone revision under the dataset.
+	cloneRequest.Revision = findMaxCloneRevision(fsm.Pool().CloneRevisionLocation(cloneRequest.Branch, cloneRequest.ID))
+
+	return nil
+}
+
+// resolveCloneStart sets the snapshot a clone starts from and its branch: a snapshot ID wins over the
+// branch name, and a branch without a snapshot ID starts from the branch head.
+func (s *Server) resolveCloneStart(cloneRequest *types.CloneCreateRequest) error {
+	if cloneRequest.Snapshot != nil && cloneRequest.Snapshot.ID != "" {
+		fsm, err := s.getFSManagerForSnapshot(cloneRequest.Snapshot.ID)
+		if err != nil {
+			return err
+		}
+
+		if fsm == nil {
+			return errors.New("no pool manager found")
+		}
+
+		cloneRequest.Branch = branching.ParseBranchNameFromSnapshot(cloneRequest.Snapshot.ID, fsm.Pool().Name)
+		if cloneRequest.Branch == "" {
+			cloneRequest.Branch = branching.DefaultBranch
+		}
+
+		return nil
+	}
+
+	if cloneRequest.Branch == "" {
+		cloneRequest.Branch = branching.DefaultBranch
+	}
+
+	fsm, err := s.getFSManagerForBranch(cloneRequest.Branch)
+	if err != nil {
+		return err
+	}
+
+	if fsm == nil {
+		return errors.New("no pool manager found")
+	}
+
+	branches, err := fsm.ListBranches()
+	if err != nil {
+		return err
+	}
+
+	snapshotID, ok := branches[cloneRequest.Branch]
+	if !ok {
+		return errors.New("branch not found")
+	}
+
+	cloneRequest.Snapshot = &types.SnapshotCloneFieldRequest{ID: snapshotID}
+
+	return nil
 }
 
 // maxOwnerLabelLength caps the derived owner label length; RFC 5321 limits an

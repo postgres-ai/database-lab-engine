@@ -31,17 +31,24 @@ type Session struct {
 	CreatedAt    time.Time `json:"created_at"`
 	LastActiveAt time.Time `json:"last_active_at"`
 	HistoryCount int       `json:"history_count"`
+	// CloneCreated reports that the engine created the session's clone; it destroys the clone once no
+	// session uses it.
+	CloneCreated bool `json:"clone_created"`
 }
 
-// CreateSessionRequest describes parameters for creating a Joe session.
+// CreateSessionRequest describes parameters for creating a Joe session. Without CloneID the engine
+// creates a clone for the session, from SnapshotID or from the head of Branch (the default branch when
+// both are empty).
 type CreateSessionRequest struct {
-	User    string `json:"user,omitempty"`
-	Name    string `json:"name,omitempty"`
-	CloneID string `json:"clone_id"`
-	Branch  string `json:"branch,omitempty"`
+	User       string `json:"user,omitempty"`
+	Name       string `json:"name,omitempty"`
+	CloneID    string `json:"clone_id,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	SnapshotID string `json:"snapshot_id,omitempty"`
 }
 
-// UpdateSessionRequest describes parameters for updating a Joe session.
+// UpdateSessionRequest describes parameters for updating a Joe session. The engine turns a Branch
+// without CloneID into a new clone on the head of that branch.
 type UpdateSessionRequest struct {
 	Name    *string `json:"name,omitempty"`
 	CloneID *string `json:"clone_id,omitempty"`

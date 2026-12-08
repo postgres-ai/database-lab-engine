@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
@@ -23,8 +22,6 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/branching"
 )
-
-var branchNameRegexp = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_-]*$`)
 
 // listBranches returns branch list.
 func (s *Server) listBranches(w http.ResponseWriter, r *http.Request) {
@@ -304,7 +301,7 @@ func (s *Server) createBranch(w http.ResponseWriter, r *http.Request) {
 }
 
 func isValidBranchName(branchName string) bool {
-	return branchNameRegexp.MatchString(branchName)
+	return branching.IsValidBranchName(branchName)
 }
 
 // isValidSnapshotID reports whether the id is a safe ZFS snapshot id (dataset@snapshot).

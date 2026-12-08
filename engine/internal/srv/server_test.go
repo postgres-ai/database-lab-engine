@@ -5,6 +5,7 @@
 package srv
 
 import (
+	"context"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -13,8 +14,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/joe"
 	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/config/global"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
 func TestRouter_BranchAndSnapshotRoutes(t *testing.T) {
@@ -74,4 +77,21 @@ func TestJoeStatementTimeoutFollowsReload(t *testing.T) {
 
 	s.Reload(srvCfg.Config{Joe: srvCfg.Joe{StatementTimeout: 5 * time.Second}})
 	assert.Equal(t, 5*time.Second, s.joeStatementTimeout())
+}
+
+func TestJoeSessionLimitsFollowReload(t *testing.T) {
+	s := &Server{Config: &srvCfg.Config{}, joeService: joe.NewService(nil, &stubJoeExecutor{})}
+	alice := joe.WithCaller(context.Background(), "alice@example.com")
+
+	s.Reload(srvCfg.Config{Joe: srvCfg.Joe{MaxSessions: 1}})
+
+	_, err := s.joeService.CreateSession(alice, joe.CreateSessionRequest{CloneID: "clone-a"})
+	require.NoError(t, err)
+
+	bob := joe.WithCaller(context.Background(), "bob@example.com")
+	err = s.joeService.CheckRoom(bob, "")
+
+	var modelErr *models.Error
+	require.ErrorAs(t, err, &modelErr)
+	assert.Equal(t, models.ErrCodeConflict, modelErr.Code)
 }

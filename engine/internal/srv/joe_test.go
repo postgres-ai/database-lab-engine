@@ -11,7 +11,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/joe"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
@@ -182,13 +185,34 @@ func TestJoeHTTPRoutes_AuthEnforcement(t *testing.T) {
 	assert.Equal(t, "nik@postgres.ai", sess.User)
 	assert.Equal(t, "main", sess.Branch)
 
-	// Another caller cannot GET, PATCH, DELETE, Explain, or view History for nik's session.
 	otherHdr := [2]string{mw.ForwardedUserEmailHeader, "other@postgres.ai"}
-	assert.Equal(t, http.StatusUnauthorized, doJoeRequest(router, http.MethodGet, "/joe/sessions/"+sess.ID, secret, "", otherHdr).Code)
-	assert.Equal(t, http.StatusUnauthorized, doJoeRequest(router, http.MethodPatch, "/joe/sessions/"+sess.ID, secret, `{"name":"x"}`, otherHdr).Code)
-	assert.Equal(t, http.StatusUnauthorized, doJoeRequest(router, http.MethodDelete, "/joe/sessions/"+sess.ID, secret, "", otherHdr).Code)
-	assert.Equal(t, http.StatusUnauthorized, doJoeRequest(router, http.MethodPost, "/joe/explain", secret, `{"session_id":"`+sess.ID+`","query":"select 1"}`, otherHdr).Code)
-	assert.Equal(t, http.StatusUnauthorized, doJoeRequest(router, http.MethodGet, "/joe/history?session_id="+sess.ID, secret, "", otherHdr).Code)
+	sessionBody := `{"session_id":"` + sess.ID + `","query":"select 1"}`
+	foreignSessionRequests := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{method: http.MethodGet, path: "/joe/sessions/" + sess.ID},
+		{method: http.MethodPatch, path: "/joe/sessions/" + sess.ID, body: `{"name":"x"}`},
+		{method: http.MethodPost, path: "/joe/explain", body: sessionBody},
+		{method: http.MethodPost, path: "/joe/plan", body: sessionBody},
+		{method: http.MethodPost, path: "/joe/exec", body: sessionBody},
+		{method: http.MethodPost, path: "/joe/reset", body: `{"session_id":"` + sess.ID + `"}`},
+		{method: http.MethodGet, path: "/joe/history?session_id=" + sess.ID},
+		{method: http.MethodDelete, path: "/joe/sessions/" + sess.ID},
+	}
+
+	for _, req := range foreignSessionRequests {
+		rec := doJoeRequest(router, req.method, req.path, secret, req.body, otherHdr)
+		assert.Equal(t, http.StatusForbidden, rec.Code, "%s %s: %s", req.method, req.path, rec.Body.String())
+	}
+
+	listRec := doJoeRequest(router, http.MethodGet, "/joe/sessions", secret, "", otherHdr)
+	require.Equal(t, http.StatusOK, listRec.Code)
+	assert.JSONEq(t, `[]`, listRec.Body.String())
+
+	adminRec := doJoeRequest(router, http.MethodGet, "/joe/sessions/"+sess.ID, secret, "")
+	assert.Equal(t, http.StatusOK, adminRec.Code)
 }
 
 func TestJoeHTTPRoutes_SessionsLifecycleAndAtomicPatch(t *testing.T) {
@@ -200,8 +224,8 @@ func TestJoeHTTPRoutes_SessionsLifecycleAndAtomicPatch(t *testing.T) {
 	recNull := doJoeRequest(router, http.MethodPost, "/joe/sessions", token, "null")
 	assert.Equal(t, http.StatusBadRequest, recNull.Code)
 
-	// Missing clone_id -> 400.
-	recBad := doJoeRequest(router, http.MethodPost, "/joe/sessions", token, `{"name":"no-clone"}`)
+	// without clone_id, a branch the engine refuses answers 400 before any clone is created.
+	recBad := doJoeRequest(router, http.MethodPost, "/joe/sessions", token, `{"name":"no-clone","branch":"bad/branch"}`)
 	assert.Equal(t, http.StatusBadRequest, recBad.Code)
 
 	// Nonexistent clone -> 404.
@@ -374,10 +398,144 @@ func TestRequestContextWithCaller_NormalizesEmailViaOwnerFromEmail(t *testing.T)
 		Email: "  Nik Samokhvalov <nik@example.com>  ",
 	}))
 
-	ctx := requestContextWithCaller(req)
+	ctx, err := requestContextWithCaller(req)
+	require.NoError(t, err)
+
 	caller, ok := joe.CallerFromContext(ctx)
 	require.True(t, ok)
 	assert.Equal(t, "nik@example.com", caller)
+}
+
+func TestJoeRoutes_RefuseAUserIdentityWithoutEmail(t *testing.T) {
+	const adminToken = "admin-secret"
+
+	s, _, _ := newJoeTestServer(t, adminToken)
+	verifier := fakePersonalTokenVerifier{"no-email-token": ""}
+	router := mux.NewRouter().StrictSlash(true)
+	s.registerJoeRoutes(router, mw.NewAuth(s.verificationToken, verifier))
+
+	rec := doJoeRequest(router, http.MethodPost, "/joe/sessions", adminToken, `{"clone_id":"c-main","user":"alice@example.com"}`)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+	var sess joe.Session
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &sess))
+
+	requests := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{method: http.MethodGet, path: "/joe/sessions"},
+		{method: http.MethodPost, path: "/joe/sessions", body: `{"clone_id":"c-main"}`},
+		{method: http.MethodGet, path: "/joe/sessions/" + sess.ID},
+		{method: http.MethodPatch, path: "/joe/sessions/" + sess.ID, body: `{"name":"x"}`},
+		{method: http.MethodDelete, path: "/joe/sessions/" + sess.ID},
+		{method: http.MethodPost, path: "/joe/explain", body: `{"session_id":"` + sess.ID + `","query":"select 1"}`},
+		{method: http.MethodPost, path: "/joe/reset", body: `{"session_id":"` + sess.ID + `"}`},
+		{method: http.MethodGet, path: "/joe/history"},
+	}
+
+	for _, req := range requests {
+		rec := doJoeRequest(router, req.method, req.path, "no-email-token", req.body)
+		assert.Equal(t, http.StatusForbidden, rec.Code, "%s %s: %s", req.method, req.path, rec.Body.String())
+	}
+
+	rec = doJoeRequest(router, http.MethodGet, "/joe/sessions/"+sess.ID, adminToken, "")
+	assert.Equal(t, http.StatusOK, rec.Code, "the session is left as it was")
+}
+
+func TestJoeSessionRoutes_RefuseUnknownFields(t *testing.T) {
+	const token = "secret-joe-token"
+
+	s, _, _ := newJoeTestServer(t, token)
+	router := s.newRouter()
+
+	rec := doJoeRequest(router, http.MethodPost, "/joe/sessions", token, `{"clone_id":"c-main"}`)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+	var sess joe.Session
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &sess))
+
+	testCases := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{name: "create with a camelCase clone id", method: http.MethodPost, path: "/joe/sessions", body: `{"cloneId":"c-main"}`},
+		{name: "branch switch with a camelCase clone id", method: http.MethodPatch, path: "/joe/sessions/" + sess.ID,
+			body: `{"branch":"main","cloneId":"c-exp"}`},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doJoeRequest(router, tc.method, tc.path, token, tc.body)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), `unknown field \"cloneId\"`)
+
+			sessions := s.joeSvc().ListSessions(context.Background(), "")
+			require.Len(t, sessions, 1)
+			assert.Equal(t, "c-main", sessions[0].CloneID)
+		})
+	}
+}
+
+func TestJoeOpenAPISchemasMatchTheWire(t *testing.T) {
+	raw, err := os.ReadFile("../../api/openapi-v5.yaml")
+	require.NoError(t, err)
+
+	var doc struct {
+		Components struct {
+			Schemas map[string]struct {
+				Properties map[string]any `yaml:"properties"`
+			} `yaml:"schemas"`
+		} `yaml:"components"`
+	}
+	require.NoError(t, yaml.Unmarshal(raw, &doc))
+
+	testCases := []struct {
+		schema string
+		value  any
+	}{
+		{schema: "JoeSession", value: joe.Session{}},
+		{schema: "CreateJoeSession", value: joe.CreateSessionRequest{}},
+		{schema: "UpdateJoeSession", value: joe.UpdateSessionRequest{}},
+		{schema: "JoeExplain", value: joe.ExplainRequest{}},
+		{schema: "JoePlan", value: joe.PlanRequest{}},
+		{schema: "JoeExec", value: joe.ExecRequest{}},
+		{schema: "JoeReset", value: joe.ResetRequest{}},
+		{schema: "JoeExplainResult", value: joe.ExplainResponse{}},
+		{schema: "JoeExplainPass", value: joe.ExplainPass{}},
+		{schema: "JoePlanResult", value: joe.PlanResponse{}},
+		{schema: "JoeExecResult", value: joe.ExecResponse{}},
+		{schema: "JoeResetResult", value: joe.ResetResponse{}},
+		{schema: "JoeHistory", value: joe.HistoryResponse{}},
+		{schema: "JoeHistoryEntry", value: joe.HistoryEntry{}},
+		{schema: "JoePlanSummary", value: joe.PlanSummary{}},
+		{schema: "JoePlanNode", value: joe.PlanTreeNode{}},
+		{schema: "JoeBufferMetrics", value: joe.BufferMetrics{}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.schema, func(t *testing.T) {
+			schema, ok := doc.Components.Schemas[tc.schema]
+			require.True(t, ok, "schema %s missing from openapi-v5.yaml", tc.schema)
+
+			var fields []string
+
+			rt := reflect.TypeOf(tc.value)
+			for i := range rt.NumField() {
+				fields = append(fields, strings.Split(rt.Field(i).Tag.Get("json"), ",")[0])
+			}
+
+			properties := make([]string, 0, len(schema.Properties))
+			for name := range schema.Properties {
+				properties = append(properties, name)
+			}
+
+			assert.ElementsMatch(t, fields, properties)
+		})
+	}
 }
 
 type ownedCloneProvider struct {
@@ -403,7 +561,10 @@ func TestNewJoeService_UsesEngineCloneAuthorization(t *testing.T) {
 	identityCtx := func(email string) context.Context {
 		req := httptest.NewRequest(http.MethodPost, "/joe/sessions", nil)
 
-		return requestContextWithCaller(req.WithContext(mw.WithUserIdentity(req.Context(), platform.UserIdentity{Email: email})))
+		ctx, err := requestContextWithCaller(req.WithContext(mw.WithUserIdentity(req.Context(), platform.UserIdentity{Email: email})))
+		require.NoError(t, err)
+
+		return ctx
 	}
 
 	t.Run("another user is refused with forbidden", func(t *testing.T) {
@@ -466,21 +627,85 @@ func TestJoeRoutes_EnforceCloneAuthorization(t *testing.T) {
 	}
 
 	testCases := []struct {
-		name  string
-		token string
-		code  int
+		name      string
+		token     string
+		forwarded string
+		code      int
 	}{
 		{name: "the shared token is allowed", token: adminToken, code: http.StatusOK},
 		{name: "the owner is allowed", token: "alice-token", code: http.StatusOK},
 		{name: "another user is refused", token: "bob-token", code: http.StatusForbidden},
+		{name: "the shared token forwarding the owner is allowed", token: adminToken, forwarded: "alice@example.com", code: http.StatusOK},
+		{name: "the shared token forwarding another user is refused", token: adminToken, forwarded: "bob@example.com",
+			code: http.StatusForbidden},
+		{name: "a personal token cannot forward the owner", token: "bob-token", forwarded: "alice@example.com",
+			code: http.StatusForbidden},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			var headers [][2]string
+			if tc.forwarded != "" {
+				headers = append(headers, [2]string{mw.ForwardedUserEmailHeader, tc.forwarded})
+			}
+
 			for _, request := range requests {
-				rec := doJoeRequest(router, http.MethodPost, request.path, tc.token, request.body)
+				rec := doJoeRequest(router, http.MethodPost, request.path, tc.token, request.body, headers...)
 				assert.Equal(t, tc.code, rec.Code, "%s: %s", request.path, rec.Body.String())
 			}
 		})
 	}
+}
+
+func TestJoeSessionsSurviveARestartAndFollowCloneRemoval(t *testing.T) {
+	const token = "tok"
+
+	path := filepath.Join(t.TempDir(), joeSessionsFileName)
+
+	before, _, _ := newJoeTestServer(t, token)
+	before.restoreJoeSessions(path)
+	beforeRouter := before.newRouter()
+
+	createSession := func(body string) joe.Session {
+		rec := doJoeRequest(beforeRouter, http.MethodPost, "/joe/sessions", token, body)
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+		var sess joe.Session
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &sess))
+
+		return sess
+	}
+
+	kept := createSession(`{"clone_id":"c-main","name":"kept"}`)
+	onLostClone := createSession(`{"clone_id":"c-exp"}`)
+
+	after, clones, _ := newJoeTestServer(t, token)
+	after.supabaseStateRoot = t.TempDir()
+	delete(clones.clones, "c-exp")
+	after.restoreJoeSessions(path)
+	afterRouter := after.newRouter()
+
+	rec := doJoeRequest(afterRouter, http.MethodGet, "/joe/sessions/"+kept.ID, token, "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var restored joe.Session
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &restored))
+	assert.Equal(t, "kept", restored.Name)
+	assert.Equal(t, "c-main", restored.CloneID)
+	assert.Equal(t, "main", restored.Branch)
+
+	assert.Equal(t, http.StatusNotFound, doJoeRequest(afterRouter, http.MethodGet, "/joe/sessions/"+onLostClone.ID, token, "").Code)
+
+	gov := after.getGovernance()
+	gov.agentMu.Lock()
+	gov.cloneAgents["c-main"] = "agent-1"
+	gov.agentMu.Unlock()
+
+	after.onCloneDestroyed("c-main")
+	assert.Equal(t, http.StatusNotFound, doJoeRequest(afterRouter, http.MethodGet, "/joe/sessions/"+kept.ID, token, "").Code)
+	assert.Empty(t, gov.cloneAgent("c-main"))
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"version":1,"sessions":[]}`, string(data))
 }

@@ -31,6 +31,14 @@ const (
 // RevisionPattern creates a regex pattern to match dataset revision.
 var RevisionPattern = regexp.MustCompile(`/r\d+$`)
 
+var branchNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_-]*$`)
+
+// IsValidBranchName reports whether name can be a branch: a letter, digit or underscore, followed by
+// letters, digits, underscores and hyphens.
+func IsValidBranchName(name string) bool {
+	return branchNamePattern.MatchString(name)
+}
+
 // BranchName returns a full branch name in the data pool.
 func BranchName(poolName, branchName string) string {
 	return path.Join(poolName, BranchDir, branchName)

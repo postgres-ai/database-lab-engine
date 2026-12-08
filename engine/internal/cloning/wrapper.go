@@ -18,6 +18,9 @@ type CloneWrapper struct {
 	Clone    *models.Clone      `json:"clone"`
 	Session  *resources.Session `json:"session"`
 	Internal bool               `json:"-"`
+	// destroying is set while a destruction of the clone runs. Unlike the DELETING status it is not saved,
+	// so a clone restored as DELETING after a restart can be destroyed again.
+	destroying bool
 
 	TimeCreatedAt time.Time `json:"time_created_at"`
 	TimeStartedAt time.Time `json:"time_started_at"`
