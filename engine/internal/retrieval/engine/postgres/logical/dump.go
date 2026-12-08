@@ -728,12 +728,9 @@ func updateConfigs(dataDir string, configs map[string]string) error {
 func (d *DumpJob) setupConnectionOptions(ctx context.Context, contID string) error {
 	conn := d.DumpOptions.Source.Connection
 
-	if d.Source.Type == sourceTypeRDS && d.DumpOptions.Source.ConnectionString != "" {
-		if !connectionStringVerifiesHost(d.DumpOptions.Source.ConnectionString, conn) {
-			return errors.New("an RDS IAM token is sent only over a connection that verifies the server: " +
-				"remove source.connectionString, or set sslmode=verify-full and sslrootcert in it, " +
-				"with the CA file readable at the same path in the engine container and the dump container")
-		}
+	if d.Source.Type == sourceTypeRDS && d.DumpOptions.Source.ConnectionString != "" &&
+		!connectionStringVerifiesHost(d.DumpOptions.Source.ConnectionString, conn) {
+		return unverifiedConnStrError(d.DumpOptions.Source.ConnectionString)
 	}
 
 	if err := d.dumper.SetConnectionOptions(ctx, &conn); err != nil {
@@ -756,8 +753,9 @@ func (d *DumpJob) setupConnectionOptions(ctx context.Context, contID string) err
 }
 
 // warnIfSourceUnverified logs one warning when the connection to the source does not verify the server certificate.
-// sslmode is read from the string that pg_dump gets (see connectionStringVerifiesHost). A config that cannot be built
-// is not reported here: the connection attempt reports that error.
+// sslmode is read from the string that pg_dump gets (see connectionStringVerifiesHost), and a keyword string whose
+// last value can take the appended database name is not verified (see takesAppendedDatabase). A config that cannot
+// be built is not reported here: the connection attempt reports that error.
 func (d *DumpJob) warnIfSourceUnverified(conn Connection) {
 	connStr := d.DumpOptions.Source.ConnectionString
 	verified, host := sslModeVerifiesChain(conn.SSLMode), conn.Host
@@ -772,7 +770,8 @@ func (d *DumpJob) warnIfSourceUnverified(conn Connection) {
 			return
 		}
 
-		verified = sslModeVerifiesChain(connStringSSLMode(dumpConnStr)) && db.TLSVerified(&pgxCfg.Config)
+		verified = !takesAppendedDatabase(connStr) && sslModeVerifiesChain(connStringSSLMode(dumpConnStr)) &&
+			db.TLSVerified(&pgxCfg.Config)
 		host = pgxCfg.Host
 		fix = "set sslmode=verify-full and sslrootcert in source.connectionString"
 	}
@@ -784,17 +783,53 @@ func (d *DumpJob) warnIfSourceUnverified(conn Connection) {
 	log.Warn("the connection to the source database does not verify the server certificate: " + fix)
 }
 
+const (
+	// unverifiedConnStrPrefix starts the error for an RDS IAM source.connectionString that
+	// connectionStringVerifiesHost rejects.
+	unverifiedConnStrPrefix = "an RDS IAM token is sent only over a connection that verifies the server: " +
+		"remove source.connectionString, or set sslmode=verify-full and give the CA file with sslrootcert " +
+		"(readable at the same path in the engine and dump containers); "
+
+	// unverifiedURIRules gives the rules of isPlainURI.
+	unverifiedURIRules = "use the plain form postgres://[user@]host[:port]/dbname?key=value&key=value: " +
+		"one host name of letters, digits and . _ - that starts with a letter or digit; " +
+		"only letters, digits and . _ ~ - in the user and the database name, and no password; lower-case keys; " +
+		"values of letters, digits and . _ ~ / : -; each key once; no host, hostaddr or dbname key; " +
+		"or use the keyword form"
+
+	// unverifiedKeywordRules gives the rules of isPlainKeywordString.
+	unverifiedKeywordRules = "in the keyword form use lower-case keywords, no space around =, white space between items, " +
+		"no empty unquoted value, no backslash or NUL byte, a quote only around a whole value, " +
+		"and host set to one host name of letters, digits and . _ - that starts with a letter or digit"
+)
+
+// unverifiedConnStrError returns the error for an RDS IAM source.connectionString that connectionStringVerifiesHost
+// rejects, with the rules for the form of connStr. The error has no value from the string.
+func unverifiedConnStrError(connStr string) error {
+	if isURIConnString(connStr) {
+		return errors.New(unverifiedConnStrPrefix + unverifiedURIRules)
+	}
+
+	return errors.New(unverifiedConnStrPrefix + unverifiedKeywordRules)
+}
+
 // connectionStringVerifiesHost reports whether pg_dump and the engine both verify the certificate and the host name
-// of the server that connStr describes. pg_dump gets connStr with a database name set by withDatabase, which encodes
-// a URI again and can change its fragment, so libpq must read sslmode=verify-full from that string. The database name
-// does not change the sslmode, so defaults.DBName stands in for an empty one. pgx can read a repeated sslmode
-// differently from libpq, so every TLS config of the engine connection is checked too. A string that does not parse
-// is not verified; its parse error can contain the string and is dropped.
+// of the server that connStr describes. pg_dump gets connStr with a database name set by withDatabase, so libpq must
+// read sslmode=verify-full from that string. pgx can read a repeated sslmode differently from libpq, so every TLS
+// config of the engine connection is checked too. The string must be plain (see isPlainURI and isPlainKeywordString):
+// then pgx and libpq read the same single TCP host, and the database name does not change how libpq reads the string,
+// so defaults.DBName stands in for an empty one. A string that does not parse is not verified; its parse error can
+// contain the string and is dropped.
 func connectionStringVerifiesHost(connStr string, conn Connection) bool {
 	pgxCfg, err := sourcePgxConfig(connStr, conn, conn.DBName)
 	dumpConnStr, dumpErr := withDatabase(connStr, cmp.Or(conn.DBName, defaults.DBName))
+	plain := isPlainKeywordString(connStr)
 
-	if err != nil || dumpErr != nil || connStringSSLMode(dumpConnStr) != sslModeVerifyFull {
+	if isURIConnString(connStr) {
+		plain = isPlainURI(connStr)
+	}
+
+	if err != nil || dumpErr != nil || !plain || connStringSSLMode(dumpConnStr) != sslModeVerifyFull {
 		return false
 	}
 

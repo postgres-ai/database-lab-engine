@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -22,6 +23,12 @@ import (
 // string that begins with either is parsed as a URI; anything else is treated
 // as keyword/value (DSN) form.
 var uriSchemePrefixes = []string{"postgresql://", "postgres://"}
+
+// connInfoSpace holds the characters that libpq reads as white space in a connection string.
+const connInfoSpace = " \t\n\r\v\f"
+
+// sslModeUnknown is what connStringSSLMode returns for a string that libpq versions read differently.
+const sslModeUnknown = "unknown"
 
 // withDatabase returns connStr with its database name overridden by dbName while
 // preserving every other libpq parameter (sslmode, connect_timeout, options, …).
@@ -74,6 +81,8 @@ func isURIConnString(s string) bool {
 // and prefer otherwise. In a URI, ssl=true sets require. A URI has no fragment: its query starts at the first "?"
 // after the user info and the host list, a bracketed host can contain "?", and keys and values are percent-decoded.
 // A keyword value is single-quoted or ends at whitespace, and a backslash escapes the next character.
+// libpq 18 removes raw spaces at the ends of URI parts and older versions keep them, so a URI with raw white space
+// gives sslModeUnknown.
 func connStringSSLMode(connStr string) string {
 	mode := ""
 	store := func(key, value string) {
@@ -87,6 +96,10 @@ func connStringSSLMode(connStr string) string {
 				mode = "require"
 			}
 		}
+	}
+
+	if isURIConnString(connStr) && strings.ContainsAny(connStr, connInfoSpace) {
+		return sslModeUnknown
 	}
 
 	if isURIConnString(connStr) {
@@ -135,17 +148,23 @@ func connStringSSLMode(connStr string) string {
 		return mode
 	}
 
-	const space = " \t\n\r\v\f"
+	forEachKeyword(connStr, store)
 
+	return mode
+}
+
+// forEachKeyword calls store with each keyword and value of the keyword/value string connStr, as libpq reads them.
+// A value is single-quoted or ends at whitespace, and a backslash escapes the next character.
+func forEachKeyword(connStr string, store func(key, value string)) {
 	rest := connStr
 
 	for {
 		key, value, found := strings.Cut(rest, "=")
 		if !found {
-			return mode
+			return
 		}
 
-		value = strings.TrimLeft(value, space)
+		value = strings.TrimLeft(value, connInfoSpace)
 		quoted := strings.HasPrefix(value, "'")
 
 		if quoted {
@@ -158,7 +177,7 @@ func connStringSSLMode(connStr string) string {
 
 		for ; end < len(value); end++ {
 			c := value[end]
-			if (quoted && c == '\'') || (!quoted && strings.IndexByte(space, c) >= 0) {
+			if (quoted && c == '\'') || (!quoted && strings.IndexByte(connInfoSpace, c) >= 0) {
 				break
 			}
 
@@ -179,6 +198,87 @@ func connStringSSLMode(connStr string) string {
 
 		rest = value[min(end+1, len(value)):]
 	}
+}
+
+// plainURI matches a URI with an optional user and no password, one TCP host name with an optional port, a database
+// name and key=value pairs, without percent-encoding, white space, brackets or a fragment.
+var plainURI = regexp.MustCompile(`^postgres(ql)?://([A-Za-z0-9._~-]+@)?` + plainHostName + `(:[0-9]+)?` +
+	`(/[A-Za-z0-9._~-]*)?(\?` + plainURIParam + `(&` + plainURIParam + `)*)?$`)
+
+// plainHost matches one TCP host name, which pgx and libpq cannot read as a Unix socket.
+var plainHost = regexp.MustCompile(`^` + plainHostName + `$`)
+
+const (
+	plainHostName = `[A-Za-z0-9][A-Za-z0-9._-]*`
+	plainURIParam = `[a-z_]+=[A-Za-z0-9._~/:-]+`
+)
+
+// isPlainURI reports whether connStr matches plainURI, sets each query key once and has no host, hostaddr or dbname
+// key. pgx and libpq read such a URI in the same way: they differ for a repeated key, an empty host item, the user
+// info and percent-encoding. A dbname key takes priority over the path that withDatabase sets.
+func isPlainURI(connStr string) bool {
+	if !plainURI.MatchString(connStr) {
+		return false
+	}
+
+	_, query, _ := strings.Cut(connStr, "?")
+	keys := map[string]bool{}
+
+	for _, param := range strings.Split(query, "&") {
+		key, _, _ := strings.Cut(param, "=")
+		if keys[key] || key == "host" || key == "hostaddr" || key == "dbname" {
+			return false
+		}
+
+		keys[key] = true
+	}
+
+	return true
+}
+
+// plainKeywordString matches a keyword/value string of lower-case keywords, with no white space around "=", where
+// each value is not empty and is either unquoted or quoted as a whole, without a backslash, a NUL byte or a quote
+// inside it.
+var plainKeywordString = regexp.MustCompile(`^` + connInfoSpaceClass + `*` + plainKeywordParam +
+	`(` + connInfoSpaceClass + `+` + plainKeywordParam + `)*` + connInfoSpaceClass + `*$`)
+
+const (
+	connInfoSpaceClass = `[ \t\n\r\v\f]`
+	plainKeywordParam  = `[a-z_]+=([^ \t\n\r\v\f'\\\x00]+|'[^'\\\x00]*')`
+)
+
+// isPlainKeywordString reports whether connStr matches plainKeywordString and its host is one plain host name. Then
+// pgx and libpq read every value in the same way, and the dbname keyword that withDatabase appends stays a separate
+// keyword.
+func isPlainKeywordString(connStr string) bool {
+	return plainKeywordString.MatchString(connStr) && plainHost.MatchString(keywordHost(connStr))
+}
+
+// keywordHost returns the last host value of the keyword/value string connStr.
+func keywordHost(connStr string) string {
+	host := ""
+
+	forEachKeyword(connStr, func(key, value string) {
+		if key == "host" {
+			host = value
+		}
+	})
+
+	return host
+}
+
+// takesAppendedDatabase reports whether the keyword/value string connStr can end in an empty value or in a backslash.
+// Then the dbname keyword that withDatabase appends becomes part of that value, and libpq reads the text of the
+// database name as keywords. A string that matches plainKeywordString closes every value, so a last value that ends
+// in "=" (application_name=nightly=) does not take the database name.
+func takesAppendedDatabase(connStr string) bool {
+	if isURIConnString(connStr) || plainKeywordString.MatchString(connStr) {
+		return false
+	}
+
+	trimmed := strings.TrimRight(connStr, connInfoSpace)
+
+	return strings.HasSuffix(trimmed, "=") || strings.HasSuffix(trimmed, `\`)
 }
 
 // withDatabaseURI overrides the path component (the database) of a connection

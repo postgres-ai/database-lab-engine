@@ -233,6 +233,10 @@ func TestConnStringSSLMode(t *testing.T) {
 		{name: "uri ? in the user name", connStr: "postgresql://u?sslmode=disable@h/db?sslmode=verify-full", want: "verify-full"},
 		{name: "uri ? in a bracketed host", connStr: "postgresql://[h?sslmode=verify-full&x=]/db?sslmode=disable", want: "disable"},
 		{name: "uri host list", connStr: "postgresql://h1,[::1]:5432,h3:5/db?sslmode=verify-full", want: "verify-full"},
+		{name: "uri raw space after a key", connStr: "postgresql://h/db?sslmode=verify-full&sslmode =disable", want: "unknown"},
+		{name: "uri raw space before a key", connStr: "postgresql://h/db?sslmode=verify-full& sslmode=disable", want: "unknown"},
+		{name: "uri raw space before a value", connStr: "postgresql://h/db?sslmode=verify-full&ssl= true", want: "unknown"},
+		{name: "uri raw space after ssl", connStr: "postgresql://h/db?sslmode=verify-full&ssl =true", want: "unknown"},
 	}
 
 	for _, tc := range testCases {
@@ -583,6 +587,18 @@ func TestSetupConnectionOptions_WarnsOncePerUnverifiedSource(t *testing.T) {
 			connStr: "postgres://alice@db.example.com:5433/shop?sslmode=verify-full&sslrootcert=" + caFile + "#&sslmode=disable"},
 		{name: "connection string with requiressl", wantFix: stringFix,
 			connStr: "host=db.example.com sslmode=verify-full sslrootcert=" + caFile + " requiressl=1"},
+		{name: "connection string with a raw space in a uri", wantFix: stringFix,
+			connStr: "postgres://alice@db.example.com:5433/shop?sslmode=verify-full&sslrootcert=" + caFile + "&sslmode =disable"},
+		{name: "connection string whose last value takes the database name", wantFix: stringFix,
+			connStr: "host=db.example.com user=alice sslmode=verify-full sslrootcert=" + caFile + " application_name="},
+		{name: "connection string whose last value ends in an escaped space", wantFix: stringFix,
+			connStr: "host=db.example.com user=alice sslmode=verify-full sslrootcert=" + caFile + ` application_name=dle\ `},
+		{name: "connection string with a tab after an empty last value", wantFix: stringFix,
+			connStr: "host=db.example.com user=alice sslmode=verify-full sslrootcert=" + caFile + " application_name=\t"},
+		{name: "connection string whose last value ends in =",
+			connStr: "host=db.example.com user=alice sslmode=verify-full sslrootcert=" + caFile + " application_name=nightly="},
+		{name: "connection string with ssl=true and an empty fragment", wantFix: stringFix,
+			connStr: "postgres://alice@db.example.com:5433/shop?sslmode=verify-full&sslrootcert=" + caFile + "&ssl=true#"},
 		{name: "local source on loopback", host: "127.0.0.1", srcType: sourceTypeLocal},
 		{name: "local source on a socket", connStr: "host=/var/run/postgresql user=alice", srcType: sourceTypeLocal},
 		{name: "local source on a remote host", srcType: sourceTypeLocal, wantFix: fieldsFix},
@@ -616,7 +632,7 @@ func TestSetupConnectionOptions_WarnsOncePerUnverifiedSource(t *testing.T) {
 			require.NoError(t, d.setupConnectionOptions(context.Background(), "dump-container"))
 
 			out := buf.String()
-			assert.NotContains(t, out, "secret-password")
+			require.False(t, strings.Contains(out, "secret-password"), "the log must not contain the password")
 
 			if tc.wantFix == "" {
 				assert.NotContains(t, out, "WARNING")
