@@ -130,7 +130,7 @@ func TestRDSSetupConnectionOptions_VerifiesTheTokenEndpoint(t *testing.T) {
 
 	token := d.config.db.Password
 	require.NotEmpty(t, token)
-	assert.NotContains(t, buf.String(), token)
+	require.False(t, strings.Contains(buf.String(), token), "the log must not contain the token")
 	assert.NotContains(t, buf.String(), "WARNING")
 
 	cfg, err := sourcePgxConfig("", d.config.db, "shop")
@@ -158,8 +158,9 @@ func TestRDSSetupConnectionOptions_ConnectionStringMustVerify(t *testing.T) {
 
 	const kv, uri = "host=tunnel.example.com port=6543 user=alice dbname=orig", "postgres://alice@tunnel.example.com:6543/orig"
 	caFile := writeTestFile(t, "ca.pem", newTestCA(t).certPEM)
+	verified := "sslmode=verify-full&sslrootcert=" + caFile
 
-	tests := []struct{ name, connStr string }{
+	tests := []struct{ name, connStr, dbName string }{
 		{name: "no sslmode", connStr: kv},
 		{name: "require", connStr: kv + " sslmode=require"},
 		{name: "require with sslrootcert", connStr: kv + " sslmode=require sslrootcert=" + caFile},
@@ -172,22 +173,135 @@ func TestRDSSetupConnectionOptions_ConnectionStringMustVerify(t *testing.T) {
 		{name: "requiressl=0", connStr: kv + " sslmode=verify-full sslrootcert=" + caFile + " requiressl=0"},
 		{name: "requiressl=1", connStr: uri + "?sslmode=verify-full&sslrootcert=" + caFile + "&requiressl=1"},
 		{name: "a string that does not parse", connStr: "host='tunnel.example.com"},
+		{name: "uri raw space after a key", connStr: uri + "?sslmode=verify-full&sslrootcert=" + caFile + "&sslmode =disable"},
+		{name: "uri raw space before a key", connStr: uri + "?sslmode=verify-full&sslrootcert=" + caFile + "& sslmode=disable"},
+		{name: "uri raw space before a value", connStr: uri + "?sslmode=verify-full&sslrootcert=" + caFile + "&ssl= true"},
+		{name: "uri raw space after ssl", connStr: uri + "?sslmode=verify-full&sslrootcert=" + caFile + "&ssl =true"},
+		{name: "empty last value takes the database name", connStr: kv + " sslmode=verify-full sslrootcert=" + caFile + " application_name="},
+		{name: "escaped last space takes the database name", connStr: kv + " sslmode=verify-full sslrootcert=" + caFile + ` application_name=dle\ `},
+		{name: "abstract unix socket", connStr: "host=@tunnel port=6543 user=alice sslmode=verify-full sslrootcert=" + caFile},
+		{name: "abstract unix socket in a host list", connStr: "host=tunnel.example.com,@tunnel user=alice sslmode=verify-full sslrootcert=" + caFile},
+		{name: "abstract unix socket as the last host", connStr: kv + " sslmode=verify-full sslrootcert=" + caFile + " host=@tunnel"},
+		{name: "unix socket directory as the last host", connStr: kv + " sslmode=verify-full sslrootcert=" + caFile + " host=/sockdir"},
+		{name: "unix socket directory", connStr: "host=/var/run/postgresql user=alice sslmode=verify-full sslrootcert=" + caFile},
+		{name: "keyword tab after an empty last value", connStr: kv + " sslmode=verify-full sslrootcert=" + caFile + " application_name=\t"},
+		{name: "uri host key with a socket directory", connStr: uri + "?" + verified + "&host=tunnel.example.com&host=/sockdir"},
+		{name: "uri host key with an abstract socket", connStr: uri + "?" + verified + "&host=tunnel.example.com&host=@tunnel"},
+		{name: "uri percent-encoded host key", connStr: uri + "?" + verified + "&host=tunnel.example.com&%68ost=/sockdir"},
+		{name: "uri empty host key", connStr: uri + "?" + verified + "&host=tunnel.example.com&host="},
+		{name: "uri empty host item", connStr: "postgres://alice@tunnel.example.com:6543,:6544/orig?" + verified},
+		{name: "uri two @ in the user info", connStr: "postgres://alice@@tunnel:6543/orig?" + verified},
+		{name: "uri percent-encoded user info", connStr: "postgres://alice@%2Fsockdir@tunnel.example.com:6543/orig?" + verified},
+		{name: "uri percent in the user", connStr: "postgres://al%69ce@tunnel.example.com:6543/orig?" + verified},
+		{name: "uri password part", connStr: "postgres://alice:secret@tunnel.example.com:6543/orig?" + verified},
+		{name: "uri percent in a value", connStr: uri + "?" + verified + "&application_name=a%2Db"},
+		{name: "uri repeated key", connStr: uri + "?" + verified + "&connect_timeout=5&connect_timeout=6"},
+		{name: "uri repeated sslmode", connStr: uri + "?" + verified + "&sslmode=verify-full"},
+		{name: "uri repeated sslrootcert", connStr: uri + "?" + verified + "&sslrootcert=" + caFile},
+		{name: "uri host key", connStr: uri + "?" + verified + "&host=tunnel.example.com"},
+		{name: "uri hostaddr key", connStr: uri + "?" + verified + "&hostaddr=127.0.0.1"},
+		{name: "uri dbname key", connStr: uri + "?" + verified + "&dbname=other"},
+		{name: "uri ipv6 host", connStr: "postgres://alice@[::1]:6543/orig?" + verified},
+		{name: "uri upper-case key", connStr: uri + "?" + verified + "&Application_name=nightly"},
+		{name: "keyword escaped socket directory", connStr: `host=\/var/run/postgresql port=6543 user=alice sslmode=verify-full sslrootcert=` + caFile},
+		{name: "keyword escaped abstract socket", connStr: `host=\@tunnel port=6543 user=alice sslmode=verify-full sslrootcert=` + caFile},
+		{name: "keyword quoted escaped socket", connStr: `host='\/tmp' port=6543 user=alice sslmode=verify-full sslrootcert=` + caFile},
+		{name: "keyword escaped socket in a host list", connStr: `host=tunnel.example.com,\@x user=alice sslmode=verify-full sslrootcert=` + caFile},
+		{name: "keyword backslash in another value", connStr: kv + " sslmode=verify-full sslrootcert=" + caFile + ` application_name=a\b`},
+		{name: "keyword host list", connStr: "host=a.example.com,b.example.com user=alice sslmode=verify-full sslrootcert=" + caFile},
+		{name: "uri two hosts", connStr: "postgres://alice@a.example.com:6543,b.example.com:6544/orig?" + verified},
+		{name: "keyword open quote at the end", dbName: "a=b",
+			connStr: kv + " sslmode=verify-full sslrootcert=" + caFile + " application_name='"},
+		{name: "keyword quote inside an unquoted value", dbName: "a=b",
+			connStr: kv + " sslmode=verify-full sslrootcert=" + caFile + " application_name=a'b application_name='c"},
+		{name: "keyword space around =", connStr: "host = tunnel.example.com port=6543 user=alice sslmode=verify-full sslrootcert=" + caFile},
+		{name: "keyword quoted value followed by a keyword", connStr: kv + " sslmode=verify-full sslrootcert=" + caFile + " application_name='a'connect_timeout=5"},
+		{name: "keyword upper-case key", connStr: kv + " sslmode=verify-full sslrootcert=" + caFile + " Application_name=nightly"},
+		{name: "keyword backslash in a quoted value", connStr: kv + " sslmode=verify-full sslrootcert=" + caFile + ` application_name='a\b'`},
+		{name: "keyword nul byte", connStr: kv + " sslmode=verify-full sslrootcert=" + caFile + " application_name=x\x00 port=1"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newRDSDumpJob(t, tc.connStr, nil)
+			d.Source.Connection.DBName = tc.dbName
+
+			err := d.setupConnectionOptions(context.Background(), "dump-container-id")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "remove source.connectionString")
+			assert.Contains(t, err.Error(), "set sslmode=verify-full and give the CA file with sslrootcert")
+
+			if strings.HasPrefix(tc.connStr, "postgres") {
+				assert.Contains(t, err.Error(), "no host, hostaddr or dbname key")
+			} else {
+				assert.Contains(t, err.Error(), "no empty unquoted value")
+			}
+
+			assert.NotContains(t, err.Error(), "tunnel.example.com")
+			assert.True(t, d.config.db.Password == "", "no token is generated")
+
+			act, err := d.ReportActivity(context.Background())
+			require.NoError(t, err)
+			assert.Empty(t, act.Source, "a failed setup must not publish the connection")
+		})
+	}
+}
+
+func TestRDSSetupConnectionOptions_KeywordStringMustSetHost(t *testing.T) {
+	isolateLibpqEnv(t)
+	t.Setenv("PGHOST", "tunnel.example.com")
+
+	caFile := writeTestFile(t, "ca.pem", newTestCA(t).certPEM)
+
+	tests := []struct{ name, connStr string }{
+		{name: "no host", connStr: "port=6543 user=alice sslmode=verify-full sslrootcert=" + caFile},
+		{name: "empty host", connStr: "host='' port=6543 user=alice sslmode=verify-full sslrootcert=" + caFile},
+		{name: "last host empty", connStr: "host=tunnel.example.com user=alice sslmode=verify-full sslrootcert=" + caFile + " host=''"},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newRDSDumpJob(t, tc.connStr, nil)
 
-			err := d.setupConnectionOptions(context.Background(), "dump-container-id")
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "remove source.connectionString")
-			assert.Contains(t, err.Error(), "sslmode=verify-full and sslrootcert")
-			assert.NotContains(t, err.Error(), "tunnel.example.com")
-			assert.Empty(t, d.config.db.Password, "no token is generated")
+			require.Error(t, d.setupConnectionOptions(context.Background(), "dump-container-id"))
+			assert.True(t, d.config.db.Password == "", "no token is generated")
+		})
+	}
+}
 
-			act, err := d.ReportActivity(context.Background())
-			require.NoError(t, err)
-			assert.Empty(t, act.Source, "a failed setup must not publish the connection")
+func TestRDSSetupConnectionOptions_PlainConnectionStringGetsToken(t *testing.T) {
+	isolateLibpqEnv(t)
+
+	caFile := writeTestFile(t, "ca.pem", newTestCA(t).certPEM)
+	verified := "sslmode=verify-full&sslrootcert=" + caFile
+
+	tests := []struct{ name, connStr string }{
+		{name: "uri with one host", connStr: "postgres://alice@tunnel.example.com/orig?" + verified},
+		{name: "uri with a port", connStr: "postgresql://alice@tunnel.example.com:6543/orig?" + verified},
+		{name: "uri host name with _", connStr: "postgres://alice@pg_source:6543/orig?" + verified},
+		{name: "uri with extra keys", connStr: "postgres://alice@tunnel.example.com:6543/orig?" + verified +
+			"&connect_timeout=10&application_name=dblab_nightly"},
+		{name: "uri without user and database", connStr: "postgres://tunnel.example.com:6543?" + verified},
+		{name: "keyword form", connStr: "host=tunnel.example.com port=6543 user=alice sslmode=verify-full sslrootcert=" + caFile},
+		{name: "keyword = at the end of the last value", connStr: "host=tunnel.example.com user=alice sslmode=verify-full sslrootcert=" + caFile + " application_name=nightly="},
+		{name: "keyword quoted value with a space", connStr: "host=tunnel.example.com sslmode=verify-full sslrootcert=" + caFile + " application_name='nightly dump'"},
+		{name: "keyword quoted options", connStr: "host=tunnel.example.com sslmode=verify-full sslrootcert=" + caFile + " options='-c statement_timeout=0'"},
+		{name: "keyword host name with _", connStr: "host=pg_source port=6543 user=alice sslmode=verify-full sslrootcert=" + caFile},
+		{name: "keyword string that ends in a line break", connStr: "host=tunnel.example.com user=alice sslmode=verify-full sslrootcert=" + caFile + "\n"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+
+			log.SetOutput(&buf)
+			defer log.ResetOutput()
+
+			d := newRDSDumpJob(t, tc.connStr, nil)
+
+			require.NoError(t, d.setupConnectionOptions(context.Background(), "dump-container-id"))
+			assert.True(t, d.config.db.Password != "", "a token is generated")
+			assert.NotContains(t, buf.String(), "WARNING")
 		})
 	}
 }
