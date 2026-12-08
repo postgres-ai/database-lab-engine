@@ -21,6 +21,10 @@ type SyncAlerts struct {
 type Joe struct {
 	// StatementTimeout bounds one statement run by /joe/explain or /joe/exec; zero keeps the default of 5 minutes.
 	StatementTimeout time.Duration `yaml:"statementTimeout,omitempty" json:"-"`
+	// MaxSessions bounds the Joe sessions the engine holds; zero keeps the default of 500.
+	MaxSessions int `yaml:"maxSessions,omitempty" json:"-"`
+	// MaxUserSessions bounds the Joe sessions one user holds; zero keeps the default of 50.
+	MaxUserSessions int `yaml:"maxUserSessions,omitempty" json:"-"`
 }
 
 // Config provides configuration management via DLE API

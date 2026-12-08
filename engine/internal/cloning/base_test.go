@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi/types"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/config/global"
@@ -641,8 +642,97 @@ func TestBackgroundCloneOperationsSettleAfterPanic(t *testing.T) {
 
 			assert.Eventually(t, func() bool { return status().Code == tc.wantStatus }, 5*time.Second, 10*time.Millisecond)
 			assert.Equal(t, clonePanicMessage, status().Message)
+
+			base.cloneMutex.RLock()
+			destroying := base.clones["c1"].destroying
+			base.cloneMutex.RUnlock()
+			assert.False(t, destroying, "a destruction that ended without removing the clone can be retried")
 		})
 	}
+}
+
+func TestDestroyCloneLeavesARunningDestructionAlone(t *testing.T) {
+	newBase := func() (*Base, *models.Clone) {
+		clone := &models.Clone{ID: "c1", Snapshot: &models.Snapshot{ID: "snap1", Pool: "pool1"},
+			Status: models.Status{Code: models.StatusDeleting, Message: models.CloneMessageDeleting}}
+
+		// without a provisioner a second destruction would panic and fail the clone.
+		w := &CloneWrapper{Clone: clone, Session: &resources.Session{Pool: "pool1"}, destroying: true}
+
+		return &Base{clones: map[string]*CloneWrapper{"c1": w}}, clone
+	}
+
+	status := func(base *Base, clone *models.Clone) models.StatusCode {
+		base.cloneMutex.RLock()
+		defer base.cloneMutex.RUnlock()
+
+		return clone.Status.Code
+	}
+
+	t.Run("destroy", func(t *testing.T) {
+		base, clone := newBase()
+
+		require.NoError(t, base.DestroyClone("c1"))
+		assert.Never(t, func() bool { return status(base, clone) != models.StatusDeleting }, 200*time.Millisecond, 10*time.Millisecond)
+	})
+
+	t.Run("synchronous destroy", func(t *testing.T) {
+		base, clone := newBase()
+
+		require.ErrorIs(t, base.DestroyCloneSync("c1"), errCloneDeleting)
+		assert.Equal(t, models.StatusDeleting, status(base, clone))
+	})
+
+	t.Run("reset", func(t *testing.T) {
+		base, clone := newBase()
+
+		require.Error(t, base.ResetClone("c1", types.ResetCloneRequest{Latest: true}))
+		assert.Equal(t, models.StatusDeleting, status(base, clone))
+	})
+}
+
+func TestDestroyCloneRetriesACloneRestoredAsDeleting(t *testing.T) {
+	testCases := []struct {
+		name    string
+		destroy func(c *Base) error
+	}{
+		{name: "destroy", destroy: func(c *Base) error { return c.DestroyClone("c1") }},
+		{name: "synchronous destroy", destroy: func(c *Base) error { return c.DestroyCloneSync("c1") }},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// the saved state keeps the DELETING status of a destruction a restart interrupted; the clone has
+			// no session here, so the retried destruction removes it at once.
+			clone := &models.Clone{ID: "c1", Snapshot: &models.Snapshot{ID: "snap1", Pool: "pool1"},
+				Status: models.Status{Code: models.StatusDeleting, Message: models.CloneMessageDeleting}}
+			base := &Base{clones: map[string]*CloneWrapper{"c1": {Clone: clone}}}
+
+			require.NoError(t, tc.destroy(base))
+
+			_, err := base.GetClone("c1")
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestDestroyCloneThatFailsCanBeRetried(t *testing.T) {
+	// a pool manager without pools fails the stop: the provisioner finds no filesystem manager.
+	prov, err := provision.New(context.Background(), &provision.Config{PortPool: provision.PortPool{From: 1, To: 5}},
+		&resources.DB{}, nil, pool.NewPoolManager(&pool.Config{}, nil), "instID", "nwID", "")
+	require.NoError(t, err)
+
+	clone := &models.Clone{ID: "c1", Snapshot: &models.Snapshot{ID: "snap1"}, Status: models.Status{Code: models.StatusOK}}
+	base := &Base{clones: map[string]*CloneWrapper{"c1": {Clone: clone, Session: &resources.Session{Pool: "pool1"}}}, provision: prov}
+
+	require.NoError(t, base.DestroyCloneSync("c1"))
+
+	base.cloneMutex.RLock()
+	status, destroying := clone.Status.Code, base.clones["c1"].destroying
+	base.cloneMutex.RUnlock()
+
+	assert.Equal(t, models.StatusFatal, status)
+	assert.False(t, destroying, "a destruction that ended without removing the clone can be retried")
 }
 
 func TestCloneConnStr(t *testing.T) {

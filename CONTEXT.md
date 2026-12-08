@@ -148,7 +148,7 @@ _Avoid_: capability (that is the report as a whole), module, plugin.
 - A **Clone** has zero or more **Checkpoints**, zero or more **Subclones** and at most one **Supabase Stack**.
 - A **Rewind** moves a **Clone** to one of its own **Checkpoints**. A **Reset** moves it to a **Snapshot**.
 - A **Verdict** and a **Diff** are computed on **Clones**; they never touch the **Source**.
-- A **Joe Session** works on one **Clone** at a time and can switch to another.
+- A **Joe Session** works on one **Clone** at a time and can switch to another, or to a new **Clone** on a **Branch**; a **Clone** the engine created for **Joe Sessions** is destroyed once none uses it.
 - A **Pull** copies the **Snapshots** of a **Branch** from a **Remote**, together with their **Provenance**.
 
 ## Example dialogue

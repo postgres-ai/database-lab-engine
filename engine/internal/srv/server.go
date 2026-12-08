@@ -173,6 +173,16 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 	}
 
 	server.joeService = newJoeService(cloning, joe.NewPGXExecutor(cloning).WithStatementTimeout(server.joeStatementTimeout))
+	server.joeService.SetCloneDiscarder(server.discardSessionClone)
+	server.joeService.SetSessionLimits(cfg.Joe.MaxSessions, cfg.Joe.MaxUserSessions)
+
+	// the hooks go in before the restore, which destroys the session clones no session uses.
+	if server.Cloning != nil {
+		server.Cloning.SetOnCloneRestarted(server.reapplySupabaseCloneIsolation)
+		server.Cloning.SetOnCloneDestroyed(server.onCloneDestroyed)
+	}
+
+	server.restoreJoeSessions(defaultJoeSessionsPath())
 	server.cdcHoldStored = loadCDCHold(cdcHoldPath(server.cdcStatePath))
 
 	collector, err := metrics.NewCollector(m, cloning, retrievalSvc, pm, engineProps, dockerClient, startedAt)
@@ -201,11 +211,15 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 		}
 	}
 
-	if server.Cloning != nil {
-		server.Cloning.SetOnCloneRestarted(server.reapplySupabaseCloneIsolation)
-	}
-
 	return server
+}
+
+// onCloneDestroyed runs once the cloning service has removed a clone, whatever removed it, and releases
+// what the engine keeps for that clone.
+func (s *Server) onCloneDestroyed(cloneID string) {
+	s.getGovernance().onCloneDestroyed(cloneID)
+	s.cleanupSupabaseStackForClone(cloneID)
+	s.forgetJoeClone(cloneID)
 }
 
 func (s *Server) instanceStatus() *models.InstanceStatus {
@@ -294,6 +308,10 @@ func (s *Server) Reload(cfg srvCfg.Config) {
 	s.configMu.Lock()
 	*s.Config = cfg
 	s.configMu.Unlock()
+
+	if s.joeService != nil {
+		s.joeService.SetSessionLimits(cfg.Joe.MaxSessions, cfg.Joe.MaxUserSessions)
+	}
 }
 
 // verificationToken returns the current verification token under the config lock so a token
@@ -483,7 +501,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.metricsCancel()
 	}
 
-	return s.httpSrv.Shutdown(ctx)
+	err := s.httpSrv.Shutdown(ctx)
+
+	// after the last request: the activity of commands run since the last session change is saved too.
+	s.flushJoeSessions()
+
+	return err
 }
 
 // Uptime returns the server uptime.

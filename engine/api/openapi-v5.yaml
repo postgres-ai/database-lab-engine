@@ -863,6 +863,13 @@ paths:
       - joe
       x-dblab-feature: joe
       parameters:
+      - name: user
+        in: query
+        required: false
+        description: Only the sessions this user owns. A caller with a user identity, a user token or a forwarded user
+          email, always gets only their own sessions.
+        schema:
+          type: string
       - $ref: '#/components/parameters/RequestId'
       responses:
         '200':
@@ -876,11 +883,15 @@ paths:
       - joe
       x-dblab-feature: joe
       description: A session binds a user or an agent to one clone. Start several sessions to run experiments on separate
-        clones at the same time.
+        clones at the same time. Without `clone_id` the engine creates a clone for the session, as `POST /clone` would for
+        the same caller, and answers once the clone is ready. A user holds at most 50 sessions and the engine 500 by
+        default (`server.joe.maxUserSessions` and `server.joe.maxSessions` in the engine config); at either limit the caller's least recently active session ends to make room, and a caller with no session to end
+        gets 409 before any clone is created. A session attaches only to a running clone, so `clone_id` naming a clone that
+        is being created, removed or has failed gets 409. A field the schema does not list is refused with 400.
       parameters:
       - $ref: '#/components/parameters/RequestId'
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
@@ -888,15 +899,25 @@ paths:
       responses:
         '201':
           $ref: '#/components/responses/JoeSession'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
   /joe/sessions/{id}:
     patch:
       operationId: updateJoeSession
-      summary: Switch a Joe session to another clone
+      summary: Switch a Joe session to another clone or branch
       tags:
       - joe
       x-dblab-feature: joe
+      description: '`clone_id` moves the session to an existing clone. `branch` alone creates a clone on the head of that
+        branch and moves the session to it; if the new clone fails, the session stays on its clone. A clone the engine
+        created for sessions is deleted once no session uses it. `clone_id` naming a clone that is being created, removed
+        or has failed gets 409. A field the schema does not list is refused with 400.'
       parameters:
       - $ref: '#/components/parameters/JoeSessionId'
       - $ref: '#/components/parameters/RequestId'
@@ -909,6 +930,12 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/JoeSession'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
     delete:
@@ -917,13 +944,18 @@ paths:
       tags:
       - joe
       x-dblab-feature: joe
-      description: Ends the session. A clone the engine created for the session is deleted.
+      description: Ends the session. A clone the engine created for the session is deleted once no other session uses
+        it.
       parameters:
       - $ref: '#/components/parameters/JoeSessionId'
       - $ref: '#/components/parameters/RequestId'
       responses:
-        '200':
-          $ref: '#/components/responses/Empty'
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
     get:
@@ -938,6 +970,10 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/JoeSession'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
   /joe/explain:
@@ -948,7 +984,7 @@ paths:
       - joe
       x-dblab-feature: joe
       description: >-
-        Runs `explain (analyze, buffers)`. The query really runs on the clone. A statement is cancelled after 5 minutes (SQLSTATE 57014, returned as `BAD_REQUEST`). A clone created with a restricted user is refused with 403, because the engine runs the statement over its own superuser connection.
+        Runs `explain (analyze, buffers)`. The query really runs on the clone. A statement is cancelled after `server.joe.statementTimeout` in the engine config, 5 minutes by default (SQLSTATE 57014, returned as `BAD_REQUEST`). A clone created with a restricted user is refused with 403, because the engine runs the statement over its own superuser connection.
       parameters:
       - $ref: '#/components/parameters/RequestId'
       requestBody:
@@ -956,10 +992,14 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/JoeCommand'
+              $ref: '#/components/schemas/JoeExplain'
       responses:
         '200':
-          $ref: '#/components/responses/JoeResult'
+          $ref: '#/components/responses/JoeExplainResult'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
   /joe/plan:
@@ -969,7 +1009,7 @@ paths:
       tags:
       - joe
       x-dblab-feature: joe
-      description: Runs `explain` without `analyze`.
+      description: Runs `explain` without `analyze`. A statement is cancelled after `server.joe.statementTimeout` in the engine config, 5 minutes by default (SQLSTATE 57014, returned as `BAD_REQUEST`).
       parameters:
       - $ref: '#/components/parameters/RequestId'
       requestBody:
@@ -977,10 +1017,14 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/JoeCommand'
+              $ref: '#/components/schemas/JoePlan'
       responses:
         '200':
-          $ref: '#/components/responses/JoeResult'
+          $ref: '#/components/responses/JoePlanResult'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
   /joe/exec:
@@ -991,7 +1035,7 @@ paths:
       - joe
       x-dblab-feature: joe
       description: >-
-        Use it for DDL in an experiment, for example `create index`. A statement is cancelled after 5 minutes (SQLSTATE 57014, returned as `BAD_REQUEST`). A clone created with a restricted user is refused with 403, because the engine runs the statement over its own superuser connection.
+        Use it for DDL in an experiment, for example `create index`. A statement is cancelled after `server.joe.statementTimeout` in the engine config, 5 minutes by default (SQLSTATE 57014, returned as `BAD_REQUEST`). A clone created with a restricted user is refused with 403, because the engine runs the statement over its own superuser connection.
       parameters:
       - $ref: '#/components/parameters/RequestId'
       requestBody:
@@ -999,10 +1043,14 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/JoeCommand'
+              $ref: '#/components/schemas/JoeExec'
       responses:
         '200':
-          $ref: '#/components/responses/JoeResult'
+          $ref: '#/components/responses/JoeExecResult'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
   /joe/reset:
@@ -1022,7 +1070,11 @@ paths:
               $ref: '#/components/schemas/JoeReset'
       responses:
         '200':
-          $ref: '#/components/responses/JoeResult'
+          $ref: '#/components/responses/JoeResetResult'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
   /joe/history:
@@ -1032,26 +1084,49 @@ paths:
       tags:
       - joe
       x-dblab-feature: joe
+      description: Commands are kept in memory, newest first; a restart clears them.
       parameters:
-      - name: sessionId
+      - name: session_id
         in: query
         required: false
         description: Return only the commands of this session.
         schema:
           type: string
+      - name: clone_id
+        in: query
+        required: false
+        description: Return only the commands run on this clone.
+        schema:
+          type: string
+      - name: fingerprint
+        in: query
+        required: false
+        description: Return only the commands of queries with this fingerprint.
+        schema:
+          type: string
+      - name: command
+        in: query
+        required: false
+        description: Return only commands of this kind.
+        schema:
+          type: string
+          enum:
+          - explain
+          - plan
+          - exec
+          - reset
       - name: limit
         in: query
         required: false
-        description: Largest number of commands to return.
+        description: Largest number of commands to return. The engine returns at most 500, whatever the value.
         schema:
           type: integer
           minimum: 1
-          maximum: 1000
-          default: 100
+          default: 50
       - $ref: '#/components/parameters/RequestId'
       responses:
         '200':
-          $ref: '#/components/responses/JoeResultList'
+          $ref: '#/components/responses/JoeHistory'
         default:
           $ref: '#/components/responses/Error'
   /observation/start:
@@ -2853,6 +2928,11 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Success'
+    NoContent:
+      description: Done. The response has no body.
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
     Engine:
       description: OK
       headers:
@@ -2949,7 +3029,7 @@ components:
               properties:
                 data:
                   $ref: '#/components/schemas/Instance'
-    JoeResult:
+    JoeExplainResult:
       description: OK
       headers:
         X-Request-Id:
@@ -2964,8 +3044,8 @@ components:
               - data
               properties:
                 data:
-                  $ref: '#/components/schemas/JoeResult'
-    JoeResultList:
+                  $ref: '#/components/schemas/JoeExplainResult'
+    JoePlanResult:
       description: OK
       headers:
         X-Request-Id:
@@ -2980,11 +3060,57 @@ components:
               - data
               properties:
                 data:
-                  type: array
-                  items:
-                    $ref: '#/components/schemas/JoeResult'
+                  $ref: '#/components/schemas/JoePlanResult'
+    JoeExecResult:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/JoeExecResult'
+    JoeResetResult:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/JoeResetResult'
+    JoeHistory:
+      description: OK
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            allOf:
+            - $ref: '#/components/schemas/Success'
+            - type: object
+              required:
+              - data
+              properties:
+                data:
+                  $ref: '#/components/schemas/JoeHistory'
     JoeSession:
-      description: The session was created.
+      description: A Joe session.
       headers:
         X-Request-Id:
           $ref: '#/components/headers/RequestId'
@@ -4548,83 +4674,372 @@ components:
       description: 'A Joe session: one user or agent working on one clone.'
       required:
       - id
-      - cloneId
-      - createdAt
+      - user
+      - name
+      - clone_id
+      - created_at
+      - last_active_at
+      - history_count
+      - clone_created
       properties:
         id:
           type: string
-        cloneId:
+        user:
+          type: string
+          description: The user the session belongs to.
+        name:
+          type: string
+        clone_id:
           type: string
           description: The clone the session runs on.
+        clone_created:
+          type: boolean
+          description: The engine created the clone for sessions and deletes it once no session uses it.
         branch:
           type: string
-        owner:
-          type: string
-        createdAt:
+        created_at:
           type: string
           format: date-time
-        lastActionAt:
+        last_active_at:
           type: string
           format: date-time
+        history_count:
+          type: integer
+          description: Number of commands run in the session.
     CreateJoeSession:
       type: object
       properties:
-        cloneId:
+        name:
           type: string
+          maxLength: 255
+          description: Defaults to the session ID. At most 255 bytes of UTF-8.
+        user:
+          type: string
+          maxLength: 255
+          description: Owner of the session for a caller without a user identity. A user token, or a forwarded user
+            email, always owns the session itself. At most 255 bytes of UTF-8.
+        clone_id:
+          type: string
+          minLength: 1
           description: Use this clone. When absent, the engine creates a clone for the session.
         branch:
           type: string
-          description: Branch to create the clone from.
-        snapshotId:
+          maxLength: 255
+          description: Branch to create the clone from. At most 255 bytes of UTF-8.
+        snapshot_id:
           type: string
-          description: Snapshot to create the clone from.
+          description: Snapshot to create the clone from. Only without `clone_id`.
       additionalProperties: false
     UpdateJoeSession:
       type: object
-      required:
-      - cloneId
+      minProperties: 1
       properties:
-        cloneId:
-          type: string
-          description: Switch the session to this clone, for example to compare plans across two majors.
-      additionalProperties: false
-    JoeCommand:
-      type: object
-      required:
-      - sessionId
-      - sql
-      properties:
-        sessionId:
-          type: string
-        sql:
+        name:
           type: string
           minLength: 1
-        dbName:
+          maxLength: 255
+          description: At most 255 bytes of UTF-8.
+        clone_id:
           type: string
+          minLength: 1
+          description: Switch the session to this clone, for example to compare plans across two majors.
+        branch:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Without `clone_id`, the engine creates a clone on the head of this branch for the session. At
+            most 255 bytes of UTF-8.
       additionalProperties: false
+    JoeExplain:
+      type: object
+      description: Give `session_id` or `clone_id`.
+      required:
+      - query
+      properties:
+        session_id:
+          type: string
+          description: Run in this session, on its clone.
+        clone_id:
+          type: string
+          description: Run on this clone. With `session_id`, it replaces the clone of the session for this command.
+        query:
+          type: string
+          minLength: 1
+        buffers:
+          type: boolean
+          description: The `buffers` option of `explain`.
+        costs:
+          type: boolean
+          description: The `costs` option of `explain`.
+        timing:
+          type: boolean
+          description: The `timing` option of `explain`.
+        wal:
+          type: boolean
+          description: The `wal` option of `explain`.
+        settings:
+          type: boolean
+          description: The `settings` option of `explain`.
+        verbose:
+          type: boolean
+          description: The `verbose` option of `explain`.
+        passes:
+          type: integer
+          minimum: 1
+          maximum: 10
+          default: 1
+          description: Number of runs. Each run returns its plan, so a second run shows the plan with a warm cache.
+        role:
+          type: string
+          description: Role the statement runs under, set with `set local role`.
+        username:
+          type: string
+          description: Role the statement runs under when neither `role` nor `impersonate_jwt_claims` is given.
+            Default, the user of the clone. The engine always connects as its own superuser and switches to this role.
+        impersonate_jwt_claims:
+          type: object
+          description: Claims set as `request.jwt.claims`, under `role` or `authenticated`, so that row-level security
+            policies apply as they would for a PostgREST request. The `postgres` role is refused.
+    JoePlan:
+      type: object
+      description: Give `session_id` or `clone_id`.
+      required:
+      - query
+      properties:
+        session_id:
+          type: string
+          description: Run in this session, on its clone.
+        clone_id:
+          type: string
+          description: Run on this clone. With `session_id`, it replaces the clone of the session for this command.
+        query:
+          type: string
+          minLength: 1
+        costs:
+          type: boolean
+          description: The `costs` option of `explain`.
+        verbose:
+          type: boolean
+          description: The `verbose` option of `explain`.
+        settings:
+          type: boolean
+          description: The `settings` option of `explain`.
+        role:
+          type: string
+          description: Role the statement runs under, set with `set local role`.
+        username:
+          type: string
+          description: Role the statement runs under when neither `role` nor `impersonate_jwt_claims` is given.
+            Default, the user of the clone. The engine always connects as its own superuser and switches to this role.
+        impersonate_jwt_claims:
+          type: object
+          description: Claims set as `request.jwt.claims`, under `role` or `authenticated`, so that row-level security
+            policies apply as they would for a PostgREST request. The `postgres` role is refused.
+    JoeExec:
+      type: object
+      description: Give `session_id` or `clone_id`.
+      required:
+      - query
+      properties:
+        session_id:
+          type: string
+          description: Run in this session, on its clone.
+        clone_id:
+          type: string
+          description: Run on this clone. With `session_id`, it replaces the clone of the session for this command.
+        query:
+          type: string
+          minLength: 1
+        role:
+          type: string
+          description: Role the statement runs under, set with `set role`.
+        username:
+          type: string
+          description: Role the statement runs under when `role` is not given. Default, the user of the clone. The
+            engine always connects as its own superuser and switches to this role.
     JoeReset:
       type: object
-      required:
-      - sessionId
+      description: Give `session_id` or `clone_id`. `snapshot_id` and `latest` exclude each other.
       properties:
-        sessionId:
+        session_id:
           type: string
-      additionalProperties: false
-    JoeResult:
+          description: Run in this session, on its clone.
+        clone_id:
+          type: string
+          description: Run on this clone. With `session_id`, it replaces the clone of the session for this command.
+        snapshot_id:
+          type: string
+          description: Reset to this snapshot. Default, the snapshot of the clone.
+        latest:
+          type: boolean
+          description: Reset to the latest snapshot.
+    JoeExplainResult:
+      type: object
+      required:
+      - clone_id
+      - fingerprint
+      - query
+      - plan_json
+      - plan_text
+      - summary
+      - passes
+      - executed_at
+      properties:
+        session_id:
+          type: string
+        clone_id:
+          type: string
+        fingerprint:
+          type: string
+          description: Fingerprint of the query, the same for queries that differ only in constants.
+        query:
+          type: string
+        plan_json:
+          description: Plan of the last run, in the `format json` shape.
+        plan_text:
+          type: string
+          description: Plan of the last run, in the text format.
+        stats_text:
+          type: string
+        summary:
+          $ref: '#/components/schemas/JoePlanSummary'
+        tree:
+          $ref: '#/components/schemas/JoePlanNode'
+        passes:
+          type: array
+          items:
+            $ref: '#/components/schemas/JoeExplainPass'
+        executed_at:
+          type: string
+          format: date-time
+    JoeExplainPass:
+      type: object
+      required:
+      - pass
+      - label
+      - plan_json
+      - plan_text
+      - summary
+      - executed_at
+      properties:
+        pass:
+          type: integer
+        label:
+          type: string
+        plan_json:
+          description: Plan of this run, in the `format json` shape.
+        plan_text:
+          type: string
+        summary:
+          $ref: '#/components/schemas/JoePlanSummary'
+        executed_at:
+          type: string
+          format: date-time
+    JoePlanResult:
+      type: object
+      required:
+      - clone_id
+      - fingerprint
+      - query
+      - plan_json
+      - plan_text
+      - summary
+      - executed_at
+      properties:
+        session_id:
+          type: string
+        clone_id:
+          type: string
+        fingerprint:
+          type: string
+        query:
+          type: string
+        plan_json:
+          description: Plan in the `format json` shape.
+        plan_text:
+          type: string
+        summary:
+          $ref: '#/components/schemas/JoePlanSummary'
+        tree:
+          $ref: '#/components/schemas/JoePlanNode'
+        executed_at:
+          type: string
+          format: date-time
+    JoeExecResult:
+      type: object
+      required:
+      - clone_id
+      - query
+      - status
+      - duration_ms
+      - rows_affected
+      - executed_at
+      properties:
+        session_id:
+          type: string
+        clone_id:
+          type: string
+        query:
+          type: string
+        status:
+          type: string
+        command_tag:
+          type: string
+        duration_ms:
+          type: number
+        rows_affected:
+          type: integer
+        executed_at:
+          type: string
+          format: date-time
+    JoeResetResult:
+      type: object
+      required:
+      - clone_id
+      - status
+      - executed_at
+      properties:
+        session_id:
+          type: string
+        clone_id:
+          type: string
+        status:
+          type: string
+        snapshot_id:
+          type: string
+        latest:
+          type: boolean
+        executed_at:
+          type: string
+          format: date-time
+    JoeHistory:
+      type: object
+      required:
+      - entries
+      - total
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/JoeHistoryEntry'
+        total:
+          type: integer
+          description: Number of commands that match the filter, before `limit`.
+    JoeHistoryEntry:
       type: object
       required:
       - id
-      - sessionId
-      - cloneId
+      - clone_id
       - command
-      - createdAt
+      - executed_at
       properties:
         id:
           type: string
-          description: Id of the command in the history.
-        sessionId:
+        user:
           type: string
-        cloneId:
+        session_id:
+          type: string
+        clone_id:
           type: string
         command:
           type: string
@@ -4633,44 +5048,137 @@ components:
           - plan
           - exec
           - reset
-        sql:
+        fingerprint:
           type: string
-        plan:
-          type: object
-          properties:
-            text:
-              type: string
-              description: Plan in the text format.
-            json:
-              description: Plan in the `format json` shape.
-        timing:
-          type: object
-          properties:
-            planningMs:
-              type: number
-            executionMs:
-              type: number
-            totalMs:
-              type: number
-        buffers:
-          type: object
-          description: Buffer numbers of the top plan node, in blocks.
-          properties:
-            sharedHit:
-              type: integer
-            sharedRead:
-              type: integer
-            sharedDirtied:
-              type: integer
-            sharedWritten:
-              type: integer
-        recommendations:
-          type: array
-          items:
-            type: string
-        createdAt:
+        query:
+          type: string
+        summary:
+          $ref: '#/components/schemas/JoePlanSummary'
+        plan_text:
+          type: string
+        status:
+          type: string
+        duration_ms:
+          type: number
+        rows_affected:
+          type: integer
+        passes:
+          type: integer
+        executed_at:
           type: string
           format: date-time
+    JoePlanSummary:
+      type: object
+      properties:
+        execution_time_ms:
+          type: number
+        planning_time_ms:
+          type: number
+        total_time_ms:
+          type: number
+        shared_hit_blocks:
+          type: integer
+        shared_read_blocks:
+          type: integer
+        shared_dirtied_blocks:
+          type: integer
+        shared_written_blocks:
+          type: integer
+        temp_read_blocks:
+          type: integer
+        temp_written_blocks:
+          type: integer
+        local_hit_blocks:
+          type: integer
+        local_read_blocks:
+          type: integer
+        local_dirtied_blocks:
+          type: integer
+        local_written_blocks:
+          type: integer
+        total_buffer_blocks:
+          type: integer
+        actual_rows:
+          type: integer
+        total_cost:
+          type: number
+        contains_seq_scan:
+          type: boolean
+    JoePlanNode:
+      type: object
+      description: One node of the plan, with its children.
+      properties:
+        node_type:
+          type: string
+        relation_name:
+          type: string
+        index_name:
+          type: string
+        alias:
+          type: string
+        subplan_name:
+          type: string
+        buffers:
+          $ref: '#/components/schemas/JoeBufferMetrics'
+        actual_time_ms:
+          type: number
+        exclusive_time_ms:
+          type: number
+        actual_rows:
+          type: integer
+        plan_rows:
+          type: integer
+        actual_loops:
+          type: integer
+        startup_cost:
+          type: number
+        total_cost:
+          type: number
+        filter:
+          type: string
+        index_cond:
+          type: string
+        rows_removed_by_filter:
+          type: integer
+        io_read_time_ms:
+          type: number
+        io_write_time_ms:
+          type: number
+        children:
+          type: array
+          items:
+            $ref: '#/components/schemas/JoePlanNode'
+    JoeBufferMetrics:
+      type: object
+      properties:
+        shared_hit:
+          type: integer
+        shared_read:
+          type: integer
+        shared_dirtied:
+          type: integer
+        shared_written:
+          type: integer
+        local_hit:
+          type: integer
+        local_read:
+          type: integer
+        local_dirtied:
+          type: integer
+        local_written:
+          type: integer
+        temp_read:
+          type: integer
+        temp_written:
+          type: integer
+        total_shared:
+          type: integer
+        exclusive_shared:
+          type: integer
+        total_temp:
+          type: integer
+        exclusive_temp:
+          type: integer
     Parity:
       type: object
       required:

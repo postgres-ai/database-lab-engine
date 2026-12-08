@@ -39,7 +39,17 @@ type Service struct {
 	maxHistory      int
 	maxHistoryBytes int
 	maxSessions     int
+	maxUserSessions int
 	authorizeClone  CloneAuthorizer
+	storePath       string
+	sessionClones   map[string]struct{}
+	// discarding marks the session clones being discarded; a mark turns true once the discarder has
+	// started the destruction.
+	discarding   map[string]bool
+	discardClone CloneDiscarder
+	// storeErr is set when RestoreSessions could not take over the sessions file. The service then keeps
+	// sessions in memory and creates no session clone, since it could not record one.
+	storeErr error
 }
 
 // CloneAuthorizer decides whether the caller bound to ctx may use clone. The engine owns access
@@ -74,6 +84,8 @@ func NewService(cloning CloneProvider, executor QueryExecutor) *Service {
 
 	return &Service{
 		sessions:        make(map[string]*Session),
+		sessionClones:   make(map[string]struct{}),
+		discarding:      make(map[string]bool),
 		historyBuf:      make([]HistoryEntry, 0),
 		cloning:         cloning,
 		executor:        executor,
@@ -81,7 +93,27 @@ func NewService(cloning CloneProvider, executor QueryExecutor) *Service {
 		maxHistory:      defaultMaxHistory,
 		maxHistoryBytes: defaultMaxHistoryBytes,
 		maxSessions:     defaultMaxSessions,
+		maxUserSessions: defaultMaxUserSessions,
 	}
+}
+
+// SetSessionLimits sets the most sessions the service holds and the most sessions one user holds; a
+// value of zero or less keeps the default. A lower limit removes no session: the next session a user
+// opens at the limit replaces one of that user's own.
+func (s *Service) SetSessionLimits(maxSessions, maxUserSessions int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.maxSessions = limitOrDefault(maxSessions, defaultMaxSessions)
+	s.maxUserSessions = limitOrDefault(maxUserSessions, defaultMaxUserSessions)
+}
+
+func limitOrDefault(limit, fallback int) int {
+	if limit <= 0 {
+		return fallback
+	}
+
+	return limit
 }
 
 func isNilInterface(v any) bool {

@@ -692,7 +692,7 @@ func newGitLabCompatEnv(t *testing.T) *gitlabCompatEnv {
 	}
 }
 
-func (e *gitlabCompatEnv) rawRequest(t *testing.T, method, path, token string, body any) (int, http.Header, []byte) {
+func (e *gitlabCompatEnv) rawRequest(t *testing.T, method, path, token string, body any, headers ...[2]string) (int, http.Header, []byte) {
 	t.Helper()
 
 	var reader io.Reader
@@ -712,6 +712,10 @@ func (e *gitlabCompatEnv) rawRequest(t *testing.T, method, path, token string, b
 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+
+	for _, header := range headers {
+		req.Header.Set(header[0], header[1])
 	}
 
 	resp, err := http.DefaultClient.Do(req)

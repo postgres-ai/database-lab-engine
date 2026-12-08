@@ -420,7 +420,7 @@ func (c *Base) DestroyClone(cloneID string) error {
 	}
 
 	if err := c.destroyPreChecks(cloneID, w); err != nil {
-		if stderrors.Is(err, errNoSession) {
+		if stderrors.Is(err, errNoSession) || stderrors.Is(err, errCloneDeleting) {
 			return nil
 		}
 
@@ -429,12 +429,18 @@ func (c *Base) DestroyClone(cloneID string) error {
 
 	goroutine.GoOnPanic("clone destruction", func() { c.destroyClone(cloneID, w) }, func() {
 		c.settleAfterPanic(cloneID, models.StatusDeleting, models.StatusFatal)
+		c.abandonDestroy(cloneID)
 	})
 
 	return nil
 }
 
 var errNoSession = errors.New("no clone session")
+
+// errCloneDeleting refuses a second destruction of a clone whose destruction runs: the second run would
+// free its port and decrement the snapshot's clone count again. DestroyClone treats it as done, since the
+// running destruction removes the clone; DestroyCloneSync returns it, since it cannot wait.
+var errCloneDeleting = models.New(models.ErrCodeBadRequest, "clone is being deleted")
 
 func (c *Base) destroyPreChecks(cloneID string, w *CloneWrapper) error {
 	c.cloneMutex.RLock()
@@ -479,6 +485,12 @@ func (c *Base) destroyPreChecks(cloneID string, w *CloneWrapper) error {
 		return models.New(models.ErrCodeBadRequest, "clone is being rewound")
 	}
 
+	if cur.destroying {
+		c.cloneMutex.Unlock()
+		return errCloneDeleting
+	}
+
+	cur.destroying = true
 	cur.Clone.Status = models.Status{
 		Code:    models.StatusDeleting,
 		Message: models.CloneMessageDeleting,
@@ -528,6 +540,8 @@ func (c *Base) destroyClone(cloneID string, w *CloneWrapper) {
 			log.Errf("failed to update clone status: %v", updateErr)
 		}
 
+		c.abandonDestroy(cloneID)
+
 		return
 	}
 
@@ -560,6 +574,20 @@ func (c *Base) destroyClone(cloneID string, w *CloneWrapper) {
 		DBName:        w.Clone.DB.DBName,
 		ContainerName: cloneID,
 	}
+}
+
+// CloneStatus returns the status of a clone without refreshing its metadata, which GetClone does with a
+// call to the pool, so a caller can read it while it holds a lock of its own.
+func (c *Base) CloneStatus(cloneID string) (models.Status, error) {
+	c.cloneMutex.RLock()
+	defer c.cloneMutex.RUnlock()
+
+	w, ok := c.clones[cloneID]
+	if !ok || w.Clone == nil {
+		return models.Status{}, errors.New("clone not found")
+	}
+
+	return w.Clone.Status, nil
 }
 
 // GetClone returns clone by ID.
@@ -747,6 +775,12 @@ func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) 
 	if isRewindingStatus(cur.Clone.Status) {
 		c.cloneMutex.Unlock()
 		return models.New(models.ErrCodeBadRequest, "clone is being rewound")
+	}
+
+	// a reset would rebuild the clone the running destruction removes, and replace its DELETING status.
+	if cur.destroying {
+		c.cloneMutex.Unlock()
+		return models.New(models.ErrCodeBadRequest, "clone is being deleted")
 	}
 
 	cur.Clone.Status = models.Status{
@@ -1097,6 +1131,16 @@ func restartedCloneStatus(status models.Status, err error) models.Status {
 }
 
 // deleteClone removes the clone by ID.
+// abandonDestroy clears the destroy mark of a clone whose destruction ended without removing it, so
+// the destruction can be retried.
+func (c *Base) abandonDestroy(cloneID string) {
+	c.cloneMutex.Lock()
+	if w, ok := c.clones[cloneID]; ok {
+		w.destroying = false
+	}
+	c.cloneMutex.Unlock()
+}
+
 func (c *Base) deleteClone(cloneID string) {
 	c.cloneMutex.Lock()
 	delete(c.clones, cloneID)

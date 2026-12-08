@@ -15,6 +15,7 @@ const (
 	ErrCodeUnauthorized    ErrorCode = "UNAUTHORIZED"
 	ErrCodeForbidden       ErrorCode = "FORBIDDEN"
 	ErrCodeNotFound        ErrorCode = "NOT_FOUND"
+	ErrCodeConflict        ErrorCode = "CONFLICT"
 	ErrCodePayloadTooLarge ErrorCode = "PAYLOAD_TOO_LARGE"
 )
 
