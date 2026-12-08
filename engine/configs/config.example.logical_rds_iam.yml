@@ -103,6 +103,8 @@ retrieval:  # Data retrieval: initial sync and ongoing updates. Two methods:
             awsRegion: us-east-2 # AWS Region where RDS instance is located
             dbInstanceIdentifier: database-1 # RDS instance identifier
             sslRootCert: "/cert/rds-combined-ca-bundle.pem" # Path to SSL root certificate; download from https://s3.amazonaws.com/rds-downloads/rds-combined-ca-bundle.pem
+                                                            # Without connectionString, RDS IAM uses sslmode=verify-full with this bundle and the endpoint from DescribeDBInstances; it replaces source.connection.sslmode and sslrootcert. With connectionString, the string must set sslmode=verify-full (give the CA file with sslrootcert) and be a plain URI postgres://user@host:port/dbname?key=value (each key once, no host, hostaddr or dbname key) or a plain keyword string (one host name, no empty unquoted value, no backslash), or the job fails. The error message gives the full rules.
+                                                            # The engine reads the bundle from its own container, or else from the dump container at the same path.
 
         databases: # List of databases to dump; leave empty to dump all databases
         #   database1:

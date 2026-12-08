@@ -5,12 +5,17 @@
 package logical
 
 import (
+	"cmp"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
+	"net"
 	"os"
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -27,6 +32,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools/activity"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools/cont"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools/db"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools/defaults"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools/health"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/options"
@@ -119,6 +125,10 @@ type DumpDefinition struct {
 
 type dumpJobConfig struct {
 	db Connection
+	// mu guards db and ready, which activity polling reads during a run.
+	mu sync.Mutex
+	// ready reports that db holds the complete connection of the current run.
+	ready bool
 }
 
 // dumper describes the interface to prepare environment for a logical dump.
@@ -135,11 +145,16 @@ type dumper interface {
 
 // Connection provides connection options.
 type Connection struct {
-	Host     string `yaml:"host"`
-	Port     int    `yaml:"port"`
-	DBName   string `yaml:"dbname"`
-	Username string `yaml:"username"`
-	Password string `yaml:"password" json:"-"`
+	Host        string `yaml:"host"`
+	Port        int    `yaml:"port"`
+	DBName      string `yaml:"dbname"`
+	Username    string `yaml:"username"`
+	Password    string `yaml:"password" json:"-"`
+	SSLMode     string `yaml:"sslmode"`
+	SSLRootCert string `yaml:"sslrootcert"`
+
+	// rootCAs verify the source in the engine in place of the SSLRootCert file.
+	rootCAs *x509.CertPool
 }
 
 // ImmediateRestore contains options for direct data restore without saving the dump file on disk.
@@ -180,6 +195,10 @@ func (d *DumpJob) validate() error {
 Either set 'numberOfJobs' equals to 1 or disable the restore section`)
 	}
 
+	if d.Source.Type != sourceTypeRDS {
+		return ValidateSourceTLS(d.Source.Connection.SSLMode, d.Source.Connection.SSLRootCert)
+	}
+
 	return nil
 }
 
@@ -197,7 +216,17 @@ func (d *DumpJob) setDefaults() {
 		d.DumpOptions.ParallelJobs = defaultParallelJobs
 	}
 
-	d.config.db = d.DumpOptions.Source.Connection
+	d.publishConnection(d.DumpOptions.Source.Connection, false)
+}
+
+// publishConnection replaces the source connection in one step, so that a concurrent activity request never sees
+// a part of it, for example an RDS token with the TLS settings of an earlier connection.
+func (d *DumpJob) publishConnection(conn Connection, ready bool) {
+	d.config.mu.Lock()
+	defer d.config.mu.Unlock()
+
+	d.config.db = conn
+	d.config.ready = ready
 }
 
 // setupDumper sets up a tool to perform physical restoring.
@@ -264,6 +293,11 @@ func (d *DumpJob) applySourceConnectionString() error {
 		return nil
 	}
 
+	if d.DumpOptions.Source.Connection.SSLMode != "" || d.DumpOptions.Source.Connection.SSLRootCert != "" {
+		return errors.New("source.connection.sslmode and source.connection.sslrootcert apply only without " +
+			"source.connectionString: set the TLS options inside source.connectionString")
+	}
+
 	conn, err := probe.ParseConnectionString(d.DumpOptions.Source.ConnectionString)
 	if err != nil {
 		return err
@@ -283,16 +317,21 @@ func (d *DumpJob) applySourceConnectionString() error {
 
 // ReportActivity reports the current job activity.
 func (d *DumpJob) ReportActivity(ctx context.Context) (*activity.Activity, error) {
-	dbConnection := d.config.db
-	dbConnection.Password = d.getPassword()
+	jobActivity := &activity.Activity{}
 
-	pgeList, err := dbSourceActivity(ctx, d.DumpOptions.Source.ConnectionString, dbConnection)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get source activity: %w", err)
-	}
+	d.config.mu.Lock()
+	dbConnection, ready := d.config.db, d.config.ready
+	d.config.mu.Unlock()
 
-	jobActivity := &activity.Activity{
-		Source: pgeList,
+	if ready {
+		dbConnection.Password = d.passwordFor(dbConnection)
+
+		pgeList, err := dbSourceActivity(ctx, d.DumpOptions.Source.ConnectionString, dbConnection)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get source activity: %w", err)
+		}
+
+		jobActivity.Source = pgeList
 	}
 
 	if d.DumpOptions.Restore.Enabled {
@@ -366,7 +405,9 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 		return errors.Wrapf(err, "failed to start container %q", d.dumpContainerName())
 	}
 
-	if err := d.setupConnectionOptions(ctx); err != nil {
+	defer d.publishConnection(d.DumpOptions.Source.Connection, false)
+
+	if err := d.setupConnectionOptions(ctx, containerID); err != nil {
 		collectDiagnostics(ctx, d.dockerClient, d.dumpContainerName(), dataDir)
 		return errors.Wrap(err, "failed to setup connection options")
 	}
@@ -546,10 +587,14 @@ func (d *DumpJob) sourceVersionHint(ctx context.Context, contID string) string {
 }
 
 func (d *DumpJob) getPassword() string {
+	return d.passwordFor(d.config.db)
+}
+
+func (d *DumpJob) passwordFor(conn Connection) string {
 	pwd := os.Getenv("PGPASSWORD")
 
-	if d.config.db.Password != "" && os.Getenv("PGPASSWORD") == "" {
-		pwd = d.config.db.Password
+	if conn.Password != "" && os.Getenv("PGPASSWORD") == "" {
+		pwd = conn.Password
 	}
 
 	return pwd
@@ -567,7 +612,12 @@ func (d *DumpJob) cleanupDumpLocation(ctx context.Context, dumpContID string, db
 	cleanupCmd := []string{"rm", "-rf"}
 
 	for dbName := range dbList {
-		cleanupCmd = append(cleanupCmd, path.Join(d.DumpOptions.DumpLocation, dbName))
+		dumpDir, err := d.dumpDirectory(dbName)
+		if err != nil {
+			return err
+		}
+
+		cleanupCmd = append(cleanupCmd, dumpDir)
 	}
 
 	log.Msg("Running cleanup command: ", cleanupCmd)
@@ -602,7 +652,7 @@ func (d *DumpJob) dumpDatabase(ctx context.Context, dumpContID, dbName string, d
 		}
 	}
 
-	log.Msg("Running dump command: ", dumpCommand)
+	log.Msg(fmt.Sprintf("running dump command for the database %q", dbName))
 
 	if output, err := d.performDumpCommand(ctx, dumpContID, client.ExecCreateOptions{
 		TTY: true,
@@ -673,14 +723,145 @@ func updateConfigs(dataDir string, configs map[string]string) error {
 }
 
 // setupConnectionOptions prepares connection options to perform a logical dump.
-func (d *DumpJob) setupConnectionOptions(ctx context.Context) error {
-	d.config.db = d.DumpOptions.Source.Connection
+// The connection is complete before it is published: in RDS IAM mode it holds the endpoint, the token, the TLS
+// settings and the CA bundle together.
+func (d *DumpJob) setupConnectionOptions(ctx context.Context, contID string) error {
+	conn := d.DumpOptions.Source.Connection
 
-	if err := d.dumper.SetConnectionOptions(ctx, &d.config.db); err != nil {
+	if d.Source.Type == sourceTypeRDS && d.DumpOptions.Source.ConnectionString != "" &&
+		!connectionStringVerifiesHost(d.DumpOptions.Source.ConnectionString, conn) {
+		return unverifiedConnStrError(d.DumpOptions.Source.ConnectionString)
+	}
+
+	if err := d.dumper.SetConnectionOptions(ctx, &conn); err != nil {
 		return errors.Wrap(err, "failed to set connection options")
 	}
 
+	if d.Source.Type == sourceTypeRDS && d.DumpOptions.Source.ConnectionString == "" {
+		rootCAs, err := d.rdsRootCAs(ctx, contID, conn.SSLRootCert)
+		if err != nil {
+			return err
+		}
+
+		conn.rootCAs = rootCAs
+	}
+
+	d.publishConnection(conn, true)
+	d.warnIfSourceUnverified(conn)
+
 	return nil
+}
+
+// warnIfSourceUnverified logs one warning when the connection to the source does not verify the server certificate.
+// sslmode is read from the string that pg_dump gets (see connectionStringVerifiesHost), and a keyword string whose
+// last value can take the appended database name is not verified (see takesAppendedDatabase). A config that cannot
+// be built is not reported here: the connection attempt reports that error.
+func (d *DumpJob) warnIfSourceUnverified(conn Connection) {
+	connStr := d.DumpOptions.Source.ConnectionString
+	verified, host := sslModeVerifiesChain(conn.SSLMode), conn.Host
+	fix := "set source.connection.sslmode: verify-full and source.connection.sslrootcert: " +
+		"a CA bundle file that exists at the same path in the engine container and in the dump container"
+
+	if connStr != "" {
+		pgxCfg, err := sourcePgxConfig(connStr, conn, conn.DBName)
+		dumpConnStr, dumpErr := withDatabase(connStr, cmp.Or(conn.DBName, defaults.DBName))
+
+		if err != nil || dumpErr != nil {
+			return
+		}
+
+		verified = !takesAppendedDatabase(connStr) && sslModeVerifiesChain(connStringSSLMode(dumpConnStr)) &&
+			db.TLSVerified(&pgxCfg.Config)
+		host = pgxCfg.Host
+		fix = "set sslmode=verify-full and sslrootcert in source.connectionString"
+	}
+
+	if verified || (d.Source.Type == sourceTypeLocal && isLocalHost(host)) {
+		return
+	}
+
+	log.Warn("the connection to the source database does not verify the server certificate: " + fix)
+}
+
+const (
+	// unverifiedConnStrPrefix starts the error for an RDS IAM source.connectionString that
+	// connectionStringVerifiesHost rejects.
+	unverifiedConnStrPrefix = "an RDS IAM token is sent only over a connection that verifies the server: " +
+		"remove source.connectionString, or set sslmode=verify-full and give the CA file with sslrootcert " +
+		"(readable at the same path in the engine and dump containers); "
+
+	// unverifiedURIRules gives the rules of isPlainURI.
+	unverifiedURIRules = "use the plain form postgres://[user@]host[:port]/dbname?key=value&key=value: " +
+		"one host name of letters, digits and . _ - that starts with a letter or digit; " +
+		"only letters, digits and . _ ~ - in the user and the database name, and no password; lower-case keys; " +
+		"values of letters, digits and . _ ~ / : -; each key once; no host, hostaddr or dbname key; " +
+		"or use the keyword form"
+
+	// unverifiedKeywordRules gives the rules of isPlainKeywordString.
+	unverifiedKeywordRules = "in the keyword form use lower-case keywords, no space around =, white space between items, " +
+		"no empty unquoted value, no backslash or NUL byte, a quote only around a whole value, " +
+		"and host set to one host name of letters, digits and . _ - that starts with a letter or digit"
+)
+
+// unverifiedConnStrError returns the error for an RDS IAM source.connectionString that connectionStringVerifiesHost
+// rejects, with the rules for the form of connStr. The error has no value from the string.
+func unverifiedConnStrError(connStr string) error {
+	if isURIConnString(connStr) {
+		return errors.New(unverifiedConnStrPrefix + unverifiedURIRules)
+	}
+
+	return errors.New(unverifiedConnStrPrefix + unverifiedKeywordRules)
+}
+
+// connectionStringVerifiesHost reports whether pg_dump and the engine both verify the certificate and the host name
+// of the server that connStr describes. pg_dump gets connStr with a database name set by withDatabase, so libpq must
+// read sslmode=verify-full from that string. pgx can read a repeated sslmode differently from libpq, so every TLS
+// config of the engine connection is checked too. The string must be plain (see isPlainURI and isPlainKeywordString):
+// then pgx and libpq read the same single TCP host, and the database name does not change how libpq reads the string,
+// so defaults.DBName stands in for an empty one. A string that does not parse is not verified; its parse error can
+// contain the string and is dropped.
+func connectionStringVerifiesHost(connStr string, conn Connection) bool {
+	pgxCfg, err := sourcePgxConfig(connStr, conn, conn.DBName)
+	dumpConnStr, dumpErr := withDatabase(connStr, cmp.Or(conn.DBName, defaults.DBName))
+	plain := isPlainKeywordString(connStr)
+
+	if isURIConnString(connStr) {
+		plain = isPlainURI(connStr)
+	}
+
+	if err != nil || dumpErr != nil || !plain || connStringSSLMode(dumpConnStr) != sslModeVerifyFull {
+		return false
+	}
+
+	for _, tlsConfig := range append([]*tls.Config{pgxCfg.TLSConfig}, fallbackTLSConfigs(pgxCfg.Fallbacks)...) {
+		if tlsConfig == nil || tlsConfig.InsecureSkipVerify || tlsConfig.ServerName == "" {
+			return false
+		}
+	}
+
+	return true
+}
+
+// sslModeVerifiesChain reports whether libpq checks the certificate chain with mode. An empty mode means PGSSLMODE
+// from the engine environment, which both clients read. require is not reported as verified: libpq connects without
+// a chain check when the sslrootcert file is missing in the dump container.
+func sslModeVerifiesChain(mode string) bool {
+	if mode == "" {
+		mode = os.Getenv("PGSSLMODE")
+	}
+
+	return mode == sslModeVerifyCA || mode == sslModeVerifyFull
+}
+
+// isLocalHost reports whether host is a Unix socket directory or a loopback address.
+func isLocalHost(host string) bool {
+	if host == "localhost" || strings.HasPrefix(host, "/") {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsLoopback()
 }
 
 func (d *DumpJob) performDumpCommand(ctx context.Context, contID string, commandCfg client.ExecCreateOptions) (string, error) {
@@ -815,64 +996,59 @@ func (d *DumpJob) buildLogicalDumpCommand(dbName string, dump DumpDefinition) ([
 	if d.DumpOptions.Restore.Enabled {
 		dumpCmd = append(dumpCmd, "--format", customFormat)
 		dumpCmd = append(dumpCmd, d.buildLogicalRestoreCommand(dbName)...)
-		cmd := strings.Join(dumpCmd, " ")
 
-		log.Dbg(cmd)
-
-		return []string{"sh", "-c", cmd}, nil
+		return []string{"sh", "-c", strings.Join(dumpCmd, " ")}, nil
 	}
 
-	dumpCmd = append(dumpCmd, "--format", directoryFormat, "--file", path.Join(d.DumpOptions.DumpLocation, dbName))
+	dumpDir, err := d.dumpDirectory(dbName)
+	if err != nil {
+		return nil, err
+	}
+
+	dumpCmd = append(dumpCmd, "--format", directoryFormat, "--file", dumpDir)
 
 	return dumpCmd, nil
 }
 
-// dumpConnectionArgs returns the pg_dump connection-target arguments for dbName.
-// When Source.ConnectionString is set it passes a single libpq conninfo via -d
-// (preserving sslmode and every other option), with the database overridden to
-// dbName through withDatabase; otherwise it emits the discrete
-// --host/--port/--username/--dbname flags. The two forms are mutually exclusive.
+// dumpDirectory returns the directory in the dump location that holds the dump of dbName. The name must be exactly
+// one path element: ".." or a name with "/" such as "../x" leaves the dump location, "" and "." resolve to the dump
+// location itself, and "a/b" puts a dump where restore discovery does not look. The cleanup before a dump runs
+// rm -rf on this directory, and without logicalDump.options.databases the names come from the source.
+func (d *DumpJob) dumpDirectory(dbName string) (string, error) {
+	if dbName == "" || dbName == "." || dbName == ".." || strings.Contains(dbName, "/") {
+		return "", errors.Errorf("database name %q cannot be a directory name in the dump location: "+
+			"list the databases to dump without it in logicalDump.options.databases", dbName)
+	}
+
+	return path.Join(d.DumpOptions.DumpLocation, dbName), nil
+}
+
+// dumpConnectionArgs returns the pg_dump connection-target arguments for dbName:
+// one libpq conninfo passed via -d. When Source.ConnectionString is set it is
+// passed as is (preserving sslmode and every other option), with the database
+// overridden to dbName through withDatabase; otherwise the conninfo is built from
+// the discrete fields (see discreteConnInfo), with dbName as a quoted literal.
 // The password is never included here — it travels separately via PGPASSWORD
 // (see getExecEnvironmentVariables).
 //
-// When forShell is true every value is shell-quoted, because the
+// When forShell is true the conninfo is shell-quoted, because the
 // immediate-restore path joins the command into a single `sh -c` string where an
 // unquoted connection string (which legitimately contains spaces in the
-// keyword/value form, and may contain shell metacharacters), host, user, or
-// database name (which comes from pg_database of the source) would break
+// keyword/value form, and may contain shell metacharacters) would break
 // argument boundaries or be interpreted. The non-shell exec path takes the
-// values verbatim.
+// value verbatim.
 func (d *DumpJob) dumpConnectionArgs(dbName string, forShell bool) ([]string, error) {
-	quote := quoteFor(forShell)
+	connInfo := discreteConnInfo(d.config.db, dbName)
 
 	if d.DumpOptions.Source.ConnectionString != "" {
-		connStr, err := withDatabase(d.DumpOptions.Source.ConnectionString, dbName)
-		if err != nil {
+		var err error
+
+		if connInfo, err = withDatabase(d.DumpOptions.Source.ConnectionString, dbName); err != nil {
 			return nil, err
 		}
-
-		return []string{"-d", quote(connStr)}, nil
 	}
 
-	var args []string
-
-	if d.config.db.Host != "" {
-		args = append(args, "--host", quote(d.config.db.Host))
-	}
-
-	if d.config.db.Port > 0 {
-		args = append(args, "--port", strconv.Itoa(d.config.db.Port))
-	}
-
-	if d.config.db.Username != "" {
-		args = append(args, "--username", quote(d.config.db.Username))
-	}
-
-	if dbName != "" {
-		args = append(args, "--dbname", quote(dbName))
-	}
-
-	return args, nil
+	return []string{"-d", quoteFor(forShell)(connInfo)}, nil
 }
 
 // quoteFor returns shellQuote when the value is going to be joined into a

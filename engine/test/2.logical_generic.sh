@@ -368,6 +368,7 @@ dblab clone destroy testclone
 dblab clone list
 
 ### Step 5. Create a clone for a restricted user: every relation, type and function must change its owner
+# The seed runs only on PostgreSQL 11 and later, and the count check below expects its objects.
 if [[ "${POSTGRES_VERSION}" -ge 11 ]]; then
   RESTRICTED_CLONE_ID="testclone-restricted"
 

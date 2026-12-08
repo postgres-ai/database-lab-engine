@@ -111,6 +111,8 @@ retrieval:  # Data retrieval: initial sync and ongoing updates. Two methods:
             port: 5432
             username: postgres
             password: postgres # Use PGPASSWORD env var instead (higher priority)
+            # sslmode: verify-full # libpq sslmode for pg_dump and the engine connections. Not allowed with connectionString: set it inside the string. If not set, the libpq default applies (PGSSLMODE, else "prefer"). Below verify-ca, the engine logs a warning
+            # sslrootcert: /etc/ssl/certs/ca-certificates.crt # Required for verify-ca and verify-full: a CA bundle file at the same path in the engine container and the dump container (dump containers get the engine mounts). Use a private CA file, or the distribution bundle for a publicly trusted source
 
         databases: # List of databases to dump; leave empty to dump all databases
         #   database1:

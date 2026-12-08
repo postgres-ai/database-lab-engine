@@ -329,7 +329,8 @@ begin
   -- legacy, PG10 only: prokind exists from PG11, while PG10 marks aggregates and window functions
   -- with proisagg and proiswindow. all three are read through to_jsonb, so the query parses on
   -- every version. when PG10 support is dropped, select p.prokind directly and remove both
-  -- lateral joins.
+  -- lateral joins. to_jsonb is schema-qualified because a to_jsonb(pg_proc) in a user schema is
+  -- an exact match and would be called instead of the polymorphic built-in.
   for r in
     select
       k.prokind,
@@ -338,7 +339,7 @@ begin
       pg_catalog.pg_get_function_identity_arguments(p.oid) as args
     from pg_catalog.pg_namespace as n
     join pg_catalog.pg_proc as p on p.pronamespace = n.oid
-    cross join lateral (select to_jsonb(p) as proc) as j
+    cross join lateral (select pg_catalog.to_jsonb(p) as proc) as j
     cross join lateral (
       select coalesce(
         j.proc ->> 'prokind',
