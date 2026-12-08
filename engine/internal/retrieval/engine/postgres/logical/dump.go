@@ -815,10 +815,10 @@ func unverifiedConnStrError(connStr string) error {
 
 // connectionStringVerifiesHost reports whether pg_dump and the engine both verify the certificate and the host name
 // of the server that connStr describes. pg_dump gets connStr with a database name set by withDatabase, so libpq must
-// read sslmode=verify-full from that string. pgx can read a repeated sslmode differently from libpq, so every TLS
-// config of the engine connection is checked too. The string must be plain (see isPlainURI and isPlainKeywordString):
-// then pgx and libpq read the same single TCP host, and the database name does not change how libpq reads the string,
-// so defaults.DBName stands in for an empty one. A string that does not parse is not verified; its parse error can
+// read sslmode=verify-full from that string. The engine connects with pgx, not libpq, so every TLS config of the
+// engine connection is checked too. The string must be plain (see isPlainURI and isPlainKeywordString): then pgx and
+// libpq read the same single TCP host, and the database name does not change how libpq reads the string, so
+// defaults.DBName stands in for an empty one. A string that does not parse is not verified; its parse error can
 // contain the string and is dropped.
 func connectionStringVerifiesHost(connStr string, conn Connection) bool {
 	pgxCfg, err := sourcePgxConfig(connStr, conn, conn.DBName)

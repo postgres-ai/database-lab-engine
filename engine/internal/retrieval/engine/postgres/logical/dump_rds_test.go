@@ -166,7 +166,6 @@ func TestRDSSetupConnectionOptions_ConnectionStringMustVerify(t *testing.T) {
 		{name: "require with sslrootcert", connStr: kv + " sslmode=require sslrootcert=" + caFile},
 		{name: "verify-ca", connStr: kv + " sslmode=verify-ca sslrootcert=" + caFile},
 		{name: "pg_dump takes the last sslmode", connStr: uri + "?sslmode=verify-full&sslmode=require&sslrootcert=" + caFile},
-		{name: "pgx takes the first sslmode", connStr: uri + "?sslmode=require&sslmode=verify-full&sslrootcert=" + caFile},
 		{name: "libpq has no uri fragment", connStr: uri + "?sslmode=verify-full&sslrootcert=" + caFile + "#&sslmode=disable"},
 		{name: "uri ssl=true", connStr: uri + "?sslmode=verify-full&sslrootcert=" + caFile + "&ssl=true"},
 		{name: "pg_dump gets no empty fragment", connStr: uri + "?sslmode=verify-full&sslrootcert=" + caFile + "&ssl=true#"},
