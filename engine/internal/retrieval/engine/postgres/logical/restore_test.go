@@ -27,32 +27,32 @@ import (
 func TestDumpJobValidate(t *testing.T) {
 	testCases := []struct {
 		name    string
-		job     DumpJob
+		job     *DumpJob
 		wantErr bool
 	}{
 		{
 			name:    "restore disabled with parallel jobs",
-			job:     DumpJob{DumpOptions: DumpOptions{Restore: ImmediateRestore{Enabled: false}, ParallelJobs: 4}},
+			job:     &DumpJob{DumpOptions: DumpOptions{Restore: ImmediateRestore{Enabled: false}, ParallelJobs: 4}},
 			wantErr: false,
 		},
 		{
 			name:    "restore enabled with single job",
-			job:     DumpJob{DumpOptions: DumpOptions{Restore: ImmediateRestore{Enabled: true}, ParallelJobs: 1}},
+			job:     &DumpJob{DumpOptions: DumpOptions{Restore: ImmediateRestore{Enabled: true}, ParallelJobs: 1}},
 			wantErr: false,
 		},
 		{
 			name:    "restore enabled with parallel jobs",
-			job:     DumpJob{DumpOptions: DumpOptions{Restore: ImmediateRestore{Enabled: true}, ParallelJobs: 4}},
+			job:     &DumpJob{DumpOptions: DumpOptions{Restore: ImmediateRestore{Enabled: true}, ParallelJobs: 4}},
 			wantErr: true,
 		},
 		{
 			name:    "restore disabled with zero jobs",
-			job:     DumpJob{DumpOptions: DumpOptions{Restore: ImmediateRestore{Enabled: false}, ParallelJobs: 0}},
+			job:     &DumpJob{DumpOptions: DumpOptions{Restore: ImmediateRestore{Enabled: false}, ParallelJobs: 0}},
 			wantErr: false,
 		},
 		{
 			name:    "restore enabled with zero jobs",
-			job:     DumpJob{DumpOptions: DumpOptions{Restore: ImmediateRestore{Enabled: true}, ParallelJobs: 0}},
+			job:     &DumpJob{DumpOptions: DumpOptions{Restore: ImmediateRestore{Enabled: true}, ParallelJobs: 0}},
 			wantErr: false,
 		},
 	}
@@ -441,7 +441,7 @@ func TestDumpCommandBuilding(t *testing.T) {
 				},
 				CustomOptions: []string{"--exclude-scheme=test-scheme"},
 			},
-			command: []string{"pg_dump", "--create", "--host", "localhost", "--port", "5432", "--username", "john", "--dbname", "testDB", "--jobs", "1", "--table", "test", "--table", "users", "--exclude-table", "test2", "--exclude-table", "users2", "--exclude-scheme=test-scheme", "--format", "directory", "--file", "/tmp/db.dump/testDB"},
+			command: []string{"pg_dump", "--create", "-d", "host='localhost' port='5432' user='john' dbname='testDB'", "--jobs", "1", "--table", "test", "--table", "users", "--exclude-table", "test2", "--exclude-table", "users2", "--exclude-scheme=test-scheme", "--format", "directory", "--file", "/tmp/db.dump/testDB"},
 		},
 		{
 			copyOptions: DumpOptions{
@@ -463,7 +463,7 @@ func TestDumpCommandBuilding(t *testing.T) {
 				},
 				CustomOptions: []string{"--exclude-scheme=test-scheme"},
 			},
-			command: []string{"sh", "-c", "pg_dump --create --host 'localhost' --port 5432 --username 'john' --dbname 'testDB' --jobs 1 --table 'test' --table 'users' --exclude-table 'test2' --exclude-table 'users2' --exclude-scheme=test-scheme --format custom | pg_restore --username 'postgres' --dbname postgres --create --no-privileges --no-owner --exit-on-error"},
+			command: []string{"sh", "-c", "pg_dump --create -d " + shellQuote("host='localhost' port='5432' user='john' dbname='testDB'") + " --jobs 1 --table 'test' --table 'users' --exclude-table 'test2' --exclude-table 'users2' --exclude-scheme=test-scheme --format custom | pg_restore --username 'postgres' --dbname postgres --create --no-privileges --no-owner --exit-on-error"},
 		},
 		{
 			copyOptions: DumpOptions{
@@ -471,14 +471,14 @@ func TestDumpCommandBuilding(t *testing.T) {
 				Databases:    map[string]DumpDefinition{"x; touch /tmp/pwned": {Tables: []string{`public."My Table"`}}},
 				Restore:      ImmediateRestore{Enabled: true},
 			},
-			command: []string{"sh", "-c", `pg_dump --create --host 'localhost' --port 5432 --username 'john' --dbname 'x; touch /tmp/pwned' --table 'public."My Table"' --format custom | pg_restore --username 'postgres' --dbname postgres --create`},
+			command: []string{"sh", "-c", "pg_dump --create -d " + shellQuote("host='localhost' port='5432' user='john' dbname='x; touch /tmp/pwned'") + ` --table 'public."My Table"' --format custom | pg_restore --username 'postgres' --dbname postgres --create`},
 		},
 		{
 			copyOptions: DumpOptions{
 				DumpLocation: "/tmp/db.dump",
-				Databases:    map[string]DumpDefinition{"x; touch /tmp/pwned": {Tables: []string{`public."My Table"`}}},
+				Databases:    map[string]DumpDefinition{"x; touch pwned": {Tables: []string{`public."My Table"`}}},
 			},
-			command: []string{"pg_dump", "--create", "--host", "localhost", "--port", "5432", "--username", "john", "--dbname", "x; touch /tmp/pwned", "--table", `public."My Table"`, "--format", "directory", "--file", "/tmp/db.dump/x; touch /tmp/pwned"},
+			command: []string{"pg_dump", "--create", "-d", "host='localhost' port='5432' user='john' dbname='x; touch pwned'", "--table", `public."My Table"`, "--format", "directory", "--file", "/tmp/db.dump/x; touch pwned"},
 		},
 		{
 			copyOptions: DumpOptions{
