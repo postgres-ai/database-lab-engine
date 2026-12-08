@@ -612,7 +612,12 @@ func (d *DumpJob) cleanupDumpLocation(ctx context.Context, dumpContID string, db
 	cleanupCmd := []string{"rm", "-rf"}
 
 	for dbName := range dbList {
-		cleanupCmd = append(cleanupCmd, path.Join(d.DumpOptions.DumpLocation, dbName))
+		dumpDir, err := d.dumpDirectory(dbName)
+		if err != nil {
+			return err
+		}
+
+		cleanupCmd = append(cleanupCmd, dumpDir)
 	}
 
 	log.Msg("Running cleanup command: ", cleanupCmd)
@@ -960,9 +965,27 @@ func (d *DumpJob) buildLogicalDumpCommand(dbName string, dump DumpDefinition) ([
 		return []string{"sh", "-c", strings.Join(dumpCmd, " ")}, nil
 	}
 
-	dumpCmd = append(dumpCmd, "--format", directoryFormat, "--file", path.Join(d.DumpOptions.DumpLocation, dbName))
+	dumpDir, err := d.dumpDirectory(dbName)
+	if err != nil {
+		return nil, err
+	}
+
+	dumpCmd = append(dumpCmd, "--format", directoryFormat, "--file", dumpDir)
 
 	return dumpCmd, nil
+}
+
+// dumpDirectory returns the directory in the dump location that holds the dump of dbName. The name must be exactly
+// one path element: ".." or a name with "/" such as "../x" leaves the dump location, "" and "." resolve to the dump
+// location itself, and "a/b" puts a dump where restore discovery does not look. The cleanup before a dump runs
+// rm -rf on this directory, and without logicalDump.options.databases the names come from the source.
+func (d *DumpJob) dumpDirectory(dbName string) (string, error) {
+	if dbName == "" || dbName == "." || dbName == ".." || strings.Contains(dbName, "/") {
+		return "", errors.Errorf("database name %q cannot be a directory name in the dump location: "+
+			"list the databases to dump without it in logicalDump.options.databases", dbName)
+	}
+
+	return path.Join(d.DumpOptions.DumpLocation, dbName), nil
 }
 
 // dumpConnectionArgs returns the pg_dump connection-target arguments for dbName:

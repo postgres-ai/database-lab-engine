@@ -476,9 +476,9 @@ func TestDumpCommandBuilding(t *testing.T) {
 		{
 			copyOptions: DumpOptions{
 				DumpLocation: "/tmp/db.dump",
-				Databases:    map[string]DumpDefinition{"x; touch /tmp/pwned": {Tables: []string{`public."My Table"`}}},
+				Databases:    map[string]DumpDefinition{"x; touch pwned": {Tables: []string{`public."My Table"`}}},
 			},
-			command: []string{"pg_dump", "--create", "-d", "host='localhost' port='5432' user='john' dbname='x; touch /tmp/pwned'", "--table", `public."My Table"`, "--format", "directory", "--file", "/tmp/db.dump/x; touch /tmp/pwned"},
+			command: []string{"pg_dump", "--create", "-d", "host='localhost' port='5432' user='john' dbname='x; touch pwned'", "--table", `public."My Table"`, "--format", "directory", "--file", "/tmp/db.dump/x; touch pwned"},
 		},
 		{
 			copyOptions: DumpOptions{
