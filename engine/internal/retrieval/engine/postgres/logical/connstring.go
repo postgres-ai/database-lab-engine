@@ -214,8 +214,9 @@ const (
 )
 
 // isPlainURI reports whether connStr matches plainURI, sets each query key once and has no host, hostaddr or dbname
-// key. pgx and libpq read such a URI in the same way: they differ for a repeated key, an empty host item, the user
-// info and percent-encoding. A dbname key takes priority over the path that withDatabase sets.
+// key. Then its raw text names the one TCP host that pgx and libpq connect to, and withDatabaseURI changes only its
+// path: for another URI net/url can split the user info at the last "@" where libpq splits at the first, and it drops
+// an empty fragment. A dbname key takes priority over the path that withDatabase sets.
 func isPlainURI(connStr string) bool {
 	if !plainURI.MatchString(connStr) {
 		return false
