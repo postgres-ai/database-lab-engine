@@ -38,6 +38,10 @@ export const Auth = () => {
             Please enter the <strong>verification token</strong> (or keep the
             field empty if authorization is disabled).
           </p>
+          <p className={styles.securityNote} role="note">
+            Stored in session storage only for this browser tab and cleared when
+            you sign out or close this tab.
+          </p>
           <TextField
             className={styles.field}
             value={authToken}

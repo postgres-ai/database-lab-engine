@@ -285,6 +285,11 @@ func TestDiscoverDataStateAt(t *testing.T) {
 			input:    "",
 			hasError: true,
 		},
+		{
+			name:     "stops scanning after header line limit",
+			input:    strings.Repeat(";\n", maxArchiveHeaderLines) + "; Archive created at 2023-01-15 10:30:00 UTC\n",
+			hasError: true,
+		},
 	}
 
 	for _, tc := range testCases {

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
@@ -339,6 +340,197 @@ func AdvanceBranchHead(
 	return nil
 }
 
+// ErrBranchOwnedLocally is returned when a receive would replace a local branch or create another head.
+var ErrBranchOwnedLocally = errors.New("branch is already owned by a local snapshot")
+
+type branchHeadInfo struct {
+	branches string
+	received bool
+}
+
+// poolRootOf returns the root ZFS pool name before the first '/'.
+func poolRootOf(dataset string) string {
+	root, _, _ := strings.Cut(strings.TrimSpace(dataset), "/")
+
+	return root
+}
+
+// listDatasetBranchHeads reads dle:branch and dle:received across all snapshots under dataset.
+func listDatasetBranchHeads(
+	ctx context.Context,
+	runner runners.StreamRunner,
+	dataset string,
+) (map[string]branchHeadInfo, error) {
+	if !IsValidDatasetName(dataset) {
+		return nil, fmt.Errorf("invalid dataset name %q", dataset)
+	}
+
+	properties, err := zfscmd.New(runner).Get(ctx, zfscmd.GetOptions{
+		Scope:      snapshotsUnder(dataset),
+		Properties: []string{branchPropKey, ReceivedPropKey},
+	})
+	if err != nil {
+		if errors.Is(err, zfscmd.ErrNotFound) {
+			return map[string]branchHeadInfo{}, nil
+		}
+
+		return nil, fmt.Errorf("failed to list branch heads for %s: %w", dataset, err)
+	}
+
+	bySnap := make(map[string]branchHeadInfo)
+
+	for _, property := range properties {
+		if !IsValidSnapshotName(property.Dataset) {
+			continue
+		}
+
+		value := strings.TrimSpace(property.Value())
+		if value == "" {
+			continue
+		}
+
+		info := bySnap[property.Dataset]
+
+		switch property.Name {
+		case branchPropKey:
+			info.branches = value
+		case ReceivedPropKey:
+			if strings.EqualFold(value, "true") {
+				info.received = true
+			}
+		}
+
+		bySnap[property.Dataset] = info
+	}
+
+	heads := make(map[string]branchHeadInfo, len(bySnap))
+
+	for snap, info := range bySnap {
+		if info.branches != "" {
+			heads[snap] = info
+		}
+	}
+
+	return heads, nil
+}
+
+// checkReceiveBranchOwnership refuses to overwrite local work or establish a branch head in a second dataset.
+func checkReceiveBranchOwnership(
+	ctx context.Context,
+	runner runners.StreamRunner,
+	targetDataset string,
+	branch string,
+) error {
+	if runner == nil || branch == "" {
+		return nil
+	}
+
+	scope := targetDataset
+	if poolRoot := poolRootOf(targetDataset); poolRoot != "" && poolRoot != targetDataset {
+		scope = poolRoot
+	}
+
+	heads, err := listDatasetBranchHeads(ctx, runner, scope)
+	if err != nil {
+		return err
+	}
+
+	snaps := make([]string, 0, len(heads))
+	for snap := range heads {
+		snaps = append(snaps, snap)
+	}
+
+	sort.Strings(snaps)
+
+	hasTargetHead := findReceivedBranchHeadInDataset(heads, targetDataset, branch) != ""
+
+	for _, snap := range snaps {
+		info := heads[snap]
+		if branching.InPropertySet(info.branches, branch) && (!info.received || !hasTargetHead) {
+			return fmt.Errorf("%w: branch %q is owned by local snapshot %s", ErrBranchOwnedLocally, branch, snap)
+		}
+	}
+
+	return nil
+}
+
+// findReceivedBranchHeadInDataset returns the received snapshot directly belonging to targetDataset
+// that carries branch in its dle:branch property, or empty if none exists.
+func findReceivedBranchHeadInDataset(heads map[string]branchHeadInfo, targetDataset, branch string) string {
+	if branch == "" || len(heads) == 0 {
+		return ""
+	}
+
+	snaps := make([]string, 0, len(heads))
+	for snap := range heads {
+		snaps = append(snaps, snap)
+	}
+
+	sort.Strings(snaps)
+
+	for _, snap := range snaps {
+		if SnapshotDataset(snap) != targetDataset {
+			continue
+		}
+
+		info := heads[snap]
+		if info.received && branching.InPropertySet(info.branches, branch) {
+			return snap
+		}
+	}
+
+	return ""
+}
+
+// ClearStaleBranchHeads removes branch from every received snapshot directly belonging to
+// targetDataset other than newHeadSnap that carries branch in its dle:branch property.
+// Current branch heads are read right before updating so concurrent deletions are not overwritten,
+// and snapshots outside targetDataset or without dle:received=true are never modified.
+func ClearStaleBranchHeads(
+	ctx context.Context,
+	runner runners.StreamRunner,
+	targetDataset string,
+	newHeadSnap string,
+	branch string,
+) error {
+	if branch == "" || targetDataset == "" {
+		return nil
+	}
+
+	heads, err := listDatasetBranchHeads(ctx, runner, targetDataset)
+	if err != nil {
+		return err
+	}
+
+	snaps := make([]string, 0, len(heads))
+	for snap := range heads {
+		snaps = append(snaps, snap)
+	}
+
+	sort.Strings(snaps)
+
+	for _, snap := range snaps {
+		if snap == newHeadSnap || SnapshotDataset(snap) != targetDataset {
+			continue
+		}
+
+		info := heads[snap]
+		if !info.received || !branching.InPropertySet(info.branches, branch) {
+			continue
+		}
+
+		if err := AdvanceBranchHead(ctx, runner, snap, info.branches, newHeadSnap, branch); err != nil {
+			if errors.Is(err, zfscmd.ErrNotFound) {
+				continue
+			}
+
+			return err
+		}
+	}
+
+	return nil
+}
+
 // LinkLocalChild appends localChild to localParent's comma-separated dle:child property.
 func LinkLocalChild(
 	ctx context.Context,
@@ -462,10 +654,12 @@ func BuildManifest(
 	}
 
 	dataStateAt := props[dataStateAtKey]
+	originSnapshot := ReadDatasetOrigin(ctx, runner, SnapshotDataset(snapshotName))
 
 	return models.SnapshotManifest{
 		GUID:               guid,
 		SnapshotName:       snapshotName,
+		OriginSnapshot:     originSnapshot,
 		Branch:             branch,
 		DataStateAt:        dataStateAt,
 		Arch:               normalizeArch(env.Arch),
@@ -481,6 +675,156 @@ func BuildManifest(
 		RepoMetadata:       repo,
 		AvailableSnapshots: available,
 	}, nil
+}
+
+// SnapshotEntryMetadata holds per-snapshot provenance metadata read from ZFS properties.
+type SnapshotEntryMetadata struct {
+	DataStateAt      string
+	MaskedOnly       *bool
+	MaskingPolicySHA string
+}
+
+const dblabDataStateAtLayout = "20060102150405"
+
+// FormatDataStateAtRFC3339 normalizes a DBLab dblab:datastateat value (YYYYMMDDHHMMSS or RFC 3339)
+// into an RFC 3339 UTC timestamp, returning "" if it cannot be parsed (fail-closed against untrusted inputs).
+func FormatDataStateAtRFC3339(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == zfsEmptyProperty || containsControlRune(trimmed) {
+		return ""
+	}
+
+	if parsed, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return parsed.UTC().Format(time.RFC3339)
+	}
+
+	if parsed, err := time.Parse(dblabDataStateAtLayout, trimmed); err == nil {
+		return parsed.UTC().Format(time.RFC3339)
+	}
+
+	return ""
+}
+
+// ReadSnapshotEntriesMetadata reads per-snapshot dblab:datastateat, dle:masked_only, and
+// dle:masking_policy_sha across all snapshots under dataset.
+func ReadSnapshotEntriesMetadata(
+	ctx context.Context,
+	runner runners.StreamRunner,
+	dataset string,
+) map[string]SnapshotEntryMetadata {
+	if runner == nil || !IsValidDatasetName(dataset) {
+		return nil
+	}
+
+	properties, err := zfscmd.New(runner).Get(ctx, zfscmd.GetOptions{
+		Scope:      snapshotsUnder(dataset),
+		Properties: []string{dataStateAtKey, maskedOnlyPropKey, maskingPolicySHAPropKey},
+		Sources:    []string{localSource},
+	})
+	if err != nil {
+		return nil
+	}
+
+	out := make(map[string]SnapshotEntryMetadata)
+
+	for _, property := range properties {
+		if !IsValidSnapshotName(property.Dataset) {
+			continue
+		}
+
+		val := strings.TrimSpace(property.Value())
+		if val == "" {
+			continue
+		}
+
+		meta := out[property.Dataset]
+
+		switch property.Name {
+		case dataStateAtKey:
+			meta.DataStateAt = FormatDataStateAtRFC3339(val)
+		case maskedOnlyPropKey:
+			masked := strings.EqualFold(val, "true")
+			meta.MaskedOnly = &masked
+		case maskingPolicySHAPropKey:
+			meta.MaskingPolicySHA = val
+		}
+
+		out[property.Dataset] = meta
+	}
+
+	return out
+}
+
+// SelectSnapshotEntry retargets manifest onto a specific entry from AvailableSnapshots.
+// When entry differs from the branch head, head-only metadata (DataStateAt, MaskedOnly,
+// MaskingPolicySHA, and head-specific DLEProperties) is replaced strictly with entry's own
+// metadata or cleared so an older snapshot never inherits the branch head's provenance.
+func SelectSnapshotEntry(manifest models.SnapshotManifest, entry models.SnapshotEntry) models.SnapshotManifest {
+	if entry.SnapshotName == manifest.SnapshotName && (entry.GUID == "" || entry.GUID == manifest.GUID) {
+		return manifest
+	}
+
+	origDataset := SnapshotDataset(manifest.SnapshotName)
+
+	manifest.SnapshotName = entry.SnapshotName
+	if IsValidGUID(entry.GUID) {
+		manifest.GUID = entry.GUID
+	} else {
+		manifest.GUID = ""
+	}
+
+	manifest.DataStateAt = FormatDataStateAtRFC3339(entry.DataStateAt)
+	manifest.MaskedOnly = entry.MaskedOnly != nil && *entry.MaskedOnly
+
+	rawSHA := strings.TrimSpace(entry.MaskingPolicySHA)
+	if rawSHA != "" && !containsControlRune(rawSHA) && models.IsValidMaskingPolicySHA(rawSHA) {
+		manifest.MaskingPolicySHA = rawSHA
+	} else {
+		manifest.MaskingPolicySHA = ""
+	}
+
+	if SnapshotDataset(entry.SnapshotName) != origDataset {
+		origin := strings.TrimSpace(entry.OriginSnapshot)
+		if origin != "" && IsValidSnapshotName(origin) {
+			manifest.OriginSnapshot = origin
+		} else {
+			manifest.OriginSnapshot = ""
+		}
+	}
+
+	props := make(map[string]string, len(manifest.DLEProperties))
+
+	for k, v := range manifest.DLEProperties {
+		switch k {
+		case dataStateAtKey,
+			maskedOnlyPropKey,
+			maskingPolicySHAPropKey,
+			messagePropKey,
+			branchPropKey,
+			parentPropKey,
+			childPropKey,
+			hasBRTSubclonesPropKey:
+			continue
+		default:
+			props[k] = v
+		}
+	}
+
+	if manifest.DataStateAt != "" {
+		props[dataStateAtKey] = manifest.DataStateAt
+	}
+
+	if manifest.MaskedOnly {
+		props[maskedOnlyPropKey] = "true"
+	}
+
+	if manifest.MaskingPolicySHA != "" {
+		props[maskingPolicySHAPropKey] = manifest.MaskingPolicySHA
+	}
+
+	manifest.DLEProperties = props
+
+	return manifest
 }
 
 func containsControlRune(s string) bool {

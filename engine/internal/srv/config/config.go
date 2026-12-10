@@ -27,6 +27,18 @@ type Joe struct {
 	MaxUserSessions int `yaml:"maxUserSessions,omitempty" json:"-"`
 }
 
+// Pull configures ZFS pull/push sync networking and environment options.
+type Pull struct {
+	// AllowPrivateRemotes permits syncing with RFC 1918, IPv6 ULA, and CGNAT/Tailscale (100.64.0.0/10) remotes.
+	// It also permits plain HTTP to private IP literals. Cloud metadata and link-local ranges stay blocked.
+	// Defaults to false.
+	AllowPrivateRemotes bool `yaml:"allowPrivateRemotes,omitempty" json:"-"`
+	// AllowLoopback permits syncing with loopback remotes (e.g. SSH tunnels on 127.0.0.1 / localhost). Defaults to false.
+	AllowLoopback bool `yaml:"allowLoopback,omitempty" json:"-"`
+	// GlibcVersion overrides host glibc detection (useful on Alpine/musl containers when dockerImage lacks a glibcNNN tag).
+	GlibcVersion string `yaml:"glibcVersion,omitempty" json:"-"`
+}
+
 // Config provides configuration management via DLE API
 type Config struct {
 	VerificationToken         string     `yaml:"verificationToken" json:"-"`
@@ -35,6 +47,7 @@ type Config struct {
 	DisableConfigModification bool       `yaml:"disableConfigModification" json:"-"`
 	SyncAlerts                SyncAlerts `yaml:"syncAlerts,omitempty" json:"-"`
 	Joe                       Joe        `yaml:"joe,omitempty" json:"-"`
+	Pull                      Pull       `yaml:"pull,omitempty" json:"-"`
 }
 
 // Retention configures background auto-deletion of unused branches and snapshots.

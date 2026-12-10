@@ -26,6 +26,57 @@ var ErrSnapshotPromotionHeld = errors.New(
 	"snapshot promotion held pending GitOps masking PR approval (fail_closed)",
 )
 
+// ErrApprovalRuleRequired is returned when approving a held column without specifying a masking
+// rule or explicitly setting allow_unmasked=true.
+var ErrApprovalRuleRequired = errors.New(
+	"explicit masking rule or allow_unmasked=true is required to approve a held column",
+)
+
+// ErrColumnNotHeld is returned when POST /cdc/approve-column targets a column that is not
+// currently held under fail_closed.
+var ErrColumnNotHeld = errors.New("column is not currently held")
+
+// ApproveColumnOptions controls how a held column is approved: either by assigning a masking
+// transform rule (including short aliases like "email", "phone", "ssn") or by explicitly opting
+// into unmasked pass-through with AllowUnmasked.
+type ApproveColumnOptions struct {
+	Rule          string
+	AllowUnmasked bool
+}
+
+// NormalizeApproveTransform resolves a transform name or short alias accepted by
+// POST /cdc/approve-column into its canonical models.Transform* constant.
+func NormalizeApproveTransform(rule string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(rule)) {
+	case "email", models.TransformFormatPreservingEmail:
+		return models.TransformFormatPreservingEmail, nil
+	case "phone", models.TransformFormatPreservingPhone:
+		return models.TransformFormatPreservingPhone, nil
+	case "ssn", models.TransformFormatPreservingSSN:
+		return models.TransformFormatPreservingSSN, nil
+	case "name", models.TransformFormatPreservingName:
+		return models.TransformFormatPreservingName, nil
+	case models.TransformSaltedHash:
+		return models.TransformSaltedHash, nil
+	case models.TransformAutoObfuscate:
+		return models.TransformAutoObfuscate, nil
+	case models.TransformDropColumn:
+		return models.TransformDropColumn, nil
+	case models.TransformRedact:
+		return models.TransformRedact, nil
+	case models.TransformNullify:
+		return models.TransformNullify, nil
+	case models.TransformUniqueGenerator:
+		return models.TransformUniqueGenerator, nil
+	default:
+		return "", fmt.Errorf(
+			"unsupported approval rule %q (supported: email, phone, ssn, name, salted_hash, "+
+				"auto_obfuscate, drop_column, redact, nullify, unique_generator)",
+			rule,
+		)
+	}
+}
+
 // CDCOperation identifies a logical replication row change operation.
 type CDCOperation string
 
@@ -64,6 +115,7 @@ type PipelineStateSnapshot struct {
 	HeldPromotion   bool                                     `json:"held_promotion"`
 	HeldColumns     map[string]map[string]bool               `json:"held_columns,omitempty"`
 	HoldReasons     []string                                 `json:"hold_reasons,omitempty"`
+	HoldYAMLDiffs   map[string]string                        `json:"hold_yaml_diffs,omitempty"`
 	PolicySHA       string                                   `json:"policy_sha"`
 	Identities      map[string]TableIdentity                 `json:"identities,omitempty"`
 	RecreatedTables []string                                 `json:"recreated_tables,omitempty"`
@@ -92,6 +144,7 @@ type Pipeline struct {
 	ddlCaptureMode string
 	lastDDLAt      *time.Time
 	knownSchema    *models.DatabaseSchema
+	knownExtras    *SchemaExtras
 	knownColumns   map[string]map[string]bool
 	dynamicRules   map[string]map[string]models.MaskingRule
 	heldColumns    map[string]map[string]bool
@@ -103,9 +156,13 @@ type Pipeline struct {
 	pendingResync  map[string]bool
 	heldPromotion  bool
 	holdReasons    []string
+	holdYAMLDiffs  map[string]string
 	provenance     *models.MaskingProvenance
 	// algorithm is the masking.AlgorithmVersion the rows of the target were masked with.
 	algorithm int
+	// policySHAMismatched is set when a restored target state was populated under a different
+	// masking policy SHA (not merely releasing a fail_closed hold) and has not been re-copied yet.
+	policySHAMismatched bool
 }
 
 // NewPipeline creates a unified initial-copy + CDC masking pipeline.
@@ -146,6 +203,7 @@ func NewPipeline(
 		knownColumns:   seedBaseline(engine, schema),
 		dynamicRules:   make(map[string]map[string]models.MaskingRule),
 		heldColumns:    make(map[string]map[string]bool),
+		holdYAMLDiffs:  make(map[string]string),
 		identities:     make(map[string]TableIdentity),
 		hashScopes:     make(map[string]map[string]masking.ColumnScope),
 		recreated:      make(map[string]bool),
@@ -216,6 +274,7 @@ func (p *Pipeline) ExportState() PipelineStateSnapshot {
 		HeldPromotion:   p.heldPromotion,
 		HeldColumns:     make(map[string]map[string]bool, len(p.heldColumns)),
 		HoldReasons:     append([]string(nil), p.holdReasons...),
+		HoldYAMLDiffs:   maps.Clone(p.holdYAMLDiffs),
 		Identities:      copyIdentities(p.identities, func(t string) string { return t }),
 		RecreatedTables: sortedSet(p.recreated),
 		SourceTables:    cloneSourceTables(p.sourceTables),
@@ -349,9 +408,26 @@ func (p *Pipeline) RestoreState(snap PipelineStateSnapshot) {
 	if snap.HeldPromotion && len(snap.HeldColumns) > 0 && len(restoredHeld) == 0 {
 		p.heldPromotion = false
 		p.holdReasons = nil
+		p.holdYAMLDiffs = make(map[string]string)
 	} else {
 		p.heldPromotion = snap.HeldPromotion
 		p.holdReasons = append([]string(nil), snap.HoldReasons...)
+		p.holdYAMLDiffs = make(map[string]string, len(snap.HoldYAMLDiffs))
+
+		for key, diff := range snap.HoldYAMLDiffs {
+			if strings.TrimSpace(diff) == "" {
+				continue
+			}
+
+			if dot := strings.LastIndexByte(key, '.'); dot > 0 {
+				tbl := p.engine.ResolveRootTable(key[:dot])
+				col := strings.ToLower(strings.TrimSpace(key[dot+1:]))
+
+				if restoredHeld[tbl] != nil && restoredHeld[tbl][col] {
+					p.holdYAMLDiffs[holdDiffKey(tbl, col)] = diff
+				}
+			}
+		}
 	}
 
 	p.identities = copyIdentities(snap.Identities, p.engine.ResolveRootTable)
@@ -374,6 +450,38 @@ func (p *Pipeline) RestoreState(snap PipelineStateSnapshot) {
 	}
 
 	p.algorithm = snap.MaskingAlgorithm
+
+	// Compare the current policy with the saved SHA. Rules added directly to held
+	// columns may release those columns without changing the policy for copied data.
+	if p.provenance != nil && snap.PolicySHA != "" && snap.PolicySHA != p.provenance.MaskingPolicySHA &&
+		!p.matchesPolicyWithoutHeldRules(snap) {
+		p.policySHAMismatched = true
+	}
+}
+
+func (p *Pipeline) matchesPolicyWithoutHeldRules(snap PipelineStateSnapshot) bool {
+	if !snap.HeldPromotion || len(snap.HeldColumns) == 0 {
+		return false
+	}
+
+	current := p.engine.Config()
+	cfg := *current
+	cfg.Rules = make([]models.MaskingRule, 0, len(current.Rules))
+
+	for _, rule := range current.Rules {
+		table := models.NormalizeTableName("", rule.Table)
+		column := strings.ToLower(strings.TrimSpace(rule.Column))
+
+		if column != "" && snap.HeldColumns[table][column] {
+			continue
+		}
+
+		cfg.Rules = append(cfg.Rules, rule)
+	}
+
+	sha, err := masking.ComputePolicySHA(&cfg)
+
+	return err == nil && sha == snap.PolicySHA
 }
 
 // ClearRecreated forgets that tables were dropped and created again on the source: a copy of
@@ -408,6 +516,16 @@ func (p *Pipeline) recordCopiedAlgorithm() {
 	defer p.mu.Unlock()
 
 	p.algorithm = masking.AlgorithmVersion
+	p.policySHAMismatched = false
+}
+
+// PolicySHAMismatched reports whether the target was populated under a different masking policy
+// SHA and has not been re-copied yet.
+func (p *Pipeline) PolicySHAMismatched() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	return p.policySHAMismatched
 }
 
 // ApplyNewColumnPolicy runs the C6 new-column policy on columns about to be created on the
@@ -444,20 +562,96 @@ func (p *Pipeline) IsHeld() bool {
 	return p.heldPromotion
 }
 
-// ApproveColumn explicitly approves a previously held column after GitOps PR review,
-// adding it to knownColumns and releasing the hold once all held columns are approved.
+// HoldYAMLDiffs returns the sorted GitOps YAML snippets for all currently held columns.
+func (p *Pipeline) HoldYAMLDiffs() []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	if len(p.holdYAMLDiffs) == 0 {
+		return nil
+	}
+
+	keys := make([]string, 0, len(p.holdYAMLDiffs))
+	for k := range p.holdYAMLDiffs {
+		keys = append(keys, k)
+	}
+
+	sort.Strings(keys)
+
+	out := make([]string, 0, len(keys))
+
+	for _, k := range keys {
+		if d := strings.TrimSpace(p.holdYAMLDiffs[k]); d != "" {
+			out = append(out, d)
+		}
+	}
+
+	return out
+}
+
+// ApproveColumn explicitly approves a previously held column for pass-through after GitOps PR
+// review, adding it to knownColumns and releasing the hold once all held columns are approved.
 func (p *Pipeline) ApproveColumn(table, column string) {
+	_ = p.ApproveColumnWithOptions(table, column, ApproveColumnOptions{AllowUnmasked: true})
+}
+
+// ApproveColumnWithOptions approves a previously held column either by applying an explicit
+// dynamic masking rule (opts.Rule) or by allowing unmasked pass-through (opts.AllowUnmasked).
+// Calling without either returns ErrApprovalRuleRequired to prevent accidental unmasked leaks.
+func (p *Pipeline) ApproveColumnWithOptions(table, column string, opts ApproveColumnOptions) error {
 	qn := p.engine.ResolveRootTable(table)
 	col := strings.ToLower(strings.TrimSpace(column))
+	ruleStr := strings.TrimSpace(opts.Rule)
+
+	var (
+		hasRule   bool
+		transform string
+	)
+
+	if ruleStr != "" {
+		normalized, err := NormalizeApproveTransform(ruleStr)
+		if err != nil {
+			return err
+		}
+
+		hasRule = true
+		transform = normalized
+	}
+
+	if !hasRule && !opts.AllowUnmasked {
+		return ErrApprovalRuleRequired
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.knownColumns[qn] == nil {
-		p.knownColumns[qn] = make(map[string]bool)
+	if p.heldColumns[qn] == nil || !p.heldColumns[qn][col] {
+		return fmt.Errorf("%w: %s.%s", ErrColumnNotHeld, qn, col)
 	}
 
-	p.knownColumns[qn][col] = true
+	if hasRule {
+		p.keepTableKnownLocked(qn)
+		delete(p.knownColumns[qn], col)
+
+		if p.dynamicRules[qn] == nil {
+			p.dynamicRules[qn] = make(map[string]models.MaskingRule)
+		}
+
+		p.dynamicRules[qn][col] = models.MaskingRule{
+			Table:     qn,
+			Column:    col,
+			Transform: transform,
+		}
+	}
+
+	if !hasRule {
+		if p.knownColumns[qn] == nil {
+			p.knownColumns[qn] = make(map[string]bool)
+		}
+
+		p.knownColumns[qn][col] = true
+		delete(p.dynamicRules[qn], col)
+	}
 
 	if p.heldColumns[qn] != nil {
 		delete(p.heldColumns[qn], col)
@@ -467,12 +661,17 @@ func (p *Pipeline) ApproveColumn(table, column string) {
 		}
 	}
 
+	delete(p.holdYAMLDiffs, holdDiffKey(qn, col))
+
 	if len(p.heldColumns) == 0 && p.heldPromotion {
 		p.heldPromotion = false
 		p.holdReasons = nil
+		clear(p.holdYAMLDiffs)
 	}
 
 	p.recordIdentitiesLocked(p.knownSchema)
+
+	return nil
 }
 
 // ProcessInitialRow masks a row during initial copy through the exact same deterministic
@@ -567,6 +766,13 @@ func (p *Pipeline) HandleDDLMessage(prefix, content string) (*DDLEvent, error) {
 	return ev, nil
 }
 
+// SetKnownExtras stores introspected pg_catalog extras for the pipeline's current known schema.
+func (p *Pipeline) SetKnownExtras(extras *SchemaExtras) {
+	p.mu.Lock()
+	p.knownExtras = extras
+	p.mu.Unlock()
+}
+
 // HandleSchemaSnapshot runs CatalogDiffFallback against the previous schema, queues automatic
 // table resyncs for breaking DDL, and enforces C6 drift policy on newly added columns.
 // Under fail_closed, held columns are NEVER added to knownColumns so subsequent rows continue
@@ -574,10 +780,19 @@ func (p *Pipeline) HandleDDLMessage(prefix, content string) (*DDLEvent, error) {
 func (p *Pipeline) HandleSchemaSnapshot(
 	currSchema *models.DatabaseSchema,
 ) (*CatalogDiffResult, []*masking.NewColumnDriftResult, error) {
+	return p.HandleSchemaSnapshotWithExtras(currSchema, nil)
+}
+
+// HandleSchemaSnapshotWithExtras runs CatalogDiffFallbackWithExtras against the previous schema
+// and extras, updating knownExtras alongside knownSchema.
+func (p *Pipeline) HandleSchemaSnapshotWithExtras(
+	currSchema *models.DatabaseSchema,
+	currExtras *SchemaExtras,
+) (*CatalogDiffResult, []*masking.NewColumnDriftResult, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	diff := CatalogDiffFallback(p.knownSchema, currSchema)
+	diff := CatalogDiffFallbackWithExtras(p.knownSchema, currSchema, p.knownExtras, currExtras)
 	now := time.Now().UTC().Truncate(time.Second)
 
 	if len(diff.Changes) > 0 {
@@ -607,6 +822,7 @@ func (p *Pipeline) HandleSchemaSnapshot(
 	drifts := p.applyNewColumnPolicyLocked(append(append([]NewColumnChange(nil), diff.NewColumns...), renewed...))
 
 	p.knownSchema = currSchema
+	p.knownExtras = currExtras
 	p.recordIdentitiesLocked(currSchema)
 	p.recordSourceTablesLocked(currSchema)
 	p.engine.SetHashScopes(p.hashScopes)
@@ -737,6 +953,13 @@ func (p *Pipeline) forgetTableLocked(table string) {
 	delete(p.dynamicRules, table)
 	delete(p.heldColumns, table)
 	delete(p.hashScopes, table)
+
+	prefix := table + "."
+	for k := range p.holdYAMLDiffs {
+		if strings.HasPrefix(k, prefix) {
+			delete(p.holdYAMLDiffs, k)
+		}
+	}
 }
 
 func (p *Pipeline) forgetColumnLocked(table, col string) {
@@ -744,6 +967,7 @@ func (p *Pipeline) forgetColumnLocked(table, col string) {
 	delete(p.dynamicRules[table], col)
 	delete(p.heldColumns[table], col)
 	delete(p.hashScopes[table], col)
+	delete(p.holdYAMLDiffs, holdDiffKey(table, col))
 
 	if len(p.heldColumns[table]) == 0 {
 		delete(p.heldColumns, table)
@@ -755,6 +979,7 @@ func (p *Pipeline) releaseEmptyHoldLocked(hadHeld bool) {
 	if hadHeld && len(p.heldColumns) == 0 && p.heldPromotion {
 		p.heldPromotion = false
 		p.holdReasons = nil
+		clear(p.holdYAMLDiffs)
 	}
 }
 
@@ -793,6 +1018,7 @@ func (p *Pipeline) applyNewColumnPolicyLocked(newCols []NewColumnChange) []*mask
 			p.heldPromotion = true
 			p.recordHeldColumnLocked(tableKey, colLower)
 			p.recordHoldReasonLocked(drift.Warning)
+			p.recordHoldYAMLDiffLocked(tableKey, colLower, drift.YAMLDiff)
 			// do not add held columns to knownColumns; subsequent rows must also be held.
 			continue
 
@@ -849,6 +1075,11 @@ func (p *Pipeline) Status() models.CDCStatus {
 	for _, tbl := range sortedSet(p.recreated) {
 		st.Alerts = append(st.Alerts, fmt.Sprintf("source table %s, or a column of it, was dropped and created again "+
 			"under the same name; the target still holds rows of the dropped object, resync the table", tbl))
+	}
+
+	if p.policySHAMismatched {
+		st.Alerts = append(st.Alerts, "masking policy SHA changed since the target was populated; "+
+			"run force_resync with run_initial_copy before stamping new snapshots with the new policy SHA")
 	}
 
 	if p.provenance != nil {
@@ -940,6 +1171,7 @@ func (p *Pipeline) evaluateRowDrift(
 
 			p.recordHeldColumnLocked(tableKey, colLower)
 			p.recordHoldReasonLocked(drift.Warning)
+			p.recordHoldYAMLDiffLocked(tableKey, colLower, drift.YAMLDiff)
 		}
 
 		if len(drifts) == 0 {
@@ -980,6 +1212,7 @@ func (p *Pipeline) evaluateRowDrift(
 			p.heldPromotion = true
 			p.recordHeldColumnLocked(tableKey, colLower)
 			p.recordHoldReasonLocked(drift.Warning)
+			p.recordHoldYAMLDiffLocked(tableKey, colLower, drift.YAMLDiff)
 			// never add held columns to knownCols so subsequent rows are also held.
 
 		case drift.Action == masking.DriftActionAutoObfuscated && drift.AppliedRule != nil:
@@ -1016,6 +1249,23 @@ func (p *Pipeline) recordHeldColumnLocked(tableKey, colLower string) {
 	}
 
 	p.heldColumns[tableKey][colLower] = true
+}
+
+func holdDiffKey(tableKey, colLower string) string {
+	return tableKey + "." + colLower
+}
+
+func (p *Pipeline) recordHoldYAMLDiffLocked(tableKey, colLower, yamlDiff string) {
+	trimmed := strings.TrimSpace(yamlDiff)
+	if trimmed == "" {
+		return
+	}
+
+	if p.holdYAMLDiffs == nil {
+		p.holdYAMLDiffs = make(map[string]string)
+	}
+
+	p.holdYAMLDiffs[holdDiffKey(tableKey, colLower)] = trimmed
 }
 
 func (p *Pipeline) resolveColumnSchemaLocked(

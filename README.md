@@ -201,7 +201,7 @@ In progress. Today you mask with a preprocessing script or with dump options in 
 
 - One **masking policy**, a config file in Git, applied during the initial load and during continuous sync. Raw values of masked columns never reach a snapshot or a clone.
 - **Continuous logical sync** for sources without physical access (RDS, Aurora, Supabase, Cloud SQL): logical replication with DDL support and no C extension on the source. DBLab watches the replication slot and warns before the slot can fill the disk of the source, while it keeps consuming.
-- **Provenance** on every snapshot: the state of the source it corresponds to, the masking policy SHA, PostgreSQL and glibc versions. An admin can limit agents to masked snapshots.
+- **Provenance** on snapshots records the source data state, masking policy SHA, and PostgreSQL and glibc versions. This build has no production workflow for stamping snapshots as masked. Enabling `requireMaskedForAgents` blocks all agent clones, and enabling `requireMaskedForPull` blocks all pull and push transfers.
 
 ### Production parity
 

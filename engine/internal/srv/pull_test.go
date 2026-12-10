@@ -28,6 +28,7 @@ import (
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/governance"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
@@ -95,8 +96,11 @@ type fakePullFSManager struct {
 	poolObj   *resources.Pool
 	branches  map[string]string
 	repo      *models.Repo
+	snapshots []resources.Snapshot
 	refreshes int
 }
+
+func (f *fakePullFSManager) SnapshotList() []resources.Snapshot { return f.snapshots }
 
 func (f *fakePullFSManager) RefreshSnapshotList() {
 	f.refreshes++
@@ -480,7 +484,12 @@ func TestResolvePullManifest_DefaultMetadataPopulation(t *testing.T) {
 				return &runners.StreamResult{}, nil
 			}
 			if name == "zfs" && isZFSList(args, "snapshot") {
-				_, _ = io.WriteString(opts.Stdout, "9001\tdblab_pool/dataset_1@snap_01\t1700000100\n9002\tdblab_pool/dataset_1@snap_02\t1700000200\n")
+				_, _ = io.WriteString(opts.Stdout, "9001\tdblab_pool/dataset_1/branch/feature@snap_01\t1700000100\n9002\tdblab_pool/dataset_1@snap_02\t1700000200\n")
+				return &runners.StreamResult{}, nil
+			}
+			if name == "zfs" && isZFSGet(args, "origin") && slices.Contains(args, "-r") {
+				_, _ = io.WriteString(opts.Stdout,
+					zfsGetRow("dblab_pool/dataset_1/branch/feature", "origin", "dblab_pool/dataset_1@snap_02"))
 				return &runners.StreamResult{}, nil
 			}
 			if name == "zfs" && isZFSGet(args, "guid") {
@@ -520,10 +529,27 @@ func TestResolvePullManifest_DefaultMetadataPopulation(t *testing.T) {
 	assert.Equal(t, "2.39", manifest.GlibcVersion)
 	assert.Equal(t, "2.39", manifest.CollationVersion)
 	assert.Equal(t, []string{"lz4_compress"}, manifest.ZFSFeatures)
-	assert.True(t, manifest.MaskedOnly)
-	assert.Equal(t, testPullPolicySHA, manifest.MaskingPolicySHA)
+	assert.False(t, manifest.MaskedOnly)
+	assert.Empty(t, manifest.MaskingPolicySHA)
+	assert.NotContains(t, manifest.DLEProperties, "dle:masked_only")
+	assert.NotContains(t, manifest.DLEProperties, "dle:masking_policy_sha")
 	assert.False(t, manifest.HasBRTSubclones)
-	assert.Len(t, manifest.AvailableSnapshots, 2)
+	require.Len(t, manifest.AvailableSnapshots, 2)
+	selected := pull.SelectSnapshotEntry(manifest, manifest.AvailableSnapshots[0])
+	assert.Equal(t, "dblab_pool/dataset_1@snap_02", selected.OriginSnapshot)
+	assert.Equal(t, time.Unix(1700000100, 0).UTC().Format(time.RFC3339), manifest.AvailableSnapshots[0].DataStateAt)
+	assert.Equal(t, time.Unix(1700000200, 0).UTC().Format(time.RFC3339), manifest.AvailableSnapshots[1].DataStateAt)
+
+	require.NoError(t, s.StampLocalMaskedSnapshot("dblab_pool/dataset_1@snap_02", "main", testPullPolicySHA))
+	manifest, err = s.resolvePullManifest(context.Background(), svc, "main")
+	require.NoError(t, err)
+	assert.True(t, manifest.MaskedOnly)
+	assert.Equal(t, models.NormalizeMaskingPolicySHA(testPullPolicySHA), manifest.MaskingPolicySHA)
+	require.Len(t, manifest.AvailableSnapshots, 2)
+	require.NotNil(t, manifest.AvailableSnapshots[0].MaskedOnly)
+	require.NotNil(t, manifest.AvailableSnapshots[1].MaskedOnly)
+	assert.False(t, *manifest.AvailableSnapshots[0].MaskedOnly)
+	assert.True(t, *manifest.AvailableSnapshots[1].MaskedOnly)
 
 	// Missing branch returns errPullBranchNotFound.
 	_, err = s.resolvePullManifest(context.Background(), svc, "nonexistent")
@@ -754,8 +780,10 @@ func TestPullRoutes_SyncEndpoint(t *testing.T) {
 
 	localStub := &stubStreamRunner{
 		handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-			if isZFSGet(args, "dle:branch") {
-				_, _ = io.WriteString(opts.Stdout, zfsGetRow("local_pool/dataset_1@snap_01", "dle:branch", "main"))
+			if isZFSGet(args, "dle:branch,dle:received") {
+				_, _ = io.WriteString(opts.Stdout,
+					zfsGetRow("local_pool/dataset_1@snap_01", "dle:branch", "main")+
+						zfsGetRow("local_pool/dataset_1@snap_01", "dle:received", "true"))
 				return &runners.StreamResult{}, nil
 			}
 			if isZFSGet(args, "receive_resume_token") {
@@ -972,7 +1000,12 @@ func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
 		assert.Equal(t, "agent-feature", res.Branch)
 		assert.Equal(t, "cloud_pool/dataset_1", res.Dataset)
 		assert.Equal(t, int64(0), res.BytesReceived)
-		assert.Empty(t, stub.calls)
+
+		for _, c := range stub.calls {
+			require.GreaterOrEqual(t, len(c), 2)
+			assert.Equal(t, "zfs", c[0])
+			assert.Contains(t, []string{"list", "get"}, c[1], "push-plan dry run may only invoke read-only zfs list/get, got: %v", c)
+		}
 	})
 
 	t.Run("POST /pull/push-plan rejects incompatible arch/PG/ZFS with 409", func(t *testing.T) {
@@ -1020,8 +1053,10 @@ func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
 					receivedPayload = string(data)
 					return &runners.StreamResult{BytesIn: int64(len(data))}, err
 				}
-				if isZFSGet(args, "dle:branch") {
-					_, _ = io.WriteString(opts.Stdout, zfsGetRow("cloud_pool/dataset_1@snap_prev", "dle:branch", "agent-feature"))
+				if isZFSGet(args, "dle:branch,dle:received") {
+					_, _ = io.WriteString(opts.Stdout,
+						zfsGetRow("cloud_pool/dataset_1@snap_prev", "dle:branch", "agent-feature")+
+							zfsGetRow("cloud_pool/dataset_1@snap_prev", "dle:received", "true"))
 					return &runners.StreamResult{}, nil
 				}
 				if len(args) >= 3 && args[0] == "set" {
@@ -1095,7 +1130,12 @@ func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
 		assert.True(t, res.DryRun)
 		assert.True(t, res.Compatible)
-		assert.Empty(t, stub.calls)
+
+		for _, c := range stub.calls {
+			require.GreaterOrEqual(t, len(c), 2)
+			assert.Equal(t, "zfs", c[0])
+			assert.Contains(t, []string{"list", "get"}, c[1], "dry run may only read ZFS metadata: %v", c)
+		}
 	})
 
 	t.Run("rejects path traversal, foreign pool, bare pool root, and invalid branch with 400", func(t *testing.T) {
@@ -1211,13 +1251,15 @@ func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
 		})
 		require.NoError(t, err)
 
+		token := "-"
 		stub := &stubStreamRunner{
 			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 				if len(args) >= 1 && args[0] == "receive" {
+					token = resumableTok
 					return &runners.StreamResult{BytesIn: 4096}, io.ErrUnexpectedEOF
 				}
 				if isZFSGet(args, "receive_resume_token") {
-					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", resumableTok))
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", token))
 					return &runners.StreamResult{}, nil
 				}
 				return &runners.StreamResult{}, nil
@@ -1248,6 +1290,15 @@ func TestPullRoutes_PushPlanAndReceive(t *testing.T) {
 		assert.Equal(t, "cloud_pool/dataset_1", errResp.Dataset)
 		assert.Equal(t, "agent-feature", errResp.Branch)
 		assert.Contains(t, errResp.Message, "receive_resume_token")
+
+		// A different fresh stream must never pick up the token left by the first request.
+		rec = httptest.NewRecorder()
+		fresh := httptest.NewRequest(http.MethodPost, req.URL.String(), strings.NewReader("different-stream"))
+		fresh.Header = req.Header.Clone()
+		router.ServeHTTP(rec, fresh)
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), models.PullCodePartialReceiveExists)
+		assert.NotContains(t, rec.Body.String(), resumableTok)
 	})
 
 	t.Run("a resumed receive that does not reach the pushed snapshot never returns the token it consumed", func(t *testing.T) {
@@ -1383,8 +1434,10 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 				remoteReceived = string(data)
 				return &runners.StreamResult{BytesIn: int64(len(data))}, err
 			}
-			if isZFSGet(args, "dle:branch") {
-				_, _ = io.WriteString(opts.Stdout, zfsGetRow("cloud_pool/dataset_1@snap_01", "dle:branch", "agent-work"))
+			if isZFSGet(args, "dle:branch,dle:received") {
+				_, _ = io.WriteString(opts.Stdout,
+					zfsGetRow("cloud_pool/dataset_1@snap_01", "dle:branch", "agent-work")+
+						zfsGetRow("cloud_pool/dataset_1@snap_01", "dle:received", "true"))
 				return &runners.StreamResult{}, nil
 			}
 			if len(args) >= 3 && args[0] == "set" {
@@ -1505,7 +1558,12 @@ func TestPullRoutes_PushEndpointRoundTrip(t *testing.T) {
 		assert.True(t, res.Compatible)
 		assert.Equal(t, int64(0), res.BytesTransferred)
 		assert.Empty(t, localStub.calls, "dry_run must not invoke zfs send")
-		assert.Empty(t, remoteStub.calls, "dry_run must not invoke zfs receive")
+
+		for _, c := range remoteStub.calls {
+			require.GreaterOrEqual(t, len(c), 2)
+			assert.Equal(t, "zfs", c[0])
+			assert.Contains(t, []string{"list", "get"}, c[1], "dry run may only read ZFS metadata: %v", c)
+		}
 	})
 
 	t.Run("dry_run=false streams zfs send directly into remote POST /pull/receive", func(t *testing.T) {
@@ -2919,5 +2977,170 @@ func TestPullRoutes_PushReportsRemoteReceiveOutcome(t *testing.T) {
 		defer remoteStub.mu.Unlock()
 
 		assert.False(t, slices.ContainsFunc(remoteStub.calls, func(call []string) bool { return call[1] == "receive" || call[1] == "set" }))
+	})
+}
+
+func TestPullServer_DefaultTargetDatasetAndConfigWiring(t *testing.T) {
+	t.Run("omitted target_dataset defaults to <pool>/received when HasSnapshotJobs is true", func(t *testing.T) {
+		s := newTestPullServer(t, "secret")
+		s.Retrieval = &retrieval.Retrieval{}
+		s.Retrieval.Reload(context.Background(), &retrievalConfig.Config{Jobs: []string{"logicalSnapshot"}}, global.Config{})
+		s.SetPullService(&PullService{
+			StreamRunner: &stubStreamRunner{},
+			PoolName:     "cloud_pool/dataset_1",
+			LocalEnv:     pull.LocalEnv{Arch: "arm64", PGMajor: 18, GlibcVersion: "2.39", CollationVersion: "2.39"},
+		})
+
+		router := s.newRouter()
+		planBody, err := json.Marshal(models.PushPlanRequest{
+			Branch:           "feature",
+			Arch:             "arm64",
+			PGMajor:          18,
+			GlibcVersion:     "2.39",
+			CollationVersion: "2.39",
+		})
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodPost, "/pull/push-plan", bytes.NewReader(planBody))
+		req.Header.Set("Verification-Token", "secret")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var res models.PushReceiveResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+		assert.Equal(t, "cloud_pool/dataset_1/received", res.Dataset)
+	})
+
+	t.Run("getPullService wires provisioner useSudo and live-reloads pull config flags", func(t *testing.T) {
+		prov, err := provision.New(
+			context.Background(),
+			&provision.Config{
+				UseSudo:  true,
+				PortPool: provision.PortPool{From: 6000, To: 6010},
+			},
+			&resources.DB{},
+			nil,
+			nil,
+			"",
+			"",
+			"",
+		)
+		require.NoError(t, err)
+
+		s := &Server{
+			provisioner: prov,
+			Config: &srvCfg.Config{
+				Pull: srvCfg.Pull{
+					AllowPrivateRemotes: true,
+					AllowLoopback:       true,
+					GlibcVersion:        "2.39",
+				},
+			},
+		}
+
+		svc := s.getPullService()
+		require.NotNil(t, svc)
+		require.NotNil(t, svc.Remotes)
+		require.NotNil(t, svc.Syncer)
+		assert.True(t, svc.Remotes.Policy().AllowPrivateRemotes)
+		assert.True(t, svc.Remotes.Policy().AllowLoopback)
+		assert.True(t, svc.Syncer.Policy().AllowPrivateRemotes)
+		assert.True(t, svc.Syncer.Policy().AllowLoopback)
+		assert.Equal(t, "2.39", s.resolvePushServerEnv(context.Background(), svc, "cloud_pool/dataset_1").GlibcVersion)
+
+		localRunner, ok := svc.StreamRunner.(*runners.LocalStreamRunner)
+		require.True(t, ok)
+		assert.True(t, localRunner.UseSudo, "useSudo must reflect provisioner.Config().UseSudo")
+
+		// Live reload disabling AllowPrivateRemotes/AllowLoopback and changing GlibcVersion
+		// must take effect immediately on the already-created PullService without restart.
+		s.Reload(srvCfg.Config{
+			Pull: srvCfg.Pull{
+				AllowPrivateRemotes: false,
+				AllowLoopback:       false,
+				GlibcVersion:        "2.36",
+			},
+		})
+		assert.False(t, svc.Remotes.Policy().AllowPrivateRemotes)
+		assert.False(t, svc.Remotes.Policy().AllowLoopback)
+		assert.False(t, svc.Syncer.Policy().AllowPrivateRemotes)
+		assert.False(t, svc.Syncer.Policy().AllowLoopback)
+		assert.Equal(t, "2.36", s.resolvePushServerEnv(context.Background(), svc, "cloud_pool/dataset_1").GlibcVersion)
+
+		_, addErr := svc.Remotes.AddRemote(models.RemoteConfig{
+			Name: "tailscale-peer",
+			URL:  "https://100.64.1.2:2345",
+		})
+		require.Error(t, addErr, "private remote must be blocked immediately after Reload disables allowPrivateRemotes")
+	})
+
+	t.Run("getPullStream rejects cross-dataset base_guid unless it matches target origin", func(t *testing.T) {
+		s := newTestPullServer(t, "secret")
+		stub := &stubStreamRunner{}
+		s.SetPullService(&PullService{
+			StreamRunner: stub,
+			PoolName:     "cloud_pool/dataset_1",
+			ManifestProvider: func(_ context.Context, branch string) (models.SnapshotManifest, error) {
+				return models.SnapshotManifest{
+					GUID:             "9002",
+					SnapshotName:     "cloud_pool/dataset_1/branch/feat@snap_02",
+					Branch:           branch,
+					Arch:             "arm64",
+					PGMajor:          18,
+					GlibcVersion:     "2.39",
+					CollationVersion: "2.39",
+					AvailableSnapshots: []models.SnapshotEntry{
+						{GUID: "9001", SnapshotName: "cloud_pool/dataset_1@snap_01"},
+						{GUID: "9002", SnapshotName: "cloud_pool/dataset_1/branch/feat@snap_02"},
+					},
+				}, nil
+			},
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/pull/stream?branch=feat&base_guid=9001", nil)
+		req.Header.Set("Verification-Token", "secret")
+		req.Header.Set(pull.HeaderPGMajor, "18")
+		req.Header.Set(pull.HeaderGlibcVersion, "2.39")
+		rec := httptest.NewRecorder()
+		s.newRouter().ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "different ZFS datasets")
+
+		// When the target dataset's ZFS origin matches base_guid, incremental send succeeds.
+		s.SetPullService(&PullService{
+			StreamRunner: stub,
+			PoolName:     "cloud_pool/dataset_1",
+			ManifestProvider: func(_ context.Context, branch string) (models.SnapshotManifest, error) {
+				return models.SnapshotManifest{
+					GUID:             "9002",
+					SnapshotName:     "cloud_pool/dataset_1/branch/feat@snap_02",
+					OriginSnapshot:   "cloud_pool/dataset_1@snap_01",
+					Branch:           branch,
+					Arch:             "arm64",
+					PGMajor:          18,
+					GlibcVersion:     "2.39",
+					CollationVersion: "2.39",
+					AvailableSnapshots: []models.SnapshotEntry{
+						{GUID: "9001", SnapshotName: "cloud_pool/dataset_1@snap_01"},
+						{GUID: "9002", SnapshotName: "cloud_pool/dataset_1/branch/feat@snap_02"},
+					},
+				}, nil
+			},
+		})
+
+		stub.calls = nil
+		reqOrigin := httptest.NewRequest(http.MethodGet, "/pull/stream?branch=feat&base_guid=9001", nil)
+		reqOrigin.Header.Set("Verification-Token", "secret")
+		reqOrigin.Header.Set(pull.HeaderPGMajor, "18")
+		reqOrigin.Header.Set(pull.HeaderGlibcVersion, "2.39")
+		recOrigin := httptest.NewRecorder()
+		s.newRouter().ServeHTTP(recOrigin, reqOrigin)
+
+		require.Equal(t, http.StatusOK, recOrigin.Code, recOrigin.Body.String())
+		require.Len(t, stub.calls, 1)
+		assert.Equal(t, []string{"zfs", "send", "-c", "-I", "cloud_pool/dataset_1@snap_01", "cloud_pool/dataset_1/branch/feat@snap_02"}, stub.calls[0])
 	})
 }

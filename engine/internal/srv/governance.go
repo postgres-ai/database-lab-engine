@@ -453,7 +453,11 @@ func (g *governanceAPI) stampClone(clone *models.Clone) {
 	}
 }
 
+// stampSnapshot records unmasked provenance for a snapshot created directly from a pool's dataset
+// by a retrieval snapshot job. Clone snapshots use stampCloneSnapshot instead so they inherit
+// their parent clone's provenance.
 func (g *governanceAPI) stampSnapshot(snapshot *models.Snapshot) {
+	// cdc covers a publication, while a pool snapshot can contain other tables and databases.
 	if snapshot == nil || snapshot.ID == "" {
 		return
 	}
@@ -469,6 +473,50 @@ func (g *governanceAPI) stampSnapshot(snapshot *models.Snapshot) {
 		!errors.Is(err, governance.ErrAlreadyStamped) {
 		log.Warn(fmt.Sprintf("failed to stamp snapshot provenance for %s: %v", snapshot.ID, err))
 	}
+}
+
+// stampCloneSnapshot records provenance for a snapshot taken from a clone by inheriting the parent
+// clone's (or parent snapshot's) provenance.
+func (g *governanceAPI) stampCloneSnapshot(snapshot *models.Snapshot, clone *models.Clone) {
+	if snapshot == nil || snapshot.ID == "" {
+		return
+	}
+
+	var parent models.Provenance
+
+	if clone != nil {
+		if resp, ok := g.resolveProvenance(clone.ID); ok {
+			parent = resp.Provenance
+		} else if clone.Snapshot != nil {
+			if resp, ok := g.resolveProvenance(clone.Snapshot.ID); ok {
+				parent = resp.Provenance
+			}
+		}
+
+		parent.PGVersion = firstNonEmpty(clone.DBVersion, parent.PGVersion)
+	}
+
+	p := parent
+	p.SnapshotID = snapshot.ID
+	p.ParentBranch = firstNonEmpty(snapshot.Branch, parent.ParentBranch)
+
+	if snapshot.DataStateAt != nil {
+		p.SourceDataStateAt = snapshot.DataStateAt
+	}
+
+	if snapshot.CreatedAt != nil {
+		p.CreatedAt = snapshot.CreatedAt
+	}
+
+	if _, err := g.stamper.Stamp(governance.KindSnapshot, snapshot.ID, snapshot.ID, p); err != nil &&
+		!errors.Is(err, governance.ErrAlreadyStamped) {
+		log.Warn(fmt.Sprintf("failed to stamp clone snapshot provenance for %s: %v", snapshot.ID, err))
+	}
+}
+
+// StampLocalMaskedSnapshot records authoritative masked provenance after a local masking run.
+func (s *Server) StampLocalMaskedSnapshot(snapshotID, branch, policySHA string) error {
+	return s.getGovernance().stampLocalMaskedSnapshot(snapshotID, branch, policySHA)
 }
 
 func (g *governanceAPI) stampReceivedSnapshot(
@@ -581,7 +629,7 @@ func (g *governanceAPI) cloneOrNotFound(w http.ResponseWriter, r *http.Request) 
 	}
 
 	clone, err := clones.GetClone(mux.Vars(r)["id"])
-	if err != nil {
+	if err != nil || clone == nil {
 		api.SendNotFoundError(w, r)
 		return nil, false
 	}
@@ -991,7 +1039,7 @@ func (g *governanceAPI) resolveProvenance(id string) (provenanceResponse, bool) 
 		return provenanceResponse{}, false
 	}
 
-	if clone, err := clones.GetClone(id); err == nil {
+	if clone, err := clones.GetClone(id); err == nil && clone != nil {
 		p := models.Provenance{
 			ParentBranch: clone.Branch,
 			PGVersion:    clone.DBVersion,
@@ -1031,6 +1079,12 @@ func (g *governanceAPI) getProvenance(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		api.SendNotFoundError(w, r)
 		return
+	}
+
+	if resp.Kind == governance.KindClone {
+		if _, ok := g.cloneOrNotFound(w, r); !ok {
+			return
+		}
 	}
 
 	if err := api.WriteJSON(w, http.StatusOK, resp); err != nil {

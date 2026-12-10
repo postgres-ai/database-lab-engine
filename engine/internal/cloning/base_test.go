@@ -633,20 +633,17 @@ func TestBackgroundCloneOperationsSettleAfterPanic(t *testing.T) {
 
 			require.NoError(t, tc.run(base))
 
-			status := func() models.Status {
+			require.Eventually(t, func() bool {
 				base.cloneMutex.RLock()
 				defer base.cloneMutex.RUnlock()
 
-				return clone.Status
-			}
-
-			assert.Eventually(t, func() bool { return status().Code == tc.wantStatus }, 5*time.Second, 10*time.Millisecond)
-			assert.Equal(t, clonePanicMessage, status().Message)
+				return clone.Status.Code == tc.wantStatus && !base.clones["c1"].destroying
+			}, 5*time.Second, 10*time.Millisecond)
 
 			base.cloneMutex.RLock()
-			destroying := base.clones["c1"].destroying
-			base.cloneMutex.RUnlock()
-			assert.False(t, destroying, "a destruction that ended without removing the clone can be retried")
+			defer base.cloneMutex.RUnlock()
+
+			assert.Equal(t, clonePanicMessage, clone.Status.Message)
 		})
 	}
 }

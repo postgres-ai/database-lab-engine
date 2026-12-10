@@ -112,7 +112,10 @@ func CheckCompatibility(local LocalEnv, remote models.SnapshotManifest) models.C
 	case remote.PGMajor <= 0:
 		addError("pg_major", strconv.Itoa(local.PGMajor), strconv.Itoa(remote.PGMajor),
 			"remote snapshot manifest is missing Postgres major version")
-	case local.PGMajor > 0 && local.PGMajor != remote.PGMajor:
+	case local.PGMajor <= 0:
+		addError("pg_major", "", strconv.Itoa(remote.PGMajor),
+			"local Postgres major version could not be detected from the target data directory or clone image")
+	case local.PGMajor != remote.PGMajor:
 		addError("pg_major", strconv.Itoa(local.PGMajor), strconv.Itoa(remote.PGMajor),
 			fmt.Sprintf("Postgres major version mismatch: local PG %d != remote PG %d", local.PGMajor, remote.PGMajor))
 	case local.PGMinor > 0 && remote.PGMinor > 0 && local.PGMinor != remote.PGMinor:
@@ -121,18 +124,25 @@ func CheckCompatibility(local LocalEnv, remote models.SnapshotManifest) models.C
 				local.PGMajor, local.PGMinor, remote.PGMajor, remote.PGMinor))
 	}
 
-	// 3. glibc & collation version match.
+	// 3. glibc & collation version match (fail closed when either side cannot be verified).
 	localGlibc := strings.TrimSpace(local.GlibcVersion)
 	remoteGlibc := strings.TrimSpace(remote.GlibcVersion)
 
-	if localGlibc != "" {
-		if remoteGlibc == "" {
-			addError("glibc_version", localGlibc, remoteGlibc,
-				"remote snapshot manifest is missing glibc version")
-		} else if localGlibc != remoteGlibc {
-			addError("glibc_version", localGlibc, remoteGlibc,
-				fmt.Sprintf("glibc version mismatch: local %s != remote %s (risk of index corruption)", localGlibc, remoteGlibc))
-		}
+	switch {
+	case remoteGlibc == "":
+		addError("glibc_version", localGlibc, remoteGlibc,
+			"remote snapshot manifest is missing glibc version")
+	case localGlibc == "":
+		addError("glibc_version", localGlibc, remoteGlibc,
+			fmt.Sprintf(
+				"local glibc version could not be detected; set server.pull.glibcVersion or %s "+
+					"to verify compatibility with remote glibc %s (risk of index corruption)",
+				glibcVersionEnvVar,
+				remoteGlibc,
+			))
+	case localGlibc != remoteGlibc:
+		addError("glibc_version", localGlibc, remoteGlibc,
+			fmt.Sprintf("glibc version mismatch: local %s != remote %s (risk of index corruption)", localGlibc, remoteGlibc))
 	}
 
 	localCollation := strings.TrimSpace(local.CollationVersion)

@@ -35,6 +35,8 @@ export type Host = {
   renderCurrentTab?: number
   isPlatform?: boolean
   setProjectAlias?: (alias: string) => void
+  /** Optional embedded DBLab 5 Agent Studio element rendered inside the Studio tab. */
+  studio?: React.ReactNode
 }
 
 // Host context.

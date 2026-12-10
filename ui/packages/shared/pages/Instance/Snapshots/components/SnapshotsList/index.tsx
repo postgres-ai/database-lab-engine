@@ -27,14 +27,14 @@ const useStyles = makeStyles(
       padding: '0 8px',
 
       '&:hover': {
-        backgroundColor: '#f9f9f9',
+        backgroundColor: 'var(--table-row-hover, #f9f9f9)',
       },
     },
     commitItem: {
       display: 'flex',
       justifyContent: 'space-between',
       padding: '14px 0',
-      borderBottom: '1px solid #ddd',
+      borderBottom: '1px solid var(--border-default, #ddd)',
 
       '&:last-child': {
         borderBottom: 'none',
@@ -62,7 +62,7 @@ const useStyles = makeStyles(
     },
     infoContent: {
       fontSize: '12px',
-      color: '#808080',
+      color: 'var(--text-secondary, #808080)',
       display: 'flex',
       alignItems: 'center',
       gap: '5px',
@@ -80,7 +80,7 @@ const useStyles = makeStyles(
       height: 'max-content',
       alignItems: 'center',
       justifyContent: 'flex-end',
-      border: '1px solid #ddd',
+      border: '1px solid var(--border-default, #ddd)',
       borderRadius: '5px',
       padding: '0 14px',
       justifySelf: 'end',
@@ -95,7 +95,7 @@ const useStyles = makeStyles(
       fontSize: '14px',
       fontWeight: 'bold',
       padding: '14px 0 5px 0',
-      borderBottom: '1px solid #ddd',
+      borderBottom: '1px solid var(--border-default, #ddd)',
     },
     rowMenuContainer: {
       paddingLeft: '10px',
@@ -107,9 +107,9 @@ const useStyles = makeStyles(
     },
     copyButtonContainer: {
       '& .MuiButtonBase-root': {
-        borderLeft: '1px solid #ddd',
+        borderLeft: '1px solid var(--border-default, #ddd)',
         borderRadius: '0',
-        borderRight: '1px solid #ddd',
+        borderRight: '1px solid var(--border-default, #ddd)',
       },
     },
     copyButton: {

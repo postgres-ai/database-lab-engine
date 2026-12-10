@@ -14,7 +14,7 @@ const useStyles = makeStyles(
       maxWidth: '100%',
       width: '100%',
       margin: "12px 0",
-      backgroundColor: 'rgb(250, 250, 250)',
+      backgroundColor: 'var(--bg-code, rgb(250, 250, 250))',
 
       '& code': {
         whiteSpace: 'inherit !important',
@@ -75,6 +75,7 @@ export const SyntaxHighlight = ({
         style={oneLight}
         customStyle={{
           borderRadius: 4,
+          background: 'var(--bg-code, #fafafa)',
           fontSize: fontSize,
           margin: 0,
           border: 0,
@@ -84,6 +85,7 @@ export const SyntaxHighlight = ({
         codeTagProps={{
           style: {
             fontSize: fontSize,
+            color: 'var(--text-primary, inherit)',
           },
         }}
         lineProps={{

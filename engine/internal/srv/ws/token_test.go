@@ -150,3 +150,30 @@ func TestRandomToken(t *testing.T) {
 	require.Nil(t, err)
 	require.Equal(t, 5, len(token))
 }
+
+func TestIssueToken_UniqueJTIPerTicket(t *testing.T) {
+	tk, err := NewTokenKeeper()
+	require.NoError(t, err)
+
+	first, err := tk.IssueToken()
+	require.NoError(t, err)
+
+	second, err := tk.IssueToken()
+	require.NoError(t, err)
+
+	require.NotEqual(t, first, second)
+
+	var firstClaims, secondClaims jwt.RegisteredClaims
+	_, err = jwt.ParseWithClaims(first, &firstClaims, func(*jwt.Token) (interface{}, error) { return tk.signingKey, nil })
+	require.NoError(t, err)
+	_, err = jwt.ParseWithClaims(second, &secondClaims, func(*jwt.Token) (interface{}, error) { return tk.signingKey, nil })
+	require.NoError(t, err)
+
+	require.NotEmpty(t, firstClaims.ID)
+	require.NotEmpty(t, secondClaims.ID)
+	require.NotEqual(t, firstClaims.ID, secondClaims.ID)
+
+	require.NoError(t, tk.ExpendToken(first))
+	require.Error(t, tk.ValidateToken(first))
+	require.NoError(t, tk.ValidateToken(second))
+}

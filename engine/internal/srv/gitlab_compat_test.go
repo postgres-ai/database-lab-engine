@@ -609,12 +609,11 @@ func newGitLabCompatEnv(t *testing.T) *gitlabCompatEnv {
 
 	tmAgent := telemetry.New(platformSvc, "gitlab-compat-instance")
 	webhookCh := make(chan webhooks.EventTyper, 64)
-	observingCh := make(chan string, 16)
 
 	cloningSvc := cloning.NewBase(&cloning.Config{
 		AccessHost:     "localhost",
 		MaxIdleMinutes: 120,
-	}, globalCfg, prov, tmAgent, observingCh, webhookCh)
+	}, globalCfg, prov, tmAgent, webhookCh)
 	require.NoError(t, cloningSvc.ReloadSnapshots())
 
 	retrievalSvc := &retrieval.Retrieval{}
@@ -1138,6 +1137,21 @@ func TestGitLab42Compat_ClonesAndObservationLifecycle(t *testing.T) {
 			obsCloneID   = "gitlab-obs-clone"
 			obsSessionID = uint64(4242)
 		)
+
+		_, err := env.client.CreateCloneAsync(ctx, types.CloneCreateRequest{
+			ID:     obsCloneID,
+			Branch: "main",
+			DB: &types.DatabaseRequest{
+				Username: "gitlab_user",
+				Password: "StrongCompatPassword!2026",
+				DBName:   "gitlabhq-production",
+			},
+		})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			clone, err := env.server.Cloning.GetClone(obsCloneID)
+			return err == nil && clone.Status.Code != models.StatusCreating
+		}, 5*time.Second, 10*time.Millisecond)
 
 		obsClone := observer.NewObservingClone(types.Config{}, nil)
 		env.server.Observer.AddObservingClone(obsCloneID, "main", 0, 6105, obsClone)

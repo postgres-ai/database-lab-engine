@@ -31,6 +31,7 @@ const (
 	cdcHoldRecordInterval = time.Second
 
 	defaultCDCHoldReason    = "unapproved column held under fail_closed masking policy"
+	copyPendingHoldReason   = "initial logical CDC copy is pending or in progress"
 	unreadableCDCHoldReason = "the recorded logical CDC hold could not be read"
 )
 
@@ -108,16 +109,40 @@ func (s *Server) storeCDCHoldLocked(hold cdcHold) error {
 }
 
 // liveCDCHold returns the hold of this process's pipeline once it has loaded the masking state of its
-// target, and false before that.
+// target (or while an initial copy is pending/in-progress), and false before that.
 func (s *Server) liveCDCHold() (cdcHold, bool) {
 	runner := s.CDCRunner()
+	copyPending := runner.CopyPending()
+
 	if !runner.HoldLoaded() {
-		return cdcHold{}, false
+		if !copyPending {
+			return cdcHold{}, false
+		}
+
+		hold := s.cdcHoldStored
+		if !hold.Held {
+			hold = cdcHold{Held: true, Pool: s.cdcPool}
+		} else if hold.Pool != s.cdcPool {
+			// Keep both pools held until the new pipeline has restored its state.
+			hold.Pool = ""
+		}
+
+		if !slices.Contains(hold.Reasons, copyPendingHoldReason) {
+			hold.Reasons = append(slices.Clone(hold.Reasons), copyPendingHoldReason)
+		}
+
+		return hold, true
 	}
 
 	st := runner.Status()
+	held := st.HeldPromotion || copyPending
+	reasons := slices.Clone(st.HoldReasons)
 
-	return cdcHold{Held: st.HeldPromotion, Reasons: st.HoldReasons, Pool: s.cdcPool}, true
+	if copyPending {
+		reasons = append(reasons, copyPendingHoldReason)
+	}
+
+	return cdcHold{Held: held, Reasons: reasons, Pool: s.cdcPool}, true
 }
 
 // currentCDCHold is the hold that applies now: none after an explicit stop, the live one once the
@@ -220,26 +245,32 @@ func (s *Server) releaseCDCHold() {
 	}
 }
 
-// startCDCRunner starts the pipeline of cfg and binds its hold to pool.
+// startCDCRunner starts the pipeline of cfg and binds its hold and provenance to pool.
 func (s *Server) startCDCRunner(cfg logicalcdc.ConsumerConfig, pool string) (models.CDCStatus, error) {
 	s.cdcHoldMu.Lock()
 	defer s.cdcHoldMu.Unlock()
 
+	prevPool := s.cdcPool
+	prevStopped := s.cdcStopped
+	s.cdcPool = strings.TrimSpace(pool)
+	s.cdcStopped = false
+
 	status, err := s.CDCRunner().Start(cfg)
 	if err != nil {
+		s.cdcPool = prevPool
+		s.cdcStopped = prevStopped
+
 		return status, err
 	}
-
-	s.cdcPool = pool
-	s.cdcStopped = false
 
 	return status, nil
 }
 
-// validateCDCPool checks that the pool a start binds its hold to exists.
+// validateCDCPool checks that pool is non-empty and exists in the server's pool manager.
 func (s *Server) validateCDCPool(pool string) error {
+	pool = strings.TrimSpace(pool)
 	if pool == "" {
-		return nil
+		return errors.New("pool is required for logical CDC")
 	}
 
 	if s.pm == nil {

@@ -30,16 +30,20 @@ type RemoteConfig struct {
 
 // SnapshotEntry identifies an available snapshot by its portable ZFS GUID.
 type SnapshotEntry struct {
-	GUID         string `json:"guid"`
-	SnapshotName string `json:"snapshot_name"`
-	DataStateAt  string `json:"data_state_at,omitempty"`
-	Creation     int64  `json:"creation,omitempty"`
+	GUID             string `json:"guid"`
+	SnapshotName     string `json:"snapshot_name"`
+	DataStateAt      string `json:"data_state_at,omitempty"`
+	Creation         int64  `json:"creation,omitempty"`
+	MaskedOnly       *bool  `json:"masked_only,omitempty"`
+	MaskingPolicySHA string `json:"masking_policy_sha,omitempty"`
+	OriginSnapshot   string `json:"origin_snapshot,omitempty"`
 }
 
 // SnapshotManifest describes a remote snapshot along with compatibility, provenance, and DLE metadata.
 type SnapshotManifest struct {
 	GUID               string            `json:"guid"`
 	SnapshotName       string            `json:"snapshot_name"`
+	OriginSnapshot     string            `json:"origin_snapshot,omitempty"`
 	Branch             string            `json:"branch"`
 	DataStateAt        string            `json:"data_state_at"`
 	Arch               string            `json:"arch"`
@@ -75,9 +79,11 @@ type CompatibilityReport struct {
 type PullRequest struct {
 	Remote             string `json:"remote"`
 	Branch             string `json:"branch"`
+	Snapshot           string `json:"snapshot,omitempty"`
+	TargetGUID         string `json:"target_guid,omitempty"`
 	TargetDataset      string `json:"target_dataset,omitempty"`
 	RequireMasked      bool   `json:"require_masked,omitempty"`
-	Resume             bool   `json:"resume,omitempty"`
+	Resume             *bool  `json:"resume,omitempty"`
 	Force              bool   `json:"force,omitempty"`
 	SkipIntermediaries bool   `json:"skip_intermediaries,omitempty"`
 	DryRun             bool   `json:"dry_run,omitempty"`
@@ -92,6 +98,7 @@ type PullPlan struct {
 	BaseSnapshot       string              `json:"base_snapshot,omitempty"`
 	TargetGUID         string              `json:"target_guid"`
 	TargetSnapshot     string              `json:"target_snapshot"`
+	TargetOrigin       string              `json:"target_origin,omitempty"`
 	ResumeToken        string              `json:"resume_token,omitempty"`
 	SkipIntermediaries bool                `json:"skip_intermediaries,omitempty"`
 	Compatibility      CompatibilityReport `json:"compatibility"`
@@ -148,6 +155,7 @@ type PushReceiveResult struct {
 	Compatible        bool                `json:"compatible"`
 	PropertiesApplied int                 `json:"properties_applied,omitempty"`
 	Compatibility     CompatibilityReport `json:"compatibility"`
+	RemoteSnapshots   []SnapshotEntry     `json:"remote_snapshots,omitempty"`
 }
 
 // PullCodeResumeEndedBeforeHead is the code of the response to a pull or a push receive whose resumed
@@ -159,6 +167,12 @@ const PullCodeResumeEndedBeforeHead = "RESUME_ENDED_BEFORE_HEAD"
 // a target dataset that another request is receiving into: nothing was changed, and the request is to be
 // repeated when that receive has finished.
 const PullCodeReceiveInProgress = "RECEIVE_IN_PROGRESS"
+
+// PullCodeBranchOwnedLocally identifies a branch name conflict that cannot be resumed.
+const PullCodeBranchOwnedLocally = "BRANCH_OWNED_LOCALLY"
+
+// PullCodePartialReceiveExists identifies a fresh push blocked by an earlier partial receive.
+const PullCodePartialReceiveExists = "PARTIAL_RECEIVE_EXISTS"
 
 // PushReceiveError is the structured error returned when a streaming ZFS receive ends short of the
 // pushed snapshot. With a ResumeToken the receive was interrupted after persisting a

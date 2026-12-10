@@ -17,15 +17,22 @@ const (
 	// DataStateAtFormat describes format of dataStateAt.
 	DataStateAtFormat = "20060102150405"
 
-	archiveCreatedLabel = "Archive created at "
-	archiveTimeFormat   = "2006-01-02 15:04:05 MST"
+	archiveCreatedLabel   = "Archive created at "
+	archiveTimeFormat     = "2006-01-02 15:04:05 MST"
+	maxArchiveHeaderLines = 20
 )
 
 // DiscoverDataStateAt scans input data and discovers time when the archive is created.
 func DiscoverDataStateAt(input io.Reader) (string, error) {
 	scanner := bufio.NewScanner(input)
+	linesRead := 0
 
 	for scanner.Scan() {
+		linesRead++
+		if linesRead > maxArchiveHeaderLines {
+			break
+		}
+
 		text := scanner.Text()
 
 		// Define the first index in order to cut out insufficient bytes from the start of the line.

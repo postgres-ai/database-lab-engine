@@ -10,6 +10,7 @@ IMAGE2TEST="registry.gitlab.com/postgres-ai/database-lab/dblab-server:${TAG}"
 DLE_SERVER_NAME="dblab_server_v5_pull_test"
 
 export POSTGRES_VERSION="${POSTGRES_VERSION:-18}"
+export PULL_TEST_PG_IMAGE="registry.gitlab.com/postgres-ai/custom-images/extended-postgres:${POSTGRES_VERSION}"
 export DLE_SERVER_PORT="${DLE_SERVER_PORT:-12346}"
 export DLE_PORT_POOL_FROM="${DLE_PORT_POOL_FROM:-9100}"
 export DLE_PORT_POOL_TO="${DLE_PORT_POOL_TO:-9199}"
@@ -23,6 +24,7 @@ VERIFICATION_TOKEN="secret_v5_pull_token"
 CLONE_USER="pull_user"
 CLONE_PASS="PullPass!2026"
 LOG_FOLLOWER_PID=""
+STREAM_FILE=""
 
 V5_PULL_PUSH_MAJORS="${V5_PULL_PUSH_MAJORS:-17 18}"
 V5_PULL_PUSH_REQUIRED="${V5_PULL_PUSH_REQUIRED:-false}"
@@ -54,6 +56,9 @@ cleanup() {
   if [[ "${rc}" -ne 0 ]]; then
     echo "=== DBLab container tail on failure (exit=${rc}) ===" >&2
     sudo docker logs --tail 80 "${DLE_SERVER_NAME}" 2>&1 || true
+  fi
+  if [[ -n "${STREAM_FILE}" ]]; then
+    rm -f "${STREAM_FILE}"
   fi
   sudo docker rm -f "${DLE_SERVER_NAME}" dblab_pg_pull_init 2>/dev/null || true
   sudo zpool destroy -f "${PULL_SRC_POOL}" 2>/dev/null || true
@@ -92,6 +97,7 @@ sudo docker run \
   --label dblab_test \
   --env PGDATA=/var/lib/postgresql/pgdata \
   --env POSTGRES_HOST_AUTH_METHOD=trust \
+  --env "POSTGRES_INITDB_ARGS=--locale=C --encoding=UTF8" \
   --volume "${DLE_TEST_MOUNT_DIR}/${DLE_TEST_POOL_NAME}/data:/var/lib/postgresql/pgdata" \
   --detach \
   "postgres:${POSTGRES_VERSION}-alpine"
@@ -122,6 +128,14 @@ SQL
 sudo docker stop dblab_pg_pull_init
 sudo docker rm dblab_pg_pull_init
 
+# The engine runs on Alpine, so use the libc of the image that opens the cloned PGDATA.
+GLIBC_INFO=$(sudo docker run --rm --entrypoint getconf "${PULL_TEST_PG_IMAGE}" GNU_LIBC_VERSION)
+if [[ ! "${GLIBC_INFO}" =~ ^glibc[[:space:]]([0-9]+\.[0-9]+)$ ]]; then
+  echo "ERROR: unexpected libc version from ${PULL_TEST_PG_IMAGE}: ${GLIBC_INFO}" >&2
+  exit 1
+fi
+export PULL_TEST_GLIBC_VERSION="${BASH_REMATCH[1]}"
+
 configDir="$HOME/.dblab/engine/configs"
 metaDir="$HOME/.dblab/engine/meta"
 logsDir="$HOME/.dblab/engine/logs"
@@ -134,13 +148,14 @@ yq eval -i '
   .platform.enableTelemetry = false |
   .embeddedUI.enabled = false |
   .server.port = env(DLE_SERVER_PORT) |
+  .server.pull.glibcVersion = strenv(PULL_TEST_GLIBC_VERSION) |
   .server.verificationToken = "${DBLAB_VERIFICATION_TOKEN}" |
   .provision.portPool.from = env(DLE_PORT_POOL_FROM) |
   .provision.portPool.to = env(DLE_PORT_POOL_TO) |
   .poolManager.mountDir = env(DLE_TEST_MOUNT_DIR) |
   del(.retrieval.jobs[] | select(. == "logicalDump")) |
   del(.retrieval.jobs[] | select(. == "logicalRestore")) |
-  .databaseContainer.dockerImage = "registry.gitlab.com/postgres-ai/custom-images/extended-postgres:" + strenv(POSTGRES_VERSION)
+  .databaseContainer.dockerImage = strenv(PULL_TEST_PG_IMAGE)
 ' "${configDir}/server.yml"
 
 ### Step 3. Start DBLab 5 server and wait for initial local snapshot
@@ -185,13 +200,21 @@ LOCAL_GUID=$(echo "${MANIFEST}" | jq -r '.guid')
 [[ -n "${LOCAL_GUID}" && "${LOCAL_GUID}" != "null" ]] || { echo "ERROR: manifest missing guid: ${MANIFEST}" >&2; exit 1; }
 [[ "${SRC_PG_MAJOR}" == "${POSTGRES_VERSION}" ]] || { echo "ERROR: unexpected pg_major ${SRC_PG_MAJOR}" >&2; exit 1; }
 
-STREAM_BYTES=$(curl -fsS -H "Verification-Token: ${VERIFICATION_TOKEN}" \
+[[ "${SRC_GLIBC}" == "${PULL_TEST_GLIBC_VERSION}" ]] || { echo "ERROR: unexpected glibc in manifest: ${MANIFEST}" >&2; exit 1; }
+
+STREAM_FILE=$(mktemp)
+STREAM_STATUS=$(curl -sS -o "${STREAM_FILE}" -w "%{http_code}" -H "Verification-Token: ${VERIFICATION_TOKEN}" \
   -H "X-DLE-Arch: ${SRC_ARCH}" \
   -H "X-DLE-PG-Major: ${SRC_PG_MAJOR}" \
   -H "X-DLE-Glibc-Version: ${SRC_GLIBC}" \
   -H "X-DLE-Collation-Version: ${SRC_COLLATION}" \
   -H "X-DLE-ZFS-Features: ${SRC_ZFS_FEATURES}" \
-  "${BASE_URL}/pull/stream?branch=main" | wc -c)
+  "${BASE_URL}/pull/stream?branch=main")
+if [[ "${STREAM_STATUS}" != "200" ]]; then
+  echo "ERROR: GET /pull/stream returned HTTP ${STREAM_STATUS}: $(head -c 4096 "${STREAM_FILE}")" >&2
+  exit 1
+fi
+STREAM_BYTES=$(wc -c < "${STREAM_FILE}")
 (( STREAM_BYTES > 1024 )) || { echo "ERROR: /pull/stream returned only ${STREAM_BYTES} bytes" >&2; exit 1; }
 echo "PASS: GET /pull/manifest/main (guid=${LOCAL_GUID}) and GET /pull/stream (${STREAM_BYTES} bytes)"
 

@@ -8,6 +8,7 @@ package ws
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
@@ -23,6 +24,7 @@ const (
 	wsTokenExpTime = time.Minute
 	issuer         = "DLE"
 	keyLength      = 32
+	jwtIDLength    = 16
 )
 
 // TokenKeeper manages access tokens to web-socket handlers.
@@ -48,7 +50,13 @@ func NewTokenKeeper() (*TokenKeeper, error) {
 
 // IssueToken generates a new one-time token.
 func (tk *TokenKeeper) IssueToken() (string, error) {
+	jtiBytes, err := generateRandomToken(jwtIDLength)
+	if err != nil {
+		return "", err
+	}
+
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, &jwt.RegisteredClaims{
+		ID:        hex.EncodeToString(jtiBytes),
 		ExpiresAt: &jwt.NumericDate{Time: time.Now().Add(wsTokenExpTime)},
 		Issuer:    issuer,
 	})

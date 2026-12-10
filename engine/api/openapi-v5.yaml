@@ -853,6 +853,8 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Diff'
+        '403':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
   /joe/sessions:
@@ -2341,7 +2343,8 @@ paths:
         dataset takes one receive at a time: while another pull, push receive, abort-receive or push plan with a
         resume token works on the target, the request changes nothing and fails with HTTP 423, `error.code`
         `CONFLICT` and `error.details.sourceCode` `RECEIVE_IN_PROGRESS`; `error.message` names the operation that
-        holds the target. A dry run is never refused for that reason.
+        holds the target. Another receive of the same branch into a different dataset in the pool also
+        returns 423. A dry run is never refused for that reason.
       tags:
       - pull
       x-dblab-feature: pull
@@ -2369,7 +2372,7 @@ paths:
         `remote_snapshot` and no resume token. Push again without a token to send the rest. A remote target that
         is busy with another receive fails with HTTP 423, `error.code` `CONFLICT` and `error.details.sourceCode`
         `RECEIVE_IN_PROGRESS`, a resumed push included: nothing was sent, repeat the push when that receive has
-        finished.
+        finished. A branch-name conflict returns HTTP 409 with `error.details.sourceCode` `BRANCH_OWNED_LOCALLY`.
       tags:
       - pull
       x-dblab-feature: pull
@@ -2395,6 +2398,7 @@ paths:
         receive, abort-receive or another such plan works on the target, it fails with HTTP 423, `error.code` `CONFLICT` and
         `error.details.sourceCode` `RECEIVE_IN_PROGRESS`, and `error.message` names the operation that holds the
         target. A plan without a resume token is never refused for that reason.
+        A branch-name conflict returns HTTP 409 with `error.details.sourceCode` `BRANCH_OWNED_LOCALLY`.
       tags:
       - pull
       x-dblab-feature: pull
@@ -2425,14 +2429,45 @@ paths:
         `CONFLICT` and `error.details.sourceCode` `RECEIVE_IN_PROGRESS`; `error.message` names the operation that
         holds the target. The busy target is reported before the resume token is checked, so a resumed push that is
         retried while its first attempt is still receiving gets 423, not 403. A dry run is refused for that reason
-        only when it carries a resume token.
+        only when it carries a resume token. Another receive of the same branch into a different dataset
+        in the pool also returns 423.
+        A branch-name conflict returns HTTP 409 with `error.details.sourceCode` `BRANCH_OWNED_LOCALLY`.
+        A fresh stream blocked by an earlier partial receive returns HTTP 409 with `PARTIAL_RECEIVE_EXISTS`.
+        Neither response includes a resume token.
       tags:
       - pull
       x-dblab-feature: pull
       parameters:
       - $ref: '#/components/parameters/RequestId'
+      - name: branch
+        in: query
+        description: Required for an octet-stream receive. For a JSON dry run, may be supplied in the body instead.
+        schema:
+          type: string
+      - name: target_dataset
+        in: query
+        description: Target child dataset under a configured storage pool.
+        schema:
+          type: string
+      - name: resume_token
+        in: query
+        description: ZFS resume token for the partial receive on the target dataset.
+        schema:
+          type: string
+      - name: dry_run
+        in: query
+        description: Check whether the receive can proceed without streaming.
+        schema:
+          type: boolean
+          default: false
+      - name: force
+        in: query
+        description: Pass `-F` to ZFS receive and abort existing partial receive state before a fresh stream.
+        schema:
+          type: boolean
+          default: false
       requestBody:
-        required: true
+        description: Supply the ZFS stream for a receive, or optionally supply a JSON plan for a dry run.
         content:
           application/octet-stream:
             schema:
@@ -5530,6 +5565,7 @@ components:
       required:
       - source_dsn
       - target_dsn
+      - pool
       properties:
         source_dsn:
           type: string
@@ -5644,6 +5680,10 @@ components:
         max_lag_bytes:
           type: integer
           format: int64
+          description: >-
+            Optional client-side slot lag ceiling in bytes used alongside max_slot_wal_keep_size to
+            compute lag_percent and emit warning/critical lag alerts. Consumption continues so the
+            slot can drain WAL rather than stalling.
         masking_config_yaml:
           type: string
         masking_config:
@@ -5653,9 +5693,10 @@ components:
         pool:
           type: string
           description: >-
-            Pool whose snapshots and refreshes a fail_closed hold of this pipeline refuses, the pool that holds the
-            database CDC writes to. Without it a hold applies to every pool. A pool the engine does not have is
-            refused with 400.
+            Required pool name binding CDC snapshot promotion holds to the target pool. This binds
+            promotion holds only and does not automatically stamp pool snapshots with masked
+            provenance (a single PGDATA cluster can contain both masked CDC databases and unmasked
+            databases). A missing or unknown pool is refused with 400.
     CdcStopRequest:
       type: object
       properties:
@@ -5678,6 +5719,17 @@ components:
           type: string
         column:
           type: string
+        rule:
+          type: string
+          description: Optional masking rule to apply to the approved column (for example `email`, `phone`, `ssn`, `name`, `salted_hash`, `auto_obfuscate`, `drop_column`, `redact`, `nullify`, or `unique_generator`).
+        allow_unmasked:
+          type: boolean
+          default: false
+          description: Must be set to `true` when approving a quarantined column as unmasked pass-through without a masking `rule`.
+        resume:
+          type: boolean
+          default: true
+          description: Automatically resume the CDC runner once all quarantined columns are resolved.
     MaskingProvenance:
       type: object
       properties:
@@ -5752,7 +5804,15 @@ components:
           type: number
         paused:
           type: boolean
-          description: Always false; slot lag never stops consumption. Kept for compatibility.
+          description: >-
+            Retained for backwards compatibility; always false because SlotGuard never pauses
+            consumption on lag (pausing holds the replication slot open and fills source disk faster).
+            Lag threshold breaches are reported through state (warning/critical), alerts, and pause_reason.
+        hold_yaml_diffs:
+          type: array
+          items:
+            type: string
+          description: Suggested masking YAML snippets for currently quarantined columns (visible to admin callers).
         pause_reason:
           type: string
           description: Reason for the current lag warning, critical lag, or lost slot. The name is kept for compatibility.
@@ -5875,10 +5935,16 @@ components:
           description: Default idle timeout in minutes before an idle clone is deleted (0 disables).
         requireMaskedForAgents:
           type: boolean
-          description: Require snapshots with approved masked provenance for AI agent clones.
+          description: >-
+            Require snapshots with approved masked provenance for AI agent clones. This build has
+            no production workflow for stamping snapshots as masked. Enabling this flag blocks
+            all agent clones.
         requireMaskedForPull:
           type: boolean
-          description: Require snapshots with approved masked provenance for pull and push transfers.
+          description: >-
+            Require snapshots with approved masked provenance for pull and push transfers. This build
+            has no production workflow for stamping snapshots as masked. Enabling this flag blocks
+            all pull and push transfers.
         require_network_isolation_for_pii:
           type: boolean
           description: Require zero-egress PII network isolation for unmasked preview stacks.
@@ -7270,16 +7336,28 @@ components:
           type: string
         branch:
           type: string
+        snapshot:
+          type: string
+          description: Optional specific snapshot name or ID from the remote manifest to pull instead of branch head.
+        target_guid:
+          type: string
+          description: Optional specific snapshot ZFS GUID from the remote manifest to pull instead of branch head.
         target_dataset:
           type: string
-          description: Target child dataset under a configured storage pool (defaults to `<pool>/dataset_1` for bare pools or the configured pool dataset).
+          description: Target child dataset under a configured storage pool (defaults to `<pool>/received` when snapshot jobs are configured, or the configured pool dataset otherwise).
+        resume:
+          type: boolean
+          description: Whether to resume an existing partial ZFS receive token on the target dataset (defaults to true).
         force:
           type: boolean
           description: Allow non-fast-forward updates and run `zfs receive -A` to clear a mismatched partial receive state before streaming (never runs during dry-run or while retrieval writes to the pool). Refused when the target lies in the branch area of a pool (`<pool>/branch`).
         dry_run:
           type: boolean
-        requireMasked:
+        require_masked:
           type: boolean
+        skip_intermediaries:
+          type: boolean
+          description: Transfer the selected snapshot without transferring snapshots between it and the incremental base.
       additionalProperties: true
     PullSyncResult:
       type: object
@@ -7301,6 +7379,9 @@ components:
           type: string
         base_guid:
           type: string
+        resume_token:
+          type: string
+          description: Optional ZFS `receive_resume_token` from an interrupted push to resume streaming from the last received byte.
         require_masked:
           type: boolean
         force:
@@ -7318,18 +7399,98 @@ components:
       properties:
         branch:
           type: string
-        targetDataset:
+        target_dataset:
           type: string
           description: Target child dataset under a configured storage pool.
+        snapshot_name:
+          type: string
+        snapshot_guid:
+          type: string
+        base_guid:
+          type: string
+        resume_token:
+          type: string
+          description: ZFS resume token for the partial receive on the target dataset.
         force:
           type: boolean
           description: Whether the subsequent push will pass `-F` and abort stale partial receive state before streaming.
+        arch:
+          type: string
+        pg_major:
+          type: integer
+        pg_minor:
+          type: integer
+        glibc_version:
+          type: string
+        collation_version:
+          type: string
+        zfs_features:
+          type: array
+          items:
+            type: string
+        masked_only:
+          type: boolean
+        masking_policy_sha:
+          type: string
+        has_brt_subclones:
+          type: boolean
+        data_state_at:
+          type: string
+        dle_properties:
+          type: object
+          additionalProperties:
+            type: string
         manifest:
           type: object
           additionalProperties: true
       additionalProperties: true
     PushReceiveResult:
       type: object
+      properties:
+        branch:
+          type: string
+        dataset:
+          type: string
+        snapshot:
+          type: string
+        bytes_received:
+          type: integer
+          format: int64
+        resumed:
+          type: boolean
+        resume_token:
+          type: string
+        dry_run:
+          type: boolean
+        compatible:
+          type: boolean
+        properties_applied:
+          type: integer
+        compatibility:
+          type: object
+          additionalProperties: true
+        remote_snapshots:
+          type: array
+          description: Existing snapshots on the target dataset returned during push-plan dry runs for automatic incremental base negotiation.
+          items:
+            type: object
+            properties:
+              guid:
+                type: string
+              snapshot_name:
+                type: string
+              data_state_at:
+                type: string
+              creation:
+                type: integer
+                format: int64
+              masked_only:
+                type: boolean
+              masking_policy_sha:
+                type: string
+              origin_snapshot:
+                type: string
+            additionalProperties: true
       additionalProperties: true
     AbortReceiveRequest:
       type: object

@@ -18,6 +18,15 @@ server:
   #   statementTimeout: 5m # Limit for one statement run by the embedded Joe API (/joe/explain, /joe/exec); default: "5m"
   #   maxSessions: 500 # Most Joe sessions the engine holds; default: "500"
   #   maxUserSessions: 50 # Most Joe sessions one user holds; at either limit the user's least recently active session ends; default: "50"
+  # pull:
+  #   # Permits RFC 1918, IPv6 ULA, and CGNAT/Tailscale (100.64.0.0/10) remotes, including plain HTTP to private IP literals
+  #   # (warning: verification tokens travel in clear text over HTTP). All 7 cloud metadata and link-local ranges stay blocked.
+  #   allowPrivateRemotes: false # Default: "false"
+  #   allowLoopback: false # Allow loopback remotes (e.g. SSH tunnels on 127.0.0.1 / localhost); default: "false"
+  #   # Required on BOTH sender and receiver engines when dblab_server runs in the stock Alpine/musl image and
+  #   # databaseContainer.dockerImage has no glibcNNN tag: set this (or DBLAB_GLIBC_VERSION) to the Postgres
+  #   # container's glibc version (e.g. "2.36"), otherwise ZFS pull/push fails closed.
+  #   glibcVersion: "" # Default: ""
 
 retention: # Background auto-deletion of unused branches/snapshots; safe-only (never force-deletes dependents)
   unusedSnapshotMinutes: 0 # Auto-delete a snapshot with no clones/children after N minutes unused; 0 = disabled (default)

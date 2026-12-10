@@ -232,7 +232,10 @@ describe('Studio shell', () => {
   it('maps number keys to panels', () => {
     expect(shortcutTarget('0')).toBe('/studio')
     expect(shortcutTarget('3')).toBe('/studio/plan')
-    expect(shortcutTarget('6')).toBeNull()
+    expect(shortcutTarget('6')).toBe('/studio/branches')
+    expect(shortcutTarget('7')).toBe('/studio/cdc')
+    expect(shortcutTarget('8')).toBe('/studio/pull')
+    expect(shortcutTarget('9')).toBeNull()
     expect(shortcutTarget('x')).toBeNull()
   })
 

@@ -3,5 +3,8 @@ FROM nginx:1.30.7-alpine
 # Pull fixed Alpine package versions instead of the ones baked into the nginx base tag.
 RUN apk update && apk upgrade --no-cache && rm -rf /var/cache/apk/*
 
+COPY ./api/openapi-v5.yaml /usr/share/nginx/html/api/openapi-v5.yaml
 COPY ./api/swagger-spec/ /usr/share/nginx/html/api/swagger-spec/
 COPY ./api/swagger-ui /usr/share/nginx/html
+
+RUN sed -i 's/<body>/<body data-dblab-standalone="true">/' /usr/share/nginx/html/index.html

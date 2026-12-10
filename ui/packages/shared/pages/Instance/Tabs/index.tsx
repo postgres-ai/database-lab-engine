@@ -23,6 +23,7 @@ export const TABS_INDEX = {
   CLONES: 3,
   LOGS: 4,
   CONFIGURATION: 5,
+  STUDIO: 6,
 }
 export interface TabsProps {
   value: number
@@ -30,6 +31,7 @@ export interface TabsProps {
   hasLogs: boolean
   isPlatform?: boolean
   hideInstanceTabs?: boolean
+  hasStudio?: boolean
 }
 
 export const Tabs = ({
@@ -107,10 +109,11 @@ type InstanceTabProps = {
   instanceId: string
   hasLogs: boolean
   hideInstanceTabs?: boolean
+  hasStudio?: boolean
 }
 
 export const InstanceTabs = (props: InstanceTabProps) => {
-  const { instanceId, onTabChange, tab, hasLogs, hideInstanceTabs = false } = props;
+  const { instanceId, onTabChange, tab, hasLogs, hideInstanceTabs = false, hasStudio = false } = props;
   const stores = useCreatedStores({} as unknown as Host)
   const {
     load,
@@ -134,6 +137,7 @@ export const InstanceTabs = (props: InstanceTabProps) => {
     handleChange: switchTab,
     hasLogs: Boolean(hasLogs),
     hideInstanceTabs: hideInstanceTabs,
+    hasStudio,
   }
 
   return props.isPlatform ? <PlatformTabs {...tabProps} /> : <Tabs {...tabProps} />

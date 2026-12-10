@@ -163,15 +163,13 @@ func main() {
 
 	goroutine.Loop(ctx, "websocket token cleanup", func() { tokenHolder.RunCleaningUp(ctx) })
 
-	observingChan := make(chan string, 1)
-
 	emergencyShutdown := func() {
 		cancel()
 
 		shutdownDatabaseLabEngine(context.Background(), docker, &cfg.Global.Database, engProps.InstanceID, pm.First())
 	}
 
-	cloningSvc := cloning.NewBase(&cfg.Cloning, &cfg.Global, provisioner, tm, observingChan, webhookChan)
+	cloningSvc := cloning.NewBase(&cfg.Cloning, &cfg.Global, provisioner, tm, webhookChan)
 	if err = cloningSvc.Run(ctx); err != nil {
 		log.Err(err)
 		emergencyShutdown()
@@ -181,8 +179,6 @@ func main() {
 
 	obs := observer.NewObserver(docker, &cfg.Observer, pm)
 	billingSvc := billing.New(platformSvc.Client(), &engProps, pm)
-
-	goroutine.Loop(ctx, "observing clones removal", func() { removeObservingClones(observingChan, obs) })
 
 	embeddedUI := embeddedui.New(cfg.EmbeddedUI, engProps, runner, docker)
 
@@ -395,7 +391,7 @@ func reloadConfig(ctx context.Context, engProp global.EngineProps, provisionSvc 
 	platformSvc.Reload(newPlatformSvc)
 	billingSvc.Reload(newPlatformSvc.Client())
 	server.Reload(cfg.Server)
-	server.SetLogicalCDC(cfg.LogicalCDC)
+	server.ReloadLogicalCDC(ctx, cfg.LogicalCDC)
 	server.SetGlobal(cfg.Global)
 	server.SetRetention(cfg.Retention)
 	whs.Reload(&cfg.Webhooks)
@@ -447,12 +443,6 @@ func shutdownDatabaseLabEngine(ctx context.Context, docker *client.Client, dbCfg
 	}
 
 	log.Msg("Auxiliary containers have been stopped")
-}
-
-func removeObservingClones(obsCh chan string, obs *observer.Observer) {
-	for cloneID := range obsCh {
-		obs.RemoveObservingClone(cloneID)
-	}
 }
 
 func maskedSecrets(cfg *config.Config) []string {

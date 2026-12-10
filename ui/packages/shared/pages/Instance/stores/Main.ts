@@ -19,7 +19,10 @@ import { DestroyClone } from '@postgres.ai/shared/types/api/endpoints/destroyClo
 import { ResetClone } from '@postgres.ai/shared/types/api/endpoints/resetClone'
 import { GetWSToken } from '@postgres.ai/shared/types/api/endpoints/getWSToken'
 import { InitWS } from '@postgres.ai/shared/types/api/endpoints/initWS'
-import { Instance } from '@postgres.ai/shared/types/api/entities/instance'
+import {
+  Instance,
+  isInstanceReachable,
+} from '@postgres.ai/shared/types/api/entities/instance'
 import { SnapshotsStore } from '@postgres.ai/shared/stores/Snapshots'
 import { getTextFromUnknownApiError } from '@postgres.ai/shared/utils/api'
 import { dbSource } from '@postgres.ai/shared/types/api/entities/dbSource'
@@ -128,13 +131,13 @@ export class MainStore {
 
     this.loadInstance(instanceId, false).then(() => {
       if (
-        (this.instance?.createdAt && this.instance?.url) ||
+        (this.instance?.createdAt && isInstanceReachable(this.instance)) ||
         !this.instance?.createdAt
       ) {
         this.snapshots.load(instanceId)
       }
 
-      if (isPlatform && this.instance?.url) {
+      if (isPlatform && isInstanceReachable(this.instance)) {
         this.getBranches(instanceId)
         runRetrieval()
       }
@@ -156,7 +159,7 @@ export class MainStore {
         this.api.refreshInstance({ instanceId: instanceId })
 
       if (
-        (this.instance?.createdAt && this.instance?.url) ||
+        (this.instance?.createdAt && isInstanceReachable(this.instance)) ||
         !this.instance?.createdAt
       ) {
         this.snapshots.load(instanceId)

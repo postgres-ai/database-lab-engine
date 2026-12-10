@@ -1,0 +1,154 @@
+.treeWrap {
+  overflow-x: auto;
+}
+
+.tree {
+  tr {
+    cursor: pointer;
+  }
+
+  .selected td {
+    background: var(--accent-soft);
+  }
+
+  tbody tr:hover td {
+    background: var(--surface-2);
+  }
+
+  .critical td {
+    background: color-mix(in sRGB, var(--bad) 5%, transparent);
+  }
+
+  .warm td {
+    background: color-mix(in sRGB, var(--warn) 5%, transparent);
+  }
+}
+
+.nodeCell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 260px;
+}
+
+.arrow {
+  color: var(--text-faint);
+  width: 12px;
+}
+
+.nodeLabel {
+  font-weight: 550;
+}
+
+.detail {
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 420px;
+}
+
+.read {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.dirtied {
+  color: var(--info);
+  font-weight: 600;
+}
+
+.temp {
+  color: var(--bad);
+  font-weight: 600;
+}
+
+.estimateOff {
+  text-decoration: underline dotted var(--warn);
+  text-underline-offset: 3px;
+}
+
+.flame {
+  position: relative;
+  width: 100%;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.flameBar {
+  position: absolute;
+  height: 24px;
+  box-sizing: border-box;
+  border: 1px solid var(--surface);
+  border-radius: 4px;
+  background: color-mix(in sRGB, var(--accent) 22%, var(--surface));
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  padding: 0 6px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+
+  &:hover {
+    filter: brightness(0.95);
+  }
+
+  &.warm {
+    background: color-mix(in sRGB, var(--warn) 35%, var(--surface));
+  }
+
+  &.critical {
+    background: color-mix(in sRGB, var(--bad) 40%, var(--surface));
+  }
+}
+
+.breakdownRow {
+  display: grid;
+  grid-template-columns: minmax(120px, 2fr) minmax(80px, 3fr) 80px 80px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.breakdownLabel {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bars {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+
+  span {
+    display: block;
+    height: 6px;
+    border-radius: 3px;
+    min-width: 2px;
+  }
+}
+
+.bufferBar,
+.legendBuffer {
+  background: var(--accent);
+}
+
+.timeBar,
+.legendTime {
+  background: var(--text-faint);
+}
+
+.legendBuffer,
+.legendTime {
+  display: inline-block;
+  width: 10px;
+  height: 6px;
+  border-radius: 3px;
+}

@@ -257,7 +257,7 @@ export const Clone = observer((props: Props) => {
   const cloneErrorTitle =
     stores.main.instanceError?.title || stores.main.cloneError?.title
 
-  if (cloneErrorMessage && cloneErrorTitle)
+  if (cloneErrorMessage)
     return (
       <>
         {headRendered}

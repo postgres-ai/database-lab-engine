@@ -188,6 +188,8 @@ type CheckConstraint struct {
 	Name       string   `yaml:"name" json:"name"`
 	Expression string   `yaml:"expression" json:"expression"`
 	Columns    []string `yaml:"columns,omitempty" json:"columns,omitempty"`
+	NotValid   bool     `yaml:"-" json:"-"`
+	Unsafe     bool     `yaml:"-" json:"-"`
 }
 
 // ForeignKey represents a PostgreSQL foreign key constraint from this table to a parent table.

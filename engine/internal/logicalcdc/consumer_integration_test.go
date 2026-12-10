@@ -10,6 +10,7 @@ package logicalcdc
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -243,4 +244,47 @@ func TestCDCCopiesAndStreams_Integration(t *testing.T) {
 	src.exec("insert into items values (2, 'streamed')", "update items set note = 'changed' where id = 1")
 
 	running.waitFor(t, dst, "select id || ':' || note from items order by id", "1:changed", "2:streamed")
+}
+
+func TestTargetExpressionsDuringCopyAndStream_Integration(t *testing.T) {
+	ctx := context.Background()
+	cluster := startCDCPostgres(ctx, t)
+	src, dst := newPair(ctx, t, cluster, "expressions",
+		"create schema auth",
+		"create function auth.uid() returns int language sql immutable as 'select 42'",
+		"create table items (id int primary key, score int default abs(-10), owner int default auth.uid(), created_at timestamptz default now(), serial_id serial)",
+		"insert into items values (1, -2, 42)",
+		"alter table items add constraint score_positive check (score > 0) not valid",
+		"alter table items add constraint owner_valid check (owner = auth.uid())",
+	)
+
+	cfg := cdcTestConfig(src, dst, "expressions_slot")
+	running := streamCDC(ctx, t, cfg)
+	assert.Equal(t, "-2", dst.scalar("select score::text from items"))
+	assert.Equal(t, []string{"score_positive:false"}, dst.list(
+		"select conname || ':' || convalidated::text from pg_constraint where conrelid='items'::regclass and contype='c'"))
+	assert.Equal(t, []string{"score"}, dst.list(
+		"select column_name::text from information_schema.columns where table_name='items' and column_default is not null"))
+	assert.Contains(t, dst.scalar("select column_default from information_schema.columns where table_name='items' and column_name='score'"), "abs(")
+
+	src.exec(
+		"alter table items alter column score set default auth.uid()",
+		"alter table items add constraint id_positive check (id > 0)",
+		"insert into items (id) values (2)",
+	)
+	running.waitFor(t, dst, "select score::text from items where id=2", "42")
+	alerts := strings.Join(running.consumer.Status().Alerts, "\n")
+	assert.Contains(t, alerts, "skipped DEFAULT on public.items.owner")
+	assert.Contains(t, alerts, "skipped DEFAULT on public.items.created_at")
+	assert.Contains(t, alerts, "skipped DEFAULT on public.items.serial_id")
+	assert.Contains(t, alerts, "skipped DEFAULT on public.items.score")
+	assert.Contains(t, alerts, "skipped CHECK owner_valid on public.items")
+	assert.Contains(t, alerts, "CHECK id_positive on public.items changed on the source")
+
+	running.stop()
+	cfg.ForceResync = true
+	_, err := prepareCDC(ctx, t, cfg)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"-2", "42"}, dst.list("select score::text from items order by id"))
+	assert.Equal(t, "false", dst.scalar("select convalidated::text from pg_constraint where conrelid='items'::regclass and conname='score_positive'"))
 }

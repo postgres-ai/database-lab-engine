@@ -172,7 +172,7 @@ func TestApproveCDCColumnAsksToRetryWhileCDCIsStarting(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, approve(approveSSN), "a stopped start never loads the masking state")
 }
 
-func TestCDCOpenAPISchemasMatchGoStructs(t *testing.T) {
+func TestOpenAPIRequestSchemasMatchGoStructs(t *testing.T) {
 	raw, err := os.ReadFile("../../api/openapi-v5.yaml")
 	require.NoError(t, err)
 
@@ -185,23 +185,35 @@ func TestCDCOpenAPISchemasMatchGoStructs(t *testing.T) {
 	}
 	require.NoError(t, yaml.Unmarshal(raw, &doc))
 
-	checkStructMatchesSchema := func(schemaName string, v any) {
+	checkStructMatchesSchema := func(schemaName string, v any, exact bool) {
 		schema, ok := doc.Components.Schemas[schemaName]
 		require.True(t, ok, "schema %s missing from openapi-v5.yaml", schemaName)
 
 		rt := reflect.TypeOf(v)
+		fields := make([]string, 0, rt.NumField())
 		for i := 0; i < rt.NumField(); i++ {
 			tag := rt.Field(i).Tag.Get("json")
 			if tag == "" || tag == "-" {
 				continue
 			}
 			key := strings.Split(tag, ",")[0]
+			fields = append(fields, key)
 			assert.Contains(t, schema.Properties, key, "schema %s missing field %q from Go struct %s", schemaName, key, rt.Name())
+		}
+
+		if exact {
+			for key := range schema.Properties {
+				assert.Contains(t, fields, key, "schema %s has field %q absent from Go struct %s", schemaName, key, rt.Name())
+			}
 		}
 	}
 
-	checkStructMatchesSchema("CdcStatus", models.CDCStatus{})
-	checkStructMatchesSchema("CdcStartRequest", cdcStartRequest{})
-	checkStructMatchesSchema("CdcStopRequest", cdcStopRequest{})
-	checkStructMatchesSchema("CdcApproveColumnRequest", cdcApproveColumnRequest{})
+	checkStructMatchesSchema("CdcStatus", models.CDCStatus{}, false)
+	checkStructMatchesSchema("CdcStartRequest", cdcStartRequest{}, true)
+	checkStructMatchesSchema("CdcStopRequest", cdcStopRequest{}, true)
+	checkStructMatchesSchema("CdcApproveColumnRequest", cdcApproveColumnRequest{}, true)
+	checkStructMatchesSchema("PullSyncRequest", models.PullRequest{}, true)
+	checkStructMatchesSchema("PullPushRequest", models.PushRequest{}, true)
+	checkStructMatchesSchema("PushPlanRequest", models.PushPlanRequest{}, true)
+	checkStructMatchesSchema("AbortReceiveRequest", abortPullReceiveRequest{}, true)
 }

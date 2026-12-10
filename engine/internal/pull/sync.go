@@ -9,11 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
-	"syscall"
 	"time"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
@@ -42,16 +40,19 @@ var ErrNonFastForward = errors.New("non-fast-forward branch update")
 
 // Syncer orchestrates HTTPS-streaming incremental ZFS pulls from a remote DBLab instance.
 type Syncer struct {
-	Remotes          *RemoteStore
-	StreamRunner     runners.StreamRunner
-	HTTPClient       *http.Client
-	LocalEnv         LocalEnv
-	DefaultDataset   string
-	HoldTTL          time.Duration
-	CreateBookmarks  bool
-	ForceReceive     bool
-	AllowLoopback    bool
-	ProgressInterval int64
+	Remotes             *RemoteStore
+	StreamRunner        runners.StreamRunner
+	HTTPClient          *http.Client
+	LocalEnv            LocalEnv
+	DefaultDataset      string
+	HoldTTL             time.Duration
+	CreateBookmarks     bool
+	ForceReceive        bool
+	AllowLoopback       bool
+	AllowPrivateRemotes bool
+	PolicyFunc          func() RemotePolicy
+	LocalEnvFunc        func() LocalEnv
+	ProgressInterval    int64
 }
 
 // NewSyncer creates a Syncer with sensible defaults and an SSRF-hardened HTTP client.
@@ -68,7 +69,7 @@ func NewSyncer(
 		DefaultDataset: DefaultReceiveDataset(defaultDataset),
 		HoldTTL:        DefaultHoldTTL,
 	}
-	s.HTTPClient = newPullHTTPClient(s.allowLoopback)
+	s.HTTPClient = newPullHTTPClientWithPolicy(s.remotePolicy)
 
 	return s
 }
@@ -80,26 +81,12 @@ func noPullRedirects(_ *http.Request, _ []*http.Request) error {
 // newPullHTTPClient builds an HTTP client that enforces dial-time IP checks via net.Dialer.Control
 // and disables redirects so Verification-Token is never forwarded to a redirect target.
 func newPullHTTPClient(allowLoopback func() bool) *http.Client {
-	dialer := &net.Dialer{
-		Timeout:   pullDialTimeout,
-		KeepAlive: pullKeepAlive,
-		Control: func(_, address string, _ syscall.RawConn) error {
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				return fmt.Errorf("blocked dial to invalid address %q: %w", address, err)
-			}
+	return newPullHTTPClientWithPolicy(func() RemotePolicy {
+		return RemotePolicy{AllowLoopback: allowLoopback != nil && allowLoopback()}
+	})
+}
 
-			ip := net.ParseIP(host)
-			if ip == nil {
-				return fmt.Errorf("blocked dial to non-IP address %q", address)
-			}
-
-			allow := allowLoopback != nil && allowLoopback()
-
-			return validateRemoteIP(ip, allow)
-		},
-	}
-
+func newPullHTTPClientWithPolicy(policyFn func() RemotePolicy) *http.Client {
 	var transport *http.Transport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		transport = base.Clone()
@@ -107,7 +94,8 @@ func newPullHTTPClient(allowLoopback func() bool) *http.Client {
 		transport = &http.Transport{}
 	}
 
-	transport.DialContext = dialer.DialContext
+	transport.Proxy = nil
+	transport.DialContext = SafeDialContextWithPolicy(policyFn)
 
 	return &http.Client{
 		Transport:     transport,
@@ -142,6 +130,14 @@ func (s *Syncer) Pull(
 		return nil, fmt.Errorf("invalid branch name %q", req.Branch)
 	}
 
+	if snap := strings.TrimSpace(req.Snapshot); snap != "" && !IsValidSnapshotName(snap) {
+		return nil, fmt.Errorf("invalid snapshot name %q", req.Snapshot)
+	}
+
+	if guid := strings.TrimSpace(req.TargetGUID); guid != "" && !IsValidGUID(guid) {
+		return nil, fmt.Errorf("invalid target_guid %q", req.TargetGUID)
+	}
+
 	targetDataset := strings.TrimSpace(req.TargetDataset)
 	if targetDataset == "" {
 		targetDataset = DefaultReceiveDataset(s.DefaultDataset)
@@ -159,7 +155,7 @@ func (s *Syncer) Pull(
 		return nil, err
 	}
 
-	if err := ValidateRemoteURL(remote.URL, s.allowLoopback()); err != nil {
+	if err := ValidateRemoteURLWithPolicy(remote.URL, s.remotePolicy()); err != nil {
 		return nil, err
 	}
 
@@ -171,7 +167,7 @@ func (s *Syncer) Pull(
 		// the lock is held until Pull returns. The manifest fetch is bounded by responseTimeout; the stream
 		// has no deadline of its own, so a remote that stops sending without closing the connection keeps
 		// the target locked until the request ends or the engine restarts.
-		release, err := LockReceive(targetDataset, LockHolderPull)
+		release, err := lockBranchReceive(targetDataset, req.Branch, LockHolderPull)
 		if err != nil {
 			return nil, err
 		}
@@ -193,7 +189,12 @@ func (s *Syncer) Pull(
 		return nil, err
 	}
 
-	effectiveEnv := s.LocalEnv
+	manifest, err = resolvePullManifestTarget(manifest, req)
+	if err != nil {
+		return nil, err
+	}
+
+	effectiveEnv := s.effectiveLocalEnv()
 	if req.RequireMasked {
 		effectiveEnv.RequireMasked = true
 	}
@@ -205,12 +206,16 @@ func (s *Syncer) Pull(
 		return nil, err
 	}
 
-	branchHeads, err := ListLocalBranchHeads(ctx, s.StreamRunner, targetDataset)
+	if err := checkReceiveBranchOwnership(ctx, s.StreamRunner, targetDataset, req.Branch); err != nil {
+		return nil, err
+	}
+
+	targetHeads, err := listDatasetBranchHeads(ctx, s.StreamRunner, targetDataset)
 	if err != nil {
 		return nil, err
 	}
 
-	prevBranchHead, prevBranchProps := FindBranchHead(branchHeads, req.Branch)
+	prevBranchHead := findReceivedBranchHeadInDataset(targetHeads, targetDataset, req.Branch)
 
 	resumeToken, err := GetReceiveResumeToken(ctx, s.StreamRunner, targetDataset)
 	if err != nil {
@@ -218,10 +223,23 @@ func (s *Syncer) Pull(
 	}
 
 	force := req.Force || s.ForceReceive
+	resumeDisabled := req.Resume != nil && !*req.Resume
 	staleResume := false
 	effectiveResumeToken := resumeToken
 
-	if resumeToken != "" && force {
+	switch {
+	case resumeToken != "" && resumeDisabled && force:
+		staleResume = true
+		effectiveResumeToken = ""
+
+	case resumeToken != "" && resumeDisabled:
+		return nil, fmt.Errorf(
+			"pending receive_resume_token exists on %s while resume=false; pass resume=true to continue, "+
+				"force=true to discard and restart, or call POST /pull/abort-receive",
+			targetDataset,
+		)
+
+	case resumeToken != "" && force:
 		decoded, decErr := DecodeResumeToken(resumeToken)
 		if decErr != nil {
 			staleResume = true
@@ -292,6 +310,10 @@ func (s *Syncer) Pull(
 		}
 	}
 
+	if err := ensureParentDatasetExists(ctx, s.StreamRunner, targetDataset); err != nil {
+		return nil, err
+	}
+
 	window, err := openReceiveWindow(ctx, s.StreamRunner, targetDataset)
 	if err != nil {
 		return nil, err
@@ -349,7 +371,7 @@ func (s *Syncer) Pull(
 	}
 
 	if !manifestDescribes(targetDataset, manifest.SnapshotName, localSnapshot) {
-		return &models.PullResult{
+		partial := &models.PullResult{
 			Remote:           remote.Name,
 			Branch:           req.Branch,
 			Mode:             plan.Mode,
@@ -360,7 +382,9 @@ func (s *Syncer) Pull(
 			Resumed:          true,
 			DurationMS:       time.Since(startedAt).Milliseconds(),
 			Plan:             &plan,
-		}, fmt.Errorf("%w: received %s into %s, the branch head is %s; pull again to receive the rest",
+		}
+
+		return partial, fmt.Errorf("%w: received %s into %s, the branch head is %s; pull again to receive the rest",
 			ErrResumeEndedBeforeHead, localSnapshot, targetDataset, manifest.SnapshotName)
 	}
 
@@ -379,8 +403,8 @@ func (s *Syncer) Pull(
 		}
 	}
 
-	// Advance branch pointer by removing req.Branch from the previous branch head snapshot.
-	if err := AdvanceBranchHead(ctx, s.StreamRunner, prevBranchHead, prevBranchProps, localSnapshot, req.Branch); err != nil {
+	// Advance branch pointer by removing req.Branch from stale received heads inside targetDataset.
+	if err := ClearStaleBranchHeads(ctx, s.StreamRunner, targetDataset, localSnapshot, req.Branch); err != nil {
 		return nil, fmt.Errorf("received snapshot %s but failed to advance branch head: %w", localSnapshot, err)
 	}
 
@@ -406,6 +430,54 @@ func (s *Syncer) Pull(
 	}, nil
 }
 
+func resolvePullManifestTarget(manifest models.SnapshotManifest, req models.PullRequest) (models.SnapshotManifest, error) {
+	wantSnap := strings.TrimSpace(req.Snapshot)
+	wantGUID := strings.TrimSpace(req.TargetGUID)
+
+	if wantSnap == "" && wantGUID == "" {
+		return manifest, nil
+	}
+
+	matches := func(snapName, guid string) bool {
+		if wantSnap != "" && snapName != wantSnap {
+			return false
+		}
+
+		if wantGUID != "" && guid != wantGUID {
+			return false
+		}
+
+		return true
+	}
+
+	if matches(manifest.SnapshotName, manifest.GUID) {
+		return manifest, nil
+	}
+
+	for _, entry := range manifest.AvailableSnapshots {
+		if !matches(entry.SnapshotName, entry.GUID) {
+			continue
+		}
+
+		return SelectSnapshotEntry(manifest, entry), nil
+	}
+
+	if wantSnap != "" && wantGUID != "" {
+		return models.SnapshotManifest{}, fmt.Errorf(
+			"snapshot %q with target_guid %q not found in remote branch %q manifest",
+			wantSnap,
+			wantGUID,
+			req.Branch,
+		)
+	}
+
+	if wantSnap != "" {
+		return models.SnapshotManifest{}, fmt.Errorf("snapshot %q not found in remote branch %q manifest", wantSnap, req.Branch)
+	}
+
+	return models.SnapshotManifest{}, fmt.Errorf("target_guid %q not found in remote branch %q manifest", wantGUID, req.Branch)
+}
+
 func resumeTokenMismatchesManifest(decoded ResumeTokenInfo, manifest models.SnapshotManifest) bool {
 	if decoded.ToGUID != "" && manifest.GUID != "" {
 		return decoded.ToGUID != manifest.GUID
@@ -419,7 +491,39 @@ func (s *Syncer) allowLoopback() bool {
 		return true
 	}
 
-	return s.Remotes != nil && s.Remotes.AllowLoopback
+	return s.Remotes != nil && s.Remotes.Policy().AllowLoopback
+}
+
+func (s *Syncer) allowPrivateRemotes() bool {
+	if s.AllowPrivateRemotes {
+		return true
+	}
+
+	return s.Remotes != nil && s.Remotes.Policy().AllowPrivateRemotes
+}
+
+// Policy returns the active SSRF RemotePolicy used by this Syncer.
+func (s *Syncer) Policy() RemotePolicy {
+	return s.remotePolicy()
+}
+
+func (s *Syncer) remotePolicy() RemotePolicy {
+	if s.PolicyFunc != nil {
+		return s.PolicyFunc()
+	}
+
+	return RemotePolicy{
+		AllowLoopback:       s.allowLoopback(),
+		AllowPrivateRemotes: s.allowPrivateRemotes(),
+	}
+}
+
+func (s *Syncer) effectiveLocalEnv() LocalEnv {
+	if s.LocalEnvFunc != nil {
+		return s.LocalEnvFunc()
+	}
+
+	return s.LocalEnv
 }
 
 func (s *Syncer) httpClient() *http.Client {
@@ -430,7 +534,7 @@ func (s *Syncer) httpClient() *http.Client {
 		return &cloned
 	}
 
-	return newPullHTTPClient(s.allowLoopback)
+	return newPullHTTPClientWithPolicy(s.remotePolicy)
 }
 
 func (s *Syncer) fetchManifest(

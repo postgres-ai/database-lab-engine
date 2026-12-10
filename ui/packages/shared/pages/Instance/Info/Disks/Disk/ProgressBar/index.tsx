@@ -28,7 +28,7 @@ const useStyles = makeStyles(
       height: '12px',
       position: 'relative',
       borderRadius: '4px',
-      background: colors.gray,
+      background: 'var(--bg-active, ' + colors.gray + ')',
       overflow: 'hidden',
       marginTop: '8px',
     },

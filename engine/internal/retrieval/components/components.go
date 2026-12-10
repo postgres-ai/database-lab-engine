@@ -32,3 +32,9 @@ type JobRunner interface {
 	// ReportActivity reports the current job activity.
 	ReportActivity(context.Context) (*activity.Activity, error)
 }
+
+// SnapshotReporter is optionally implemented by snapshot jobs to report the exact
+// snapshot ID(s) created during their last Run.
+type SnapshotReporter interface {
+	CreatedSnapshotIDs() []string
+}

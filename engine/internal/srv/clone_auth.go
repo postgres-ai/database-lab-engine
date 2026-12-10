@@ -12,6 +12,7 @@ import (
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/branching"
 )
 
 // authorizeCloneAccess enforces clone ownership against the authenticated user identity on r.
@@ -49,6 +50,170 @@ func authorizeCloneForContext(ctx context.Context, clone *models.Clone) error {
 	}
 
 	return nil
+}
+
+// filterAuthorizedClones returns only the clones ctx is permitted to access, preserving order.
+// Callers without a user identity (shared verification token / admin) see all clones.
+func filterAuthorizedClones(ctx context.Context, clones []*models.Clone) []*models.Clone {
+	filtered := make([]*models.Clone, 0, len(clones))
+
+	for _, clone := range clones {
+		if authorizeCloneForContext(ctx, clone) == nil {
+			filtered = append(filtered, clone)
+		}
+	}
+
+	return filtered
+}
+
+// authorizedCloneIDSet returns the set of clone IDs visible to ctx when ctx carries a personal-token
+// identity. The boolean reports whether filtering is active (true for personal-token callers, false
+// for admin callers who see all clones).
+func (s *Server) authorizedCloneIDSet(ctx context.Context) (map[string]bool, bool) {
+	if _, hasIdentity := mw.UserIdentityFromContext(ctx); !hasIdentity {
+		return nil, false
+	}
+
+	allowed := make(map[string]bool)
+	if s.Cloning == nil {
+		return allowed, true
+	}
+
+	for _, clone := range filterAuthorizedClones(ctx, s.Cloning.GetClones()) {
+		if clone != nil && clone.ID != "" {
+			allowed[clone.ID] = true
+		}
+	}
+
+	return allowed, true
+}
+
+func isCloneRefAllowed(ref, poolName string, allowed map[string]bool) bool {
+	if allowed[ref] {
+		return true
+	}
+
+	if poolName != "" {
+		if cloneID, ok := branching.ParseCloneName(ref, poolName); ok && allowed[cloneID] {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (s *Server) filterAuthorizedCloneRefs(ctx context.Context, poolName string, refs []string) []string {
+	allowed, active := s.authorizedCloneIDSet(ctx)
+	if !active {
+		return refs
+	}
+
+	filtered := make([]string, 0, len(refs))
+
+	for _, ref := range refs {
+		if isCloneRefAllowed(ref, poolName, allowed) {
+			filtered = append(filtered, ref)
+		}
+	}
+
+	return filtered
+}
+
+func (s *Server) filterAuthorizedSnapshot(ctx context.Context, snapshot *models.Snapshot) *models.Snapshot {
+	if snapshot == nil {
+		return nil
+	}
+
+	allowed, active := s.authorizedCloneIDSet(ctx)
+	if !active {
+		return snapshot
+	}
+
+	cp := *snapshot
+	filtered := make([]string, 0, len(snapshot.Clones))
+
+	for _, cloneRef := range snapshot.Clones {
+		if isCloneRefAllowed(cloneRef, snapshot.Pool, allowed) {
+			filtered = append(filtered, cloneRef)
+		}
+	}
+
+	cp.Clones = filtered
+	cp.NumClones = len(filtered)
+
+	return &cp
+}
+
+func (s *Server) filterAuthorizedSnapshots(ctx context.Context, snapshots []models.Snapshot) []models.Snapshot {
+	allowed, active := s.authorizedCloneIDSet(ctx)
+	if !active {
+		return snapshots
+	}
+
+	out := make([]models.Snapshot, len(snapshots))
+
+	for i, sn := range snapshots {
+		filtered := make([]string, 0, len(sn.Clones))
+
+		for _, cloneRef := range sn.Clones {
+			if isCloneRefAllowed(cloneRef, sn.Pool, allowed) {
+				filtered = append(filtered, cloneRef)
+			}
+		}
+
+		sn.Clones = filtered
+		sn.NumClones = len(filtered)
+		out[i] = sn
+	}
+
+	return out
+}
+
+func (s *Server) filterAuthorizedSnapshotDetails(ctx context.Context, poolName string, details *models.SnapshotDetails) {
+	if details == nil {
+		return
+	}
+
+	details.Clones = s.filterAuthorizedCloneRefs(ctx, poolName, details.Clones)
+}
+
+func (s *Server) filterAuthorizedPoolEntries(ctx context.Context, pools []models.PoolEntry) []models.PoolEntry {
+	allowed, active := s.authorizedCloneIDSet(ctx)
+	if !active {
+		return pools
+	}
+
+	out := make([]models.PoolEntry, len(pools))
+
+	for i, entry := range pools {
+		filtered := make([]string, 0, len(entry.CloneList))
+
+		for _, cloneRef := range entry.CloneList {
+			if isCloneRefAllowed(cloneRef, entry.Name, allowed) {
+				filtered = append(filtered, cloneRef)
+			}
+		}
+
+		entry.CloneList = filtered
+		out[i] = entry
+	}
+
+	return out
+}
+
+func (s *Server) hasUnauthorizedCloneRef(ctx context.Context, poolName string, refs []string) bool {
+	allowed, active := s.authorizedCloneIDSet(ctx)
+	if !active {
+		return false
+	}
+
+	for _, ref := range refs {
+		if !isCloneRefAllowed(ref, poolName, allowed) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func callerOwnerFromEmail(email string) string {

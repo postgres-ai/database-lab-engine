@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/components"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/telemetry"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
@@ -145,6 +146,8 @@ func (s *State) Alerts() map[models.AlertType]models.Alert {
 }
 
 func (s *State) addAlert(telemetryAlert telemetry.Alert) {
+	sanitizedMessage := tools.SanitizePGOutput(telemetryAlert.Message)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -152,7 +155,7 @@ func (s *State) addAlert(telemetryAlert telemetry.Alert) {
 	if ok {
 		alert.Count++
 		alert.LastSeen = time.Now()
-		alert.Message = telemetryAlert.Message
+		alert.Message = sanitizedMessage
 		s.alerts[telemetryAlert.Level] = alert
 
 		return
@@ -164,7 +167,7 @@ func (s *State) addAlert(telemetryAlert telemetry.Alert) {
 
 	alert = models.Alert{
 		Level:    models.AlertLevelByType(telemetryAlert.Level),
-		Message:  telemetryAlert.Message,
+		Message:  sanitizedMessage,
 		LastSeen: time.Now(),
 		Count:    1,
 	}

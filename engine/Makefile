@@ -5,7 +5,7 @@ RUN_CI_BINARY = run-ci
 CLI_BINARY = dblab
 RDS_REFRESH_BINARY = rds-refresh
 JOE_BINARY = joe
-GOARCH = amd64
+GOARCH ?= amd64
 GOLANGCI_LINT_VERSION = v2.14.0
 
 PWD= $(shell pwd)

@@ -267,3 +267,18 @@ func TestState_TryStartRefreshRespectsStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestState_AddAlertSanitizesPGRowData(t *testing.T) {
+	state := &State{alerts: make(map[models.AlertType]models.Alert)}
+	raw := "failed to exec restore command: exit code: 1. Output: ERROR: duplicate key\n" +
+		"DETAIL: Key (email)=(alice@secret.example.com) already exists.\n" +
+		"CONTEXT: COPY users, line 9: \"9\talice@secret.example.com\tpass123\""
+
+	state.addAlert(telemetry.Alert{Level: models.RefreshFailed, Message: raw})
+
+	msg := state.Alerts()[models.RefreshFailed].Message
+	assert.Contains(t, msg, "DETAIL: <redacted>")
+	assert.Contains(t, msg, "CONTEXT: <redacted>")
+	assert.NotContains(t, msg, "alice@secret.example.com")
+	assert.NotContains(t, msg, "pass123")
+}

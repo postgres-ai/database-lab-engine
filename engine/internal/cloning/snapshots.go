@@ -5,6 +5,7 @@
 package cloning
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -175,7 +176,7 @@ func (c *Base) getLatestSnapshot() (*models.Snapshot, error) {
 	return nil, errors.New("no snapshot found")
 }
 
-// getSnapshotByID returns the snapshot by ID.
+// getSnapshotByID returns a copy of the snapshot by ID so callers cannot mutate cached state.
 func (c *Base) getSnapshotByID(snapshotID string) (*models.Snapshot, error) {
 	c.snapshotBox.snapshotMutex.RLock()
 	defer c.snapshotBox.snapshotMutex.RUnlock()
@@ -185,7 +186,10 @@ func (c *Base) getSnapshotByID(snapshotID string) (*models.Snapshot, error) {
 		return nil, errors.New("no snapshot found")
 	}
 
-	return snapshot, nil
+	cp := *snapshot
+	cp.Clones = slices.Clone(snapshot.Clones)
+
+	return &cp, nil
 }
 
 // IncrementCloneNumber increases clone counter by 1.
@@ -246,7 +250,9 @@ func (c *Base) getSnapshotList() []models.Snapshot {
 
 	for _, sn := range c.snapshotBox.items {
 		if sn != nil {
-			snapshots = append(snapshots, *sn)
+			cp := *sn
+			cp.Clones = slices.Clone(sn.Clones)
+			snapshots = append(snapshots, cp)
 		}
 	}
 

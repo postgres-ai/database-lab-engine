@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -12,9 +14,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/governance"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval"
+	retrievalCfg "gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/config"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
+	dblabCfg "gitlab.com/postgres-ai/database-lab/v3/pkg/config"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -33,8 +38,8 @@ func TestOwnerFromEmail(t *testing.T) {
 		{name: "underscore and hyphen", email: "j_t-x@acme.io", want: "j_t-x@acme.io"},
 		{name: "display name stripped", email: `"John Smith" <jsmith@acme.io>`, want: "jsmith@acme.io"},
 		{name: "same local part distinct domains", email: "jsmith@other.io", want: "jsmith@other.io"},
+		{name: "plus tag accepted", email: "j+t@acme.io", want: "j+t@acme.io"},
 		{name: "no domain rejected", email: "jsmith", wantErr: true},
-		{name: "plus tag rejected", email: "j+t@acme.io", wantErr: true},
 		{name: "space rejected", email: "bad name@acme.io", wantErr: true},
 		{name: "empty local rejected", email: "@acme.io", wantErr: true},
 		{name: "too long rejected", email: longLocal + "@acme.io", wantErr: true},
@@ -65,8 +70,9 @@ func TestOwnerFromContext_Identity(t *testing.T) {
 		want  string
 	}{
 		{name: "valid email yields owner label", email: "jsmith@acme.io", want: "jsmith@acme.io"},
-		{name: "unlabelable email falls back to unlabeled", email: "j+t@acme.io", want: ""},
-		{name: "empty email falls back to unlabeled", email: "", want: ""},
+		{name: "plus-tagged email yields owner label", email: "j+t@acme.io", want: "j+t@acme.io"},
+		{name: "invalid email yields empty", email: "bad name@acme.io", want: ""},
+		{name: "empty email yields empty", email: "", want: ""},
 	}
 
 	for _, tc := range testCases {
@@ -75,6 +81,43 @@ func TestOwnerFromContext_Identity(t *testing.T) {
 			assert.Equal(t, tc.want, ownerFromContext(ctx))
 		})
 	}
+}
+
+func TestResolveOwnerForProvision_FailsClosedOnInvalidIdentity(t *testing.T) {
+	t.Run("no identity permits unlabeled shared-token clone", func(t *testing.T) {
+		owner, err := resolveOwnerForProvision(context.Background())
+		require.NoError(t, err)
+		assert.Empty(t, owner)
+	})
+
+	t.Run("plus-tagged email resolves deterministic owner", func(t *testing.T) {
+		ctx := mw.WithUserIdentity(context.Background(), platform.UserIdentity{Email: "alice+dev@acme.io"})
+		owner, err := resolveOwnerForProvision(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "alice+dev@acme.io", owner)
+	})
+
+	t.Run("authenticated identity with empty email fails closed 403", func(t *testing.T) {
+		ctx := mw.WithUserIdentity(context.Background(), platform.UserIdentity{Email: ""})
+		owner, err := resolveOwnerForProvision(ctx)
+		require.Error(t, err)
+		assert.Empty(t, owner)
+
+		var modelErr *models.Error
+		require.ErrorAs(t, err, &modelErr)
+		assert.Equal(t, models.ErrCodeForbidden, modelErr.Code)
+	})
+
+	t.Run("authenticated identity with unlabelable email fails closed 403", func(t *testing.T) {
+		ctx := mw.WithUserIdentity(context.Background(), platform.UserIdentity{Email: "bad/user@acme.io"})
+		owner, err := resolveOwnerForProvision(ctx)
+		require.Error(t, err)
+		assert.Empty(t, owner)
+
+		var modelErr *models.Error
+		require.ErrorAs(t, err, &modelErr)
+		assert.Equal(t, models.ErrCodeForbidden, modelErr.Code)
+	})
 }
 
 func TestObservation_NullBodyIsBadRequest(t *testing.T) {
@@ -162,4 +205,46 @@ func TestRefresh_ConcurrentRequestsLeaveTheSlotIntact(t *testing.T) {
 	// The rejected requests neither claimed nor released the slot: one release frees it.
 	s.Retrieval.State.FinishRefresh()
 	assert.NoError(t, s.Retrieval.State.CanStartRefresh())
+}
+
+func TestCreateSnapshotStampsOnlyTheSnapshotItsJobCreated(t *testing.T) {
+	env := newGitLabCompatEnv(t)
+	before := env.zfsRunner.liveSnapshots()
+	require.NoError(t, os.WriteFile(filepath.Join(env.mountDir, compatPoolName, "data", "PG_VERSION"), []byte("16\n"), 0o600))
+
+	// the snapshot job reads the default PostgreSQL configs from standard/ in the working directory.
+	standardDir, err := filepath.Abs("../../configs/standard")
+	require.NoError(t, err)
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Symlink(standardDir, "standard"))
+
+	r, err := retrieval.New(&dblabCfg.Config{
+		Global: env.server.globalCfg,
+		Retrieval: retrievalCfg.Config{
+			Jobs:     []string{"logicalSnapshot"},
+			JobsSpec: map[string]retrievalCfg.JobSpec{"logicalSnapshot": {Name: "logicalSnapshot"}},
+		},
+	}, env.server.engProps, nil, env.server.pm, env.server.tm, nil)
+	require.NoError(t, err)
+
+	env.server.Retrieval = r
+	stamper := governance.NewStamper(nil)
+	env.server.getGovernance().stamper = stamper
+
+	code, _, body := env.rawRequest(t, http.MethodPost, "/snapshot", compatSharedToken, nil)
+	require.Equal(t, http.StatusOK, code, string(body))
+
+	var created models.Snapshot
+	require.NoError(t, json.Unmarshal(body, &created))
+	require.NotContains(t, before, created.ID)
+	assert.Contains(t, env.zfsRunner.liveSnapshots(), created.ID)
+
+	prov, ok := stamper.Get(governance.KindSnapshot, created.ID)
+	require.True(t, ok)
+	assert.False(t, prov.Masked)
+
+	for _, id := range before {
+		_, stamped := stamper.Get(governance.KindSnapshot, id)
+		assert.False(t, stamped, "pre-existing snapshot %s must not be stamped", id)
+	}
 }

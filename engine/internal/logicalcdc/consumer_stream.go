@@ -77,7 +77,6 @@ func (c *Consumer) streamLoop(ctx context.Context) error {
 			return err
 		}
 
-		// slot lag is only reported; a lost slot is the one guard condition that stops the stream.
 		if lost, reason := c.guard.SlotLost(); lost {
 			c.setPhase(cdcStateCritical)
 

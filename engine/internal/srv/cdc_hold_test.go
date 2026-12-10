@@ -126,10 +126,25 @@ func TestCDCHoldUnreadableRecordHoldsEveryPool(t *testing.T) {
 func TestValidateCDCPool(t *testing.T) {
 	env := newGitLabCompatEnv(t)
 
-	require.NoError(t, env.server.validateCDCPool(""))
+	require.ErrorContains(t, env.server.validateCDCPool(""), "pool is required")
 	require.NoError(t, env.server.validateCDCPool(compatPoolName))
 	require.ErrorContains(t, env.server.validateCDCPool("missing_pool"), `pool "missing_pool" not found`)
 	require.ErrorContains(t, newCDCHoldServer(t).validateCDCPool(compatPoolName), "no pools are configured")
+}
+
+func TestCDCStartRefusesEmptyPool(t *testing.T) {
+	_, router, token := newCDCStateTestServer(t)
+
+	body := `{"source_dsn":"postgres://app@127.0.0.1:1/app","target_dsn":"postgres://app@127.0.0.1:1/app",` +
+		`"masking_config":{"version":"1","salt_env":"DBLAB_CDC_STATE_SALT"}}`
+
+	req := httptest.NewRequest(http.MethodPost, "/cdc/start", strings.NewReader(body))
+	req.Header.Set(mw.VerificationTokenHeader, token)
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.Contains(t, rr.Body.String(), "pool is required")
 }
 
 func TestCDCStartRefusesAnUnknownPool(t *testing.T) {
@@ -171,4 +186,20 @@ func TestCDCStopReleasesTheHoldAndShutdownDoesNot(t *testing.T) {
 	held, _ = s.cdcPromotionGate(compatPoolName)
 	assert.False(t, held)
 	assert.NoFileExists(t, cdcHoldPath(s.cdcStatePath))
+}
+
+func TestCopyPendingHoldSurvivesConsumerRetry(t *testing.T) {
+	s := newCDCHoldServer(t)
+	s.cdcPool = "target"
+	s.cdcHoldStored = cdcHold{Held: true, Pool: "target", Reasons: []string{"stored masking hold"}}
+
+	tracker := s.CDCTracker()
+	tracker.SetCopyPending(true)
+	tracker.ConfigureGuard(logicalcdc.SlotGuardConfig{})
+	s.recordCDCHold()
+
+	held, reasons := s.cdcPromotionGate("target")
+	assert.True(t, held)
+	assert.Equal(t, []string{"stored masking hold", copyPendingHoldReason}, reasons)
+	assert.Equal(t, s.cdcHoldStored, loadCDCHold(cdcHoldPath(s.cdcStatePath)))
 }

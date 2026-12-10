@@ -123,3 +123,194 @@ func TestExactKeyChangeMatchingSeveralRowsFails(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyForeignKeys_DynamicMasking(t *testing.T) {
+	schema := &models.DatabaseSchema{
+		Tables: []models.TableSchema{
+			{
+				Schema: "public", Name: "users", PrimaryKey: []string{"id"},
+				Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}, {Name: "email", DataType: "text"}},
+			},
+			{
+				Schema: "public", Name: "orders", PrimaryKey: []string{"id"},
+				Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}, {Name: "user_id", DataType: "bigint"}},
+				ForeignKeys: []models.ForeignKey{{
+					Name: "orders_user_id_fkey", Columns: []string{"user_id"},
+					ReferencedSchema: "public", ReferencedTable: "users", ReferencedColumns: []string{"id"},
+				}},
+			},
+		},
+	}
+
+	fkDefs := &SchemaExtras{
+		ForeignKeyDefs: map[string]map[string]string{
+			"public.orders": {"orders_user_id_fkey": "FOREIGN KEY (user_id) REFERENCES public.users(id)"},
+		},
+	}
+
+	staticCfg := &models.MaskingConfig{
+		Version: "1", SaltEnv: "SALT",
+		Rules: []models.MaskingRule{
+			{Table: "public.users", Column: "id", Transform: models.TransformDeterministicFKHash, FKGroup: "u"},
+			{Table: "public.orders", Column: "user_id", Transform: models.TransformDeterministicFKHash, FKGroup: "u"},
+		},
+	}
+
+	cases := []struct {
+		name        string
+		cfg         *models.MaskingConfig
+		dynTable    string
+		dynCol      string
+		wantCreated bool
+		wantWarning string
+	}{
+		{
+			name:        "dynamic rule on child column skips fk with warning",
+			cfg:         &models.MaskingConfig{Version: "1", SaltEnv: "SALT"},
+			dynTable:    "public.orders",
+			dynCol:      "user_id",
+			wantCreated: false,
+			wantWarning: "skipping foreign key orders_user_id_fkey on public.orders: dynamic masking can change reference values",
+		},
+		{
+			name:        "dynamic rule on referenced column skips fk with warning",
+			cfg:         &models.MaskingConfig{Version: "1", SaltEnv: "SALT"},
+			dynTable:    "public.users",
+			dynCol:      "id",
+			wantCreated: false,
+			wantWarning: "skipping foreign key orders_user_id_fkey on public.orders: dynamic masking can change reference values",
+		},
+		{
+			name:        "static rules only creates fk",
+			cfg:         staticCfg,
+			wantCreated: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, fake := newFakeTargetConsumer(t, tc.cfg, schema)
+			c.indexSchemaWithExtras(schema, fkDefs)
+
+			if tc.dynTable != "" {
+				c.pipeline.dynamicRules[tc.dynTable] = map[string]models.MaskingRule{
+					tc.dynCol: {Table: tc.dynTable, Column: tc.dynCol, Transform: models.TransformAutoObfuscate},
+				}
+			}
+
+			fake.answer = func(sql string, _ []any) [][]any {
+				if strings.Contains(sql, "pg_constraint") {
+					return [][]any{{false}}
+				}
+
+				return nil
+			}
+
+			require.NoError(t, c.applyForeignKeys(context.Background(), nil, map[string]bool{"public.orders": true}))
+
+			joined := strings.Join(fake.queries, "\n")
+			if tc.wantCreated {
+				assert.Contains(t, joined, `add constraint "orders_user_id_fkey"`)
+				assert.Empty(t, c.Status().Alerts)
+				return
+			}
+
+			assert.NotContains(t, joined, "orders_user_id_fkey")
+			assert.Contains(t, c.Status().Alerts, tc.wantWarning)
+		})
+	}
+}
+
+func TestApplyForeignKeys_DeterministicFKHashUUIDAndText(t *testing.T) {
+	parents := models.TableSchema{
+		Schema: "public", Name: "accounts", PrimaryKey: []string{"id"},
+		Columns: []models.ColumnSchema{
+			{Name: "id", DataType: "bigint"},
+			{Name: "ext_uuid", DataType: "uuid"},
+			{Name: "ext_code", DataType: "text"},
+			{Name: "short_code", DataType: "character varying(8)"},
+		},
+	}
+
+	children := models.TableSchema{
+		Schema: "public", Name: "invoices", PrimaryKey: []string{"id"},
+		Columns: []models.ColumnSchema{
+			{Name: "id", DataType: "bigint"},
+			{Name: "account_uuid", DataType: "uuid"},
+			{Name: "account_code", DataType: "text"},
+			{Name: "account_short", DataType: "character varying(8)"},
+		},
+		ForeignKeys: []models.ForeignKey{
+			{
+				Name: "invoices_uuid_fkey", Columns: []string{"account_uuid"},
+				ReferencedSchema: "public", ReferencedTable: "accounts", ReferencedColumns: []string{"ext_uuid"},
+			},
+			{
+				Name: "invoices_code_fkey", Columns: []string{"account_code"},
+				ReferencedSchema: "public", ReferencedTable: "accounts", ReferencedColumns: []string{"ext_code"},
+			},
+			{
+				Name: "invoices_short_fkey", Columns: []string{"account_short"},
+				ReferencedSchema: "public", ReferencedTable: "accounts", ReferencedColumns: []string{"short_code"},
+			},
+		},
+	}
+
+	cfg := &models.MaskingConfig{
+		Version: "1", SaltEnv: "SALT",
+		Rules: []models.MaskingRule{
+			{Table: "public.accounts", Column: "ext_uuid", Transform: models.TransformDeterministicFKHash, FKGroup: "acct_uuid"},
+			{Table: "public.invoices", Column: "account_uuid", Transform: models.TransformDeterministicFKHash, FKGroup: "acct_uuid"},
+			{Table: "public.accounts", Column: "ext_code", Transform: models.TransformDeterministicFKHash, FKGroup: "acct_code"},
+			{Table: "public.invoices", Column: "account_code", Transform: models.TransformDeterministicFKHash, FKGroup: "acct_code"},
+			{Table: "public.accounts", Column: "short_code", Transform: models.TransformDeterministicFKHash, FKGroup: "acct_short"},
+			{Table: "public.invoices", Column: "account_short", Transform: models.TransformDeterministicFKHash, FKGroup: "acct_short"},
+		},
+	}
+
+	schema := &models.DatabaseSchema{Tables: []models.TableSchema{parents, children}}
+	c, fake := newFakeTargetConsumer(t, cfg, schema)
+	c.indexSchemaWithExtras(schema, &SchemaExtras{
+		SecondaryIndexes: map[string][]SecondaryIndex{
+			"public.accounts": {
+				{Name: "accounts_ext_uuid_key", Definition: "CREATE UNIQUE INDEX accounts_ext_uuid_key ON public.accounts (ext_uuid)",
+					Columns: []string{"ext_uuid"}, Unique: true},
+				{Name: "accounts_ext_code_key", Definition: "CREATE UNIQUE INDEX accounts_ext_code_key ON public.accounts (ext_code)",
+					Columns: []string{"ext_code"}, Unique: true},
+				{Name: "accounts_short_code_key", Definition: "CREATE UNIQUE INDEX accounts_short_code_key ON public.accounts (short_code)",
+					Columns: []string{"short_code"}, Unique: true},
+			},
+		},
+		ForeignKeyDefs: map[string]map[string]string{
+			"public.invoices": {
+				"invoices_uuid_fkey":  "FOREIGN KEY (account_uuid) REFERENCES public.accounts(ext_uuid)",
+				"invoices_code_fkey":  "FOREIGN KEY (account_code) REFERENCES public.accounts(ext_code)",
+				"invoices_short_fkey": "FOREIGN KEY (account_short) REFERENCES public.accounts(short_code)",
+			},
+		},
+	})
+
+	fake.answer = func(sql string, _ []any) [][]any {
+		if strings.Contains(sql, "to_regclass") && strings.Contains(sql, "'free'") {
+			return [][]any{{"free"}}
+		}
+
+		if strings.Contains(sql, "pg_constraint") {
+			return [][]any{{false}}
+		}
+
+		return nil
+	}
+
+	require.NoError(t, c.createSecondaryIndexes(context.Background(), nil, parents))
+	require.NoError(t, c.applyForeignKeys(context.Background(), nil, map[string]bool{"public.invoices": true}))
+
+	joined := strings.Join(fake.queries, "\n")
+	assert.Contains(t, joined, "accounts_ext_uuid_key")
+	assert.NotContains(t, joined, "accounts_ext_code_key")
+	assert.NotContains(t, joined, "accounts_short_code_key")
+	assert.Contains(t, joined, `add constraint "invoices_uuid_fkey"`)
+	assert.NotContains(t, joined, "invoices_code_fkey")
+	assert.NotContains(t, joined, "invoices_short_fkey")
+	assert.Contains(t, c.Status().Alerts, "skipping foreign key invoices_short_fkey on public.invoices: referenced unique index on public.accounts was skipped")
+}

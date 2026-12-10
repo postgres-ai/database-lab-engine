@@ -107,6 +107,7 @@ const (
 	defaultConfigFilePerms  = 0o600
 	defaultPGPort           = 5432
 	dsnPasswordQueryKey     = "password"
+	dsnSSLPasswordQueryKey  = "sslpassword"
 	pgPasswordEnvVar        = "PGPASSWORD"
 	keywordDSNExpectedParts = 2
 )
@@ -496,11 +497,20 @@ func parseURIDSN(raw string) (SourceSpec, error) {
 		}
 	}
 
-	query := parsed.Query()
+	query, queryErr := url.ParseQuery(parsed.RawQuery)
+	if queryErr != nil {
+		return SourceSpec{}, fmt.Errorf("invalid postgres dsn query parameters: %w", queryErr)
+	}
+
 	queryChanged := false
 
 	for key, vals := range query {
-		if strings.EqualFold(key, dsnPasswordQueryKey) {
+		trimmedKey := strings.TrimSpace(key)
+		if strings.EqualFold(trimmedKey, dsnSSLPasswordQueryKey) {
+			return SourceSpec{}, errors.New("postgres dsn must not contain sslpassword; supply the TLS key passphrase outside the dsn")
+		}
+
+		if strings.EqualFold(trimmedKey, dsnPasswordQueryKey) {
 			if password == "" && len(vals) > 0 {
 				password = vals[0]
 			}
@@ -547,6 +557,10 @@ func parseKeywordDSN(raw string) (SourceSpec, error) {
 		}
 
 		key := strings.ToLower(parts[0])
+		if key == dsnSSLPasswordQueryKey {
+			return SourceSpec{}, errors.New("keyword dsn must not contain sslpassword; supply the TLS key passphrase outside the dsn")
+		}
+
 		val := unquoteDSNValue(parts[1])
 		kv[key] = val
 

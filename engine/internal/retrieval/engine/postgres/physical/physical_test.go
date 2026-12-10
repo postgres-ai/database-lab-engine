@@ -129,3 +129,28 @@ func TestRestoreJobReload_CustomOptions(t *testing.T) {
 		"--recovery-option=restore_command='pgbackrest --pg1-path=${PGDATA} --stanza=main archive-get %f %p' --db-include=mydb",
 		pgBackRestRestorer.GetRestoreCommand())
 }
+
+func TestPhysicalGetEnvironmentVariables_FiltersEngineSecrets(t *testing.T) {
+	t.Setenv("DBLAB_REMOTE_CLOUD_TOKEN", "remote-secret")
+	t.Setenv("DBLAB_CDC_SOURCE_PASSWORD", "cdc-secret")
+	t.Setenv("DBLAB_VERIFICATION_TOKEN", "admin-secret")
+	t.Setenv("TZ", "UTC")
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIA123")
+	t.Setenv("WALG_S3_PREFIX", "s3://bucket")
+
+	r := &RestoreJob{
+		fsPool:      &resources.Pool{MountDir: "/", PoolDirName: "pgdata"},
+		CopyOptions: CopyOptions{Envs: map[string]string{"CUSTOM_TOOL_OPT": "1"}},
+	}
+
+	envs := r.getEnvironmentVariables("pg-pwd")
+
+	assert.Contains(t, envs, "TZ=UTC")
+	assert.Contains(t, envs, "AWS_ACCESS_KEY_ID=AKIA123")
+	assert.Contains(t, envs, "WALG_S3_PREFIX=s3://bucket")
+	assert.Contains(t, envs, "POSTGRES_PASSWORD=pg-pwd")
+	assert.Contains(t, envs, "CUSTOM_TOOL_OPT=1")
+	assert.NotContains(t, envs, "DBLAB_REMOTE_CLOUD_TOKEN=remote-secret")
+	assert.NotContains(t, envs, "DBLAB_CDC_SOURCE_PASSWORD=cdc-secret")
+	assert.NotContains(t, envs, "DBLAB_VERIFICATION_TOKEN=admin-secret")
+}

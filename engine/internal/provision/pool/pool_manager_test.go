@@ -36,6 +36,7 @@ type mockFSManager struct {
 	clonesErr  error
 	filesystem models.FileSystem
 	fsErr      error
+	snapshots  []resources.Snapshot
 }
 
 func (m *mockFSManager) CreateClone(_, _, _ string, _ int) error { return nil }
@@ -57,7 +58,7 @@ func (m *mockFSManager) DestroySnapshot(_ string, _ thinclones.DestroyOptions) e
 func (m *mockFSManager) CleanupSnapshots(_ int, _ models.RetrievalMode) ([]string, error) {
 	return nil, nil
 }
-func (m *mockFSManager) SnapshotList() []resources.Snapshot       { return nil }
+func (m *mockFSManager) SnapshotList() []resources.Snapshot       { return m.snapshots }
 func (m *mockFSManager) RefreshSnapshotList()                     {}
 func (m *mockFSManager) Pool() *resources.Pool                    { return m.pool }
 func (m *mockFSManager) InitBranching() error                     { return nil }
@@ -794,5 +795,48 @@ func TestNewPoolManager(t *testing.T) {
 		assert.NotNil(t, pm.fsManagerList)
 		assert.NotNil(t, pm.mu)
 		assert.Equal(t, "/mnt/data", pm.cfg.MountDir)
+	})
+}
+
+func TestManager_ActivateIfPopulated(t *testing.T) {
+	t.Run("activates empty pool from newest received snapshot", func(t *testing.T) {
+		olderDSA := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+		newerDSA := time.Date(2026, 12, 9, 7, 14, 50, 0, time.UTC)
+
+		emptyPool := &resources.Pool{Name: "dblab_pool/dataset_1"}
+		emptyPool.SetStatus(resources.EmptyPool)
+
+		fsm := &mockFSManager{
+			pool: emptyPool,
+			snapshots: []resources.Snapshot{
+				{ID: "dblab_pool/dataset_1@snapshot_old", DataStateAt: olderDSA},
+				{ID: "dblab_pool/dataset_1@snapshot_new", DataStateAt: newerDSA},
+			},
+		}
+
+		pm := newTestManager(map[string]FSManager{emptyPool.Name: fsm}, buildPoolList(emptyPool.Name))
+		require.Empty(t, pm.GetAvailableFSManagers())
+
+		assert.True(t, pm.ActivateIfPopulated(emptyPool.Name))
+		assert.Equal(t, resources.ActivePool, emptyPool.Status())
+		assert.Equal(t, newerDSA, emptyPool.DataStateAt())
+		require.Len(t, pm.GetAvailableFSManagers(), 1)
+
+		// Second call is a no-op because the pool is already active.
+		assert.False(t, pm.ActivateIfPopulated(emptyPool.Name))
+	})
+
+	t.Run("leaves empty pool untouched when no snapshots exist", func(t *testing.T) {
+		emptyPool := &resources.Pool{Name: "dblab_pool/empty"}
+		emptyPool.SetStatus(resources.EmptyPool)
+
+		pm := newTestManager(
+			map[string]FSManager{emptyPool.Name: &mockFSManager{pool: emptyPool}},
+			buildPoolList(emptyPool.Name),
+		)
+
+		assert.False(t, pm.ActivateIfPopulated(emptyPool.Name))
+		assert.Equal(t, resources.EmptyPool, emptyPool.Status())
+		assert.Empty(t, pm.GetAvailableFSManagers())
 	})
 }

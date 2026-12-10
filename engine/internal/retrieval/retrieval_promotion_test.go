@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/components"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -197,4 +198,38 @@ func TestRetrieval_DeferredSnapshotStopsWithItsRun(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	assert.LessOrEqual(t, asked.Load(), checked+1, "a cancelled wait stops asking the gate")
 	assert.Empty(t, promoted)
+}
+
+type snapshotJobProbe struct {
+	components.JobRunner
+	ran bool
+}
+
+func (j *snapshotJobProbe) Run(context.Context) error {
+	j.ran = true
+	return nil
+}
+
+type snapshotReporterProbe struct {
+	*snapshotJobProbe
+	ids []string
+}
+
+func (j *snapshotReporterProbe) CreatedSnapshotIDs() []string {
+	return j.ids
+}
+
+func TestCollectSnapshotIDsUsesOnlyCompletedJobReports(t *testing.T) {
+	r := &Retrieval{}
+	reporter := &snapshotReporterProbe{
+		snapshotJobProbe: &snapshotJobProbe{},
+		ids:              []string{"dblab_pool@new", "", "dblab_pool@new"},
+	}
+	scheduler := &snapshotJobProbe{}
+
+	ids, err := r.collectSnapshotIDs(context.Background(), []components.JobRunner{reporter, scheduler})
+	require.NoError(t, err)
+	assert.True(t, reporter.ran)
+	assert.True(t, scheduler.ran)
+	assert.Equal(t, []string{"dblab_pool@new"}, ids)
 }

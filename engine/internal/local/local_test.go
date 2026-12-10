@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -555,4 +556,85 @@ func TestAgentCloneManagerFailedCreateReleasesSlot(t *testing.T) {
 	clone, err := mgr.Acquire(context.Background(), AgentCloneRequest{AgentID: "a1"})
 	require.NoError(t, err)
 	assert.NotEmpty(t, clone.CloneID)
+}
+
+func TestParseSource_RejectsSSLPasswordValueFree(t *testing.T) {
+	const secretPassphrase = "super-secret-tls-key-passphrase"
+
+	testCases := []struct {
+		name string
+		spec string
+	}{
+		{name: "uri dsn sslpassword lowercase", spec: "dsn:postgres://alice@db.example.com:5432/app?sslmode=verify-full&sslpassword=" + secretPassphrase},
+		{name: "uri dsn sslpassword mixed case", spec: "dsn:postgresql://alice@db.example.com:5432/app?SSLPassword=" + secretPassphrase},
+		{name: "uri dsn sslpassword percent-encoded", spec: "dsn:postgres://alice@db.example.com:5432/app?%73slpassword=" + secretPassphrase},
+		{name: "uri dsn sslpassword whitespace padded", spec: "dsn:postgres://alice@db.example.com:5432/app?sslpassword%20=" + secretPassphrase},
+		{name: "uri dsn sslpassword space literal", spec: "dsn:postgres://alice@db.example.com:5432/app?sslpassword =" + secretPassphrase},
+		{name: "keyword dsn sslpassword unquoted", spec: "dsn:host=db.example.com user=alice sslpassword=" + secretPassphrase},
+		{name: "keyword dsn sslpassword quoted", spec: "dsn:host=db.example.com user=alice SSLPASSWORD='" + secretPassphrase + "'"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseSource(tc.spec)
+			require.Error(t, err)
+			assert.Contains(t, strings.ToLower(err.Error()), "sslpassword")
+			assert.NotContains(t, err.Error(), secretPassphrase)
+		})
+	}
+}
+
+func TestDBLabLocalScript_RedactsTokenAndRejectsSSLPassword(t *testing.T) {
+	scriptPath, err := filepath.Abs(filepath.Join("..", "..", "scripts", "local", "dblab-local.sh"))
+	require.NoError(t, err)
+
+	t.Run("dry-run redacts verificationToken and keeps token file mode 0600", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		const secretToken = "top-secret-verification-token-999"
+
+		cmd := exec.Command("bash", scriptPath, "up", "--dry-run", "--from", "empty", "--token", secretToken)
+		cmd.Env = append(os.Environ(), "HOME="+tmpHome, "DBLAB_LOCAL_BIN=/nonexistent")
+
+		out, runErr := cmd.CombinedOutput()
+		require.NoError(t, runErr, string(out))
+
+		outputStr := string(out)
+		assert.Contains(t, outputStr, `verificationToken: "<redacted>"`)
+		assert.NotContains(t, outputStr, secretToken)
+
+		tokenFile := filepath.Join(tmpHome, ".dblab", "local", "token")
+		info, statErr := os.Stat(tokenFile)
+		require.NoError(t, statErr)
+		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	})
+
+	t.Run("startup banner references token file instead of raw secret", func(t *testing.T) {
+		raw, readErr := os.ReadFile(scriptPath)
+		require.NoError(t, readErr)
+
+		content := string(raw)
+		assert.Contains(t, content, `Token:  ${CONFIG_DIR}/token (mode 0600)`)
+		assert.NotContains(t, content, `Token:  ${VERIFICATION_TOKEN}`)
+	})
+
+	t.Run("shell fallback rejects sslpassword in URI and keyword DSN without echoing value", func(t *testing.T) {
+		const secretPassphrase = "shell-secret-key-passphrase"
+
+		for _, fromSpec := range []string{
+			"dsn:postgres://alice@db.example.com:5432/app?sslpassword=" + secretPassphrase,
+			"dsn:postgres://alice@db.example.com:5432/app?%73slpassword=" + secretPassphrase,
+			"dsn:postgres://alice@db.example.com:5432/app?sslpassword =" + secretPassphrase,
+			"dsn:postgres://alice@db.example.com:5432/app?%20%73slpassword%20=" + secretPassphrase,
+			"dsn:host=db.example.com user=alice sslpassword='" + secretPassphrase + "'",
+		} {
+			tmpHome := t.TempDir()
+			cmd := exec.Command("bash", scriptPath, "up", "--dry-run", "--from", fromSpec)
+			cmd.Env = append(os.Environ(), "HOME="+tmpHome, "DBLAB_LOCAL_BIN=/nonexistent")
+
+			out, runErr := cmd.CombinedOutput()
+			require.Error(t, runErr)
+			assert.Contains(t, string(out), "sslpassword")
+			assert.NotContains(t, string(out), secretPassphrase)
+		}
+	})
 }

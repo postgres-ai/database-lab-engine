@@ -25,7 +25,7 @@ type PlatformInstanceDto = CoreInstanceDto & {
   ssh_server_url: string | null
   url: string
   use_tunnel: boolean
-  verify_token: string
+  is_job_backed?: boolean
 }
 
 export type InstanceDto = CeInstanceDto | PlatformInstanceDto
@@ -53,7 +53,6 @@ export const formatInstanceDto = (dto: InstanceDto) => {
           projectName: dto.project_name,
           sshServerUrl: dto.ssh_server_url,
           useTunnel: dto.use_tunnel,
-          verifyToken: dto.verify_token,
           url: dto.url,
         }
       : null
@@ -65,3 +64,12 @@ export const formatInstanceDto = (dto: InstanceDto) => {
 }
 
 export type Instance = ReturnType<typeof formatInstanceDto>
+
+export const isInstanceReachable = (
+  instance: { url?: string | null; dto?: InstanceDto } | null | undefined,
+) => {
+  if (!instance) return false
+  if (instance.url) return true
+  const dto = instance.dto
+  return Boolean(dto && 'is_job_backed' in dto && dto.is_job_backed)
+}

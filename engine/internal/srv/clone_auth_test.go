@@ -6,9 +6,12 @@ package srv
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,6 +30,7 @@ import (
 	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/upgrade"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi/types"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -261,6 +265,7 @@ func TestCloneOwnershipEnforcedAcrossAllV5Handlers(t *testing.T) {
 		{name: "subclones list", method: http.MethodGet, path: "/clone/alice-clone/subclones"},
 		{name: "subclones reset", method: http.MethodPost, path: "/clone/alice-clone/subclones/db_1/reset"},
 		{name: "subclones delete", method: http.MethodDelete, path: "/clone/alice-clone/subclones/db_1"},
+		{name: "clone provenance", method: http.MethodGet, path: "/governance/provenance/alice-clone"},
 		{name: "diff as sourceCloneId", method: http.MethodPost, path: "/diff", body: `{"sourceCloneId":"alice-clone","targetCloneId":"bob-clone"}`},
 		{name: "diff as targetCloneId", method: http.MethodPost, path: "/diff", body: `{"sourceCloneId":"bob-clone","targetCloneId":"alice-clone"}`},
 		{name: "upgrade preflight", method: http.MethodPost, path: "/clone/alice-clone/upgrade/preflight", body: `{}`},
@@ -299,6 +304,7 @@ func TestCloneOwnershipEnforcedAcrossAllV5Handlers(t *testing.T) {
 		}{
 			{http.MethodPost, "/clone/alice-clone/verify-migration", `{"sql":"SELECT 1;"}`},
 			{http.MethodGet, "/clone/alice-clone/subclones", ""},
+			{http.MethodGet, "/governance/provenance/alice-clone", ""},
 			{http.MethodPost, "/clone/alice-clone/upgrade/preflight", `{}`},
 			{http.MethodGet, "/clone/alice-clone/checkpoints", ""},
 		} {
@@ -318,5 +324,244 @@ func TestCloneOwnershipEnforcedAcrossAllV5Handlers(t *testing.T) {
 		router.ServeHTTP(rec, req)
 
 		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	})
+}
+
+func TestFilterAuthorizedClones(t *testing.T) {
+	aliceClone := &models.Clone{ID: "c-alice", DB: models.Database{OwnerUser: "alice@example.com"}}
+	bobClone := &models.Clone{ID: "c-bob", DB: models.Database{OwnerUser: "bob@example.com"}}
+	sharedClone := &models.Clone{ID: "c-shared"}
+	all := []*models.Clone{aliceClone, bobClone, sharedClone}
+
+	t.Run("admin without identity sees all clones", func(t *testing.T) {
+		got := filterAuthorizedClones(context.Background(), all)
+		assert.Equal(t, all, got)
+	})
+
+	t.Run("personal token caller sees only own and unowned clones", func(t *testing.T) {
+		ctx := mw.WithUserIdentity(context.Background(), platform.UserIdentity{Email: "alice@example.com"})
+		got := filterAuthorizedClones(ctx, all)
+		assert.Equal(t, []*models.Clone{aliceClone, sharedClone}, got)
+	})
+
+	t.Run("non-matching personal token caller sees empty non-nil slice when all clones owned", func(t *testing.T) {
+		ctx := mw.WithUserIdentity(context.Background(), platform.UserIdentity{Email: "charlie@example.com"})
+		got := filterAuthorizedClones(ctx, []*models.Clone{aliceClone, bobClone})
+		require.NotNil(t, got)
+		assert.Empty(t, got)
+	})
+}
+
+func TestPersonalTokenRouteOwnershipAndPrivacy(t *testing.T) {
+	env := newGitLabCompatEnv(t)
+	ctx := context.Background()
+
+	// Create Alice's clone (owned by alice@gitlab.example), Bob's clone (owned by bob@gitlab.example),
+	// and a shared unowned clone — all from compatSecondSnapID.
+	createReadyClone := func(id, owner string) {
+		t.Helper()
+
+		_, err := env.server.Cloning.CreateClone(&types.CloneCreateRequest{
+			ID:       id,
+			Branch:   "main",
+			Snapshot: &types.SnapshotCloneFieldRequest{ID: compatSecondSnapID},
+			DB: &types.DatabaseRequest{
+				Username:  "pguser_" + strings.ReplaceAll(id, "-", "_"),
+				Password:  "StrongClonePassword!2026",
+				DBName:    "gitlabhq_production",
+				OwnerUser: owner,
+			},
+		})
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			cl, getErr := env.server.Cloning.GetClone(id)
+			return getErr == nil && cl.Status.Code != models.StatusCreating
+		}, 5*time.Second, 10*time.Millisecond)
+		require.NoError(t, env.server.Cloning.UpdateCloneStatus(id, models.Status{Code: models.StatusOK}))
+
+		cl, err := env.server.Cloning.GetClone(id)
+		require.NoError(t, err)
+		require.Equal(t, owner, cl.DB.OwnerUser)
+	}
+
+	createReadyClone("alice-clone-1", "alice@gitlab.example")
+	createReadyClone("bob-secret-clone", "bob@gitlab.example")
+	createReadyClone("shared-clone-1", "")
+
+	// Populate ZFS clones property on compatSecondSnapID so branch log/commit and deleteSnapshot see all clones.
+	env.zfsRunner.mu.Lock()
+	env.zfsRunner.snapshots[compatSecondSnapID].clones = strings.Join([]string{
+		compatPoolName + "/branch/main/alice-clone-1/r0",
+		compatPoolName + "/branch/main/bob-secret-clone/r0",
+		compatPoolName + "/branch/main/shared-clone-1/r0",
+	}, ",")
+	env.zfsRunner.datasets[compatPoolName+"/branch/main/alice-clone-1/r0"] = map[string]string{}
+	env.zfsRunner.datasets[compatPoolName+"/branch/main/bob-secret-clone/r0"] = map[string]string{}
+	env.zfsRunner.datasets[compatPoolName+"/branch/main/shared-clone-1/r0"] = map[string]string{}
+	env.zfsRunner.mu.Unlock()
+
+	require.NoError(t, env.server.Cloning.ReloadSnapshots())
+
+	t.Run("observation endpoints require access to a live clone", func(t *testing.T) {
+		const artifactType = "objects_size"
+		for _, tc := range []struct {
+			id       string
+			wantCode int
+		}{
+			{id: "alice-clone-1", wantCode: http.StatusOK},
+			{id: "bob-secret-clone", wantCode: http.StatusForbidden},
+			{id: "destroyed-clone", wantCode: http.StatusNotFound},
+		} {
+			observed := observer.NewObservingClone(types.Config{}, nil)
+			env.server.Observer.AddObservingClone(tc.id, "main", 0, 0, observed)
+			observed.AddArtifact(1)
+
+			artifactPath := observed.BuildArtifactPath(1, artifactType)
+			require.NoError(t, os.MkdirAll(filepath.Dir(artifactPath), 0700))
+			require.NoError(t, os.WriteFile(artifactPath, []byte(`{}`), 0600))
+			summaryPath := filepath.Join(filepath.Dir(filepath.Dir(artifactPath)), "summary.json")
+			require.NoError(t, os.WriteFile(summaryPath, []byte(`{}`), 0600))
+
+			for _, path := range []string{
+				"/observation/summary/" + tc.id + "/1",
+				"/observation/download?clone_id=" + tc.id + "&session_id=1&artifact_type=" + artifactType,
+			} {
+				code, _, body := env.rawRequest(t, http.MethodGet, path, compatPersonalToken, nil)
+				assert.Equal(t, tc.wantCode, code, "%s: %s", path, body)
+			}
+		}
+
+		env.server.onCloneDestroyed("destroyed-clone")
+		_, err := env.server.Observer.GetObservingClone("destroyed-clone")
+		require.Error(t, err)
+	})
+
+	t.Run("GET /clones filters other users clones", func(t *testing.T) {
+		clones, err := env.personalClient.ListClones(ctx)
+		require.NoError(t, err)
+
+		ids := make([]string, 0, len(clones))
+		for _, c := range clones {
+			ids = append(ids, c.ID)
+		}
+
+		assert.Contains(t, ids, "alice-clone-1")
+		assert.Contains(t, ids, "shared-clone-1")
+		assert.NotContains(t, ids, "bob-secret-clone")
+	})
+
+	t.Run("GET /status filters cloning and pools[].cloneList", func(t *testing.T) {
+		st, err := env.personalClient.Status(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(2), st.Cloning.NumClones)
+
+		for _, c := range st.Cloning.Clones {
+			assert.NotEqual(t, "bob-secret-clone", c.ID)
+		}
+
+		require.NotEmpty(t, st.Pools)
+		for _, p := range st.Pools {
+			assert.NotContains(t, p.CloneList, "bob-secret-clone")
+		}
+
+		// Admin client still sees all 3 clones.
+		adminSt, err := env.client.Status(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(3), adminSt.Cloning.NumClones)
+	})
+
+	t.Run("GET /snapshots filters Snapshot.Clones and NumClones", func(t *testing.T) {
+		snaps, err := env.personalClient.ListSnapshots(ctx)
+		require.NoError(t, err)
+
+		var target *models.Snapshot
+		for _, sn := range snaps {
+			if sn.ID == compatSecondSnapID {
+				target = sn
+				break
+			}
+		}
+
+		require.NotNil(t, target)
+		assert.Equal(t, 2, target.NumClones)
+		assert.Contains(t, target.Clones, "alice-clone-1")
+		assert.Contains(t, target.Clones, "shared-clone-1")
+		assert.NotContains(t, target.Clones, "bob-secret-clone")
+
+		// Admin client sees all 3 clones on the snapshot.
+		adminSnaps, err := env.client.ListSnapshots(ctx)
+		require.NoError(t, err)
+
+		for _, sn := range adminSnaps {
+			if sn.ID == compatSecondSnapID {
+				assert.Equal(t, 3, sn.NumClones)
+				assert.Contains(t, sn.Clones, "bob-secret-clone")
+			}
+		}
+	})
+
+	t.Run("GET /snapshot/{id} filters Snapshot.Clones and NumClones", func(t *testing.T) {
+		code, _, body := env.rawRequest(t, http.MethodGet, "/snapshot/"+url.PathEscape(compatSecondSnapID), compatPersonalToken, nil)
+		require.Equal(t, http.StatusOK, code, string(body))
+
+		var sn models.Snapshot
+		require.NoError(t, json.Unmarshal(body, &sn))
+		assert.Equal(t, 2, sn.NumClones)
+		assert.NotContains(t, sn.Clones, "bob-secret-clone")
+		assert.NotContains(t, string(body), "bob-secret-clone")
+	})
+
+	t.Run("branch log and commit routes filter SnapshotDetails.Clones", func(t *testing.T) {
+		code, _, logBody := env.rawRequest(t, http.MethodGet, "/branch/main/log", compatPersonalToken, nil)
+		require.Equal(t, http.StatusOK, code, string(logBody))
+		assert.NotContains(t, string(logBody), "bob-secret-clone")
+
+		code, _, commitBody := env.rawRequest(t, http.MethodGet, "/branch/snapshot/"+url.PathEscape(compatSecondSnapID), compatPersonalToken, nil)
+		require.Equal(t, http.StatusOK, code, string(commitBody))
+		assert.NotContains(t, string(commitBody), "bob-secret-clone")
+	})
+
+	t.Run("DELETE /snapshot/{id} returns generic error without enumerating other users clone IDs", func(t *testing.T) {
+		snapPath := "/snapshot/" + url.PathEscape(compatSecondSnapID)
+
+		code, _, body := env.rawRequest(t, http.MethodDelete, snapPath, compatPersonalToken, nil)
+		require.Equal(t, http.StatusBadRequest, code, string(body))
+		assert.Contains(t, string(body), "dependent clones")
+		assert.NotContains(t, string(body), "bob-secret-clone")
+
+		codeForce, _, bodyForce := env.rawRequest(t, http.MethodDelete, snapPath+"?force=true", compatPersonalToken, nil)
+		require.Equal(t, http.StatusForbidden, codeForce, string(bodyForce))
+		assert.NotContains(t, string(bodyForce), "bob-secret-clone")
+	})
+
+	t.Run("POST /diff returns 403 on restricted clone for personal token", func(t *testing.T) {
+		r := mux.NewRouter().StrictSlash(true)
+		authMW := mw.NewAuth(env.server.verificationToken, fakePersonalTokenVerifier{
+			compatPersonalToken: "alice@gitlab.example",
+		})
+		dh := &diffHandler{
+			inspect: fakeInspector(map[string]*diff.Inspection{
+				"alice-clone-1":  diffInspection("users"),
+				"shared-clone-1": diffInspection("users"),
+			}, nil),
+			getClone: env.server.Cloning.GetClone,
+			checkRestricted: func(_ context.Context, cloneID string) error {
+				if cloneID == "alice-clone-1" {
+					return models.New(models.ErrCodeForbidden, "restricted clone")
+				}
+
+				return nil
+			},
+			authorize: env.server.authorizeCloneAccess,
+			now:       time.Now,
+		}
+		r.HandleFunc("/diff", authMW.Authorized(dh.diffClones)).Methods(http.MethodPost)
+
+		req := httptest.NewRequest(http.MethodPost, "/diff", strings.NewReader(`{"sourceCloneId":"alice-clone-1","targetCloneId":"shared-clone-1"}`))
+		req.Header.Set(mw.VerificationTokenHeader, compatPersonalToken)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	})
 }

@@ -343,7 +343,7 @@ func TestValidateEnvironmentID(t *testing.T) {
 		{"upper case keeps clones working", "Production", false},
 		{"empty", "", true},
 		{"space breaks every label", "prod main", true},
-		{"plus breaks every label", "prod+main", true},
+		{"semicolon breaks every label", "prod;main", true},
 	}
 
 	for _, tc := range tests {
@@ -738,4 +738,20 @@ func TestService_TctlCallsReleaseTheLockOnPanic(t *testing.T) {
 			assert.True(t, svc.mu.TryLock())
 		})
 	}
+}
+
+func TestSafeYAMLValue_AllowsPlusTaggedOwnerEmail(t *testing.T) {
+	val, err := sanitizeYAMLValue("a+b@x.com", labelUser)
+	require.NoError(t, err)
+	assert.Equal(t, "a+b@x.com", val)
+
+	yamlData, err := buildDBYAML(dbResource{
+		Name:      "dblab-clone-prod-c1-6000",
+		Port:      6000,
+		EnvID:     "prod",
+		CloneID:   "c1",
+		OwnerUser: "a+b@x.com",
+	}, nil)
+	require.NoError(t, err)
+	assert.Contains(t, string(yamlData), `dblab_user: "a+b@x.com"`)
 }

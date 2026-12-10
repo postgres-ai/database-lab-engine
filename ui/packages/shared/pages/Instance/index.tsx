@@ -6,6 +6,7 @@
  */
 
 import React, { useEffect } from 'react'
+import { isInstanceReachable } from '@postgres.ai/shared/types/api/entities/instance'
 import { makeStyles } from '@material-ui/core'
 import { observer } from 'mobx-react-lite'
 
@@ -94,7 +95,11 @@ export const Instance = observer((props: Props) => {
 
   const isInstanceIntegrated =
     instanceRetrieval ||
-    (!isLoadingInstance && !isLoadingInstanceRetrieval && instance && instance?.url && !instanceError)
+    (!isLoadingInstance &&
+      !isLoadingInstanceRetrieval &&
+      instance &&
+      isInstanceReachable(instance) &&
+      !instanceError)
 
   useEffect(() => {
     load(instanceId, isPlatform)
@@ -143,6 +148,7 @@ export const Instance = observer((props: Props) => {
               isPlatform={isPlatform!}
               hasLogs={api.initWS !== undefined}
               hideInstanceTabs={props.hideBranchingFeatures}
+              hasStudio={Boolean(props.studio)}
             />
           )}
         </SectionTitle>
@@ -207,6 +213,11 @@ export const Instance = observer((props: Props) => {
                 <Branches instanceId={instanceId} />
               )}
             </TabPanel>
+            {props.studio && (
+              <TabPanel value={activeTab} index={TABS_INDEX.STUDIO}>
+                {activeTab === TABS_INDEX.STUDIO && props.studio}
+              </TabPanel>
+            )}
           </>
         ) : !isLoadingInstance && !isLoadingInstanceRetrieval && !instanceError ? (
           <TabPanel value={activeTab} index={activeTab}>

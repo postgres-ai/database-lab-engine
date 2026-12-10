@@ -1,19 +1,212 @@
-<!-- HTML for static distribution bundle build -->
 <!DOCTYPE html>
 <html lang="en">
   <head>
-    <meta charset="UTF-8">
-    <title>Swagger UI</title>
-    <link rel="stylesheet" type="text/css" href="./swagger-ui.css" />
-    <link rel="stylesheet" type="text/css" href="index.css" />
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DBLab Engine API Reference</title>
     <link rel="icon" type="image/png" href="./favicon-32x32.png" sizes="32x32" />
     <link rel="icon" type="image/png" href="./favicon-16x16.png" sizes="16x16" />
+    <link rel="stylesheet" type="text/css" href="./index.css" />
   </head>
-
   <body>
-    <div id="swagger-ui"></div>
-    <script src="./swagger-ui-bundle.js" charset="UTF-8"> </script>
-    <script src="./swagger-ui-standalone-preset.js" charset="UTF-8"> </script>
-    <script src="./swagger-initializer.js" charset="UTF-8"> </script>
+    <header class="dblab-api-topbar" role="banner">
+      <div class="dblab-api-brand">
+        <span class="dblab-api-title">DBLab Engine API</span>
+        <span class="dblab-api-badge" id="spec-badge">OpenAPI 3.1.0</span>
+      </div>
+      <div class="dblab-api-controls">
+        <div class="dblab-spec-switcher" role="tablist" aria-label="API specification version">
+          <button
+            type="button"
+            class="dblab-spec-btn is-active"
+            id="btn-spec-v5"
+            role="tab"
+            aria-selected="true"
+            data-dblab-spec="v5"
+          >
+            v5 (OpenAPI 3.1)
+          </button>
+          <button
+            type="button"
+            class="dblab-spec-btn"
+            id="btn-spec-v4"
+            role="tab"
+            aria-selected="false"
+            data-dblab-spec="v4"
+          >
+            v4 Legacy (OpenAPI 3.0)
+          </button>
+        </div>
+        <a
+          class="dblab-api-link"
+          id="download-spec-link"
+          href="api/openapi-v5.yaml"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Raw YAML
+        </a>
+        <a
+          class="dblab-api-link"
+          href="https://postgres.ai/docs/reference-guides/database-lab-engine-api-reference"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Docs
+        </a>
+      </div>
+    </header>
+
+    <main id="scalar-root" class="dblab-scalar-mount"></main>
+    <noscript>
+      <div class="dblab-fallback">
+        JavaScript is required for the interactive API viewer. Download the raw OpenAPI 3.1 specification at
+        <a href="api/openapi-v5.yaml">api/openapi-v5.yaml</a>.
+      </div>
+    </noscript>
+
+    <script src="./scalar-api-reference.min.js" charset="UTF-8"></script>
+    <script>
+      (function () {
+        var SPECS = {
+          v5: {
+            url: "api/openapi-v5.yaml",
+            badge: "OpenAPI 3.1.0",
+            serverPath: "/api/v5"
+          },
+          v4: {
+            url: "api/swagger-spec/dblab_openapi.yaml",
+            badge: "OpenAPI 3.0 (Legacy 4.x)",
+            serverPath: ""
+          }
+        };
+
+        var rootEl = document.getElementById("scalar-root");
+        var badgeEl = document.getElementById("spec-badge");
+        var downloadLink = document.getElementById("download-spec-link");
+        var btnV5 = document.getElementById("btn-spec-v5");
+        var btnV4 = document.getElementById("btn-spec-v4");
+        var referenceInstance = null;
+        var currentSpecKey = "v5";
+        var darkMediaQuery =
+          typeof window.matchMedia === "function"
+            ? window.matchMedia("(prefers-color-scheme: dark)")
+            : null;
+
+        function isDarkMode() {
+          return Boolean(darkMediaQuery && darkMediaQuery.matches);
+        }
+
+        function getMountBasePath() {
+          var pathname = window.location.pathname || "/";
+          return pathname.replace(/\/index\.html$/, "").replace(/\/+$/, "");
+        }
+
+        function buildServers(serverPath) {
+          if (document.body.dataset.dblabStandalone === "true") {
+            return undefined;
+          }
+          if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+            var base = window.location.origin + getMountBasePath() + serverPath;
+            return [{ url: base, description: "Current DBLab Engine" }];
+          }
+          return [{ url: "http://localhost:2345" + serverPath, description: "Local DBLab Engine" }];
+        }
+
+        function buildConfig(specKey) {
+          var spec = SPECS[specKey] || SPECS.v5;
+          badgeEl.textContent = spec.badge;
+          downloadLink.setAttribute("href", spec.url);
+
+          btnV5.classList.toggle("is-active", specKey === "v5");
+          btnV5.setAttribute("aria-selected", specKey === "v5" ? "true" : "false");
+          btnV4.classList.toggle("is-active", specKey === "v4");
+          btnV4.setAttribute("aria-selected", specKey === "v4" ? "true" : "false");
+
+          return {
+            spec: { url: spec.url },
+            servers: buildServers(spec.serverPath),
+            theme: "default",
+            darkMode: isDarkMode(),
+            hideDarkModeToggle: true,
+            withDefaultFonts: false,
+            layout: "modern",
+            searchHotKey: "k",
+            showSidebar: true,
+            hideDownloadButton: false,
+            hideModels: false,
+            defaultHttpClient: {
+              targetKey: "shell",
+              clientKey: "curl"
+            },
+            authentication: {
+              preferredSecurityScheme: "verificationToken",
+              apiKey: {
+                token: ""
+              }
+            },
+            customCss:
+              ":root { --scalar-color-accent: #ff6111; } .dark-mode { --scalar-color-accent: #ff732c; }"
+          };
+        }
+
+        function renderFallback(message, specUrl) {
+          rootEl.innerHTML =
+            '<div class="dblab-fallback">' +
+            "<h1>DBLab Engine API Reference</h1>" +
+            "<p>" + message + "</p>" +
+            '<p>Raw OpenAPI specification: <a href="' + specUrl + '">' + specUrl + "</a></p>" +
+            "</div>";
+        }
+
+        function mountSpec(specKey) {
+          currentSpecKey = specKey === "v4" ? "v4" : "v5";
+          var cfg = buildConfig(currentSpecKey);
+          if (!window.Scalar || typeof window.Scalar.createApiReference !== "function") {
+            renderFallback(
+              "The Scalar API Reference bundle failed to initialize.",
+              cfg.spec.url
+            );
+            return;
+          }
+
+          try {
+            if (referenceInstance && typeof referenceInstance.destroy === "function") {
+              referenceInstance.destroy();
+              rootEl.innerHTML = "";
+            }
+            referenceInstance = window.Scalar.createApiReference(rootEl, cfg);
+          } catch (err) {
+            renderFallback(
+              "Failed to render OpenAPI specification: " + (err && err.message ? err.message : String(err)),
+              cfg.spec.url
+            );
+          }
+        }
+
+        var params = new URLSearchParams(window.location.search);
+        var initialSpec = params.get("spec") === "v4" ? "v4" : "v5";
+
+        btnV5.addEventListener("click", function () {
+          mountSpec("v5");
+        });
+        btnV4.addEventListener("click", function () {
+          mountSpec("v4");
+        });
+
+        if (darkMediaQuery) {
+          var onThemeChange = function () {
+            mountSpec(currentSpecKey);
+          };
+          if (typeof darkMediaQuery.addEventListener === "function") {
+            darkMediaQuery.addEventListener("change", onThemeChange);
+          } else if (typeof darkMediaQuery.addListener === "function") {
+            darkMediaQuery.addListener(onThemeChange);
+          }
+        }
+
+        mountSpec(initialSpec);
+      })();
+    </script>
   </body>
 </html>

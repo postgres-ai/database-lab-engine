@@ -26,6 +26,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/runners"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/pull"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/api"
+	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
@@ -39,6 +40,7 @@ const (
 	defaultFallbackMetaDir         = "/var/lib/dblab/meta"
 	defaultPullHoldCleanupInterval = time.Hour
 	pushExtraDLEPropSlots          = 3
+	defaultReceivedChildSuffix     = "received"
 )
 
 // PullManifestProvider resolves a branch name to its SnapshotManifest.
@@ -77,6 +79,29 @@ func (s *Server) ClearPullService() {
 	s.pullServiceMu.Unlock()
 }
 
+// pullConfig returns a copy of the current server.pull config under configMu so Reload changes
+// take effect immediately without restarting the engine.
+func (s *Server) pullConfig() srvCfg.Pull {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+
+	if s.Config == nil {
+		return srvCfg.Pull{}
+	}
+
+	return s.Config.Pull
+}
+
+// pullRemotePolicy builds the active SSRF remote policy from live server.pull configuration.
+func (s *Server) pullRemotePolicy() pull.RemotePolicy {
+	cfg := s.pullConfig()
+
+	return pull.RemotePolicy{
+		AllowLoopback:       cfg.AllowLoopback,
+		AllowPrivateRemotes: cfg.AllowPrivateRemotes,
+	}
+}
+
 func (s *Server) getPullService() *PullService {
 	s.pullServiceMu.RLock()
 	svc := s.pullService
@@ -93,7 +118,8 @@ func (s *Server) getPullService() *PullService {
 		return s.pullService
 	}
 
-	streamRunner := runners.NewLocalStreamRunner(false)
+	useSudo := s.provisioner != nil && s.provisioner.Config().UseSudo
+	streamRunner := runners.NewLocalStreamRunner(useSudo)
 
 	var (
 		poolName string
@@ -107,15 +133,22 @@ func (s *Server) getPullService() *PullService {
 		}
 	}
 
-	defaultDataset := pull.DefaultReceiveDataset(poolName)
+	defaultDataset := s.defaultReceiveTargetDataset(nil, poolName)
 	remotes := pull.NewRemoteStore(defaultPullRemotesPath())
-	localEnv := s.detectLocalEnv(context.Background(), streamRunner, firstFSM, poolName, "", false)
+	remotes.PolicyFunc = s.pullRemotePolicy
+
+	resolveEnv := func() pull.LocalEnv {
+		return s.detectLocalEnv(context.Background(), streamRunner, firstFSM, poolName, "", false)
+	}
+
+	syncer := pull.NewSyncer(remotes, streamRunner, pull.LocalEnv{}, defaultDataset)
+	syncer.PolicyFunc = s.pullRemotePolicy
+	syncer.LocalEnvFunc = resolveEnv
 
 	svc = &PullService{
 		StreamRunner:        streamRunner,
 		Remotes:             remotes,
-		Syncer:              pull.NewSyncer(remotes, streamRunner, localEnv, defaultDataset),
-		LocalEnv:            localEnv,
+		Syncer:              syncer,
 		PoolName:            poolName,
 		HoldTTL:             pull.DefaultHoldTTL,
 		HoldCleanupInterval: defaultPullHoldCleanupInterval,
@@ -123,6 +156,30 @@ func (s *Server) getPullService() *PullService {
 	s.pullService = svc
 
 	return svc
+}
+
+// defaultReceiveTargetDataset selects a child dataset target for pulls/pushes when target_dataset is omitted.
+// When the engine runs snapshot retrieval jobs on baseDataset, it defaults to <pool>/received instead of the
+// snapshotted pool dataset that checkReceiveIntoPool refuses.
+func (s *Server) defaultReceiveTargetDataset(svc *PullService, baseDataset string) string {
+	trimmed := strings.Trim(strings.TrimSpace(baseDataset), "/")
+	if trimmed == "" {
+		return ""
+	}
+
+	if s.Retrieval != nil && s.Retrieval.HasSnapshotJobs() {
+		poolDatasets := s.enginePoolDatasets(svc)
+		if slices.Contains(poolDatasets, trimmed) {
+			return trimmed + "/" + defaultReceivedChildSuffix
+		}
+	}
+
+	target := pull.DefaultReceiveDataset(trimmed)
+	if s.Retrieval != nil && s.Retrieval.HasSnapshotJobs() && slices.Contains(s.enginePoolDatasets(svc), target) {
+		return target + "/" + defaultReceivedChildSuffix
+	}
+
+	return target
 }
 
 func defaultPullRemotesPath() string {
@@ -147,6 +204,10 @@ func (s *Server) detectLocalEnv(
 
 	if fsm != nil && fsm.Pool() != nil && fsm.Pool().DataDir() != "" {
 		env.PGMajor, env.PGMinor = pull.DetectPGVersionFromDir(fsm.Pool().DataDir())
+	}
+
+	if configuredGlibc := strings.TrimSpace(s.pullConfig().GlibcVersion); configuredGlibc != "" {
+		env.GlibcVersion = configuredGlibc
 	}
 
 	dockerImage := strings.TrimSpace(dockerImageOverride)
@@ -379,13 +440,6 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enforce all B4 compatibility, masked-only, and BRT collapse checks before streaming.
-	compat := pull.CheckCompatibility(clientEnv, manifest)
-	if !compat.Compatible {
-		_ = api.WriteJSON(w, http.StatusConflict, compat)
-		return
-	}
-
 	targetSnap := manifest.SnapshotName
 	resolvedTargetGUID := manifest.GUID
 
@@ -396,8 +450,16 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		targetSnap = matched.SnapshotName
-		resolvedTargetGUID = matched.GUID
+		manifest = pull.SelectSnapshotEntry(manifest, matched)
+		targetSnap = manifest.SnapshotName
+		resolvedTargetGUID = manifest.GUID
+	}
+
+	// Enforce all B4 compatibility, masked-only, and BRT collapse checks against the resolved target snapshot.
+	compat := pull.CheckCompatibility(clientEnv, manifest)
+	if !compat.Compatible {
+		_ = api.WriteJSON(w, http.StatusConflict, compat)
+		return
 	}
 
 	// the policy is checked for the snapshot the stream is named after, so no other snapshot goes with it.
@@ -405,10 +467,13 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 		skipIntermediaries = true
 	}
 
+	targetOrigin := strings.TrimSpace(manifest.OriginSnapshot)
+
 	plan := models.PullPlan{
 		Branch:             branch,
 		TargetGUID:         resolvedTargetGUID,
 		TargetSnapshot:     targetSnap,
+		TargetOrigin:       targetOrigin,
 		SkipIntermediaries: skipIntermediaries,
 		Compatibility:      compat,
 	}
@@ -440,6 +505,28 @@ func (s *Server) getPullStream(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			api.SendBadRequestError(w, r, fmt.Sprintf("base_guid %q not found on server", baseGUID))
 			return
+		}
+
+		if pull.SnapshotDataset(baseSnap.SnapshotName) != pull.SnapshotDataset(targetSnap) {
+			if targetOrigin == "" {
+				targetOrigin = pull.ReadDatasetOrigin(r.Context(), svc.StreamRunner, pull.SnapshotDataset(targetSnap))
+				plan.TargetOrigin = targetOrigin
+			}
+
+			if targetOrigin == "" || baseSnap.SnapshotName != targetOrigin {
+				api.SendBadRequestError(
+					w,
+					r,
+					fmt.Sprintf(
+						"base_guid %q (%s) and target snapshot (%s) belong to different ZFS datasets",
+						baseGUID,
+						baseSnap.SnapshotName,
+						targetSnap,
+					),
+				)
+
+				return
+			}
 		}
 
 		plan.Mode = models.PullModeIncremental
@@ -555,7 +642,8 @@ func (s *Server) syncPull(w http.ResponseWriter, r *http.Request) {
 
 	receiveTarget := strings.TrimSpace(req.TargetDataset)
 	if receiveTarget == "" {
-		receiveTarget = pull.DefaultReceiveDataset(svc.Syncer.DefaultDataset)
+		receiveTarget = s.defaultReceiveTargetDataset(svc, svc.Syncer.DefaultDataset)
+		req.TargetDataset = receiveTarget
 	}
 
 	if err := s.checkForcedReceive(r.Context(), svc, receiveTarget, req.Force || svc.Syncer.ForceReceive); err != nil {
@@ -578,6 +666,10 @@ func (s *Server) syncPull(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, pull.ErrRemoteNotFound) {
 			api.SendNotFoundError(w, r)
+			return
+		}
+
+		if sendPushReceiveConflict(w, err) {
 			return
 		}
 
@@ -736,6 +828,10 @@ func (s *Server) pushPull(w http.ResponseWriter, r *http.Request) {
 
 			_ = api.WriteJSON(w, http.StatusConflict, models.New(models.ErrCodeBadRequest, err.Error()))
 
+			return
+		}
+
+		if sendPushReceiveConflict(w, err) {
 			return
 		}
 
@@ -967,6 +1063,10 @@ func (s *Server) executePushReceive(
 			return
 		}
 
+		if sendPushReceiveConflict(w, err) {
+			return
+		}
+
 		if result != nil && !result.Compatible {
 			_ = api.WriteJSON(w, http.StatusConflict, result)
 			return
@@ -1108,18 +1208,36 @@ func sendReceiveInProgress(w http.ResponseWriter, err error) {
 	_ = api.WriteJSON(w, http.StatusLocked, resp)
 }
 
+// sendPushReceiveConflict reports a conflict that requires a different request or target state.
+func sendPushReceiveConflict(w http.ResponseWriter, err error) bool {
+	var code string
+
+	switch {
+	case errors.Is(err, pull.ErrBranchOwnedLocally):
+		code = models.PullCodeBranchOwnedLocally
+	case errors.Is(err, pull.ErrPartialReceiveExists):
+		code = models.PullCodePartialReceiveExists
+	default:
+		return false
+	}
+
+	_ = api.WriteJSON(w, http.StatusConflict, models.Error{Code: models.ErrorCode(code), Message: err.Error()})
+
+	return true
+}
+
 func (s *Server) resolvePushTargetDataset(svc *PullService, requested string) (string, error) {
 	target := strings.TrimSpace(requested)
 	if target == "" {
 		switch {
 		case svc != nil && strings.TrimSpace(svc.PoolName) != "":
-			target = pull.DefaultReceiveDataset(svc.PoolName)
+			target = s.defaultReceiveTargetDataset(svc, svc.PoolName)
 		case svc != nil && svc.FSManager != nil && svc.FSManager.Pool() != nil:
-			target = pull.DefaultReceiveDataset(svc.FSManager.Pool().Name)
+			target = s.defaultReceiveTargetDataset(svc, svc.FSManager.Pool().Name)
 		case svc != nil && svc.Syncer != nil && strings.TrimSpace(svc.Syncer.DefaultDataset) != "":
-			target = pull.DefaultReceiveDataset(svc.Syncer.DefaultDataset)
+			target = s.defaultReceiveTargetDataset(svc, svc.Syncer.DefaultDataset)
 		case s.pm != nil && s.pm.First() != nil && s.pm.First().Pool() != nil:
-			target = pull.DefaultReceiveDataset(s.pm.First().Pool().Name)
+			target = s.defaultReceiveTargetDataset(svc, s.pm.First().Pool().Name)
 		}
 	}
 
@@ -1351,6 +1469,7 @@ func (s *Server) refreshSnapshotsAfterReceive(svc *PullService, targetDataset st
 				strings.HasPrefix(targetDataset, poolName+"/") ||
 				strings.HasPrefix(poolName, targetDataset+"/") {
 				fsm.RefreshSnapshotList()
+				s.pm.ActivateIfPopulated(poolName)
 
 				refreshed = true
 			}
@@ -1600,31 +1719,84 @@ func (s *Server) resolvePullManifest(
 		return models.SnapshotManifest{}, err
 	}
 
+	fsmDSA := make(map[string]time.Time)
+
+	for _, snap := range fsm.SnapshotList() {
+		if !snap.DataStateAt.IsZero() {
+			fsmDSA[snap.ID] = snap.DataStateAt
+		}
+	}
+
+	snapMeta := pull.ReadSnapshotEntriesMetadata(ctx, svc.StreamRunner, poolName)
+	origins := pull.ReadDatasetOrigins(ctx, svc.StreamRunner, poolName)
 	available := make([]models.SnapshotEntry, 0, len(localSnaps))
 
 	for _, sn := range localSnaps {
+		meta := snapMeta[sn.Name]
+		dsa := meta.DataStateAt
+
+		if dsa == "" {
+			if ts, hasTS := fsmDSA[sn.Name]; hasTS {
+				dsa = ts.UTC().Format(time.RFC3339)
+			} else if sn.Creation > 0 {
+				dsa = time.Unix(sn.Creation, 0).UTC().Format(time.RFC3339)
+			}
+		}
+
+		masked, policySHA := s.snapshotMaskingForManifest(sn.Name)
+		maskedOnly := &masked
+
 		available = append(available, models.SnapshotEntry{
-			GUID:         sn.GUID,
-			SnapshotName: sn.Name,
-			Creation:     sn.Creation,
+			GUID:             sn.GUID,
+			SnapshotName:     sn.Name,
+			DataStateAt:      dsa,
+			Creation:         sn.Creation,
+			MaskedOnly:       maskedOnly,
+			MaskingPolicySHA: policySHA,
+			OriginSnapshot:   origins[pull.SnapshotDataset(sn.Name)],
 		})
 	}
 
 	detected := s.detectLocalEnv(ctx, svc.StreamRunner, fsm, poolName, svc.DockerImage, true)
 	effectiveEnv := mergeLocalEnv(svc.LocalEnv, detected)
 
-	return pull.BuildManifest(
+	manifest, err := pull.BuildManifest(
 		ctx,
 		svc.StreamRunner,
 		snapID,
 		branch,
 		effectiveEnv,
-		svc.MaskedOnly,
-		svc.MaskingPolicySHA,
+		false,
+		"",
 		svc.HasBRTSubclones,
 		repo,
 		available,
 	)
+	if err != nil {
+		return models.SnapshotManifest{}, err
+	}
+
+	manifest.MaskedOnly, manifest.MaskingPolicySHA = s.snapshotMaskingForManifest(snapID)
+	delete(manifest.DLEProperties, "dle:masked_only")
+	delete(manifest.DLEProperties, "dle:masking_policy_sha")
+
+	if manifest.MaskedOnly {
+		manifest.DLEProperties["dle:masked_only"] = "true"
+		manifest.DLEProperties["dle:masking_policy_sha"] = manifest.MaskingPolicySHA
+	}
+
+	return manifest, nil
+}
+
+func (s *Server) snapshotMaskingForManifest(snapshotID string) (bool, string) {
+	p, ok := s.getGovernance().stamper.Get(governance.KindSnapshot, snapshotID)
+
+	sha := models.NormalizeMaskingPolicySHA(p.MaskingPolicySHA)
+	if !ok || !p.Masked || !models.IsValidMaskingPolicySHA(sha) {
+		return false, ""
+	}
+
+	return true, sha
 }
 
 func mergeLocalEnv(configured, detected pull.LocalEnv) pull.LocalEnv {
