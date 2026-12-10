@@ -248,3 +248,38 @@ func TestCreateSnapshotStampsOnlyTheSnapshotItsJobCreated(t *testing.T) {
 		assert.False(t, stamped, "pre-existing snapshot %s must not be stamped", id)
 	}
 }
+
+func TestCreateSnapshotRepeatedCallsDoNotCollide(t *testing.T) {
+	env := newGitLabCompatEnv(t)
+	require.NoError(t, os.WriteFile(filepath.Join(env.mountDir, compatPoolName, "data", "PG_VERSION"), []byte("16\n"), 0o600))
+
+	standardDir, err := filepath.Abs("../../configs/standard")
+	require.NoError(t, err)
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Symlink(standardDir, "standard"))
+
+	r, err := retrieval.New(&dblabCfg.Config{
+		Global: env.server.globalCfg,
+		Retrieval: retrievalCfg.Config{
+			Jobs:     []string{"logicalSnapshot"},
+			JobsSpec: map[string]retrievalCfg.JobSpec{"logicalSnapshot": {Name: "logicalSnapshot"}},
+		},
+	}, env.server.engProps, nil, env.server.pm, env.server.tm, nil)
+	require.NoError(t, err)
+	env.server.Retrieval = r
+
+	code1, _, body1 := env.rawRequest(t, http.MethodPost, "/snapshot", compatSharedToken, nil)
+	require.Equal(t, http.StatusOK, code1, string(body1))
+
+	var snap1 models.Snapshot
+	require.NoError(t, json.Unmarshal(body1, &snap1))
+	require.NotEmpty(t, snap1.ID)
+
+	code2, _, body2 := env.rawRequest(t, http.MethodPost, "/snapshot", compatSharedToken, nil)
+	require.Equal(t, http.StatusOK, code2, string(body2))
+
+	var snap2 models.Snapshot
+	require.NoError(t, json.Unmarshal(body2, &snap2))
+	require.NotEmpty(t, snap2.ID)
+	assert.NotEqual(t, snap1.ID, snap2.ID)
+}

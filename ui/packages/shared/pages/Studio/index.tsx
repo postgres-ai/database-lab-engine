@@ -241,6 +241,7 @@ export type StudioProps = {
   transport?: V5ApiTransport
   apiUrl?: string
   embedded?: boolean
+  project?: string
   theme?: Theme
   basePath?: string
   initialPanel?: 'overview' | PanelId
@@ -391,12 +392,19 @@ export const Studio = ({
   transport,
   apiUrl,
   embedded = false,
+  project,
   theme,
   basePath = '/studio',
   initialPanel = 'overview',
   initialDemoMode = false,
 }: StudioProps = {}) => (
-  <StudioProvider transport={transport} apiUrl={apiUrl} initialDemoMode={initialDemoMode}>
+  <StudioProvider
+    transport={transport}
+    apiUrl={apiUrl}
+    embedded={embedded}
+    project={project}
+    initialDemoMode={initialDemoMode}
+  >
     <StudioShell embedded={embedded} controlledTheme={theme} basePath={basePath} initialPanel={initialPanel} />
   </StudioProvider>
 )

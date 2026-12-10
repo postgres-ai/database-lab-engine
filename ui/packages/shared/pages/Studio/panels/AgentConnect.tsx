@@ -26,13 +26,13 @@ const SURFACES: { value: McpSurface; label: string }[] = [
 ]
 
 export const AgentConnect = () => {
-  const { status, clones, apiUrl } = useStudio()
+  const { status, clones, apiUrl, embedded, project } = useStudio()
   const [client, setClient] = useState<McpClient>('claude')
   const [surface, setSurface] = useState<McpSurface>('all')
   const [wtBranch, setWtBranch] = useState('feat/my-task')
   const [wtCloneId, setWtCloneId] = useState('wt-feat-my-task')
 
-  const snippet = mcpSnippet(client, { apiUrl, surface })
+  const snippet = mcpSnippet(client, { apiUrl, surface, embedded, project })
   const capabilities = status?.data?.capabilities ?? []
 
   return (
@@ -79,7 +79,7 @@ export const AgentConnect = () => {
           </div>
           <table className={styles.table}>
             <tbody>
-              {worktreeCommands(wtBranch || 'feat/my-task', wtCloneId || 'wt-feat-my-task').map((c) => (
+              {worktreeCommands(wtBranch || 'feat/my-task', wtCloneId || 'wt-feat-my-task', { embedded, project }).map((c) => (
                 <tr key={c.label}>
                   <td className={styles.muted}>{c.label}</td>
                   <td>
@@ -112,7 +112,7 @@ export const AgentConnect = () => {
         <Card title="Quick commands" description="npx -y postgresai@latest runs with zero install step.">
           <table className={styles.table}>
             <tbody>
-              {quickCommands({ apiUrl, surface }).map((c) => (
+              {quickCommands({ apiUrl, surface, embedded, project }).map((c) => (
                 <tr key={c.label}>
                   <td className={styles.muted}>{c.label}</td>
                   <td>

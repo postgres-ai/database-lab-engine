@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -934,6 +936,45 @@ func TestBuildingCommands(t *testing.T) {
 			require.Error(t, exec.Command("bash", "-n", "-c", sudoPrefix+script).Run(), "a bare if statement cannot follow sudo")
 			require.NoError(t, exec.Command("bash", "-n", "-c", sudoPrefix+shellCommand(script)).Run(), script)
 		}
+	})
+}
+
+func TestEnsureDataOwnership(t *testing.T) {
+	t.Run("skips chown when OS user is root to preserve postgres PGDATA ownership", func(t *testing.T) {
+		runner := newRecordingRunner()
+		m := NewFSManager(runner, Config{Pool: resources.NewPool("pool"), OSUsername: "root"})
+
+		require.NoError(t, m.EnsureDataOwnership(t.TempDir()))
+		assert.Empty(t, runner.cmds)
+	})
+
+	t.Run("skips chown when OS user is empty", func(t *testing.T) {
+		runner := newRecordingRunner()
+		m := NewFSManager(runner, Config{Pool: resources.NewPool("pool"), OSUsername: ""})
+
+		require.NoError(t, m.EnsureDataOwnership(t.TempDir()))
+		assert.Empty(t, runner.cmds)
+	})
+
+	t.Run("skips chown on live PGDATA with postmaster.pid", func(t *testing.T) {
+		dataDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dataDir, "postmaster.pid"), []byte("12345\n"), 0o600))
+
+		runner := newRecordingRunner()
+		m := NewFSManager(runner, Config{Pool: resources.NewPool("pool"), OSUsername: "dblab"})
+
+		require.NoError(t, m.EnsureDataOwnership(dataDir))
+		assert.Empty(t, runner.cmds)
+	})
+
+	t.Run("runs chown for non-root OS user on non-live dataDir", func(t *testing.T) {
+		dataDir := t.TempDir()
+		runner := newRecordingRunner()
+		m := NewFSManager(runner, Config{Pool: resources.NewPool("pool"), OSUsername: "dblab"})
+
+		require.NoError(t, m.EnsureDataOwnership(dataDir))
+		require.Len(t, runner.cmds, 1)
+		assert.Equal(t, shellCommand(ensureOwnershipCommand(dataDir, "dblab")), runner.cmds[0])
 	})
 }
 
