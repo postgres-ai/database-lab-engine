@@ -19,10 +19,10 @@ type Props = {
 const useStyles = makeStyles(
   {
     root: {
-      border: `1px solid ${colors.consoleStroke}`,
+      border: '1px solid var(--border-default, ' + colors.consoleStroke + ')',
       padding: '6px 8px 8px',
       borderRadius: '4px',
-      backgroundColor: colors.consoleMenuBackground,
+      backgroundColor: 'var(--bg-paper, ' + colors.consoleMenuBackground + ')',
 
       '& + $root': {
         marginTop: '8px',

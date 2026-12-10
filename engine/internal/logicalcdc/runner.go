@@ -62,7 +62,7 @@ func isPermanentError(err error) bool {
 	for _, permanent := range []error{ErrSlotMissing, ErrInvalidConfig, ErrCopyNeedsNewSlot, ErrNoRowIdentity, ErrTruncateBlocked,
 		ErrStreamTruncateBlocked, ErrMissingTargetType, ErrKeyNotUnique, ErrNoReplicaIdentity, ErrTargetFollowsAnotherSlot,
 		ErrSlotNotRecorded, ErrRuleNotEnforceable, ErrRenameNotApplicable, ErrKeyCollision, ErrMaskingAlgorithmChanged,
-		masking.ErrValueOutOfRange} {
+		ErrTargetNotEmpty, masking.ErrValueOutOfRange} {
 		if errors.Is(err, permanent) {
 			return true
 		}
@@ -86,12 +86,12 @@ func isPermanentError(err error) bool {
 }
 
 // appliedLSNOf returns the applied LSN the worker reports, 0 when it reports none.
-func appliedLSNOf(worker cdcWorker) pglogrepl.LSN {
+func appliedLSNOf(worker Worker) pglogrepl.LSN {
 	return parseStatusLSN(worker.Status().AppliedLSN)
 }
 
 // madeProgress reports whether an attempt that started at fromLSN applied anything.
-func madeProgress(worker cdcWorker, fromLSN pglogrepl.LSN) bool {
+func madeProgress(worker Worker, fromLSN pglogrepl.LSN) bool {
 	st := worker.Status()
 
 	return st.InitialCopyCompleted || parseStatusLSN(st.AppliedLSN) > fromLSN
@@ -106,14 +106,20 @@ func parseStatusLSN(raw string) pglogrepl.LSN {
 	return lsn
 }
 
-// cdcWorker is the lifecycle interface driven by Runner, allowing unit tests to inject
-// deterministic fake workers for start/stop/cancel/reconnect races.
-type cdcWorker interface {
+// Worker is the lifecycle interface driven by Runner. Consumer is the production Worker; tests
+// inject deterministic fake workers for start/stop/cancel/reconnect races.
+type Worker interface {
 	Prepare(ctx context.Context) error
 	Run(ctx context.Context) error
 	Status() models.CDCStatus
 	ApproveColumn(ctx context.Context, table, column string) error
 	Teardown(ctx context.Context, opts TeardownOptions) error
+}
+
+// columnRuleApprover is optionally implemented by workers that support approving a held column
+// with an explicit masking rule or explicit unmasked pass-through.
+type columnRuleApprover interface {
+	ApproveColumnWithOptions(ctx context.Context, table, column string, opts ApproveColumnOptions) error
 }
 
 // Runner manages the lifecycle of an active production logical CDC Consumer inside dblab-server,
@@ -127,16 +133,18 @@ type cdcWorker interface {
 type Runner struct {
 	mu                 sync.Mutex
 	tracker            *StatusTracker
-	worker             cdcWorker
-	workerFactory      func(ConsumerConfig, *StatusTracker) (cdcWorker, error)
+	worker             Worker
+	workerFactory      func(ConsumerConfig, *StatusTracker) (Worker, error)
 	reconnectInitial   time.Duration
 	reconnectMax       time.Duration
 	maxStalledAttempts int
+	lastCfg            *ConsumerConfig
 	cancel             context.CancelFunc
 	done               chan struct{}
 	failure            string
 	notice             string
 	stopped            bool
+	endedOnHold        bool
 }
 
 // NewRunner creates a Runner backed by the given StatusTracker.
@@ -150,10 +158,19 @@ func NewRunner(tracker *StatusTracker) *Runner {
 		reconnectInitial:   defaultReconnectInitial,
 		reconnectMax:       defaultReconnectMax,
 		maxStalledAttempts: maxAttemptsWithoutProgress,
-		workerFactory: func(cfg ConsumerConfig, tr *StatusTracker) (cdcWorker, error) {
+		workerFactory: func(cfg ConsumerConfig, tr *StatusTracker) (Worker, error) {
 			return NewConsumer(cfg, tr)
 		},
 	}
+}
+
+// NewRunnerWithWorkers creates a Runner whose starts and retries run the workers that newWorker
+// returns instead of a Consumer.
+func NewRunnerWithWorkers(tracker *StatusTracker, newWorker func(ConsumerConfig, *StatusTracker) (Worker, error)) *Runner {
+	r := NewRunner(tracker)
+	r.workerFactory = newWorker
+
+	return r
 }
 
 // Start validates cfg synchronously and launches Prepare + continuous WAL streaming in the
@@ -182,12 +199,15 @@ func (r *Runner) Start(cfg ConsumerConfig) (models.CDCStatus, error) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 
+	cfgCopy := cfg
 	r.worker = worker
+	r.lastCfg = &cfgCopy
 	r.cancel = cancel
 	r.done = done
 	r.failure = ""
 	r.notice = ""
 	r.stopped = false
+	r.endedOnHold = false
 	r.mu.Unlock()
 
 	go r.supervise(runCtx, done, cfg, worker, resyncDone)
@@ -199,7 +219,7 @@ func (r *Runner) supervise(
 	ctx context.Context,
 	done chan struct{},
 	cfg ConsumerConfig,
-	initialWorker cdcWorker,
+	initialWorker Worker,
 	resyncDone *atomic.Bool,
 ) {
 	defer close(done)
@@ -276,6 +296,12 @@ func (r *Runner) supervise(
 		// a held consumer keeps checking the replica identity of the published tables until the next
 		// Start or a Stop cancels ctx.
 		if errors.Is(err, ErrSnapshotPromotionHeld) && ctx.Err() == nil {
+			r.mu.Lock()
+			if r.done == done && !r.stopped {
+				r.endedOnHold = true
+			}
+			r.mu.Unlock()
+
 			if cons, ok := worker.(*Consumer); ok {
 				go cons.watchReplicaIdentityWhileHeld(ctx)
 			}
@@ -359,6 +385,7 @@ func (r *Runner) Stop(ctx context.Context, opts TeardownOptions) (models.CDCStat
 	r.mu.Lock()
 	r.failure = ""
 	r.stopped = done != nil || worker != nil
+	r.endedOnHold = false
 	r.mu.Unlock()
 
 	if worker != nil {
@@ -374,6 +401,47 @@ func (r *Runner) Stop(ctx context.Context, opts TeardownOptions) (models.CDCStat
 // so that Status reports the snapshot promotion hold the target records.
 func (r *Runner) HoldLoaded() bool {
 	return r.tracker.HasPipeline()
+}
+
+// CopyPending reports whether an initial copy is pending or in progress on the target.
+func (r *Runner) CopyPending() bool {
+	return r.tracker.CopyPending()
+}
+
+// PolicySHAMismatched reports whether the target holds rows from a previous masking policy SHA.
+func (r *Runner) PolicySHAMismatched() bool {
+	return r.tracker.PolicySHAMismatched()
+}
+
+// RecordAlert appends an operational alert once to the underlying status tracker.
+func (r *Runner) RecordAlert(alert string) {
+	r.tracker.RecordAlert(alert)
+}
+
+// EndedOnHold reports whether supervision last exited specifically due to ErrSnapshotPromotionHeld
+// and has not been explicitly stopped since.
+func (r *Runner) EndedOnHold() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.endedOnHold && !r.stopped
+}
+
+// ResumeConfig returns a copy of the last started ConsumerConfig prepared for resuming from a hold
+// (with ForceResync=false and StartLSN="") if the runner ended on ErrSnapshotPromotionHeld.
+func (r *Runner) ResumeConfig() (ConsumerConfig, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if !r.endedOnHold || r.stopped || r.lastCfg == nil {
+		return ConsumerConfig{}, false
+	}
+
+	cp := *r.lastCfg
+	cp.ForceResync = false
+	cp.StartLSN = ""
+
+	return cp, true
 }
 
 // Active reports whether a started pipeline is still supervised: not yet ended by Stop, a permanent
@@ -420,25 +488,76 @@ func (r *Runner) fail(err error) {
 	}
 }
 
-// ApproveColumn explicitly approves a held column and persists the updated state. It returns
-// ErrConsumerNotPrepared only while supervision runs: a consumer that is no longer supervised never
-// loads the masking state of its target.
+// HoldYAMLDiffs returns the GitOps YAML diff snippets for all currently held columns.
+func (r *Runner) HoldYAMLDiffs() []string {
+	return r.tracker.HoldYAMLDiffs()
+}
+
+// ApproveColumn explicitly approves a held column for pass-through and persists the updated state.
+// It returns ErrConsumerNotPrepared only while supervision runs: a consumer that is no longer
+// supervised never loads the masking state of its target.
 func (r *Runner) ApproveColumn(ctx context.Context, table, column string) (models.CDCStatus, error) {
+	return r.ApproveColumnWithOptions(ctx, table, column, ApproveColumnOptions{AllowUnmasked: true}, false)
+}
+
+// ApproveColumnWithOptions approves a held column with an explicit masking rule or explicit
+// unmasked pass-through, persists the updated state, and when resume is true automatically
+// restarts supervision if approving released the hold on a stopped/held runner.
+func (r *Runner) ApproveColumnWithOptions(
+	ctx context.Context,
+	table, column string,
+	opts ApproveColumnOptions,
+	resume bool,
+) (models.CDCStatus, error) {
 	r.mu.Lock()
 	worker := r.worker
 	supervising := r.supervisingLocked()
+	canResumeFromHold := r.endedOnHold && !r.stopped
+
+	var resumeCfg *ConsumerConfig
+
+	if r.lastCfg != nil {
+		cp := *r.lastCfg
+		resumeCfg = &cp
+	}
+
 	r.mu.Unlock()
 
 	if worker == nil {
 		return models.CDCStatus{}, fmt.Errorf("no CDC consumer has been started")
 	}
 
-	err := worker.ApproveColumn(ctx, table, column)
+	var err error
+	if approver, ok := worker.(columnRuleApprover); ok {
+		err = approver.ApproveColumnWithOptions(ctx, table, column, opts)
+	} else {
+		err = worker.ApproveColumn(ctx, table, column)
+	}
+
 	if errors.Is(err, ErrConsumerNotPrepared) && !supervising {
 		err = errors.New("no active CDC pipeline to approve column on")
 	}
 
-	return r.Status(), err
+	if err != nil {
+		return r.Status(), err
+	}
+
+	st := r.Status()
+	if resume && canResumeFromHold && !st.HeldPromotion && !r.Active() && resumeCfg != nil {
+		resumeCfg.ForceResync = false
+		resumeCfg.StartLSN = ""
+
+		resumed, startErr := r.Start(*resumeCfg)
+		if startErr == nil {
+			return resumed, nil
+		}
+
+		if !errors.Is(startErr, ErrConsumerAlreadyRunning) {
+			return st, fmt.Errorf("column approved, but automatic CDC resume failed: %w", startErr)
+		}
+	}
+
+	return st, nil
 }
 
 // Status returns live CDC status from the active Consumer if present, otherwise from StatusTracker.

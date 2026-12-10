@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,7 +46,7 @@ func (c *Consumer) applyLogicalMessage(
 
 func (c *Consumer) syncSchemaDeltaToTarget(ctx context.Context, tx pgx.Tx) error {
 	c.sourceCtrlMu.Lock()
-	currSchema, err := IntrospectSchema(ctx, c.sourceCtrlConn)
+	currSchema, currExtras, err := IntrospectSchemaWithExtras(ctx, c.sourceCtrlConn)
 
 	if err == nil {
 		c.checkReplicaIdentity(ctx, c.sourceCtrlConn)
@@ -57,7 +58,7 @@ func (c *Consumer) syncSchemaDeltaToTarget(ctx context.Context, tx pgx.Tx) error
 		return fmt.Errorf("refresh source schema after DDL: %w", err)
 	}
 
-	return c.applySchemaDelta(ctx, tx, currSchema)
+	return c.applySchemaDeltaWithExtras(ctx, tx, currSchema, currExtras)
 }
 
 // applySchemaDelta applies to the target the DDL that took the source from the schema the
@@ -65,14 +66,23 @@ func (c *Consumer) syncSchemaDeltaToTarget(ctx context.Context, tx pgx.Tx) error
 // diff, so they always match something the source had, and an object that exists only on the
 // target is never touched.
 func (c *Consumer) applySchemaDelta(ctx context.Context, tx pgx.Tx, currSchema *models.DatabaseSchema) error {
-	c.indexSchema(currSchema)
+	return c.applySchemaDeltaWithExtras(ctx, tx, currSchema, nil)
+}
+
+func (c *Consumer) applySchemaDeltaWithExtras(
+	ctx context.Context,
+	tx pgx.Tx,
+	currSchema *models.DatabaseSchema,
+	currExtras *SchemaExtras,
+) error {
+	c.indexSchemaWithExtras(currSchema, currExtras)
 
 	// renames come first, so what follows compares the new names with the new names.
 	if err := c.followRenames(ctx, tx, currSchema); err != nil {
 		return err
 	}
 
-	diff, drifts, err := c.pipeline.HandleSchemaSnapshot(currSchema)
+	diff, drifts, err := c.pipeline.HandleSchemaSnapshotWithExtras(currSchema, currExtras)
 	if err != nil {
 		return err
 	}
@@ -100,8 +110,20 @@ func (c *Consumer) applySchemaDelta(ctx context.Context, tx pgx.Tx, currSchema *
 		return err
 	}
 
-	// keys come last: they can name columns added just now.
+	if err := c.applyPartitionChanges(ctx, tx, diff.Changes); err != nil {
+		return err
+	}
+
+	// keys come before foreign keys and after new columns so constraints can reference both.
 	if err := c.applyKeyChanges(ctx, tx, diff.Changes, true); err != nil {
+		return err
+	}
+
+	if err := c.applyDeferredChecks(ctx, tx, addedTables); err != nil {
+		return err
+	}
+
+	if err := c.applyForeignKeys(ctx, tx, addedTables); err != nil {
 		return err
 	}
 
@@ -132,7 +154,7 @@ func (c *Consumer) reconcileTargetSchema(
 	tx pgx.Tx,
 	targetSchema, sourceSchema *models.DatabaseSchema,
 ) (map[string]bool, error) {
-	diff := CatalogDiffFallback(targetSchema, sourceSchema)
+	diff := CatalogDiffFallbackWithExtras(targetSchema, sourceSchema, nil, c.getSchemaExtras())
 
 	for _, ch := range diff.Changes {
 		alert := c.resumeDifferenceAlert(ch)
@@ -162,12 +184,20 @@ func (c *Consumer) reconcileTargetSchema(
 		return nil, err
 	}
 
-	// inside the copy transaction keys are added once the copy has written the rows.
+	// inside the copy transaction keys and foreign keys are added once the copy has written the rows.
 	if tx != nil {
 		return addedTables, c.forgetTargetMetadata(ctx, tx)
 	}
 
 	if err := c.applyKeyChanges(ctx, nil, diff.Changes, false); err != nil {
+		return nil, err
+	}
+
+	if err := c.applyDeferredChecks(ctx, nil, addedTables); err != nil {
+		return nil, err
+	}
+
+	if err := c.applyForeignKeys(ctx, nil, addedTables); err != nil {
 		return nil, err
 	}
 
@@ -262,7 +292,26 @@ func (c *Consumer) applyCreateTables(ctx context.Context, tx pgx.Tx, changes []D
 			}
 		}
 
-		stmt := buildCreateTableSQL(tbl, c.engine.DroppedColumns(ch.Table))
+		droppedCols := c.targetDroppedColumns(ch.Table, tbl)
+		skipCheckCols, nullifyCols := c.targetCreateTableMaskingHints(ch.Table, tbl)
+		defaults := make(map[string]string)
+
+		for _, col := range tbl.Columns {
+			key := strings.ToLower(strings.TrimSpace(col.Name))
+			if !droppedCols[key] && !nullifyCols[key] && !col.Generated {
+				defaults[key], _ = c.replayDefault(ch.Table, col.Name, c.columnDefault(ch.Table, col.Name))
+			}
+		}
+
+		for _, chk := range tbl.CheckConstraints {
+			if chk.Unsafe && !checkConstraintSkipped(chk, droppedCols) && !checkConstraintSkipped(chk, skipCheckCols) {
+				c.recordWarning(fmt.Sprintf("skipped CHECK %s on %s: expression depends on objects or behavior not replayed by logical CDC",
+					chk.Name, ch.Table))
+			}
+		}
+
+		stmt := buildCreateTableSQLForTarget(tbl, droppedCols, defaults, skipCheckCols, nullifyCols)
+
 		if err := c.execTarget(ctx, tx, stmt); err != nil {
 			return nil, targetDDLError(err, "apply create table", ch.Table)
 		}
@@ -270,21 +319,105 @@ func (c *Consumer) applyCreateTables(ctx context.Context, tx pgx.Tx, changes []D
 		if err := c.createKeyIndexes(ctx, tx, tbl); err != nil {
 			return nil, err
 		}
+
+		if err := c.createSecondaryIndexes(ctx, tx, tbl); err != nil {
+			return nil, err
+		}
 	}
 
 	return addedTables, nil
 }
 
-// applyNonAdditiveChange applies an in-stream drop_table, drop_column or alter_column_type change.
+// replayDefault filters catalog expressions that depend on source-only objects or
+// mutable functions. Empty expressions represent DROP DEFAULT in the ALTER path.
+func (c *Consumer) replayDefault(table, column, expr string) (string, bool) {
+	if strings.TrimSpace(expr) == "" {
+		return "", true
+	}
+
+	extras := c.getSchemaExtras()
+
+	key := strings.ToLower(strings.TrimSpace(column))
+	if extras == nil || !extras.UnsafeDefaults[table][key] {
+		return expr, true
+	}
+
+	c.recordWarning(fmt.Sprintf("skipped DEFAULT on %s.%s: expression depends on objects or behavior not replayed by logical CDC",
+		table, column))
+
+	return "", false
+}
+
+// applyDeferredChecks installs NOT VALID checks once the initial copy is complete.
+// Until then, PostgreSQL would enforce them on COPY, including rows that existed
+// before the constraint was added to the source.
+func (c *Consumer) applyDeferredChecks(ctx context.Context, tx pgx.Tx, tables map[string]bool) error {
+	names := make([]string, 0, len(tables))
+	for qn := range tables {
+		names = append(names, qn)
+	}
+
+	slices.Sort(names)
+
+	exec := c.targetExec(tx)
+
+	for _, qn := range names {
+		tbl, ok := c.getTableSchema(qn)
+		if !ok {
+			continue
+		}
+
+		table := quoteQualifiedTable(tbl.Schema, tbl.Name)
+		for _, chk := range c.deferredChecks(qn, tbl) {
+			exists, err := constraintExists(ctx, exec, table, chk.Name)
+			if err != nil {
+				return fmt.Errorf("look up CHECK %s on target %s: %w", chk.Name, qn, err)
+			}
+
+			if exists {
+				continue
+			}
+
+			stmt := fmt.Sprintf("alter table %s add %s", table, formatCheckConstraintClause(chk))
+			if err := c.execTarget(ctx, tx, stmt); err != nil {
+				return fmt.Errorf("apply CHECK %s on target %s: %w", chk.Name, qn, err)
+			}
+		}
+	}
+
+	return nil
+}
+
+func (c *Consumer) deferredChecks(qn string, tbl models.TableSchema) []models.CheckConstraint {
+	var checks []models.CheckConstraint
+
+	dropped := c.targetDroppedColumns(qn, tbl)
+	skip, _ := c.targetCreateTableMaskingHints(qn, tbl)
+
+	for _, chk := range tbl.CheckConstraints {
+		if chk.NotValid && !chk.Unsafe && !checkConstraintSkipped(chk, dropped) && !checkConstraintSkipped(chk, skip) {
+			checks = append(checks, chk)
+		}
+	}
+
+	return checks
+}
+
+// applyNonAdditiveChange applies an in-stream drop_table, drop_column, alter_column_type,
+// alter_column_nullability, or alter_column_default change.
 func (c *Consumer) applyNonAdditiveChange(ctx context.Context, tx pgx.Tx, ch DDLChange) error {
 	if c.engine.IsTableExcluded(ch.Table) {
 		return nil
 	}
 
 	schemaName, tableName := originalSchemaTable(ch.OriginalSchema, ch.OriginalTable, ch.Table)
-	columnSkipped := c.engine.IsColumnDropped(ch.Table, ch.Column) || c.isPartitionTable(ch.Table)
+	rule, _ := c.targetMaskingRule(ch.Table, ch.Column)
+	columnSkipped := rule.Transform == models.TransformDropColumn || c.isPartitionTable(ch.Table)
 
 	switch {
+	case ch.Kind == ddlKindCheckConstraintChanged:
+		c.recordWarning(fmt.Sprintf("CHECK %s on %s changed on the source; target constraint left unchanged", ch.Column, ch.Table))
+
 	case ch.Kind == ddlKindDropTable:
 		if err := c.execTarget(ctx, tx, buildDropTableSQL(schemaName, tableName)); err != nil {
 			return fmt.Errorf("apply drop table on target %s: %w", ch.Table, err)
@@ -299,6 +432,73 @@ func (c *Consumer) applyNonAdditiveChange(ctx context.Context, tx pgx.Tx, ch DDL
 		stmt := buildAlterColumnTypeSQL(schemaName, tableName, ch.Column, ch.ColumnDataType)
 		if err := c.execTarget(ctx, tx, stmt); err != nil {
 			return targetDDLError(err, "apply alter column type "+ch.Column, ch.Table)
+		}
+
+	case ch.Kind == ddlKindAlterColumnNull && !columnSkipped && ch.Nullable != nil:
+		if !*ch.Nullable {
+			if rule, ok := c.targetMaskingRule(ch.Table, ch.Column); ok && rule.Transform == models.TransformNullify {
+				return nil
+			}
+		}
+
+		stmt := buildAlterColumnNullSQL(schemaName, tableName, ch.Column, *ch.Nullable)
+		if err := c.execTarget(ctx, tx, stmt); err != nil {
+			return targetDDLError(err, "apply alter column nullability "+ch.Column, ch.Table)
+		}
+
+	case ch.Kind == ddlKindAlterColumnDefault && !columnSkipped:
+		defaultExpr := ch.DefaultExpr
+		if rule, ok := c.targetMaskingRule(ch.Table, ch.Column); ok && rule.Transform == models.TransformNullify {
+			defaultExpr = ""
+		}
+
+		defaultExpr, safe := c.replayDefault(ch.Table, ch.Column, defaultExpr)
+		if !safe {
+			return nil
+		}
+
+		stmt := buildAlterColumnDefaultSQL(schemaName, tableName, ch.Column, defaultExpr)
+		if err := c.execTarget(ctx, tx, stmt); err != nil {
+			return fmt.Errorf("apply DEFAULT for %s.%s on target: %w", ch.Table, ch.Column, err)
+		}
+	}
+
+	return nil
+}
+
+// applyPartitionChanges applies partition DETACH/ATTACH changes detected by catalog diff.
+// Detaches run before attaches so a partition moved between parents detaches cleanly first.
+func (c *Consumer) applyPartitionChanges(ctx context.Context, tx pgx.Tx, changes []DDLChange) error {
+	for _, kind := range []string{ddlKindDetachPartition, ddlKindAttachPartition} {
+		for _, ch := range changes {
+			if ch.Kind != kind || c.engine.IsTableExcluded(ch.Table) {
+				continue
+			}
+
+			parentQN := models.NormalizeTableName(ch.ParentSchema, ch.ParentTable)
+			if c.engine.IsTableExcluded(parentQN) {
+				continue
+			}
+
+			childSchema, childTable := originalSchemaTable(ch.OriginalSchema, ch.OriginalTable, ch.Table)
+
+			var stmt string
+
+			if kind == ddlKindDetachPartition {
+				stmt = buildDetachPartitionSQL(ch.ParentSchema, ch.ParentTable, childSchema, childTable)
+			}
+
+			if kind == ddlKindAttachPartition {
+				if strings.TrimSpace(ch.PartitionBound) == "" {
+					continue
+				}
+
+				stmt = buildAttachPartitionSQL(ch.ParentSchema, ch.ParentTable, childSchema, childTable, ch.PartitionBound)
+			}
+
+			if err := c.execTarget(ctx, tx, stmt); err != nil {
+				return targetDDLError(err, "apply "+kind, ch.Table)
+			}
 		}
 	}
 
@@ -318,12 +518,26 @@ func (c *Consumer) applyAddColumns(
 			continue
 		}
 
-		if c.engine.IsTableExcluded(nc.Table) || c.engine.IsColumnDropped(nc.Table, nc.Column.Name) {
+		rule, _ := c.targetMaskingRule(nc.Table, nc.Column.Name)
+		if c.engine.IsTableExcluded(nc.Table) || rule.Transform == models.TransformDropColumn {
 			continue
 		}
 
+		defaultExpr := nc.DefaultExpr
+		if defaultExpr == "" {
+			defaultExpr = c.columnDefault(nc.Table, nc.Column.Name)
+		}
+
 		schemaName, tableName := originalSchemaTable(nc.OriginalSchema, nc.OriginalTable, nc.Table)
-		stmt := buildAddColumnSQL(schemaName, tableName, nc.Column)
+
+		column := nc.Column
+		if rule, ok := c.targetMaskingRule(nc.Table, column.Name); ok && rule.Transform == models.TransformNullify {
+			column.Nullable = true
+			defaultExpr = ""
+		}
+
+		defaultExpr, _ = c.replayDefault(nc.Table, column.Name, defaultExpr)
+		stmt := buildAddColumnSQLWithDefault(schemaName, tableName, column, defaultExpr)
 
 		if err := c.execTarget(ctx, tx, stmt); err != nil {
 			return targetDDLError(err, "apply add column "+nc.Column.Name, nc.Table)

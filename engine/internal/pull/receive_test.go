@@ -116,6 +116,7 @@ func TestReceiveStream(t *testing.T) {
 		DLEProperties: map[string]string{
 			"dle:message":            "agent-processed-50gb",
 			"dle:parent":             "evil_pool/foreign@snap_0",
+			"dle:masked_only":        "true",
 			"dle:masking_policy_sha": testReceivePolicySHA,
 		},
 	}
@@ -134,7 +135,12 @@ func TestReceiveStream(t *testing.T) {
 		assert.True(t, res.Compatible)
 		assert.Equal(t, "agent-work", res.Branch)
 		assert.Equal(t, "cloud_pool/dataset_1", res.Dataset)
-		assert.Empty(t, stub.calls)
+
+		for _, c := range stub.calls {
+			require.GreaterOrEqual(t, len(c), 2)
+			assert.Equal(t, "zfs", c[0])
+			assert.Contains(t, []string{"list", "get"}, c[1], "dry run may only invoke read-only zfs list/get, got: %v", c)
+		}
 	})
 
 	t.Run("streams body directly into zfs receive -s -u and applies sanitized dle properties", func(t *testing.T) {
@@ -153,8 +159,10 @@ func TestReceiveStream(t *testing.T) {
 					receivedBytes = data
 					return &runners.StreamResult{BytesIn: int64(len(data))}, err
 				}
-				if isZFSGet(args, "dle:branch") {
-					_, _ = io.WriteString(opts.Stdout, zfsGetRow("cloud_pool/dataset_1@agent_00", "dle:branch", "agent-work"))
+				if isZFSGet(args, "dle:branch,dle:received") {
+					_, _ = io.WriteString(opts.Stdout,
+						zfsGetRow("cloud_pool/dataset_1@agent_00", "dle:branch", "agent-work")+
+							zfsGetRow("cloud_pool/dataset_1@agent_00", "dle:received", "true"))
 					return &runners.StreamResult{}, nil
 				}
 				if len(args) >= 3 && args[0] == "set" {
@@ -193,12 +201,22 @@ func TestReceiveStream(t *testing.T) {
 		assert.Contains(t, recvCall, "mountpoint")
 		assert.Equal(t, "cloud_pool/dataset_1", recvCall[len(recvCall)-1])
 
-		// Foreign dle:parent must NOT be copied, while dle:message and dle:branch are applied.
+		// foreign dle:parent and sender masking provenance keys must not be applied via zfs set.
 		joinedSets := strings.Join(setCalls, "\n")
 		assert.Contains(t, joinedSets, "dle:message=agent-processed-50gb")
 		assert.Contains(t, joinedSets, "dle:branch=agent-work")
 		assert.NotContains(t, joinedSets, "evil_pool/foreign")
+		assert.NotContains(t, joinedSets, "dle:masked_only")
+		assert.NotContains(t, joinedSets, "dle:masking_policy_sha")
 		assert.Equal(t, []string{"cloud_pool/dataset_1@agent_01"}, snaps.received)
+
+		for _, call := range stub.calls {
+			if len(call) >= 2 && call[0] == "zfs" && call[1] == "set" {
+				joined := strings.Join(call, " ")
+				assert.NotContains(t, joined, "dle:masked_only")
+				assert.NotContains(t, joined, "dle:masking_policy_sha")
+			}
+		}
 	})
 
 	t.Run("marks every snapshot the stream added as received", func(t *testing.T) {
@@ -472,13 +490,15 @@ func TestReceiveStream(t *testing.T) {
 		})
 		require.NoError(t, err)
 
+		token := "-"
 		stub := &stubReceiveRunner{
 			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 				if len(args) >= 1 && args[0] == "receive" {
+					token = resumableTok
 					return &runners.StreamResult{BytesIn: 128}, errors.New("connection reset")
 				}
 				if isZFSGet(args, "receive_resume_token") {
-					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", resumableTok))
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow(zfsTarget(args), "receive_resume_token", token))
 					return &runners.StreamResult{}, nil
 				}
 				return &runners.StreamResult{}, nil
@@ -723,13 +743,17 @@ func TestReceiveLock(t *testing.T) {
 	resumeToken, err := EncodeResumeToken(ResumeTokenInfo{ToName: "cloud_pool/dataset_1@snap_20261126_02", ToGUID: "9002"})
 	require.NoError(t, err)
 
-	receiveWith := func(runner runners.StreamRunner, dataset string, dryRun bool, token string) error {
+	receiveBranch := func(runner runners.StreamRunner, dataset, branch string, dryRun bool, token string) error {
 		_, err := ReceiveStream(context.Background(), runner, strings.NewReader("STREAM"), ReceiveOptions{
-			Branch: "main", TargetDataset: dataset, DryRun: dryRun, ResumeToken: token,
+			Branch: branch, TargetDataset: dataset, DryRun: dryRun, ResumeToken: token,
 			Manifest: baseCompatibleManifest(), ServerEnv: baseCompatibleEnv(),
 		})
 
 		return err
+	}
+
+	receiveWith := func(runner runners.StreamRunner, dataset string, dryRun bool, token string) error {
+		return receiveBranch(runner, dataset, "main", dryRun, token)
 	}
 
 	receiveInto := func(runner runners.StreamRunner, dataset string, dryRun bool) error {
@@ -810,7 +834,10 @@ func TestReceiveLock(t *testing.T) {
 			return &runners.StreamResult{}, nil
 		})}
 
-		require.NoError(t, receiveInto(childRunner, child, false), "a dataset below the target has a lock of its own")
+		assert.ErrorIs(t, receiveInto(childRunner, child, false), ErrReceiveInProgress,
+			"the same branch cannot be received into two datasets")
+		require.NoError(t, receiveBranch(childRunner, child, "other", false, ""),
+			"a different dataset can receive a different branch")
 		assert.Equal(t, []string{child + "@snap_20261126_02"}, childSnaps.received)
 
 		letGo()
@@ -868,4 +895,179 @@ func TestReceiveLock(t *testing.T) {
 			requireUnlocked(t, target)
 		})
 	}
+}
+
+func TestReceiveStream_LinksHistoryClearsPoolHeadsAndListsRemoteSnapshots(t *testing.T) {
+	serverEnv := LocalEnv{Arch: "arm64", PGMajor: 18, GlibcVersion: "2.39", CollationVersion: "2.39"}
+	manifest := models.SnapshotManifest{
+		GUID:             "502",
+		SnapshotName:     "laptop_pool/dataset_1@snap_02",
+		Branch:           "feature",
+		DataStateAt:      "20261209000000",
+		Arch:             "arm64",
+		PGMajor:          18,
+		GlibcVersion:     "2.39",
+		CollationVersion: "2.39",
+	}
+
+	t.Run("dry run returns existing remote snapshots on target dataset", func(t *testing.T) {
+		snaps := &fakeSnapshots{
+			rows: []LocalSnapshot{
+				{GUID: "501", Name: "cloud_pool/received@snap_01", Creation: 1700000100},
+				{GUID: "599", Name: "cloud_pool/received/child@snap_child", Creation: 1700000200},
+			},
+		}
+		stub := &stubReceiveRunner{handler: snaps.wrap(func(_ context.Context, _ string, _ []string, _ runners.StreamOptions) (*runners.StreamResult, error) {
+			return &runners.StreamResult{}, nil
+		})}
+
+		res, err := ReceiveStream(context.Background(), stub, nil, ReceiveOptions{
+			Branch:        "feature",
+			TargetDataset: "cloud_pool/received",
+			DryRun:        true,
+			Manifest:      manifest,
+			ServerEnv:     serverEnv,
+		})
+		require.NoError(t, err)
+		require.Len(t, res.RemoteSnapshots, 1)
+		assert.Equal(t, "501", res.RemoteSnapshots[0].GUID)
+		assert.Equal(t, "cloud_pool/received@snap_01", res.RemoteSnapshots[0].SnapshotName)
+	})
+
+	t.Run("refuses receive when an unreceived local snapshot owns the target branch name", func(t *testing.T) {
+		var sawReceive, sawSet bool
+
+		snaps := &fakeSnapshots{
+			rows: []LocalSnapshot{
+				{GUID: "500", Name: "cloud_pool/dataset_1@local_main"},
+			},
+			arriving: [][]LocalSnapshot{{{GUID: "502", Name: "cloud_pool/received@snap_02"}}},
+		}
+
+		stub := &stubReceiveRunner{
+			handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				switch {
+				case len(args) >= 1 && args[0] == "receive":
+					sawReceive = true
+				case len(args) >= 1 && args[0] == "set":
+					sawSet = true
+				case isZFSGet(args, "dle:branch,dle:received"):
+					// Local snapshot owns "feature" without dle:received=true.
+					_, _ = io.WriteString(opts.Stdout,
+						zfsGetRow("cloud_pool/dataset_1@local_main", "dle:branch", "main,feature")+
+							zfsGetRow("cloud_pool/dataset_1@local_main", "dle:received", "-"))
+					return &runners.StreamResult{}, nil
+				}
+
+				return &runners.StreamResult{}, nil
+			}),
+		}
+
+		_, err := ReceiveStream(context.Background(), stub, strings.NewReader("PAYLOAD"), ReceiveOptions{
+			Branch:        "feature",
+			TargetDataset: "cloud_pool/received",
+			Manifest:      manifest,
+			ServerEnv:     serverEnv,
+		})
+		require.ErrorIs(t, err, ErrBranchOwnedLocally)
+		assert.False(t, sawReceive, "must refuse before starting zfs receive")
+		assert.False(t, sawSet, "must never mutate local branch properties")
+	})
+
+	t.Run("refuses to establish another head for a received branch in a second dataset", func(t *testing.T) {
+		stub := &stubReceiveRunner{
+			handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				if isZFSGet(args, "dle:branch,dle:received") {
+					_, _ = io.WriteString(opts.Stdout,
+						zfsGetRow("cloud_pool/received@existing", "dle:branch", "feature")+
+							zfsGetRow("cloud_pool/received@existing", "dle:received", "true"))
+				}
+
+				return &runners.StreamResult{}, nil
+			},
+		}
+
+		_, err := ReceiveStream(context.Background(), stub, nil, ReceiveOptions{
+			Branch:        "feature",
+			TargetDataset: "cloud_pool/another_target",
+			Manifest:      manifest,
+			ServerEnv:     serverEnv,
+			DryRun:        true,
+		})
+		require.ErrorIs(t, err, ErrBranchOwnedLocally)
+	})
+
+	t.Run("push receive links parent/child, clears only received heads inside targetDataset, and reads heads after stream", func(t *testing.T) {
+		var (
+			setCalls     []string
+			streamDone   bool
+			clearQueries []string
+		)
+
+		snaps := &fakeSnapshots{
+			rows: []LocalSnapshot{
+				{GUID: "501", Name: "cloud_pool/received@snap_01"},
+				{GUID: "500", Name: "cloud_pool/other_received@other_snap"},
+			},
+			arriving: [][]LocalSnapshot{{{GUID: "502", Name: "cloud_pool/received@snap_02"}}},
+		}
+
+		stub := &stubReceiveRunner{
+			handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+				switch {
+				case len(args) >= 1 && args[0] == "receive":
+					data, err := io.ReadAll(opts.Stdin)
+					streamDone = true
+					return &runners.StreamResult{BytesIn: int64(len(data))}, err
+				case isZFSGet(args, "dle:branch,dle:received"):
+					target := zfsTarget(args)
+					if streamDone {
+						clearQueries = append(clearQueries, target)
+					}
+
+					// Before stream finishes, pretend cloud_pool/received@deleted_during_stream existed;
+					// after stream finishes it was concurrently deleted, leaving only snap_01 + other_received.
+					rows := zfsGetRow("cloud_pool/received@snap_01", "dle:branch", "feature") +
+						zfsGetRow("cloud_pool/received@snap_01", "dle:received", "true") +
+						zfsGetRow("cloud_pool/other_received@other_snap", "dle:branch", "main,feature") +
+						zfsGetRow("cloud_pool/other_received@other_snap", "dle:received", "true")
+					if !streamDone {
+						rows += zfsGetRow("cloud_pool/received@deleted_during_stream", "dle:branch", "feature") +
+							zfsGetRow("cloud_pool/received@deleted_during_stream", "dle:received", "true")
+					}
+
+					_, _ = io.WriteString(opts.Stdout, rows)
+					return &runners.StreamResult{}, nil
+				case isZFSGet(args, "dle:child"):
+					_, _ = io.WriteString(opts.Stdout, zfsGetRow("cloud_pool/received@snap_01", "dle:child", "-"))
+					return &runners.StreamResult{}, nil
+				case len(args) >= 3 && args[0] == "set":
+					setCalls = append(setCalls, args[1]+" "+args[2])
+				}
+
+				return &runners.StreamResult{}, nil
+			}),
+		}
+
+		res, err := ReceiveStream(context.Background(), stub, strings.NewReader("PAYLOAD"), ReceiveOptions{
+			Branch:        "feature",
+			TargetDataset: "cloud_pool/received",
+			Manifest:      manifest,
+			ServerEnv:     serverEnv,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "cloud_pool/received@snap_02", res.Snapshot)
+
+		assert.Contains(t, setCalls, "dle:parent=cloud_pool/received@snap_01 cloud_pool/received@snap_02")
+		assert.Contains(t, setCalls, "dle:child=cloud_pool/received@snap_02 cloud_pool/received@snap_01")
+		assert.Contains(t, setCalls, "dle:branch=- cloud_pool/received@snap_01")
+		assert.NotContains(t, strings.Join(setCalls, "\n"), "cloud_pool/other_received@other_snap",
+			"must never clear branch heads outside targetDataset")
+		assert.NotContains(t, strings.Join(setCalls, "\n"), "deleted_during_stream",
+			"must read fresh branch heads right before clearing so concurrently deleted heads are not touched")
+		require.NotEmpty(t, clearQueries)
+		for _, qTarget := range clearQueries {
+			assert.Equal(t, "cloud_pool/received", qTarget, "post-stream branch head queries must stay scoped to targetDataset")
+		}
+	})
 }

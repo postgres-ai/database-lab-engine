@@ -5,8 +5,10 @@
 package srv
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,14 +17,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/governance"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/logicalcdc"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/masking"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval"
 	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi/types"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
@@ -258,12 +263,14 @@ func TestDeclarativeLogicalCDCConfig(t *testing.T) {
 }
 
 func TestCDCCheckEndpoint(t *testing.T) {
+	pm := newTestPoolManager(t, "pool_check")
 	pl, err := platform.New(context.Background(), platform.Config{}, "test-instance")
 	require.NoError(t, err)
 
 	s := &Server{
 		Config:   &srvCfg.Config{VerificationToken: "admin-secret"},
 		Platform: pl,
+		pm:       pm,
 	}
 	router := s.newRouter()
 
@@ -275,6 +282,7 @@ func TestCDCCheckEndpoint(t *testing.T) {
 
 	// valid request shape returns HTTP 200 with structured PreflightReport (ok=false for closed port).
 	body := `{
+		"pool": "pool_check",
 		"source_dsn": "postgres://postgres:srcpass@127.0.0.1:1/appdb?sslmode=disable",
 		"target_dsn": "postgres://postgres:dstpass@127.0.0.1:1/appdb?sslmode=disable",
 		"masking_salt": "check-salt",
@@ -292,4 +300,316 @@ func TestCDCCheckEndpoint(t *testing.T) {
 	assert.NotEmpty(t, report.Checks)
 	assert.NotContains(t, rec.Body.String(), "srcpass")
 	assert.NotContains(t, rec.Body.String(), "dstpass")
+}
+
+func TestCDCStatusSurfacesHoldYAMLDiffsAndApproveValidatesRule(t *testing.T) {
+	const (
+		adminToken    = "admin-secret"
+		personalToken = "dev-personal-token"
+	)
+
+	s := &Server{Config: &srvCfg.Config{VerificationToken: adminToken}}
+	router := mux.NewRouter()
+	authMW := mw.NewAuth(
+		func() string { return adminToken },
+		stubPersonalTokenVerifier{validToken: personalToken, email: "dev@example.com"},
+	)
+	s.registerMaskingRoutes(router, authMW)
+
+	pipe := newFailClosedPipeline(t)
+	s.AttachCDCPipeline(pipe)
+	holdSSNColumn(pipe)
+
+	// Admin GET /cdc/status surfaces hold_yaml_diffs.
+	reqAdmin := httptest.NewRequest(http.MethodGet, "/cdc/status", nil)
+	reqAdmin.Header.Set(mw.VerificationTokenHeader, adminToken)
+	rrAdmin := httptest.NewRecorder()
+	router.ServeHTTP(rrAdmin, reqAdmin)
+	require.Equal(t, http.StatusOK, rrAdmin.Code)
+
+	var adminResp cdcStatusResponse
+	require.NoError(t, json.Unmarshal(rrAdmin.Body.Bytes(), &adminResp))
+	assert.True(t, adminResp.HeldPromotion)
+	require.Len(t, adminResp.HoldYAMLDiffs, 1)
+	assert.Contains(t, adminResp.HoldYAMLDiffs[0], "column: ssn")
+
+	// Non-admin personal token hides hold_yaml_diffs.
+	reqDev := httptest.NewRequest(http.MethodGet, "/cdc/status", nil)
+	reqDev.Header.Set(mw.VerificationTokenHeader, personalToken)
+	rrDev := httptest.NewRecorder()
+	router.ServeHTTP(rrDev, reqDev)
+	require.Equal(t, http.StatusOK, rrDev.Code)
+	assert.NotContains(t, rrDev.Body.String(), "hold_yaml_diffs")
+
+	// Unknown approval rule returns 400.
+	reqBadRule := httptest.NewRequest(http.MethodPost, "/cdc/approve-column",
+		bytes.NewBufferString(`{"table":"public.users","column":"ssn","rule":"not_a_real_transform"}`))
+	reqBadRule.Header.Set(mw.VerificationTokenHeader, adminToken)
+	rrBadRule := httptest.NewRecorder()
+	router.ServeHTTP(rrBadRule, reqBadRule)
+	assert.Equal(t, http.StatusBadRequest, rrBadRule.Code)
+	assert.Contains(t, rrBadRule.Body.String(), "unsupported approval rule")
+}
+
+func TestPoolSnapshotDoesNotInheritCDCMaskingProvenance(t *testing.T) {
+	pipe := newFailClosedPipeline(t)
+	wantSHA := models.NormalizeMaskingPolicySHA(pipe.Status().Provenance.MaskingPolicySHA)
+	require.True(t, models.IsValidMaskingPolicySHA(wantSHA))
+
+	pm := newTestPoolManager(t, "pool_masked")
+
+	s := &Server{
+		pm:                   pm,
+		governancePolicyPath: filepath.Join(t.TempDir(), "governance_policy.json"),
+		cdcPool:              "pool_masked",
+	}
+	s.AttachCDCPipeline(pipe)
+
+	gov := s.getGovernance()
+
+	// cdc does not prove masking coverage for the whole pool snapshot.
+	gov.stampSnapshot(&models.Snapshot{ID: "pool_masked/branch/main@snap1", Pool: "pool_masked", Branch: "main"})
+	prov, ok := gov.stamper.Get(governance.KindSnapshot, "pool_masked/branch/main@snap1")
+	require.True(t, ok)
+	assert.False(t, prov.Masked)
+	assert.Empty(t, prov.MaskingPolicySHA)
+
+	// another pool also gets unmasked provenance.
+	gov.stampSnapshot(&models.Snapshot{ID: "pool_other/branch/main@snap2", Pool: "pool_other", Branch: "main"})
+	provOther, ok := gov.stamper.Get(governance.KindSnapshot, "pool_other/branch/main@snap2")
+	require.True(t, ok)
+	assert.False(t, provOther.Masked)
+	assert.Empty(t, provOther.MaskingPolicySHA)
+
+	// a clone snapshot from an unmasked parent clone inherits unmasked provenance.
+	unmaskedParent := &models.Snapshot{ID: "pool_masked@unmasked_parent", Pool: "pool_masked", Branch: "main"}
+	_, err := gov.stamper.Stamp(governance.KindSnapshot, unmaskedParent.ID, unmaskedParent.ID, models.Provenance{
+		SnapshotID: unmaskedParent.ID,
+		Masked:     false,
+	})
+	require.NoError(t, err)
+	unmaskedClone := &models.Clone{ID: "clone-unmasked", Branch: "main", Snapshot: unmaskedParent}
+	gov.stampClone(unmaskedClone)
+
+	cloneSnap := &models.Snapshot{ID: "pool_masked/branch/main/clone-unmasked/r0@snap_c1", Pool: "pool_masked", Branch: "main"}
+	gov.stampCloneSnapshot(cloneSnap, unmaskedClone)
+	provCloneSnap, ok := gov.stamper.Get(governance.KindSnapshot, cloneSnap.ID)
+	require.True(t, ok)
+	assert.False(t, provCloneSnap.Masked, "unmasked clone snapshot must stay unmasked")
+	assert.Empty(t, provCloneSnap.MaskingPolicySHA)
+
+	// a clone snapshot from an explicitly masked parent clone inherits masked provenance and policy sha.
+	maskedClone := &models.Clone{
+		ID:       "clone-masked",
+		Branch:   "main",
+		Snapshot: &models.Snapshot{ID: "pool_masked/branch/main@explicitly_masked", Pool: "pool_masked", Branch: "main"},
+	}
+	require.NoError(t, s.StampLocalMaskedSnapshot(maskedClone.Snapshot.ID, maskedClone.Branch, wantSHA))
+	gov.stampClone(maskedClone)
+
+	maskedCloneSnap := &models.Snapshot{ID: "pool_masked/branch/main/clone-masked/r0@snap_c2", Pool: "pool_masked", Branch: "main"}
+	gov.stampCloneSnapshot(maskedCloneSnap, maskedClone)
+	provMaskedCloneSnap, ok := gov.stamper.Get(governance.KindSnapshot, maskedCloneSnap.ID)
+	require.True(t, ok)
+	assert.True(t, provMaskedCloneSnap.Masked)
+	assert.Equal(t, wantSHA, provMaskedCloneSnap.MaskingPolicySHA)
+
+	// an empty cdc pool still stamps unmasked provenance.
+	s.cdcPool = ""
+	gov.stampSnapshot(&models.Snapshot{ID: "pool_masked/branch/main@snap_empty_pool", Pool: "pool_masked", Branch: "main"})
+	provEmptyPool, ok := gov.stamper.Get(governance.KindSnapshot, "pool_masked/branch/main@snap_empty_pool")
+	require.True(t, ok)
+	assert.False(t, provEmptyPool.Masked)
+	s.cdcPool = "pool_masked"
+
+	// active copy_pending holds snapshot promotion and keeps pool snapshots unmasked.
+	s.CDCTracker().SetCopyPending(true)
+	heldCopy, reasonsCopy := s.cdcPromotionGate("pool_masked")
+	assert.True(t, heldCopy)
+	assert.NotEmpty(t, reasonsCopy)
+	gov.stampSnapshot(&models.Snapshot{ID: "pool_masked/branch/main@snap_mid_copy", Pool: "pool_masked", Branch: "main"})
+	provMidCopy, ok := gov.stamper.Get(governance.KindSnapshot, "pool_masked/branch/main@snap_mid_copy")
+	require.True(t, ok)
+	assert.False(t, provMidCopy.Masked)
+	s.CDCTracker().SetCopyPending(false)
+
+	// active fail_closed hold keeps pool snapshots unmasked.
+	holdSSNColumn(pipe)
+	gov.stampSnapshot(&models.Snapshot{ID: "pool_masked/branch/main@snap3", Pool: "pool_masked", Branch: "main"})
+	provHeld, ok := gov.stamper.Get(governance.KindSnapshot, "pool_masked/branch/main@snap3")
+	require.True(t, ok)
+	assert.False(t, provHeld.Masked)
+	assert.Empty(t, provHeld.MaskingPolicySHA)
+
+	// explicit local masked stamping succeeds and rejects an incompatible policy sha.
+	require.NoError(t, s.StampLocalMaskedSnapshot("pool_masked/branch/main@local1", "main", wantSHA))
+	require.Error(t, s.StampLocalMaskedSnapshot("pool_masked/branch/main@local1", "main", strings.Repeat("b", 64)))
+}
+
+func TestReloadLogicalCDCSIGHUP(t *testing.T) {
+	t.Setenv("DBLAB_MASKING_SALT", "sighup-salt")
+
+	dir := t.TempDir()
+	maskPath := filepath.Join(dir, "masking.yml")
+	maskYAMLv1 := "version: \"1\"\nnew_column_policy: auto_obfuscate\nsalt_env: DBLAB_MASKING_SALT\nrules:\n  - table: public.users\n    column: email\n    transform: format_preserving_email\n"
+	require.NoError(t, os.WriteFile(maskPath, []byte(maskYAMLv1), 0o600))
+
+	pm := newTestPoolManager(t, compatPoolName)
+	s := &Server{pm: pm, cdcStatePath: filepath.Join(dir, "cdc.json")}
+	t.Cleanup(func() {
+		_, _ = s.CDCRunner().Stop(context.Background(), logicalcdc.TeardownOptions{})
+	})
+
+	// 1. Flipping enabled false -> true on SIGHUP starts the declarative runner.
+	cfg1 := srvCfg.LogicalCDC{
+		Enabled:           true,
+		SourceDSN:         "postgres://cdc@127.0.0.1:1/src?sslmode=disable",
+		TargetDSN:         "postgres://cdc@127.0.0.1:1/dst?sslmode=disable",
+		Pool:              compatPoolName,
+		SlotName:          "sighup_slot_v1",
+		MaskingConfigPath: maskPath,
+	}
+	s.ReloadLogicalCDC(context.Background(), cfg1)
+	assert.True(t, s.CDCRunner().Active())
+	assert.Equal(t, "sighup_slot_v1", s.CDCRunner().Status().SlotName)
+
+	// 2. Invalid reloaded config keeps the currently active runner running untouched.
+	cfgInvalid := cfg1
+	cfgInvalid.SourceDSN = "postgres://cdc:leaked@127.0.0.1:1/src"
+	s.ReloadLogicalCDC(context.Background(), cfgInvalid)
+	assert.True(t, s.CDCRunner().Active())
+	assert.Equal(t, "sighup_slot_v1", s.CDCRunner().Status().SlotName)
+
+	// With the policy loaded, a settings-only change restarts the runner.
+	maskCfg, err := masking.ParseConfigYAML([]byte(maskYAMLv1))
+	require.NoError(t, err)
+	engine, err := masking.NewEngine(maskCfg, "sighup-salt")
+	require.NoError(t, err)
+	pipeV1, err := logicalcdc.NewPipeline(maskCfg, engine, nil, nil, "")
+	require.NoError(t, err)
+	s.AttachCDCPipeline(pipeV1)
+
+	cfg2 := cfg1
+	cfg2.SlotName = "sighup_slot_v2"
+	s.ReloadLogicalCDC(context.Background(), cfg2)
+	assert.True(t, s.CDCRunner().Active())
+	assert.Equal(t, "sighup_slot_v2", s.CDCRunner().Status().SlotName)
+
+	// Once the restarted runner has loaded v1, a changed policy is refused.
+	s.AttachCDCPipeline(pipeV1)
+
+	maskYAMLv2 := "version: \"1\"\nnew_column_policy: auto_obfuscate\nsalt_env: DBLAB_MASKING_SALT\nrules:\n  - table: public.users\n    column: email\n    transform: redact\n"
+	require.NoError(t, os.WriteFile(maskPath, []byte(maskYAMLv2), 0o600))
+
+	cfgChangedPolicy := cfg2
+	cfgChangedPolicy.SlotName = "sighup_slot_v3"
+	s.ReloadLogicalCDC(context.Background(), cfgChangedPolicy)
+	assert.Equal(t, "sighup_slot_v2", s.CDCRunner().Status().SlotName, "silent restart must be refused on policy SHA mismatch")
+	assert.Contains(t, strings.Join(s.CDCRunner().Status().Alerts, "\n"), "masking policy SHA changed")
+
+	// 5. Flipping enabled true -> false on SIGHUP stops the declarative runner cleanly.
+	cfgDisabled := cfg2
+	cfgDisabled.Enabled = false
+	s.ReloadLogicalCDC(context.Background(), cfgDisabled)
+	assert.False(t, s.CDCRunner().Active())
+	assert.Equal(t, "stopped", s.CDCRunner().Status().State)
+}
+
+func TestApproveCDCColumn_RefusesUnheldColumn(t *testing.T) {
+	s, router, token := newCDCStateTestServer(t)
+	pipe := newFailClosedPipeline(t)
+	s.AttachCDCPipeline(pipe)
+
+	// Approving a column that is NOT held fails with 400.
+	req := httptest.NewRequest(http.MethodPost, "/cdc/approve-column",
+		strings.NewReader(`{"table":"public.users","column":"email","allow_unmasked":true}`))
+	req.Header.Set(mw.VerificationTokenHeader, token)
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
+}
+
+// heldWorker ends every run on a snapshot promotion hold.
+type heldWorker struct{}
+
+func (heldWorker) Prepare(context.Context) error { return nil }
+
+func (heldWorker) Run(context.Context) error { return logicalcdc.ErrSnapshotPromotionHeld }
+
+func (heldWorker) Status() models.CDCStatus { return models.CDCStatus{} }
+
+func (heldWorker) ApproveColumn(context.Context, string, string) error { return nil }
+
+func (heldWorker) Teardown(context.Context, logicalcdc.TeardownOptions) error { return nil }
+
+func TestApproveCDCColumn_ResumesOnlyARunnerThatEndedOnHold(t *testing.T) {
+	const approve = `{"table":"public.users","column":"ssn","allow_unmasked":true}`
+
+	cfg, err := cdcConsumerConfig(cdcStartRequest{
+		SourceDSN: "postgres://app@127.0.0.1:1/app?sslmode=disable", TargetDSN: "postgres://app@127.0.0.1:1/app?sslmode=disable",
+		MaskingSalt: "salt", MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "UNUSED"},
+	})
+	require.NoError(t, err)
+
+	cases := []struct {
+		name      string
+		body      string
+		stop      bool
+		resumeErr error
+		wantCode  int
+		wantStart int
+	}{
+		{name: "approve resumes the held runner on its pool", body: approve, wantCode: http.StatusOK, wantStart: 2},
+		{name: "an explicit stop blocks the resume", body: approve, stop: true, wantCode: http.StatusOK, wantStart: 1},
+		{name: "resume false does not restart", body: `{"table":"public.users","column":"ssn","allow_unmasked":true,"resume":false}`,
+			wantCode: http.StatusOK, wantStart: 1},
+		{name: "a failed resume answers 400", body: approve, resumeErr: errors.New("resume refused"), wantCode: http.StatusBadRequest, wantStart: 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, router, token := newCDCStateTestServer(t)
+			starts := 0
+			s.cdcRunner = logicalcdc.NewRunnerWithWorkers(s.CDCTracker(),
+				func(logicalcdc.ConsumerConfig, *logicalcdc.StatusTracker) (logicalcdc.Worker, error) {
+					starts++
+					if starts > 1 && tc.resumeErr != nil {
+						return nil, tc.resumeErr
+					}
+
+					return heldWorker{}, nil
+				})
+
+			_, err := s.startCDCRunner(cfg, compatPoolName)
+			require.NoError(t, err)
+			require.Eventually(t, s.CDCRunner().EndedOnHold, 5*time.Second, 10*time.Millisecond)
+
+			post := func(path, body string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+				req.Header.Set(mw.VerificationTokenHeader, token)
+				rr := httptest.NewRecorder()
+				router.ServeHTTP(rr, req)
+
+				return rr
+			}
+
+			if tc.stop {
+				require.Equal(t, http.StatusOK, post("/cdc/stop", "").Code)
+			}
+
+			rr := post("/cdc/approve-column", tc.body)
+			assert.Equal(t, tc.wantCode, rr.Code, rr.Body.String())
+			assert.Equal(t, tc.wantStart, starts)
+
+			s.cdcHoldMu.Lock()
+			pool := s.cdcPool
+			s.cdcHoldMu.Unlock()
+
+			if tc.stop {
+				return
+			}
+
+			assert.Equal(t, compatPoolName, pool)
+		})
+	}
 }

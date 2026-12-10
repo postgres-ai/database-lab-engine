@@ -217,12 +217,25 @@ func NewServer(cfg *srvCfg.Config, globalCfg *global.Config, engineProps *global
 // onCloneDestroyed runs once the cloning service has removed a clone, whatever removed it, and releases
 // what the engine keeps for that clone.
 func (s *Server) onCloneDestroyed(cloneID string) {
+	if s.Observer != nil {
+		s.Observer.RemoveObservingClone(cloneID)
+	}
+
 	s.getGovernance().onCloneDestroyed(cloneID)
 	s.cleanupSupabaseStackForClone(cloneID)
 	s.forgetJoeClone(cloneID)
 }
 
 func (s *Server) instanceStatus() *models.InstanceStatus {
+	return s.instanceStatusForContext(context.Background())
+}
+
+func (s *Server) instanceStatusForContext(ctx context.Context) *models.InstanceStatus {
+	cloningState := s.Cloning.GetCloningState()
+	visibleClones := filterAuthorizedClones(ctx, cloningState.Clones)
+	cloningState.Clones = visibleClones
+	cloningState.NumClones = uint64(len(visibleClones))
+
 	instanceStatus := &models.InstanceStatus{
 		Status: &models.Status{
 			Code:    models.StatusOK,
@@ -237,8 +250,8 @@ func (s *Server) instanceStatus() *models.InstanceStatus {
 			Telemetry:                 pointer.ToBool(s.Platform.IsTelemetryEnabled()),
 			DisableConfigModification: pointer.ToBool(s.configModificationDisabled()),
 		},
-		Pools:        s.provisioner.GetPoolEntryList(),
-		Cloning:      s.Cloning.GetCloningState(),
+		Pools:        s.filterAuthorizedPoolEntries(ctx, s.provisioner.GetPoolEntryList()),
+		Cloning:      cloningState,
 		Provisioner:  s.provisioner.ContainerOptions(),
 		CloneUpgrade: s.cloneUpgradeStatus(),
 		Retrieving: models.Retrieving{

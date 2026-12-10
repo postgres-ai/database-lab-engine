@@ -75,7 +75,6 @@ func ReceiveStream(
 		Branch:        branch,
 		Dataset:       targetDataset,
 		Resumed:       resumeToken != "",
-		ResumeToken:   resumeToken,
 		DryRun:        opts.DryRun,
 		Compatible:    compat.Compatible,
 		Compatibility: compat,
@@ -89,6 +88,16 @@ func ReceiveStream(
 		if err := checkPlannedResume(ctx, runner, targetDataset, resumeToken); err != nil {
 			return nil, err
 		}
+
+		if runner != nil {
+			if err := checkReceiveBranchOwnership(ctx, runner, targetDataset, branch); err != nil {
+				return nil, err
+			}
+
+			result.RemoteSnapshots = listTargetSnapshotEntries(ctx, runner, targetDataset)
+		}
+
+		result.ResumeToken = resumeToken
 
 		return result, nil
 	}
@@ -108,7 +117,7 @@ func ReceiveStream(
 
 	// the lock is held until the receive returns. The stream has no deadline of its own: a sender that stops
 	// without closing the connection keeps the target locked until the request ends or the engine restarts.
-	release, err := LockReceive(targetDataset, LockHolderPushReceive)
+	release, err := lockBranchReceive(targetDataset, branch, LockHolderPushReceive)
 	if err != nil {
 		return result, err
 	}
@@ -125,27 +134,35 @@ func ReceiveStream(
 		}
 	}
 
+	if err := checkReceiveBranchOwnership(ctx, runner, targetDataset, branch); err != nil {
+		return nil, err
+	}
+
 	if err := CompletePendingReceive(ctx, runner, targetDataset); err != nil {
 		return result, err
 	}
 
-	// When force is set for a fresh (non-resumed) stream, clear any stale partial receive state
-	// left by an unrelated interrupted stream before starting `zfs receive`.
-	if opts.Force && resumeToken == "" {
-		existingTok, tokErr := GetReceiveResumeToken(ctx, runner, targetDataset)
-		if tokErr != nil {
-			log.Warn(fmt.Sprintf("failed to inspect existing receive_resume_token on %s before forced receive: %v", targetDataset, tokErr))
+	// A fresh stream cannot resume an earlier receive. Only an explicit force request may clear it.
+	if resumeToken == "" {
+		existingToken, err := GetReceiveResumeToken(ctx, runner, targetDataset)
+		if err != nil {
+			return nil, err
 		}
 
-		if tokErr == nil && existingTok != "" {
+		if existingToken != "" {
+			if !opts.Force {
+				return nil, fmt.Errorf("%w on %s", ErrPartialReceiveExists, targetDataset)
+			}
+
 			if abortErr := AbortReceive(ctx, runner, targetDataset); abortErr != nil {
 				return result, abortErr
 			}
 		}
 	}
 
-	prevHeads, _ := ListLocalBranchHeads(ctx, runner, targetDataset)
-	prevBranchHead, prevBranchProps := FindBranchHead(prevHeads, branch)
+	if err := ensureParentDatasetExists(ctx, runner, targetDataset); err != nil {
+		return result, err
+	}
 
 	window, err := openReceiveWindow(ctx, runner, targetDataset)
 	if err != nil {
@@ -213,7 +230,18 @@ func ReceiveStream(
 			ErrResumeEndedBeforeHead, localSnap, targetDataset, manifestSnap)
 	}
 
-	props := SanitizeReceivedProperties(manifest.DLEProperties, branch, "", manifest.DataStateAt)
+	targetHeads, _ := listDatasetBranchHeads(ctx, runner, targetDataset)
+	prevBranchHead := findReceivedBranchHeadInDataset(targetHeads, targetDataset, branch)
+
+	prevLocalParent := ""
+	if prevBranchHead != "" && prevBranchHead != localSnap && SnapshotDataset(prevBranchHead) == targetDataset {
+		prevLocalParent = prevBranchHead
+	}
+
+	props := SanitizeReceivedProperties(manifest.DLEProperties, branch, prevLocalParent, manifest.DataStateAt)
+	// The sender cannot establish masking provenance for an inbound push.
+	delete(props, maskedOnlyPropKey)
+	delete(props, maskingPolicySHAPropKey)
 
 	applied, err := ApplyDLEProperties(ctx, runner, localSnap, props)
 	if err != nil {
@@ -222,11 +250,74 @@ func ReceiveStream(
 
 	result.PropertiesApplied = applied
 
-	if err := AdvanceBranchHead(ctx, runner, prevBranchHead, prevBranchProps, localSnap, branch); err != nil {
+	if prevLocalParent != "" {
+		if err := LinkLocalChild(ctx, runner, prevLocalParent, localSnap); err != nil {
+			log.Warn(fmt.Sprintf("failed to link dle:child on %s: %v", prevLocalParent, err))
+		}
+	}
+
+	if err := ClearStaleBranchHeads(ctx, runner, targetDataset, localSnap, branch); err != nil {
 		return result, fmt.Errorf("received snapshot %s but failed to advance branch head: %w", localSnap, err)
 	}
 
 	return result, nil
+}
+
+// listTargetSnapshotEntries returns existing snapshots directly belonging to targetDataset so
+// push callers can automatically negotiate an incremental base GUID without manual lookup.
+func listTargetSnapshotEntries(ctx context.Context, runner runners.StreamRunner, targetDataset string) []models.SnapshotEntry {
+	snaps, err := ListLocalSnapshots(ctx, runner, targetDataset)
+	if err != nil || len(snaps) == 0 {
+		return nil
+	}
+
+	entries := make([]models.SnapshotEntry, 0, len(snaps))
+
+	for _, sn := range snaps {
+		if SnapshotDataset(sn.Name) != targetDataset {
+			continue
+		}
+
+		entries = append(entries, models.SnapshotEntry{
+			GUID:         sn.GUID,
+			SnapshotName: sn.Name,
+			Creation:     sn.Creation,
+		})
+	}
+
+	return entries
+}
+
+// ensureParentDatasetExists creates missing intermediate parent datasets of targetDataset with
+// `zfs create -p` so `zfs receive` into a nested target such as `<pool>/dataset_1/received` succeeds
+// without pre-creating targetDataset itself (which would block a non-forced full receive).
+func ensureParentDatasetExists(ctx context.Context, runner runners.StreamRunner, targetDataset string) error {
+	if runner == nil {
+		return nil
+	}
+
+	lastSlash := strings.LastIndex(targetDataset, "/")
+	if lastSlash <= 0 {
+		return nil
+	}
+
+	parent := targetDataset[:lastSlash]
+	if !IsChildDatasetName(parent) {
+		return nil
+	}
+
+	client := zfscmd.New(runner)
+
+	exists, err := client.Exists(ctx, parent)
+	if err != nil || exists {
+		return nil
+	}
+
+	if err := client.Create(ctx, parent, zfscmd.CreateOptions{Parents: true}); err != nil {
+		return fmt.Errorf("failed to create parent dataset %s for receive target %s: %w", parent, targetDataset, err)
+	}
+
+	return nil
 }
 
 // ErrResumeEndedBeforeHead is returned when a resumed stream completed at a snapshot older than the
@@ -237,6 +328,9 @@ var ErrResumeEndedBeforeHead = errors.New("resumed receive ended before the bran
 // ErrReceiveInProgress is returned when a receive, or the abort of one, is asked for a target dataset that
 // another request of this engine is receiving into, or whose receive state another request is changing.
 var ErrReceiveInProgress = errors.New("receive in progress")
+
+// ErrPartialReceiveExists is returned when a fresh push cannot start because the dataset has a resume token.
+var ErrPartialReceiveExists = errors.New("target has a partial receive; resume the original push or abort the partial receive")
 
 // The operations that hold the receive lock of a target, as a request refused with ErrReceiveInProgress names them.
 const (
@@ -278,6 +372,27 @@ func LockReceive(target, holder string) (func(), error) {
 
 		delete(receiveLocks.holders, key)
 	}), nil
+}
+
+// lockBranchReceive reserves both the target's receive state and the branch name in the pool.
+func lockBranchReceive(target, branch, holder string) (func(), error) {
+	releaseTarget, err := LockReceive(target, holder)
+	if err != nil {
+		return nil, err
+	}
+
+	// '@' cannot occur in a receive target and keeps branch reservations distinct from dataset locks.
+	releaseBranch, err := LockReceive(poolRootOf(target)+"@"+branch, holder)
+	if err != nil {
+		releaseTarget()
+
+		return nil, err
+	}
+
+	return func() {
+		releaseBranch()
+		releaseTarget()
+	}, nil
 }
 
 // checkPlannedResume compares the resume token of a dry run with the pending one of target under the

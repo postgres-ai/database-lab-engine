@@ -179,6 +179,15 @@ func TestCompat_AllChecks(t *testing.T) {
 		assert.Contains(t, CompatibilityError(report).Error(), "pg_major")
 	})
 
+	t.Run("undetected local PG major rejected even with matching glibc", func(t *testing.T) {
+		env := baseCompatibleEnv()
+		env.PGMajor = 0
+		report := CheckCompatibility(env, baseCompatibleManifest())
+		assert.False(t, report.Compatible)
+		require.Len(t, report.Issues, 1)
+		assert.Equal(t, "pg_major", report.Issues[0].Check)
+	})
+
 	t.Run("glibc mismatch rejected", func(t *testing.T) {
 		m := baseCompatibleManifest()
 		m.GlibcVersion = "2.36"
@@ -843,9 +852,11 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 
 		fake := &fakeStreamRunner{}
 		fake.handler = snaps.wrap(func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
-			if isZFSGet(args, "dle:branch") {
+			if isZFSGet(args, "dle:branch,dle:received") {
 				fake.record(name, args, nil)
-				_, _ = io.WriteString(opts.Stdout, zfsGetRow("local_pool/dataset_1@snap_20261126_01", "dle:branch", "main"))
+				_, _ = io.WriteString(opts.Stdout,
+					zfsGetRow("local_pool/dataset_1@snap_20261126_01", "dle:branch", "main")+
+						zfsGetRow("local_pool/dataset_1@snap_20261126_01", "dle:received", "true"))
 				return &runners.StreamResult{}, nil
 			}
 
@@ -943,8 +954,10 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 		fake.handler = snaps.wrap(func(_ context.Context, name string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
 			fake.record(name, args, nil)
 
-			if isZFSGet(args, "dle:branch") {
-				_, _ = io.WriteString(opts.Stdout, zfsGetRow("local_pool/dataset_1@diverged_local", "dle:branch", "main"))
+			if isZFSGet(args, "dle:branch,dle:received") {
+				_, _ = io.WriteString(opts.Stdout,
+					zfsGetRow("local_pool/dataset_1@diverged_local", "dle:branch", "main")+
+						zfsGetRow("local_pool/dataset_1@diverged_local", "dle:received", "true"))
 				return &runners.StreamResult{}, nil
 			}
 
@@ -1048,10 +1061,11 @@ func TestPull_EndToEndIncrementalResumeAndFastForward(t *testing.T) {
 		assert.Greater(t, partialRes.BytesTransferred, int64(0))
 
 		// Second attempt picks up receive_resume_token and completes.
+		resumeTrue := true
 		resumedRes, err := syncer.Pull(context.Background(), models.PullRequest{
 			Remote: "cloud",
 			Branch: "main",
-			Resume: true,
+			Resume: &resumeTrue,
 		}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, models.PullModeResume, resumedRes.Mode)
@@ -2312,5 +2326,416 @@ func TestSyncer_Pull_ForcedAbortOrdering(t *testing.T) {
 		props := SanitizeReceivedProperties(remote, "main", "", "20261127000000")
 		assert.Equal(t, "true", props[ReceivedPropKey])
 		assert.NotContains(t, props, ReceivePendingPropKey)
+	})
+}
+
+func TestPullAndPushHTTPClients_DisableAmbientProxy(t *testing.T) {
+	proxyCalled := false
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		proxyCalled = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxySrv.Close()
+
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	for _, tc := range []struct {
+		name   string
+		client *http.Client
+	}{
+		{name: "pull client", client: newPullHTTPClient(func() bool { return false })},
+		{name: "push client", client: newPushHTTPClient(func() bool { return false })},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, ok := tc.client.Transport.(*http.Transport)
+			require.True(t, ok)
+			assert.Nil(t, tr.Proxy)
+
+			// Calling a non-loopback literal IP (which http.ProxyFromEnvironment would route to HTTP_PROXY)
+			// must fail at dial time instead of routing via proxySrv.
+			_, err := tc.client.Get("http://10.0.0.1:1/pull/manifest/main")
+			require.Error(t, err)
+			assert.False(t, proxyCalled, "ambient proxy must not be used")
+		})
+	}
+}
+
+func TestNegotiatePlan_SameDatasetIncrementalOnly(t *testing.T) {
+	compat := models.CompatibilityReport{Compatible: true}
+	localSnaps := []LocalSnapshot{
+		{GUID: "9001", Name: "local_pool/received@snap_01", Creation: 1700000100},
+	}
+
+	t.Run("cross-dataset common GUID falls back to full", func(t *testing.T) {
+		manifest := baseCompatibleManifest()
+		manifest.SnapshotName = "cloud_pool/dataset_1/branch/feat@snap_02"
+		manifest.GUID = "9002"
+		manifest.AvailableSnapshots = []models.SnapshotEntry{
+			{GUID: "9001", SnapshotName: "cloud_pool/dataset_1@snap_01", Creation: 1700000100},
+			{GUID: "9002", SnapshotName: "cloud_pool/dataset_1/branch/feat@snap_02", Creation: 1700000200},
+		}
+
+		plan, err := NegotiatePlan("cloud", localSnaps, "", manifest, compat)
+		require.NoError(t, err)
+		assert.Equal(t, models.PullModeFull, plan.Mode)
+		assert.Empty(t, plan.BaseGUID)
+	})
+
+	t.Run("same-dataset common GUID selects incremental", func(t *testing.T) {
+		manifest := baseCompatibleManifest()
+		manifest.SnapshotName = "cloud_pool/dataset_1/branch/feat@snap_02"
+		manifest.GUID = "9002"
+		manifest.AvailableSnapshots = []models.SnapshotEntry{
+			{GUID: "9001", SnapshotName: "cloud_pool/dataset_1/branch/feat@snap_01", Creation: 1700000100},
+			{GUID: "9002", SnapshotName: "cloud_pool/dataset_1/branch/feat@snap_02", Creation: 1700000200},
+		}
+
+		plan, err := NegotiatePlan("cloud", localSnaps, "", manifest, compat)
+		require.NoError(t, err)
+		assert.Equal(t, models.PullModeIncremental, plan.Mode)
+		assert.Equal(t, "9001", plan.BaseGUID)
+		assert.Equal(t, "cloud_pool/dataset_1/branch/feat@snap_01", plan.BaseSnapshot)
+	})
+
+	t.Run("BuildSendOptions rejects cross-dataset incremental plan without matching origin", func(t *testing.T) {
+		_, err := BuildSendOptions(models.PullPlan{
+			Mode:           models.PullModeIncremental,
+			BaseSnapshot:   "cloud_pool/dataset_1@snap_01",
+			TargetSnapshot: "cloud_pool/dataset_1/branch/feat@snap_02",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "same ZFS dataset")
+	})
+
+	t.Run("target dataset ZFS origin snapshot is accepted as incremental base", func(t *testing.T) {
+		manifest := baseCompatibleManifest()
+		manifest.SnapshotName = "cloud_pool/dataset_1/branch/feat@snap_02"
+		manifest.GUID = "9002"
+		manifest.OriginSnapshot = "cloud_pool/dataset_1@snap_01"
+		manifest.AvailableSnapshots = []models.SnapshotEntry{
+			{GUID: "9001", SnapshotName: "cloud_pool/dataset_1@snap_01", Creation: 1700000100},
+			{GUID: "9002", SnapshotName: "cloud_pool/dataset_1/branch/feat@snap_02", Creation: 1700000200},
+		}
+
+		plan, err := NegotiatePlan("cloud", localSnaps, "", manifest, compat)
+		require.NoError(t, err)
+		assert.Equal(t, models.PullModeIncremental, plan.Mode)
+		assert.Equal(t, "9001", plan.BaseGUID)
+		assert.Equal(t, "cloud_pool/dataset_1@snap_01", plan.BaseSnapshot)
+		assert.Equal(t, "cloud_pool/dataset_1@snap_01", plan.TargetOrigin)
+
+		sendOpts, err := BuildSendOptions(plan)
+		require.NoError(t, err)
+		assert.Equal(t, "cloud_pool/dataset_1@snap_01", sendOpts.From)
+		assert.Equal(t, "cloud_pool/dataset_1/branch/feat@snap_02", sendOpts.Snapshot)
+	})
+
+	t.Run("never negotiates a base whose creation is >= target creation", func(t *testing.T) {
+		// Local already has snap_02 (newer) and snap_00 (older); requesting snap_01 must pick snap_00, never snap_02.
+		snaps := []LocalSnapshot{
+			{GUID: "9000", Name: "local_pool/received@snap_00", Creation: 1700000050},
+			{GUID: "9002", Name: "local_pool/received@snap_02", Creation: 1700000200},
+		}
+		manifest := baseCompatibleManifest()
+		manifest.SnapshotName = "cloud_pool/dataset_1@snap_01"
+		manifest.GUID = "9001"
+		manifest.AvailableSnapshots = []models.SnapshotEntry{
+			{GUID: "9000", SnapshotName: "cloud_pool/dataset_1@snap_00", Creation: 1700000050},
+			{GUID: "9001", SnapshotName: "cloud_pool/dataset_1@snap_01", Creation: 1700000100},
+			{GUID: "9002", SnapshotName: "cloud_pool/dataset_1@snap_02", Creation: 1700000200},
+		}
+
+		plan, err := NegotiatePlan("cloud", snaps, "", manifest, compat)
+		require.NoError(t, err)
+		assert.Equal(t, models.PullModeIncremental, plan.Mode)
+		assert.Equal(t, "9000", plan.BaseGUID)
+		assert.Equal(t, "cloud_pool/dataset_1@snap_00", plan.BaseSnapshot)
+
+		// If only newer snapshot exists locally, must fall back to full (never send -I newer older).
+		newerOnly := []LocalSnapshot{
+			{GUID: "9002", Name: "local_pool/received@snap_02", Creation: 1700000200},
+		}
+		planFull, err := NegotiatePlan("cloud", newerOnly, "", manifest, compat)
+		require.NoError(t, err)
+		assert.Equal(t, models.PullModeFull, planFull.Mode)
+		assert.Empty(t, planFull.BaseGUID)
+	})
+}
+
+func TestResolvePullManifestTarget(t *testing.T) {
+	base := baseCompatibleManifest()
+
+	t.Run("selects specific snapshot by name and clears head-only provenance when non-head lacks it", func(t *testing.T) {
+		got, err := resolvePullManifestTarget(base, models.PullRequest{
+			Branch:   "main",
+			Snapshot: "cloud_pool/dataset_1@snap_20261126_01",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "9001", got.GUID)
+		assert.Equal(t, "cloud_pool/dataset_1@snap_20261126_01", got.SnapshotName)
+		assert.Empty(t, got.DataStateAt, "non-head snapshot must not inherit head DataStateAt")
+		assert.False(t, got.MaskedOnly, "non-head snapshot must not inherit head MaskedOnly")
+		assert.Empty(t, got.MaskingPolicySHA, "non-head snapshot must not inherit head MaskingPolicySHA")
+		assert.Empty(t, got.DLEProperties["dblab:datastateat"])
+		assert.Empty(t, got.DLEProperties["dle:masked_only"])
+		assert.Empty(t, got.DLEProperties["dle:masking_policy_sha"])
+	})
+
+	t.Run("preserves per-snapshot provenance when present on non-head entry", func(t *testing.T) {
+		maskedTrue := true
+		m := base
+		m.AvailableSnapshots = []models.SnapshotEntry{
+			{
+				GUID:             "9001",
+				SnapshotName:     "cloud_pool/dataset_1@snap_20261126_01",
+				DataStateAt:      "2026-11-26T01:00:00Z",
+				Creation:         1700000100,
+				MaskedOnly:       &maskedTrue,
+				MaskingPolicySHA: testValidPolicySHA,
+			},
+			{GUID: "9002", SnapshotName: "cloud_pool/dataset_1@snap_20261126_02", Creation: 1700000200},
+		}
+
+		got, err := resolvePullManifestTarget(m, models.PullRequest{
+			Branch:     "main",
+			TargetGUID: "9001",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "2026-11-26T01:00:00Z", got.DataStateAt)
+		assert.True(t, got.MaskedOnly)
+		assert.Equal(t, testValidPolicySHA, got.MaskingPolicySHA)
+		assert.Equal(t, "2026-11-26T01:00:00Z", got.DLEProperties["dblab:datastateat"])
+		assert.Equal(t, "true", got.DLEProperties["dle:masked_only"])
+		assert.Equal(t, testValidPolicySHA, got.DLEProperties["dle:masking_policy_sha"])
+	})
+
+	t.Run("selects specific snapshot by target_guid", func(t *testing.T) {
+		got, err := resolvePullManifestTarget(base, models.PullRequest{
+			Branch:     "main",
+			TargetGUID: "9001",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "9001", got.GUID)
+		assert.Equal(t, "cloud_pool/dataset_1@snap_20261126_01", got.SnapshotName)
+	})
+
+	t.Run("errors when snapshot or target_guid missing", func(t *testing.T) {
+		_, err := resolvePullManifestTarget(base, models.PullRequest{Branch: "main", Snapshot: "cloud_pool/dataset_1@missing"})
+		require.Error(t, err)
+
+		_, err = resolvePullManifestTarget(base, models.PullRequest{Branch: "main", TargetGUID: "999999"})
+		require.Error(t, err)
+	})
+}
+
+func TestSyncer_Pull_ResumeFlag(t *testing.T) {
+	resumeToken, err := EncodeResumeToken(ResumeTokenInfo{
+		ToName: "cloud_pool/dataset_1@snap_20261126_02",
+		ToGUID: "9002",
+	})
+	require.NoError(t, err)
+
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/pull/manifest/main" {
+			_ = json.NewEncoder(w).Encode(baseCompatibleManifest())
+			return
+		}
+
+		_, _ = io.WriteString(w, "FRESH-STREAM")
+	}))
+	defer remoteSrv.Close()
+
+	store := NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
+	store.AllowLoopback = true
+	_, err = store.AddRemote(models.RemoteConfig{Name: "cloud", URL: remoteSrv.URL})
+	require.NoError(t, err)
+
+	resumeFalse := false
+
+	t.Run("resume=false without force rejects when partial token exists", func(t *testing.T) {
+		fake := &fakeStreamRunner{handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			if isZFSGet(args, "receive_resume_token") {
+				_, _ = io.WriteString(opts.Stdout, zfsGetRow("local_pool/dataset_1", "receive_resume_token", resumeToken))
+			}
+
+			return &runners.StreamResult{}, nil
+		}}
+
+		syncer := NewSyncer(store, fake, baseCompatibleEnv(), "local_pool/dataset_1")
+		_, pullErr := syncer.Pull(context.Background(), models.PullRequest{
+			Remote: "cloud",
+			Branch: "main",
+			Resume: &resumeFalse,
+			Force:  false,
+		}, nil)
+		require.Error(t, pullErr)
+		assert.Contains(t, pullErr.Error(), "resume=false")
+	})
+
+	t.Run("resume=false with force aborts partial receive and pulls fresh", func(t *testing.T) {
+		sawAbort := false
+		snaps := &fakeSnapshots{
+			arriving: [][]LocalSnapshot{{{GUID: "9002", Name: "local_pool/dataset_1@snap_20261126_02"}}},
+		}
+		fake := &fakeStreamRunner{handler: snaps.wrap(func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+			if isZFSGet(args, "receive_resume_token") {
+				_, _ = io.WriteString(opts.Stdout, zfsGetRow("local_pool/dataset_1", "receive_resume_token", resumeToken))
+				return &runners.StreamResult{}, nil
+			}
+
+			if len(args) >= 2 && args[0] == "receive" && args[1] == "-A" {
+				sawAbort = true
+				return &runners.StreamResult{}, nil
+			}
+
+			if len(args) >= 1 && args[0] == "receive" {
+				data, _ := io.ReadAll(opts.Stdin)
+				return &runners.StreamResult{BytesIn: int64(len(data))}, nil
+			}
+
+			return &runners.StreamResult{}, nil
+		})}
+
+		syncer := NewSyncer(store, fake, baseCompatibleEnv(), "local_pool/dataset_1")
+		res, pullErr := syncer.Pull(context.Background(), models.PullRequest{
+			Remote: "cloud",
+			Branch: "main",
+			Resume: &resumeFalse,
+			Force:  true,
+		}, nil)
+		require.NoError(t, pullErr)
+		assert.True(t, sawAbort)
+		assert.Equal(t, models.PullModeFull, res.Mode)
+		assert.False(t, res.Resumed)
+	})
+}
+
+func TestSyncer_Push_AutoIncrementalNegotiation(t *testing.T) {
+	var sentArgs []string
+
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/pull/push-plan":
+			_ = json.NewEncoder(w).Encode(models.PushReceiveResult{
+				Branch:        "main",
+				Dataset:       "cloud_pool/received",
+				DryRun:        true,
+				Compatible:    true,
+				Compatibility: models.CompatibilityReport{Compatible: true},
+				RemoteSnapshots: []models.SnapshotEntry{
+					{GUID: "8001", SnapshotName: "cloud_pool/received@other_ds_snap", Creation: 1700000150},
+					{GUID: "9001", SnapshotName: "cloud_pool/received@snap_20261126_01", Creation: 1700000100},
+				},
+			})
+		case "/pull/receive":
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = json.NewEncoder(w).Encode(models.PushReceiveResult{
+				Branch:        "main",
+				Dataset:       "cloud_pool/received",
+				Snapshot:      "cloud_pool/received@snap_20261126_02",
+				Compatible:    true,
+				Compatibility: models.CompatibilityReport{Compatible: true},
+			})
+		}
+	}))
+	defer remoteSrv.Close()
+
+	store := NewRemoteStore(filepath.Join(t.TempDir(), "remotes.json"))
+	store.AllowLoopback = true
+	_, err := store.AddRemote(models.RemoteConfig{Name: "cloud", URL: remoteSrv.URL})
+	require.NoError(t, err)
+
+	fake := &fakeStreamRunner{handler: func(_ context.Context, _ string, args []string, opts runners.StreamOptions) (*runners.StreamResult, error) {
+		if len(args) > 0 && args[0] == "send" {
+			sentArgs = append([]string(nil), args...)
+			_, _ = io.WriteString(opts.Stdout, "INC-STREAM")
+
+			return &runners.StreamResult{BytesOut: 10}, nil
+		}
+
+		return &runners.StreamResult{}, nil
+	}}
+
+	manifest := baseCompatibleManifest()
+	manifest.AvailableSnapshots = []models.SnapshotEntry{
+		{GUID: "8001", SnapshotName: "cloud_pool/other_dataset@other_ds_snap", Creation: 1700000150},
+		{GUID: "9001", SnapshotName: "cloud_pool/dataset_1@snap_20261126_01", Creation: 1700000100},
+		{GUID: "9002", SnapshotName: "cloud_pool/dataset_1@snap_20261126_02", Creation: 1700000200},
+	}
+
+	syncer := NewSyncer(store, fake, baseCompatibleEnv(), "local_pool/dataset_1")
+	res, err := syncer.Push(context.Background(), models.PushRequest{
+		Remote: "cloud",
+		Branch: "main",
+	}, manifest)
+	require.NoError(t, err)
+	assert.Equal(t, models.PullModeIncremental, res.Mode)
+	assert.Equal(t, "9001", res.BaseGUID)
+	assert.Contains(t, sentArgs, "-I")
+	assert.Contains(t, sentArgs, "cloud_pool/dataset_1@snap_20261126_01")
+	assert.Contains(t, sentArgs, "cloud_pool/dataset_1@snap_20261126_02")
+}
+
+func TestRemotePolicy_PrivateAndTailscaleOptIn(t *testing.T) {
+	t.Run("default SSRF-safe policy blocks private, Tailscale CGNAT, loopback, and metadata", func(t *testing.T) {
+		policy := RemotePolicy{}
+		assert.Error(t, ValidateRemoteURLWithPolicy("https://10.0.1.5:2345", policy))
+		assert.Error(t, ValidateRemoteURLWithPolicy("https://100.64.1.2:2345", policy))
+		assert.Error(t, ValidateRemoteURLWithPolicy("https://127.0.0.1:2345", policy))
+		assert.Error(t, ValidateRemoteURLWithPolicy("https://169.254.169.254", policy))
+		assert.NoError(t, ValidateRemoteURLWithPolicy("https://dblab.example.com", policy))
+	})
+
+	t.Run("AllowPrivateRemotes allows RFC1918 and Tailscale CGNAT while blocking metadata and loopback", func(t *testing.T) {
+		policy := RemotePolicy{AllowPrivateRemotes: true}
+		assert.NoError(t, ValidateRemoteURLWithPolicy("https://10.0.1.5:2345", policy))
+		assert.NoError(t, ValidateRemoteURLWithPolicy("http://10.0.1.5:2345", policy))
+		assert.NoError(t, ValidateRemoteURLWithPolicy("https://100.64.1.2:2345", policy))
+		assert.NoError(t, ValidateRemoteURLWithPolicy("http://100.64.1.2:2345", policy))
+		for _, host := range []string{
+			"169.254.169.254", "[fd00:ec2::254]", "100.100.100.200",
+			"168.63.129.16", "192.0.0.192", "[fd20:ce::254]", "[fd00:ec2::23]",
+		} {
+			assert.Error(t, ValidateRemoteURLWithPolicy("https://"+host, policy), host)
+			assert.Error(t, ValidateRemoteURLWithPolicy("http://"+host, policy), host)
+		}
+		assert.Error(t, ValidateRemoteURLWithPolicy("https://metadata.google.internal", policy))
+		assert.Error(t, ValidateRemoteURLWithPolicy("http://127.0.0.1:2345", policy))
+	})
+
+	t.Run("AllowLoopback allows localhost SSH tunnel while blocking private and metadata", func(t *testing.T) {
+		policy := RemotePolicy{AllowLoopback: true}
+		assert.NoError(t, ValidateRemoteURLWithPolicy("http://127.0.0.1:2345", policy))
+		assert.NoError(t, ValidateRemoteURLWithPolicy("http://localhost:2345", policy))
+		assert.Error(t, ValidateRemoteURLWithPolicy("https://10.0.1.5:2345", policy))
+		assert.Error(t, ValidateRemoteURLWithPolicy("https://169.254.169.254", policy))
+	})
+}
+
+func TestAlpineGlibcDetection(t *testing.T) {
+	t.Run("ParseLddGlibcVersion ignores Alpine musl output", func(t *testing.T) {
+		assert.Equal(t, "", ParseLddGlibcVersion("musl libc (x86_64)\nVersion 1.2.5\nDynamic Program Loader"))
+		assert.Equal(t, "", ParseLddGlibcVersion("musl libc (aarch64) 1.2"))
+		assert.Equal(t, "2.36", ParseLddGlibcVersion("ldd (Debian GLIBC 2.36-9+deb12u4) 2.36\nCopyright..."))
+		assert.Equal(t, "2.39", ParseLddGlibcVersion("ldd (GNU libc) 2.39"))
+	})
+
+	t.Run("DetectGlibcVersion respects DBLAB_GLIBC_VERSION override", func(t *testing.T) {
+		t.Setenv("DBLAB_GLIBC_VERSION", "2.39")
+		assert.Equal(t, "2.39", DetectGlibcVersion(context.Background(), nil))
+	})
+
+	t.Run("CheckCompatibility fails closed when local glibc version cannot be detected", func(t *testing.T) {
+		env := baseCompatibleEnv()
+		env.GlibcVersion = ""
+		env.CollationVersion = ""
+
+		report := CheckCompatibility(env, baseCompatibleManifest())
+		assert.False(t, report.Compatible)
+		assert.Contains(t, CompatibilityError(report).Error(), "glibc_version")
+		assert.Contains(t, CompatibilityError(report).Error(), "DBLAB_GLIBC_VERSION")
 	})
 }

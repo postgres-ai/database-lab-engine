@@ -216,6 +216,34 @@ resolve_db_user() {
   echo "postgres"
 }
 
+urldecode_and_trim_key() {
+  local s="$1"
+  local out=""
+  local i=0
+  local len="${#s}"
+  while [[ "${i}" -lt "${len}" ]]; do
+    local ch="${s:${i}:1}"
+    if [[ "${ch}" == "%" && $((i + 2)) -lt "${len}" ]]; then
+      local hex="${s:$((i + 1)):2}"
+      if [[ "${hex}" =~ ^[0-9a-fA-F]{2}$ ]]; then
+        printf -v ch '%b' "\\x${hex}"
+        out+="${ch}"
+        i=$((i + 3))
+        continue
+      fi
+    elif [[ "${ch}" == "+" ]]; then
+      out+=" "
+      i=$((i + 1))
+      continue
+    fi
+    out+="${ch}"
+    i=$((i + 1))
+  done
+  out="${out#"${out%%[![:space:]]*}"}"
+  out="${out%"${out##*[![:space:]]}"}"
+  printf '%s' "${out}"
+}
+
 strip_uri_dsn() {
   local raw="$1"
   local proto="${raw%%://*}"
@@ -284,7 +312,11 @@ strip_uri_dsn() {
         key="${param}"
         val=""
       fi
-      key_lower="$(printf '%s' "${key}" | tr '[:upper:]' '[:lower:]')"
+      key_lower="$(urldecode_and_trim_key "${key}" | tr '[:upper:]' '[:lower:]')"
+      if [[ "${key_lower}" == "sslpassword" ]]; then
+        echo "Error: DSN must not contain sslpassword; supply the TLS key passphrase outside the DSN" >&2
+        exit 1
+      fi
       if [[ "${key_lower}" == "password" ]]; then
         if [[ -z "${EXTRACTED_PGPASSWORD}" ]]; then
           EXTRACTED_PGPASSWORD="${val}"
@@ -384,6 +416,10 @@ strip_keyword_dsn() {
     val="$(unquote_dsn_val "${raw_val}")"
 
     case "${key_lower}" in
+      sslpassword)
+        echo "Error: DSN must not contain sslpassword; supply the TLS key passphrase outside the DSN" >&2
+        exit 1
+        ;;
       password)
         EXTRACTED_PGPASSWORD="${val}"
         continue
@@ -733,7 +769,7 @@ cmd_up() {
 
   if [[ "${DRY_RUN}" == "true" ]]; then
     echo "==> Dry run: generated ${CONFIG_DIR}/server.yml"
-    cat "${CONFIG_DIR}/server.yml"
+    sed 's/^\([[:space:]]*verificationToken:[[:space:]]*\).*/\1"<redacted>"/' "${CONFIG_DIR}/server.yml"
     return
   fi
 
@@ -767,7 +803,7 @@ cmd_up() {
   echo "DBLab local is running (zero Cloud account required)."
   echo "  API:    http://127.0.0.1:${SERVER_PORT}"
   echo "  UI:     http://127.0.0.1:${UI_PORT}"
-  echo "  Token:  ${VERIFICATION_TOKEN}"
+  echo "  Token:  ${CONFIG_DIR}/token (mode 0600)"
   echo "  Config: ${CONFIG_DIR}/server.yml"
 }
 

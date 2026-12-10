@@ -446,11 +446,17 @@ func (r *RestoreJob) buildContainerConfig(label, password string) *container.Con
 }
 
 func (r *RestoreJob) getEnvironmentVariables(password string) []string {
-	// Pass Database Lab environment variables.
-	envVariables := append(os.Environ(), []string{
-		"POSTGRES_PASSWORD=" + password,
-		"PGDATA=" + r.fsPool.DataDir(),
-	}...)
+	// pass allowlisted host environment variables and job-specific backup/storage credentials only.
+	envVariables := append(
+		tools.FilterEnv(
+			os.Environ(),
+			"PG", "AWS_", "GCS_", "GOOGLE_", "WALG_", "WALE_", "PGBACKREST_", "AZURE_", "S3_",
+		),
+		"POSTGRES_PASSWORD="+password,
+		"PGDATA="+r.fsPool.DataDir(),
+		"LC_ALL=C",
+		"LC_MESSAGES=C",
+	)
 
 	// Add user-defined environment variables.
 	for env, value := range r.Envs {

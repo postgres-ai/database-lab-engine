@@ -20,6 +20,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/logicalcdc"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones/zfs"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/dbmarker"
 	srvCfg "gitlab.com/postgres-ai/database-lab/v3/internal/srv/config"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
@@ -92,13 +95,40 @@ func TestCDCDesiredStateFileIsOwnerOnlyAndRoundTrips(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func newTestPoolManager(t *testing.T, poolName string) *pool.Manager {
+	t.Helper()
+
+	mountDir := t.TempDir()
+	dataDir := filepath.Join(mountDir, poolName, "data")
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+
+	marker := dbmarker.NewMarker(dataDir)
+	require.NoError(t, marker.CreateConfig())
+	require.NoError(t, marker.SaveConfig(&dbmarker.Config{DataStateAt: "20261125010000"}))
+
+	pm := pool.NewPoolManager(&pool.Config{
+		MountDir:          mountDir,
+		DataSubDir:        "data",
+		CloneSubDir:       "clones",
+		SocketSubDir:      "sockets",
+		ObserverSubDir:    "observer",
+		PreSnapshotSuffix: "_pre",
+	}, newCompatZFSRunner(poolName, mountDir), pool.WithFSInfo(func(string) (string, error) {
+		return zfs.PoolMode, nil
+	}))
+	require.NoError(t, pm.ReloadPools())
+
+	return pm
+}
+
 func newCDCStateTestServer(t *testing.T) (*Server, *mux.Router, string) {
 	t.Helper()
 
 	const adminToken = "cdc-state-admin"
 
+	pm := newTestPoolManager(t, compatPoolName)
 	path := filepath.Join(t.TempDir(), cdcStateFileName)
-	s := &Server{Config: &srvCfg.Config{VerificationToken: adminToken}, cdcStatePath: path}
+	s := &Server{Config: &srvCfg.Config{VerificationToken: adminToken}, cdcStatePath: path, pm: pm}
 	router := mux.NewRouter()
 	s.registerMaskingRoutes(router, mw.NewAuth(func() string { return adminToken }, nil))
 
@@ -113,6 +143,7 @@ func TestCDCStartAndStopKeepTheDesiredStateWithoutSecrets(t *testing.T) {
 	body, err := json.Marshal(map[string]any{
 		"source_dsn":     "postgres://app:src-secret@127.0.0.1:1/app?sslmode=disable",
 		"target_dsn":     "postgres://app:dst-secret@127.0.0.1:1/app?sslmode=disable",
+		"pool":           compatPoolName,
 		"slot_name":      "dblab_state_slot",
 		"masking_salt":   "salt-secret",
 		"masking_config": map[string]any{"version": "1", "salt_env": "DBLAB_CDC_STATE_SALT"},
@@ -182,6 +213,7 @@ func TestResumeCDCAfterEngineRestart(t *testing.T) {
 		start := cdcStartRequest{
 			SourceDSN:     "postgres://app@127.0.0.1:1/app?sslmode=disable",
 			TargetDSN:     "postgres://app@127.0.0.1:1/app?sslmode=disable",
+			Pool:          compatPoolName,
 			SlotName:      "dblab_state_slot",
 			MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "DBLAB_CDC_STATE_SALT"},
 		}
@@ -227,6 +259,7 @@ func TestCDCStartRejectsAnEmbeddedPasswordWithAReference(t *testing.T) {
 		"source_dsn":          "postgres://app:embedded@127.0.0.1:1/app",
 		"source_password_env": "DBLAB_CDC_SOURCE_STATE_PASSWORD",
 		"target_dsn":          "postgres://app@127.0.0.1:1/app",
+		"pool":                compatPoolName,
 		"masking_salt":        "salt",
 		"masking_config":      map[string]any{"version": "1", "salt_env": "UNUSED"},
 	})
@@ -250,6 +283,7 @@ func TestResumeCDCReportsAStartThatFails(t *testing.T) {
 	s, _, _ := newCDCStateTestServer(t)
 	require.NoError(t, writeCDCDesiredState(s.cdcStatePath, cdcDesiredState{Running: true, Start: cdcStartRequest{
 		SourceDSN: "postgres://app@127.0.0.1:1/app", TargetDSN: "postgres://app@127.0.0.1:1/app",
+		Pool:              compatPoolName,
 		SourcePasswordEnv: "DBLAB_CDC_SOURCE_STATE_UNSET_PASSWORD",
 		MaskingConfig:     &models.MaskingConfig{Version: "1", SaltEnv: "DBLAB_CDC_STATE_UNSET_SALT"},
 	}}))
@@ -307,6 +341,7 @@ func TestCDCPasswordReferencesMustUseTheirRolePrefix(t *testing.T) {
 			req := map[string]any{
 				"source_dsn":     "postgres://app@127.0.0.1:1/app?sslmode=disable",
 				"target_dsn":     "postgres://app@127.0.0.1:1/app?sslmode=disable",
+				"pool":           compatPoolName,
 				"masking_salt":   "salt",
 				"masking_config": map[string]any{"version": "1", "salt_env": "UNUSED"},
 			}
@@ -366,6 +401,7 @@ func TestForceResyncStaysStoredUntilTheStartRecordsIt(t *testing.T) {
 	body, err := json.Marshal(map[string]any{
 		"source_dsn":     "postgres://app@127.0.0.1:1/app?sslmode=disable",
 		"target_dsn":     "postgres://app@127.0.0.1:1/app?sslmode=disable",
+		"pool":           compatPoolName,
 		"force_resync":   true,
 		"start_lsn":      "0/16B3748",
 		"masking_salt":   "salt",
@@ -398,7 +434,7 @@ func TestResumeCDCLeavesAManualStartRunning(t *testing.T) {
 	s, _, _ := newCDCStateTestServer(t)
 	start := cdcStartRequest{
 		SourceDSN: "postgres://app@127.0.0.1:1/app?sslmode=disable", TargetDSN: "postgres://app@127.0.0.1:1/app?sslmode=disable",
-		MaskingSalt: "salt", MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "UNUSED"},
+		Pool: compatPoolName, MaskingSalt: "salt", MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "UNUSED"},
 	}
 
 	cfg, err := cdcConsumerConfig(start)
@@ -431,6 +467,7 @@ func unreachableCDCStart() cdcStartRequest {
 	return cdcStartRequest{
 		SourceDSN:     "postgres://app@127.0.0.1:1/app?sslmode=disable",
 		TargetDSN:     "postgres://app@127.0.0.1:1/app?sslmode=disable",
+		Pool:          compatPoolName,
 		SlotName:      "dblab_state_slot",
 		MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "DBLAB_CDC_STATE_SALT"},
 	}

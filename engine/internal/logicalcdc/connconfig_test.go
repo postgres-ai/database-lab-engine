@@ -214,7 +214,7 @@ func TestAuthenticationFailureOnAReferencedPasswordSaysWhereItIsRead(t *testing.
 }
 
 func TestResolveConnConfigPinsSessionSettings(t *testing.T) {
-	const dsn = "host=db user=app dbname=app Search_Path=public datestyle=German application_name=cdc"
+	const dsn = "host=db user=app dbname=app Search_Path=public datestyle=German application_name=cdc session_replication_role=origin"
 
 	cases := []struct {
 		side string
@@ -222,7 +222,8 @@ func TestResolveConnConfigPinsSessionSettings(t *testing.T) {
 	}{
 		{connSideSource, map[string]string{"search_path": "pg_catalog, pg_temp", "datestyle": "ISO", "intervalstyle": "postgres",
 			"extra_float_digits": "3", "application_name": "cdc"}},
-		{connSideTarget, map[string]string{"search_path": "pg_catalog, pg_temp", "datestyle": "German", "application_name": "cdc"}},
+		{connSideTarget, map[string]string{"search_path": "pg_catalog, pg_temp", "datestyle": "German", "application_name": "cdc",
+			"session_replication_role": "replica"}},
 	}
 
 	for _, tc := range cases {

@@ -40,6 +40,7 @@ type diffHandler struct {
 	listClones        cloneLister
 	getClone          func(cloneID string) (*models.Clone, error)
 	authorize         func(r *http.Request, clone *models.Clone) error
+	checkRestricted   func(ctx context.Context, cloneID string) error
 	resolveCheckpoint func(ctx context.Context, sourceCloneID, checkpointName string) (string, func(), error)
 	now               func() time.Time
 }
@@ -50,11 +51,20 @@ func (s *Server) registerDiffRoutes(r *mux.Router, authMW *mw.Auth) {
 		listClones:        s.listClones,
 		getClone:          s.getCloneByID,
 		authorize:         s.authorizeCloneAccess,
+		checkRestricted:   s.checkDiffCloneRestricted,
 		resolveCheckpoint: s.startCheckpointDiffClone,
 		now:               time.Now,
 	}
 
 	r.HandleFunc("/diff", authMW.Authorized(h.diffClones)).Methods(http.MethodPost)
+}
+
+func (s *Server) checkDiffCloneRestricted(ctx context.Context, cloneID string) error {
+	if s.Cloning == nil {
+		return nil
+	}
+
+	return refuseRestrictedClone(ctx, s.Cloning, cloneID)
 }
 
 func (s *Server) startCheckpointDiffClone(ctx context.Context, sourceCloneID, checkpointName string) (string, func(), error) {
@@ -95,6 +105,14 @@ func (h *diffHandler) authorizeCloneByID(r *http.Request, cloneID string) error 
 	}
 
 	return authFn(r, clone)
+}
+
+func (h *diffHandler) checkCloneRestricted(ctx context.Context, cloneID string) error {
+	if h.checkRestricted == nil {
+		return nil
+	}
+
+	return h.checkRestricted(ctx, cloneID)
 }
 
 func (s *Server) listClones() []*models.Clone {
@@ -147,6 +165,11 @@ func (h *diffHandler) diffClones(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if restErr := h.checkCloneRestricted(ctx, sourceID); restErr != nil {
+			api.SendError(w, r, restErr)
+			return
+		}
+
 		tempID, cleanup, cpErr := h.resolveCheckpoint(ctx, sourceID, req.CheckpointName)
 		if cpErr != nil {
 			api.SendError(w, r, cpErr)
@@ -168,8 +191,18 @@ func (h *diffHandler) diffClones(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := h.checkCloneRestricted(ctx, resolved.SourceCloneID); err != nil {
+		api.SendError(w, r, err)
+		return
+	}
+
 	if cleanupTarget == nil {
 		if err := h.authorizeCloneByID(r, resolved.TargetCloneID); err != nil {
+			api.SendError(w, r, err)
+			return
+		}
+
+		if err := h.checkCloneRestricted(ctx, resolved.TargetCloneID); err != nil {
 			api.SendError(w, r, err)
 			return
 		}
@@ -327,6 +360,10 @@ func (s *Server) inspectClone(ctx context.Context, cloneID string, opts diff.Ins
 
 	if clone.Status.Code != models.StatusOK {
 		return nil, models.New(models.ErrCodeBadRequest, fmt.Sprintf("clone %q is not ready: %s", cloneID, clone.Status.Code))
+	}
+
+	if err := refuseRestrictedClone(ctx, s.Cloning, cloneID); err != nil {
+		return nil, err
 	}
 
 	conn, err := s.Cloning.ConnectToClone(ctx, cloneID)

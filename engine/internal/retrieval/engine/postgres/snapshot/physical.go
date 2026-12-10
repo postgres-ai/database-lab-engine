@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -92,22 +93,24 @@ var supportedSysctls = map[string]struct{}{
 
 // PhysicalInitial describes a job for preparing a physical initial snapshot.
 type PhysicalInitial struct {
-	name           string
-	cloneManager   pool.FSManager
-	fsPool         *resources.Pool
-	options        PhysicalOptions
-	globalCfg      *global.Config
-	engineProps    *global.EngineProps
-	dbMarker       *dbmarker.Marker
-	dbMark         *dbmarker.Config
-	dockerClient   *client.Client
-	scheduler      *cron.Cron
-	schedulerCtx   context.Context
-	promotionMutex sync.Mutex
-	schedulerMutex sync.Mutex
-	queryProcessor *query.Processor
-	tm             *telemetry.Agent
-	snapshotGate   func() error
+	name                 string
+	cloneManager         pool.FSManager
+	fsPool               *resources.Pool
+	options              PhysicalOptions
+	globalCfg            *global.Config
+	engineProps          *global.EngineProps
+	dbMarker             *dbmarker.Marker
+	dbMark               *dbmarker.Config
+	dockerClient         *client.Client
+	scheduler            *cron.Cron
+	schedulerCtx         context.Context
+	promotionMutex       sync.Mutex
+	schedulerMutex       sync.Mutex
+	queryProcessor       *query.Processor
+	tm                   *telemetry.Agent
+	snapshotGate         func() error
+	createdMu            sync.Mutex
+	lastCreatedSnapshots []string
 }
 
 // PhysicalOptions describes options for a physical initialization job.
@@ -290,8 +293,20 @@ func (p *PhysicalInitial) ReportActivity(_ context.Context) (*activity.Activity,
 	return &activity.Activity{}, nil
 }
 
+// CreatedSnapshotIDs returns the exact snapshot ID(s) created during the last Run.
+func (p *PhysicalInitial) CreatedSnapshotIDs() []string {
+	p.createdMu.Lock()
+	defer p.createdMu.Unlock()
+
+	return slices.Clone(p.lastCreatedSnapshots)
+}
+
 // Run starts the job.
 func (p *PhysicalInitial) Run(ctx context.Context) (err error) {
+	p.createdMu.Lock()
+	p.lastCreatedSnapshots = nil
+	p.createdMu.Unlock()
+
 	p.schedulerCtx = ctx
 
 	// Start scheduling after initial snapshot.
@@ -428,8 +443,16 @@ func (p *PhysicalInitial) run(ctx context.Context) (err error) {
 
 	// Create a snapshot.
 	fullClonePath := path.Join(branching.BranchDir, branching.DefaultBranch, cloneName, branching.RevisionSegment(branching.DefaultRevision))
-	if _, err := p.cloneManager.CreateSnapshot(fullClonePath, p.dbMark.DataStateAt); err != nil {
+
+	createdSnapshotID, err := p.cloneManager.CreateSnapshot(fullClonePath, p.dbMark.DataStateAt)
+	if err != nil {
 		return errors.Wrap(err, "failed to create snapshot")
+	}
+
+	if createdSnapshotID != "" {
+		p.createdMu.Lock()
+		p.lastCreatedSnapshots = append(p.lastCreatedSnapshots, createdSnapshotID)
+		p.createdMu.Unlock()
 	}
 
 	p.updateDataStateAt()

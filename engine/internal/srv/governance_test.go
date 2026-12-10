@@ -543,6 +543,13 @@ func TestGovernance_ProvenanceEndpoint(t *testing.T) {
 	assert.Equal(t, "18", resp.Provenance.PGVersion)
 	assert.Equal(t, "main", resp.Provenance.ParentBranch)
 
+	_, err = f.api.stamper.Stamp(governance.KindClone, "c1", "", resp.Provenance)
+	require.NoError(t, err)
+
+	delete(f.source.clones, "c1")
+	rec = f.do(t, http.MethodGet, "/governance/provenance/c1", "")
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
 	rec = f.do(t, http.MethodGet, "/governance/provenance/missing", "")
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }

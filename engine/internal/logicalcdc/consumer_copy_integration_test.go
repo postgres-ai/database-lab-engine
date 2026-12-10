@@ -343,3 +343,35 @@ func TestATableRewrittenDuringTheCopyKeepsItsRows_Integration(t *testing.T) {
 		assert.Equal(t, []string{"1:10", "2:20"}, dst.list("select id || ':' || v from b_second order by id"))
 	})
 }
+
+func TestInitialCopyBatchedCopyFromHighThroughput_Integration(t *testing.T) {
+	ctx := context.Background()
+	cluster := startCDCPostgres(ctx, t)
+
+	src, dst := newPair(ctx, t, cluster, "copy_10k",
+		"create table customers (id int generated always as identity primary key, email text not null, note text)",
+		`insert into customers (email, note)
+		 select 'user_' || g || '@prod.example.com',
+		        case when g % 5 = 0 then null else E'line1\tline2\n\\slash_' || g end
+		 from generate_series(1, 10000) g`,
+	)
+
+	cfg := cdcTestConfig(src, dst, "copy_10k")
+	cfg.MaskingConfig.Rules = []models.MaskingRule{
+		{Table: "public.customers", Column: "email", Transform: models.TransformFormatPreservingEmail, Domain: "masked.invalid"},
+	}
+
+	started := time.Now()
+	consumer, err := prepareCDC(ctx, t, cfg)
+	elapsed := time.Since(started)
+
+	require.NoError(t, err)
+	assert.Equal(t, int64(10000), consumer.Status().InitialRowsApplied)
+	assert.True(t, consumer.Status().InitialCopyCompleted)
+	assert.Equal(t, "10000", dst.scalar("select count(*)::text from customers"))
+	assert.Equal(t, "10000", dst.scalar("select count(*)::text from customers where email like '%@masked.invalid'"))
+	assert.Equal(t, "2000", dst.scalar("select count(*)::text from customers where note is null"))
+	assert.Equal(t, "line1\tline2\n\\slash_1", dst.scalar("select note from customers where id = 1"))
+	assert.Less(t, elapsed, 2*time.Second, "10k masked rows via batched COPY FROM STDIN must complete fast (took %s)", elapsed)
+	t.Logf("copied and masked 10,000 rows via batched COPY FROM STDIN in %s", elapsed)
+}

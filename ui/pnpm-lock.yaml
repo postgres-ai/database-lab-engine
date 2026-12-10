@@ -365,6 +365,9 @@ importers:
       whatwg-fetch:
         specifier: ^3.6.2
         version: 3.6.2
+      yaml:
+        specifier: ^2
+        version: 2.8.3
       yup:
         specifier: ^0.32.11
         version: 0.32.11
@@ -2568,7 +2571,7 @@ packages:
       '@vitest/spy': 4.1.12
       estree-walker: 3.0.3
       magic-string: 0.30.21
-      vite: 6.4.6(@types/node@22.19.17)(sass@1.98.0)
+      vite: 6.4.6(@types/node@22.19.17)(yaml@2.8.3)
     dev: true
 
   /@vitest/pretty-format@4.1.12:
@@ -7096,7 +7099,7 @@ packages:
       debug: 4.4.3(supports-color@8.1.1)
       globrex: 0.1.2
       tsconfck: 3.1.6(typescript@4.8.3)
-      vite: 6.4.6(@types/node@22.19.17)(sass@1.98.0)
+      vite: 6.4.6(@types/node@22.19.17)(yaml@2.8.3)
     transitivePeerDependencies:
       - supports-color
       - typescript
@@ -7150,6 +7153,58 @@ packages:
       rollup: 4.60.1
       sass: 1.98.0
       tinyglobby: 0.2.15
+    optionalDependencies:
+      fsevents: 2.3.3
+    dev: true
+
+  /vite@6.4.6(@types/node@22.19.17)(yaml@2.8.3):
+    resolution: {integrity: sha512-RtsraAwEG68idOA6iUOoIpOlcSKROnf815aIq9qHTSrDNpLoBrBa12suyfcEd8qn0xwOVQI1Yhm1GbmTjF600A==}
+    engines: {node: ^18.0.0 || ^20.0.0 || >=22.0.0}
+    hasBin: true
+    peerDependencies:
+      '@types/node': ^18.0.0 || ^20.0.0 || >=22.0.0
+      jiti: '>=1.21.0'
+      less: '*'
+      lightningcss: ^1.21.0
+      sass: '*'
+      sass-embedded: '*'
+      stylus: '*'
+      sugarss: '*'
+      terser: ^5.16.0
+      tsx: ^4.8.1
+      yaml: ^2.4.2
+    peerDependenciesMeta:
+      '@types/node':
+        optional: true
+      jiti:
+        optional: true
+      less:
+        optional: true
+      lightningcss:
+        optional: true
+      sass:
+        optional: true
+      sass-embedded:
+        optional: true
+      stylus:
+        optional: true
+      sugarss:
+        optional: true
+      terser:
+        optional: true
+      tsx:
+        optional: true
+      yaml:
+        optional: true
+    dependencies:
+      '@types/node': 22.19.17
+      esbuild: 0.25.12
+      fdir: 6.5.0(picomatch@4.0.4)
+      picomatch: 4.0.4
+      postcss: 8.5.23
+      rollup: 4.60.1
+      tinyglobby: 0.2.15
+      yaml: 2.8.3
     optionalDependencies:
       fsevents: 2.3.3
     dev: true
@@ -7215,7 +7270,7 @@ packages:
       tinyexec: 1.3.1
       tinyglobby: 0.2.15
       tinyrainbow: 3.2.0
-      vite: 6.4.6(@types/node@22.19.17)(sass@1.98.0)
+      vite: 6.4.6(@types/node@22.19.17)(yaml@2.8.3)
       why-is-node-running: 2.3.0
     transitivePeerDependencies:
       - msw

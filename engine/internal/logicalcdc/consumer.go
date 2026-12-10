@@ -222,6 +222,7 @@ type Consumer struct {
 	relations    map[uint32]*relationInfo
 	tableMetas   map[string]tableMeta
 	schemaByQN   map[string]models.TableSchema
+	schemaExtras *SchemaExtras
 	txEventCnt   int64
 	txDivergence map[string]tableDivergence
 	// announced is the relation of a RelationMessage no row change has followed yet.
@@ -233,6 +234,8 @@ type Consumer struct {
 
 	// truncateBeforeCopy is set by resolveStartPoint and read by runInitialCopy, both in Prepare.
 	truncateBeforeCopy bool
+	// copyPendingAtStart records whether copy_pending already existed before resolveStartPoint ran.
+	copyPendingAtStart bool
 	// slotUnrecorded is set when decideStart refuses a start and read by Teardown.
 	slotUnrecorded bool
 
@@ -364,12 +367,21 @@ func (c *Consumer) Prepare(ctx context.Context) error {
 		return err
 	}
 
-	schema, err := IntrospectSchema(ctx, c.sourceCtrlConn)
+	// A held start skips readSlotRecord. Load the copy marker before attaching any new
+	// masking state, so the server never replaces a recorded hold with a false live hold.
+	copyPending, _, err := loadCopyPending(ctx, c.targetConn, c.cfg.SlotName)
+	if err != nil {
+		return err
+	}
+
+	c.tracker.SetCopyPending(copyPending)
+
+	schema, extras, err := IntrospectSchemaWithExtras(ctx, c.sourceCtrlConn)
 	if err != nil {
 		return fmt.Errorf("introspect source schema: %w", err)
 	}
 
-	c.indexSchema(schema)
+	c.indexSchemaWithExtras(schema, extras)
 
 	sourceID, err := c.sourceIdentity(ctx)
 	if err != nil {
@@ -388,6 +400,7 @@ func (c *Consumer) Prepare(ctx context.Context) error {
 	}
 
 	pipe.sourceID = sourceID
+	pipe.SetKnownExtras(extras)
 
 	// refused before the state, the publication and the slot are touched.
 	if err := c.checkHierarchy(ctx); err != nil {
@@ -599,10 +612,20 @@ func (c *Consumer) Run(ctx context.Context) error {
 	return nil
 }
 
-// ApproveColumn marks a held column approved in the pipeline and persists the updated state
-// into _dblab_cdc.masking_state on the target database. Before Prepare has loaded the masking state
-// of the target it returns ErrConsumerNotPrepared.
+// ApproveColumn marks a held column approved for pass-through in the pipeline and persists the
+// updated state into _dblab_cdc.masking_state on the target database. Before Prepare has loaded
+// the masking state of the target it returns ErrConsumerNotPrepared.
 func (c *Consumer) ApproveColumn(ctx context.Context, table, column string) error {
+	return c.ApproveColumnWithOptions(ctx, table, column, ApproveColumnOptions{AllowUnmasked: true})
+}
+
+// ApproveColumnWithOptions approves a held column either with an explicit masking rule or with
+// explicit unmasked pass-through, and persists the updated state into _dblab_cdc.masking_state.
+func (c *Consumer) ApproveColumnWithOptions(
+	ctx context.Context,
+	table, column string,
+	opts ApproveColumnOptions,
+) error {
 	c.mu.RLock()
 	pipe := c.pipeline
 	c.mu.RUnlock()
@@ -611,7 +634,9 @@ func (c *Consumer) ApproveColumn(ctx context.Context, table, column string) erro
 		return fmt.Errorf("approve column %s of %s: %w", column, table, ErrConsumerNotPrepared)
 	}
 
-	pipe.ApproveColumn(table, column)
+	if err := pipe.ApproveColumnWithOptions(table, column, opts); err != nil {
+		return err
+	}
 
 	if !pipe.IsHeld() {
 		c.mu.Lock()
@@ -840,7 +865,7 @@ func (c *Consumer) Status() models.CDCStatus {
 	case (prepared && st.HeldPromotion) || c.phase == cdcStateHeld:
 		st.State = cdcStateHeld
 		st.HeldPromotion = true
-	case st.SlotLost:
+	case st.SlotLost || st.Paused:
 		st.State = cdcStateCritical
 	case !prepared && c.phase == cdcStateInitialCopy:
 		st.State = cdcStateStarting
@@ -950,6 +975,10 @@ func (c *Consumer) recordWarning(msg string) {
 }
 
 func (c *Consumer) indexSchema(schema *models.DatabaseSchema) {
+	c.indexSchemaWithExtras(schema, nil)
+}
+
+func (c *Consumer) indexSchemaWithExtras(schema *models.DatabaseSchema, extras *SchemaExtras) {
 	if schema == nil {
 		return
 	}
@@ -969,8 +998,28 @@ func (c *Consumer) indexSchema(schema *models.DatabaseSchema) {
 	c.mu.Lock()
 	c.tableMetas = metas
 	c.schemaByQN = byQN
+	c.schemaExtras = extras
 	c.hasChildren = hasChildren
 	c.mu.Unlock()
+}
+
+func (c *Consumer) getSchemaExtras() *SchemaExtras {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.schemaExtras
+}
+
+func (c *Consumer) columnDefault(qn, col string) string {
+	return c.getSchemaExtras().ColumnDefault(qn, col)
+}
+
+func (c *Consumer) tableSecondaryIndexes(qn string) []SecondaryIndex {
+	return c.getSchemaExtras().TableSecondaryIndexes(qn)
+}
+
+func (c *Consumer) foreignKeyDef(qn, conName string) string {
+	return c.getSchemaExtras().ForeignKeyDef(qn, conName)
 }
 
 func (c *Consumer) getTableMeta(qn string) (tableMeta, bool) {

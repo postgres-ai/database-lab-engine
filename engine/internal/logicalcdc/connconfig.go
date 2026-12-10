@@ -240,8 +240,13 @@ var sourceSessionSettings = map[string]string{
 // options parameter.
 func pinSessionSettings(side string, params map[string]string) {
 	pinned := maps.Clone(sessionSettings)
-	if side == connSideSource {
+
+	switch side {
+	case connSideSource:
 		maps.Copy(pinned, sourceSessionSettings)
+	case connSideTarget:
+		// pgoutput already carries changes made by source triggers, including FK actions.
+		pinned["session_replication_role"] = "replica"
 	}
 
 	maps.DeleteFunc(params, func(name, _ string) bool {

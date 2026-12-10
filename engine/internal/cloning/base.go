@@ -71,7 +71,6 @@ type Base struct {
 	snapshotBox      SnapshotBox
 	provision        *provision.Provisioner
 	tm               *telemetry.Agent
-	observingCh      chan string
 	webhookCh        chan webhooks.EventTyper
 
 	checkpointProv  checkpointProvisioner
@@ -81,15 +80,14 @@ type Base struct {
 // NewBase instances a new Base service.
 // The service keeps its own copy of cfg and global, so both must be non-nil.
 func NewBase(cfg *Config, global *global.Config, provision *provision.Provisioner, tm *telemetry.Agent,
-	observingCh chan string, whCh chan webhooks.EventTyper) *Base {
+	whCh chan webhooks.EventTyper) *Base {
 	return &Base{
-		config:      *cfg,
-		global:      *global,
-		clones:      make(map[string]*CloneWrapper),
-		provision:   provision,
-		tm:          tm,
-		observingCh: observingCh,
-		webhookCh:   whCh,
+		config:    *cfg,
+		global:    *global,
+		clones:    make(map[string]*CloneWrapper),
+		provision: provision,
+		tm:        tm,
+		webhookCh: whCh,
 		snapshotBox: SnapshotBox{
 			items: make(map[string]*models.Snapshot),
 		},
@@ -550,8 +548,6 @@ func (c *Base) destroyClone(cloneID string, w *CloneWrapper) {
 	if w.Clone.Snapshot != nil {
 		c.decrementCloneNumber(w.Clone.Snapshot.ID)
 	}
-
-	c.observingCh <- cloneID
 
 	if err := c.provision.CleanupCloneDataset(w.Clone, w.Clone.Snapshot.Pool); err != nil {
 		log.Errf("failed to cleanup clone dataset: %v", err)

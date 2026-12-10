@@ -131,7 +131,7 @@ func TestSavingSessionState(t *testing.T) {
 		prov, err := newProvisioner()
 		assert.NoError(t, err)
 
-		s := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil, nil)
+		s := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil)
 		err = s.saveClonesState(f.Name())
 		assert.NoError(t, err)
 
@@ -149,7 +149,7 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	prov, err := newProvisioner()
 	require.NoError(t, err)
 
-	base := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil, nil)
+	base := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil)
 	base.setWrapper("clone1", &CloneWrapper{
 		Clone: &models.Clone{
 			ID:       "clone1",
@@ -217,7 +217,7 @@ func TestSaveClonesStateIsAtomic(t *testing.T) {
 		tmpDir := t.TempDir()
 		sessionsPath := filepath.Join(tmpDir, "sessions.json")
 
-		base := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil, nil)
+		base := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil)
 		require.NoError(t, base.saveClonesState(sessionsPath))
 
 		entries, err := os.ReadDir(tmpDir)
@@ -238,7 +238,7 @@ func TestSaveClonesStateIsAtomic(t *testing.T) {
 
 		t.Cleanup(func() { _ = os.Chmod(tmpDir, 0700) })
 
-		base := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil, nil)
+		base := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil)
 		require.Error(t, base.saveClonesState(sessionsPath))
 
 		data, err := os.ReadFile(sessionsPath)
@@ -254,7 +254,7 @@ func TestSaveClonesStateIsAtomic(t *testing.T) {
 		tmpDir := t.TempDir()
 		sessionsPath := filepath.Join(tmpDir, "missing", "sessions.json")
 
-		base := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil, nil)
+		base := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil)
 		require.Error(t, base.saveClonesState(sessionsPath))
 
 		entries, err := os.ReadDir(tmpDir)
@@ -270,7 +270,7 @@ func TestSaveClonesStateFilePermissions(t *testing.T) {
 	prov, err := newProvisioner()
 	require.NoError(t, err)
 
-	base := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil, nil)
+	base := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil)
 	err = base.saveClonesState(sessionsPath)
 	require.NoError(t, err)
 
@@ -312,7 +312,7 @@ func TestFilter(t *testing.T) {
 				assert.NoError(t, err)
 				defer func() { _ = os.Remove(filepath) }()
 
-				s := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil, nil)
+				s := NewBase(&Config{}, &global.Config{}, prov, &telemetry.Agent{}, nil)
 
 				s.filterRunningClones(context.Background())
 				assert.Equal(t, 0, s.lenClones())

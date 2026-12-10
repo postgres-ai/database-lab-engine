@@ -24,6 +24,7 @@
       "styles/**/*",
       "types/**/*",
       "utils/**/*",
+      "v5/**/*",
       "react-app-env.d.ts",
     ],
     "exclude": [

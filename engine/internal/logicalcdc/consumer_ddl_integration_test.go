@@ -243,3 +243,90 @@ func TestGeneratedValuesFitTheColumnType_Integration(t *testing.T) {
 		assert.Equal(t, "0", dst.scalar("select count(*)::text from t where big in (1, 2)"))
 	})
 }
+
+func TestUpgradedDDLPreservation_Integration(t *testing.T) {
+	ctx := context.Background()
+	cluster := startCDCPostgres(ctx, t)
+
+	src, dst := newPair(ctx, t, cluster, "ddl_preserve",
+		"create table accounts (id int primary key, name text not null default 'unnamed', balance int not null default 0 check (balance >= 0))",
+		"create index idx_accounts_name on accounts (name)",
+		"create table orders (id int primary key, account_id int not null references accounts (id) on delete cascade, amount int not null check (amount > 0))",
+		"create index idx_orders_account_id on orders (account_id)",
+		"create table events (id int primary key, bucket int not null) partition by range (id)",
+		"create table events_p1 partition of events for values from (0) to (100)",
+		"create table events_p2 (id int primary key, bucket int not null)",
+		"insert into accounts (id, name, balance) values (1, 'acme', 50)",
+		"insert into orders (id, account_id, amount) values (10, 1, 25)",
+	)
+
+	running := streamCDC(ctx, t, cdcTestConfig(src, dst, "ddl_preserve"))
+
+	// Initial copy preserved DEFAULT, CHECK, secondary indexes, and FOREIGN KEY on target.
+	assert.Contains(t, dst.scalar("select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'accounts'::regclass and adnum = (select attnum from pg_attribute where attrelid = 'accounts'::regclass and attname = 'name')"), "unnamed")
+	assert.NotEmpty(t, dst.scalar("select conname from pg_constraint where conrelid = 'accounts'::regclass and contype = 'c'"))
+	assert.NotEmpty(t, dst.scalar("select conname from pg_constraint where conrelid = 'orders'::regclass and contype = 'f'"))
+	assert.Contains(t, dst.list("select indexname::text from pg_indexes where tablename = 'accounts' order by 1"), "idx_accounts_name")
+	assert.Contains(t, dst.list("select indexname::text from pg_indexes where tablename = 'orders' order by 1"), "idx_orders_account_id")
+
+	// ADD COLUMN NOT NULL DEFAULT fills existing target rows without silent NULL divergence.
+	src.exec(
+		"alter table accounts add column status text not null default 'active'",
+		"insert into accounts (id, name, balance) values (2, 'beta', 100)",
+	)
+	running.waitFor(t, dst, "select count(*)::text from accounts", "2")
+	assert.Equal(t, "active", dst.scalar("select status from accounts where id = 1"), "existing row must receive DEFAULT value")
+	assert.NotEmpty(t, dst.scalar("select status from accounts where id = 2"))
+	assert.Equal(t, "true", dst.scalar("select attnotnull::text from pg_attribute where attrelid = 'accounts'::regclass and attname = 'status'"))
+
+	// ALTER COLUMN SET/DROP DEFAULT and DROP/SET NOT NULL propagate to target.
+	src.exec(
+		"alter table accounts alter column status set default 'pending'",
+		"alter table accounts alter column status drop not null",
+		"insert into accounts (id, name, balance, status) values (3, 'gamma', 10, null)",
+	)
+	running.waitFor(t, dst, "select count(*)::text from accounts where status is null", "1")
+	assert.Equal(t, "false", dst.scalar("select attnotnull::text from pg_attribute where attrelid = 'accounts'::regclass and attname = 'status'"))
+	assert.Contains(t, dst.scalar("select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'accounts'::regclass and adnum = (select attnum from pg_attribute where attrelid = 'accounts'::regclass and attname = 'status')"), "pending")
+
+	src.exec(
+		"update accounts set status = 'active' where status is null",
+		"alter table accounts alter column status set not null",
+		"alter table accounts alter column status drop default",
+		"insert into accounts (id, name, balance, status) values (4, 'delta', 20, 'ok')",
+	)
+	running.waitFor(t, dst, "select count(*)::text from accounts", "4")
+	assert.Equal(t, "true", dst.scalar("select attnotnull::text from pg_attribute where attrelid = 'accounts'::regclass and attname = 'status'"))
+	assert.Equal(t, "0", dst.scalar("select count(*)::text from pg_attrdef where adrelid = 'accounts'::regclass and adnum = (select attnum from pg_attribute where attrelid = 'accounts'::regclass and attname = 'status')"))
+
+	// ATTACH PARTITION and DETACH PARTITION propagate to target.
+	src.exec(
+		"alter table events attach partition events_p2 for values from (100) to (200)",
+		"alter table events detach partition events_p1",
+		"insert into events (id, bucket) values (150, 2)",
+	)
+	running.waitFor(t, dst, "select id || ':' || bucket from events order by id", "150:2")
+	assert.Equal(t, "true", dst.scalar("select relispartition::text from pg_class where relname = 'events_p2'"))
+	assert.Equal(t, "false", dst.scalar("select relispartition::text from pg_class where relname = 'events_p1'"))
+}
+
+// Exercise source cascades and row order inside a valid self-referencing INSERT.
+func TestForeignKeyActionsDoNotRepeatDuringCDC_Integration(t *testing.T) {
+	ctx := context.Background()
+	cluster := startCDCPostgres(ctx, t)
+	src, dst := newPair(ctx, t, cluster, "fk_apply",
+		"create table parent (id int primary key)",
+		"create table child (id int primary key, parent_id int references parent on delete cascade)",
+		"create table tree (id int primary key, parent_id int references tree)",
+		"insert into parent values (1)",
+		"insert into child values (1, 1)",
+	)
+
+	running := streamCDC(ctx, t, cdcTestConfig(src, dst, "fk_apply"))
+	require.NotEmpty(t, dst.scalar("select conname from pg_constraint where conrelid = 'child'::regclass and contype = 'f'"))
+	src.exec("delete from parent where id = 1", "insert into tree values (2, 1), (1, null)")
+
+	running.waitFor(t, dst, "select count(*)::text from child", "0")
+	running.waitFor(t, dst, "select count(*)::text from tree", "2")
+	assert.Empty(t, running.consumer.pipeline.Status().PendingResyncTables)
+}

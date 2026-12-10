@@ -29,6 +29,7 @@ const (
 	minImageMinorSubs     = 3
 	minGlibcRegexSubs     = 2
 	pgVersionParts        = 2
+	glibcVersionEnvVar    = "DBLAB_GLIBC_VERSION"
 )
 
 var (
@@ -151,8 +152,14 @@ func SelectZFSFeatures(poolProperties map[string]string, activeOnly bool) []stri
 	return features
 }
 
-// DetectGlibcVersion probes glibc version via `ldd --version` on Linux hosts.
+// DetectGlibcVersion returns the explicitly configured DBLAB_GLIBC_VERSION if set,
+// otherwise probes GNU glibc version via `ldd --version` on Linux hosts.
+// On Alpine/musl hosts (which do not ship glibc), it returns an empty string cleanly.
 func DetectGlibcVersion(ctx context.Context, runner runners.StreamRunner) string {
+	if override := strings.TrimSpace(os.Getenv(glibcVersionEnvVar)); override != "" {
+		return override
+	}
+
 	if runtime.GOOS != "linux" || runner == nil {
 		return ""
 	}
@@ -168,12 +175,23 @@ func DetectGlibcVersion(ctx context.Context, runner runners.StreamRunner) string
 	return ParseLddGlibcVersion(stdout.String())
 }
 
-// ParseLddGlibcVersion extracts the glibc version (e.g. "2.39") from `ldd --version` output.
+// ParseLddGlibcVersion extracts the GNU glibc version (e.g. "2.39") from `ldd --version` output.
+// Returns an empty string for Alpine musl or non-glibc output so musl versions are never misreported as glibc.
 func ParseLddGlibcVersion(raw string) string {
+	lowerRaw := strings.ToLower(raw)
+	if strings.Contains(lowerRaw, "musl") {
+		return ""
+	}
+
 	firstLine, _, _ := strings.Cut(strings.TrimSpace(raw), "\n")
 	firstLine = strings.TrimSpace(firstLine)
 
 	if firstLine == "" {
+		return ""
+	}
+
+	lowerFirst := strings.ToLower(firstLine)
+	if !strings.Contains(lowerFirst, "glibc") && !strings.Contains(lowerFirst, "gnu libc") {
 		return ""
 	}
 

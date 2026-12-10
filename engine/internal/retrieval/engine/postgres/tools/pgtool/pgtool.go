@@ -12,6 +12,8 @@ import (
 
 	"github.com/moby/moby/client"
 	"github.com/pkg/errors"
+
+	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/engine/postgres/tools"
 )
 
 // ReadControlData reads a control data file.
@@ -37,6 +39,6 @@ func pgControlDataConfig(pgDataDir string, pgVersion float64) client.ExecCreateO
 		AttachStdout: true,
 		AttachStderr: true,
 		Cmd:          []string{command, "-D", pgDataDir},
-		Env:          os.Environ(),
+		Env:          append(tools.FilterEnv(os.Environ()), "LC_ALL=C", "LC_MESSAGES=C"),
 	}
 }

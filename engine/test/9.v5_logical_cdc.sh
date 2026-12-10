@@ -436,10 +436,12 @@ YAML
 START_PAYLOAD=$(jq -n \
   --arg src "postgres://postgres@${SRC_PG}:5432/appdb?sslmode=disable" \
   --arg dst "postgres://postgres@${DST_PG}:5432/appdb?sslmode=disable" \
+  --arg pool "${DLE_TEST_POOL_NAME}" \
   --arg yaml "${MASKING_YAML}" \
   '{
     source_dsn: $src,
     target_dsn: $dst,
+    pool: $pool,
     source_password_env: "DBLAB_CDC_SOURCE_PASSWORD",
     target_password_env: "DBLAB_CDC_TARGET_PASSWORD",
     slot_name: "dblab_ci_cdc_slot",
@@ -874,10 +876,12 @@ FAIL_CLOSED_YAML="${MASKING_YAML//auto_obfuscate/fail_closed}"
 FC_PAYLOAD=$(jq -n \
   --arg src "postgres://postgres@${SRC_PG}:5432/appdb?sslmode=disable" \
   --arg dst "postgres://postgres@${DST_PG}:5432/appdb?sslmode=disable" \
+  --arg pool "${DLE_TEST_POOL_NAME}" \
   --arg yaml "${FAIL_CLOSED_YAML}" \
   '{
     source_dsn: $src,
     target_dsn: $dst,
+    pool: $pool,
     source_password_env: "DBLAB_CDC_SOURCE_PASSWORD",
     target_password_env: "DBLAB_CDC_TARGET_PASSWORD",
     slot_name: "dblab_ci_cdc_fc_slot",
@@ -923,7 +927,7 @@ test "${USERS_HELD}" -eq 6
 APPROVE_RESP=$(curl -fsS -X POST \
   -H "Verification-Token: ${VERIFICATION_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{"table":"public.users","column":"ssn_unmapped"}' \
+  -d '{"table":"public.users","column":"ssn_unmapped","allow_unmasked":true,"resume":false}' \
   "${BASE_URL}/cdc/approve-column")
 echo "${APPROVE_RESP}" | jq -e '.held_promotion == false' >/dev/null
 
@@ -1004,10 +1008,12 @@ test "${SLOT2_LEFT}" -eq 0
 CATDIFF_PAYLOAD=$(jq -n \
   --arg src "postgres://postgres@${SRC_PG}:5432/appdb?sslmode=disable" \
   --arg dst "postgres://postgres@${DST_PG}:5432/appdb?sslmode=disable" \
+  --arg pool "${DLE_TEST_POOL_NAME}" \
   --arg yaml "${MASKING_YAML}" \
   '{
     source_dsn: $src,
     target_dsn: $dst,
+    pool: $pool,
     source_password_env: "DBLAB_CDC_SOURCE_PASSWORD",
     target_password_env: "DBLAB_CDC_TARGET_PASSWORD",
     slot_name: "dblab_ci_cdc_catdiff_slot",

@@ -894,3 +894,54 @@ func TestRestoreJob_UpdateDataStateAtWritesPoolServedAfterReload(t *testing.T) {
 
 	assert.Equal(t, time.Date(2026, 10, 27, 21, 27, 55, 0, time.UTC), fsm.Pool().DSA)
 }
+
+func TestBuildRetrieveDataStateAtCommand_NoShellInjection(t *testing.T) {
+	evilPath := "/var/lib/dblab/dump/db; touch /tmp/pwned $(id).dump"
+	cmd := buildRetrieveDataStateAtCommand(evilPath)
+
+	assert.Equal(t, []string{"pg_restore", "--list", evilPath}, cmd)
+	assert.NotEqual(t, "sh", cmd[0])
+	assert.NotEqual(t, "bash", cmd[0])
+}
+
+func TestRestoreAndDumpEnv_FiltersEngineSecrets(t *testing.T) {
+	t.Setenv("DBLAB_REMOTE_CLOUD_TOKEN", "remote-secret")
+	t.Setenv("DBLAB_CDC_SOURCE_PASSWORD", "cdc-secret")
+	t.Setenv("DBLAB_VERIFICATION_TOKEN", "admin-secret")
+	t.Setenv("TZ", "UTC")
+	t.Setenv("PGSSLMODE", "verify-full")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("LC_ALL", "de_DE.UTF-8")
+	t.Setenv("LC_MESSAGES", "de_DE.UTF-8")
+
+	t.Run("restore container config drops host secrets", func(t *testing.T) {
+		r := &RestoreJob{
+			fsPool:      &resources.Pool{MountDir: "/var/lib/dblab", PoolDirName: "pool", DataSubDir: "data"},
+			globalCfg:   &global.Config{},
+			engineProps: &global.EngineProps{InstanceID: "inst1", ContainerName: "dblab"},
+		}
+		cfg := r.buildContainerConfig("generated-pwd")
+
+		assert.Contains(t, cfg.Env, "TZ=UTC")
+		assert.Contains(t, cfg.Env, "POSTGRES_PASSWORD=generated-pwd")
+		assert.Contains(t, cfg.Env, "LC_ALL=C")
+		assert.Contains(t, cfg.Env, "LC_MESSAGES=C")
+		assert.NotContains(t, cfg.Env, "LC_ALL=de_DE.UTF-8")
+		assert.NotContains(t, cfg.Env, "LC_MESSAGES=de_DE.UTF-8")
+		assert.NotContains(t, cfg.Env, "DBLAB_REMOTE_CLOUD_TOKEN=remote-secret")
+		assert.NotContains(t, cfg.Env, "DBLAB_CDC_SOURCE_PASSWORD=cdc-secret")
+		assert.NotContains(t, cfg.Env, "DBLAB_VERIFICATION_TOKEN=admin-secret")
+	})
+
+	t.Run("dump exec env keeps PG and AWS vars while dropping engine secrets", func(t *testing.T) {
+		d := &DumpJob{dumper: &defaultDumper{}}
+		envs := d.getExecEnvironmentVariables()
+
+		assert.Contains(t, envs, "TZ=UTC")
+		assert.Contains(t, envs, "PGSSLMODE=verify-full")
+		assert.Contains(t, envs, "AWS_REGION=us-east-1")
+		assert.NotContains(t, envs, "DBLAB_REMOTE_CLOUD_TOKEN=remote-secret")
+		assert.NotContains(t, envs, "DBLAB_CDC_SOURCE_PASSWORD=cdc-secret")
+		assert.NotContains(t, envs, "DBLAB_VERIFICATION_TOKEN=admin-secret")
+	})
+}

@@ -9,6 +9,8 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/moby/moby/api/types/container"
@@ -46,16 +48,18 @@ const (
 
 // LogicalInitial describes a job for preparing a logical initial snapshot.
 type LogicalInitial struct {
-	name           string
-	cloneManager   pool.FSManager
-	tm             *telemetry.Agent
-	fsPool         *resources.Pool
-	dockerClient   *client.Client
-	options        LogicalOptions
-	globalCfg      *global.Config
-	engineProps    *global.EngineProps
-	dbMarker       *dbmarker.Marker
-	queryProcessor *query.Processor
+	name                 string
+	cloneManager         pool.FSManager
+	tm                   *telemetry.Agent
+	fsPool               *resources.Pool
+	dockerClient         *client.Client
+	options              LogicalOptions
+	globalCfg            *global.Config
+	engineProps          *global.EngineProps
+	dbMarker             *dbmarker.Marker
+	queryProcessor       *query.Processor
+	createdMu            sync.Mutex
+	lastCreatedSnapshots []string
 }
 
 // LogicalOptions describes options for a logical initialization job.
@@ -119,8 +123,20 @@ func (s *LogicalInitial) ReportActivity(_ context.Context) (*activity.Activity, 
 	return &activity.Activity{}, nil
 }
 
+// CreatedSnapshotIDs returns the exact snapshot ID(s) created during the last Run.
+func (s *LogicalInitial) CreatedSnapshotIDs() []string {
+	s.createdMu.Lock()
+	defer s.createdMu.Unlock()
+
+	return slices.Clone(s.lastCreatedSnapshots)
+}
+
 // Run starts the job.
 func (s *LogicalInitial) Run(ctx context.Context) error {
+	s.createdMu.Lock()
+	s.lastCreatedSnapshots = nil
+	s.createdMu.Unlock()
+
 	if len(s.options.DatabaseRename) > 0 {
 		if err := validateDatabaseRenames(s.options.DatabaseRename, s.globalCfg.Database.Name()); err != nil {
 			return fmt.Errorf("invalid database rename configuration: %w", err)
@@ -169,7 +185,8 @@ func (s *LogicalInitial) Run(ctx context.Context) error {
 		return errors.Wrap(err, "failed to ensure data ownership")
 	}
 
-	if _, err := s.cloneManager.CreateSnapshot("", dataStateAt); err != nil {
+	createdSnapshotID, err := s.cloneManager.CreateSnapshot("", dataStateAt)
+	if err != nil {
 		var existsError *thinclones.SnapshotExistsError
 		if errors.As(err, &existsError) {
 			log.Msg("Skip snapshotting: ", existsError.Error())
@@ -177,6 +194,12 @@ func (s *LogicalInitial) Run(ctx context.Context) error {
 		}
 
 		return errors.Wrap(err, "failed to create a snapshot")
+	}
+
+	if createdSnapshotID != "" {
+		s.createdMu.Lock()
+		s.lastCreatedSnapshots = append(s.lastCreatedSnapshots, createdSnapshotID)
+		s.createdMu.Unlock()
 	}
 
 	if err := s.markDatabaseData(dataStateAt); err != nil {

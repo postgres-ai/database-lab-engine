@@ -49,7 +49,7 @@ const (
 )
 
 func (s *Server) getInstanceStatus(w http.ResponseWriter, r *http.Request) {
-	if err := api.WriteJSON(w, http.StatusOK, s.instanceStatus()); err != nil {
+	if err := api.WriteJSON(w, http.StatusOK, s.instanceStatusForContext(r.Context())); err != nil {
 		api.SendError(w, r, err)
 		return
 	}
@@ -145,6 +145,8 @@ func (s *Server) getSnapshots(w http.ResponseWriter, r *http.Request) {
 		snapshots = filterSnapshotsByDataset(datasetRequest, snapshots)
 	}
 
+	snapshots = s.filterAuthorizedSnapshots(r.Context(), snapshots)
+
 	if err = api.WriteJSON(w, http.StatusOK, snapshots); err != nil {
 		api.SendError(w, r, err)
 		return
@@ -175,7 +177,8 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
 		poolName = firstFSM.Pool().Name
 	}
 
-	if err := s.Retrieval.SnapshotData(context.Background(), poolName); err != nil {
+	createdIDs, err := s.Retrieval.SnapshotDataWithIDs(context.Background(), poolName)
+	if err != nil {
 		if errors.Is(err, retrieval.ErrPromotionHeld) {
 			_ = api.WriteJSON(w, http.StatusConflict, models.New(models.ErrCodeBadRequest, err.Error()))
 
@@ -215,17 +218,37 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
 		log.Warn(fmt.Sprintf("failed to verify branch metadata: %v", err))
 	}
 
-	// respond from the pool manager entry: the cloning cache skips empty pools, so a lookup there
-	// could report a failure for a snapshot that was just created.
-	latestSnapshot := models.NewSnapshot(snapshotList[0])
-	s.getGovernance().stampSnapshot(latestSnapshot)
+	// Stamp ONLY the exact snapshot ID(s) created by this call so concurrent snapshot creation
+	// can never cause an unrelated snapshot to be stamped with this job's provenance.
+	byID := make(map[string]*models.Snapshot, len(snapshotList))
+	for _, entry := range snapshotList {
+		byID[entry.ID] = models.NewSnapshot(entry)
+	}
+
+	var responseSnapshot *models.Snapshot
+
+	for _, id := range createdIDs {
+		snap, ok := byID[id]
+		if !ok {
+			snap = &models.Snapshot{ID: id, Pool: poolName}
+		}
+
+		s.getGovernance().stampSnapshot(snap)
+		responseSnapshot = snap
+	}
+
+	// respond from the pool manager entry when no new snapshot ID was reported (e.g. scheduler-only job),
+	// without re-stamping unrelated pre-existing snapshots.
+	if responseSnapshot == nil {
+		responseSnapshot = models.NewSnapshot(snapshotList[0])
+	}
 
 	s.webhookCh <- webhooks.BasicEvent{
 		EventType: webhooks.SnapshotCreateEvent,
-		EntityID:  latestSnapshot.ID,
+		EntityID:  responseSnapshot.ID,
 	}
 
-	if err := api.WriteJSON(w, http.StatusOK, latestSnapshot); err != nil {
+	if err := api.WriteJSON(w, http.StatusOK, responseSnapshot); err != nil {
 		api.SendError(w, r, err)
 		return
 	}
@@ -258,7 +281,7 @@ func (s *Server) deleteSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.destroySnapshotByID(snapshotID, force); err != nil {
+	if err := s.destroySnapshotByIDForContext(r.Context(), snapshotID, force); err != nil {
 		api.SendBadRequestError(w, r, err.Error())
 		return
 	}
@@ -316,7 +339,11 @@ func (s *Server) authorizeDependentClonesForSnapshot(r *http.Request, snapshotID
 		}
 
 		if authErr := s.authorizeCloneAccess(r, clone); authErr != nil {
-			return authErr
+			// Return a generic 403 without enumerating other users' clone IDs.
+			return models.New(
+				models.ErrCodeForbidden,
+				fmt.Sprintf("cannot force-delete snapshot %s: dependent clones belong to another user", snapshotID),
+			)
 		}
 	}
 
@@ -339,11 +366,17 @@ func ensureNotProtected(fsm pool.FSManager, target, kind, name string) error {
 	return nil
 }
 
-// destroySnapshotByID deletes a snapshot and its now-orphaned datasets. It is the
+// destroySnapshotByID deletes a snapshot and its now-orphaned datasets for background/admin callers.
+func (s *Server) destroySnapshotByID(snapshotID string, force bool) error {
+	return s.destroySnapshotByIDForContext(context.Background(), snapshotID, force)
+}
+
+// destroySnapshotByIDForContext deletes a snapshot and its now-orphaned datasets. It is the
 // HTTP-independent core shared by the delete handler and the auto-deletion sweeper:
 // protected snapshots are refused, dependent clones block a non-force delete, and the
-// underlying zfs destroy is non-force unless force is set.
-func (s *Server) destroySnapshotByID(snapshotID string, force bool) error {
+// underlying zfs destroy is non-force unless force is set. When ctx carries a personal-token
+// identity, errors never enumerate other users' clone IDs or dependent dataset paths.
+func (s *Server) destroySnapshotByIDForContext(ctx context.Context, snapshotID string, force bool) error {
 	poolName, err := s.detectPoolName(snapshotID)
 	if err != nil {
 		return err
@@ -384,11 +417,19 @@ func (s *Server) destroySnapshotByID(snapshotID string, force bool) error {
 	}
 
 	if len(protectedClones) != 0 {
+		if s.hasUnauthorizedCloneRef(ctx, poolName, protectedClones) {
+			return fmt.Errorf("cannot delete snapshot %s because it has dependent protected clones", snapshotID)
+		}
+
 		return fmt.Errorf("cannot delete snapshot %s because it has dependent protected clones: %s",
 			snapshotID, strings.Join(protectedClones, ","))
 	}
 
 	if len(cloneIDs) != 0 && !force {
+		if s.hasUnauthorizedCloneRef(ctx, poolName, cloneIDs) {
+			return fmt.Errorf("cannot delete snapshot %s because it has dependent clones", snapshotID)
+		}
+
 		return fmt.Errorf("cannot delete snapshot %s because it has dependent clones: %s",
 			snapshotID, strings.Join(cloneIDs, ","))
 	}
@@ -399,6 +440,11 @@ func (s *Server) destroySnapshotByID(snapshotID string, force bool) error {
 	}
 
 	if snapshotProperties.Clones != "" && !force {
+		depDatasets := strings.Split(snapshotProperties.Clones, ",")
+		if s.hasUnauthorizedCloneRef(ctx, poolName, depDatasets) {
+			return fmt.Errorf("cannot delete snapshot %s because it has dependent datasets", snapshotID)
+		}
+
 		return fmt.Errorf("cannot delete snapshot %s because it has dependent datasets: %s",
 			snapshotID, snapshotProperties.Clones)
 	}
@@ -685,7 +731,9 @@ func (s *Server) createSnapshotClone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.getGovernance().stampSnapshot(snapshot)
+	s.getGovernance().stampCloneSnapshot(snapshot, clone)
+
+	snapshot = s.filterAuthorizedSnapshot(r.Context(), snapshot)
 
 	if err := api.WriteJSON(w, http.StatusOK, snapshot); err != nil {
 		api.SendError(w, r, err)
@@ -695,8 +743,9 @@ func (s *Server) createSnapshotClone(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) clones(w http.ResponseWriter, r *http.Request) {
 	cloningState := s.Cloning.GetCloningState()
+	visibleClones := filterAuthorizedClones(r.Context(), cloningState.Clones)
 
-	if err := api.WriteJSON(w, http.StatusOK, cloningState.Clones); err != nil {
+	if err := api.WriteJSON(w, http.StatusOK, visibleClones); err != nil {
 		api.SendError(w, r, err)
 		return
 	}
@@ -736,7 +785,12 @@ func (s *Server) provisionClone(r *http.Request, cloneRequest *types.CloneCreate
 	}
 
 	if s.Platform != nil && s.Platform.BindClonesToUser() {
-		cloneRequest.DB.OwnerUser = ownerFromContext(r.Context())
+		owner, err := resolveOwnerForProvision(r.Context())
+		if err != nil {
+			return nil, err
+		}
+
+		cloneRequest.DB.OwnerUser = owner
 	}
 
 	if err := s.resolveCloneSource(cloneRequest); err != nil {
@@ -842,17 +896,39 @@ func (s *Server) resolveCloneStart(cloneRequest *types.CloneCreateRequest) error
 const maxOwnerLabelLength = 254
 
 // safeOwnerLabel restricts the derived owner label to characters valid as a
-// Teleport label value (a subset of the sidecar's safeYAMLValue), so the engine
-// label always matches Teleport's external.email value.
-var safeOwnerLabel = regexp.MustCompile(`^[a-zA-Z0-9._@-]+$`)
+// Teleport label value, including plus-tagged local parts, so the engine label
+// always matches Teleport's external.email value.
+var safeOwnerLabel = regexp.MustCompile(`^[a-zA-Z0-9._@+-]+$`)
+
+// resolveOwnerForProvision resolves the clone owner label when BindClonesToUser is enabled.
+// Shared-token/admin requests (no user identity in context) create unlabeled clones; requests
+// with an authenticated user identity fail closed with 403 Forbidden if no valid owner label
+// can be derived so clones are never silently created unlabeled.
+func resolveOwnerForProvision(ctx context.Context) (string, error) {
+	identity, ok := mw.UserIdentityFromContext(ctx)
+	if !ok {
+		return "", nil
+	}
+
+	if strings.TrimSpace(identity.Email) == "" {
+		log.Warn("clone-to-user binding is enabled but the authenticated identity has no email; rejecting clone creation")
+
+		return "", models.New(models.ErrCodeForbidden, "cannot bind clone to user: authenticated identity has no email")
+	}
+
+	owner, err := ownerFromEmail(identity.Email)
+	if err != nil || owner == "" {
+		log.Warn(fmt.Sprintf("clone-to-user binding is enabled but no owner label can be derived: %v; rejecting clone creation", err))
+
+		return "", models.New(models.ErrCodeForbidden, "cannot bind clone to user: unable to derive valid owner label from email")
+	}
+
+	return owner, nil
+}
 
 // ownerFromContext resolves the clone owner label from the authenticated user
-// identity on the context. It returns an empty string when no identity is
-// present, when the identity has no email, or when the email cannot be
-// represented as a valid owner label — such requests create unlabeled clones
-// instead of failing; the fallback is logged as a warning so a misconfiguration
-// (the Platform not returning the email) or an unlabelable address (e.g. a
-// plus-tagged local part) stays visible without blocking clone creation.
+// identity on the context, returning an empty string when no identity is present
+// or no valid owner label can be derived.
 func ownerFromContext(ctx context.Context) string {
 	identity, ok := mw.UserIdentityFromContext(ctx)
 	if !ok {
@@ -860,16 +936,14 @@ func ownerFromContext(ctx context.Context) string {
 	}
 
 	if identity.Email == "" {
-		log.Warn("clone-to-user binding is enabled but the authenticated identity has no email; " +
-			"creating an unlabeled clone (check that the Platform returns the user email)")
+		log.Warn("clone-to-user binding is enabled but the authenticated identity has no email")
 
 		return ""
 	}
 
 	owner, err := ownerFromEmail(identity.Email)
 	if err != nil {
-		log.Warn(fmt.Sprintf("clone-to-user binding is enabled but no owner label can be derived: %v; "+
-			"creating an unlabeled clone", err))
+		log.Warn(fmt.Sprintf("clone-to-user binding is enabled but no owner label can be derived: %v", err))
 
 		return ""
 	}
@@ -1074,6 +1148,7 @@ func (s *Server) patchSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	snapshot.Protected, snapshot.ProtectedTill, snapshot.DeleteAt = readProtection(fsm, snapshotID)
+	snapshot = s.filterAuthorizedSnapshot(r.Context(), snapshot)
 
 	s.tm.SendEvent(context.Background(), telemetry.SnapshotUpdatedEvent, telemetry.SnapshotUpdated{
 		ID:        snapshotID,
@@ -1448,18 +1523,32 @@ func (s *Server) stopObservation(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) authorizeObservationAccess(w http.ResponseWriter, r *http.Request, cloneID string) bool {
+	if s.Cloning == nil || s.Observer == nil {
+		api.SendNotFoundError(w, r)
+		return false
+	}
+
+	clone, err := s.Cloning.GetClone(cloneID)
+	if err != nil || clone == nil {
+		api.SendNotFoundError(w, r)
+		return false
+	}
+
+	if err := s.authorizeCloneAccess(r, clone); err != nil {
+		api.SendError(w, r, err)
+		return false
+	}
+
+	return true
+}
+
 func (s *Server) sessionSummaryObservation(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
-
 	cloneID := vars["clone_id"]
 
-	if s.Cloning != nil {
-		if clone, getErr := s.Cloning.GetClone(cloneID); getErr == nil && clone != nil {
-			if authErr := s.authorizeCloneAccess(r, clone); authErr != nil {
-				api.SendError(w, r, authErr)
-				return
-			}
-		}
+	if !s.authorizeObservationAccess(w, r, cloneID) {
+		return
 	}
 
 	sessionID, err := strconv.ParseUint(vars["session_id"], 10, 64)
@@ -1503,13 +1592,8 @@ func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 
 	cloneID := values.Get("clone_id")
 
-	if s.Cloning != nil {
-		if clone, getErr := s.Cloning.GetClone(cloneID); getErr == nil && clone != nil {
-			if authErr := s.authorizeCloneAccess(r, clone); authErr != nil {
-				api.SendError(w, r, authErr)
-				return
-			}
-		}
+	if !s.authorizeObservationAccess(w, r, cloneID) {
+		return
 	}
 
 	observingClone, err := s.Observer.GetObservingClone(cloneID)

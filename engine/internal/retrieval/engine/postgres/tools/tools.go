@@ -445,7 +445,7 @@ func PrintContainerLogs(ctx context.Context, dockerClient *client.Client, contai
 		return
 	}
 
-	log.Msg("Container logs:\n", wb.String())
+	log.Msg("Container logs:\n", SanitizePGOutput(wb.String()))
 
 	printPostgresLogsHint(ctx, dockerClient, containerID)
 }
@@ -482,14 +482,14 @@ func printPostgresLogsHint(ctx context.Context, dockerClient *client.Client, con
 // back to the container stdout/stderr stream.
 func PrintLastPostgresLogs(ctx context.Context, dockerClient *client.Client, containerID, clonePath string) {
 	if output := tryTailCSV(ctx, dockerClient, containerID, clonePath); output != "" {
-		log.Msg("Postgres logs: ", output)
+		log.Msg("Postgres logs: ", summarizePGCSVLog(output))
 		return
 	}
 
 	output, err := tailContainerLogs(ctx, dockerClient, containerID)
 	if err != nil {
 		if output != "" {
-			log.Msg("Postgres logs (partial): ", output)
+			log.Msg("Postgres logs (partial): ", SanitizePGOutput(output))
 		}
 
 		log.Err(errors.Wrap(err, "failed to read Postgres container logs"))
@@ -502,7 +502,7 @@ func PrintLastPostgresLogs(ctx context.Context, dockerClient *client.Client, con
 		return
 	}
 
-	log.Msg("Postgres logs: ", output)
+	log.Msg("Postgres logs: ", SanitizePGOutput(output))
 }
 
 // tryTailCSV returns the tail of the newest CSV log file under clonePath/log,

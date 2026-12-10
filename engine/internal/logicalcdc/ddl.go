@@ -21,11 +21,16 @@ const DDLMessagePrefix = "dblab_ddl"
 
 // Kinds of DDLChange that DDL application and the masking state act on.
 const (
-	ddlKindAddTable        = "add_table"
-	ddlKindDropTable       = "drop_table"
-	ddlKindDropColumn      = "drop_column"
-	ddlKindAlterColumnType = "alter_column_type"
-	ddlKindAlterPrimaryKey = "alter_primary_key"
+	ddlKindAddTable               = "add_table"
+	ddlKindDropTable              = "drop_table"
+	ddlKindDropColumn             = "drop_column"
+	ddlKindAlterColumnType        = "alter_column_type"
+	ddlKindAlterColumnNull        = "alter_column_nullability"
+	ddlKindAlterColumnDefault     = "alter_column_default"
+	ddlKindAlterPrimaryKey        = "alter_primary_key"
+	ddlKindAttachPartition        = "attach_partition"
+	ddlKindCheckConstraintChanged = "check_constraint_changed"
+	ddlKindDetachPartition        = "detach_partition"
 )
 
 // DDL capture modes reported in CDCStatus.
@@ -76,6 +81,15 @@ type DDLChange struct {
 	// KeyColumns and PreviousKeyColumns are the primary key of an alter_primary_key change.
 	KeyColumns         []string `json:"key_columns,omitempty"`
 	PreviousKeyColumns []string `json:"previous_key_columns,omitempty"`
+	// DefaultExpr and PreviousDefault carry column DEFAULT expressions for ADD COLUMN and ALTER COLUMN DEFAULT.
+	DefaultExpr     string `json:"default_expr,omitempty"`
+	PreviousDefault string `json:"previous_default,omitempty"`
+	// Nullable carries the target nullability for alter_column_nullability changes.
+	Nullable *bool `json:"nullable,omitempty"`
+	// ParentSchema, ParentTable, and PartitionBound describe attach_partition / detach_partition changes.
+	ParentSchema   string `json:"parent_schema,omitempty"`
+	ParentTable    string `json:"parent_table,omitempty"`
+	PartitionBound string `json:"partition_bound,omitempty"`
 }
 
 // NewColumnChange identifies a newly added column detected via catalog diff so the pipeline
@@ -85,6 +99,7 @@ type NewColumnChange struct {
 	OriginalSchema string              `json:"original_schema,omitempty"`
 	OriginalTable  string              `json:"original_table,omitempty"`
 	Column         models.ColumnSchema `json:"column"`
+	DefaultExpr    string              `json:"default_expr,omitempty"`
 }
 
 // CatalogDiffResult summarizes schema differences found by CatalogDiffFallback.
@@ -321,6 +336,16 @@ func classifyDDLCommand(commandTag, objectType string, inExtension bool) (DDLCla
 // installed on the source database. It classifies safe vs breaking DDL, schedules automatic
 // table resync for breaking DDL, and surfaces newly added columns for C6 drift handling.
 func CatalogDiffFallback(prevSchema, currSchema *models.DatabaseSchema) *CatalogDiffResult {
+	return CatalogDiffFallbackWithExtras(prevSchema, currSchema, nil, nil)
+}
+
+// CatalogDiffFallbackWithExtras compares prevSchema and currSchema along with optional pg_catalog
+// extras (column DEFAULT expressions), emitting ADD COLUMN defaults, ALTER COLUMN SET/DROP DEFAULT,
+// SET/DROP NOT NULL, and partition ATTACH/DETACH changes.
+func CatalogDiffFallbackWithExtras(
+	prevSchema, currSchema *models.DatabaseSchema,
+	prevExtras, currExtras *SchemaExtras,
+) *CatalogDiffResult {
 	res := &CatalogDiffResult{}
 	resyncSet := make(map[string]bool)
 
@@ -350,6 +375,7 @@ func CatalogDiffFallback(prevSchema, currSchema *models.DatabaseSchema) *Catalog
 					OriginalSchema: currTbl.Schema,
 					OriginalTable:  currTbl.Name,
 					Column:         col,
+					DefaultExpr:    currExtras.ColumnDefault(qn, col.Name),
 				})
 			}
 
@@ -371,7 +397,7 @@ func CatalogDiffFallback(prevSchema, currSchema *models.DatabaseSchema) *Catalog
 			continue
 		}
 
-		diffExistingTable(qn, prevTbl, currTbl, res, resyncSet)
+		diffExistingTable(qn, prevTbl, currTbl, prevExtras, currExtras, res, resyncSet)
 	}
 
 	for tbl := range resyncSet {
@@ -405,12 +431,50 @@ func unionSortedTableNames(
 	return sortedNames
 }
 
+func diffCheckConstraints(qn string, prev, curr models.TableSchema, res *CatalogDiffResult) {
+	previous := make(map[string]models.CheckConstraint, len(prev.CheckConstraints))
+	for _, chk := range prev.CheckConstraints {
+		previous[chk.Name] = chk
+	}
+
+	for _, chk := range curr.CheckConstraints {
+		before, existed := previous[chk.Name]
+		delete(previous, chk.Name)
+
+		if !existed || before.Expression != chk.Expression || before.NotValid != chk.NotValid || before.Unsafe != chk.Unsafe {
+			appendCheckConstraintChange(qn, curr, chk.Name, res)
+		}
+	}
+
+	for _, chk := range prev.CheckConstraints {
+		if _, removed := previous[chk.Name]; removed {
+			appendCheckConstraintChange(qn, curr, chk.Name, res)
+		}
+	}
+}
+
+func appendCheckConstraintChange(qn string, table models.TableSchema, name string, res *CatalogDiffResult) {
+	res.Changes = append(res.Changes, DDLChange{
+		Table:          qn,
+		OriginalSchema: table.Schema,
+		OriginalTable:  table.Name,
+		Column:         name,
+		Kind:           ddlKindCheckConstraintChanged,
+		Classification: DDLClassSafe,
+		Detail:         fmt.Sprintf("CHECK %s changed on %s", name, qn),
+	})
+}
+
 func diffExistingTable(
 	qn string,
 	prevTbl, currTbl models.TableSchema,
+	prevExtras, currExtras *SchemaExtras,
 	res *CatalogDiffResult,
 	resyncSet map[string]bool,
 ) {
+	diffPartitionAttachment(qn, prevTbl, currTbl, res)
+	diffCheckConstraints(qn, prevTbl, currTbl, res)
+
 	if !sameStringSliceCI(prevTbl.PrimaryKey, currTbl.PrimaryKey) {
 		res.Changes = append(res.Changes, DDLChange{
 			Table:          qn,
@@ -449,13 +513,55 @@ func diffExistingTable(
 		})
 	}
 
-	diffTableColumns(qn, currTbl.Schema, currTbl.Name, prevTbl.Columns, currTbl.Columns, res, resyncSet)
+	diffTableColumns(qn, currTbl.Schema, currTbl.Name, prevTbl.Columns, currTbl.Columns, prevExtras, currExtras, res, resyncSet)
+}
+
+func diffPartitionAttachment(qn string, prevTbl, currTbl models.TableSchema, res *CatalogDiffResult) {
+	prevParent := immediateParentQN(prevTbl)
+	currParent := immediateParentQN(currTbl)
+
+	if prevTbl.IsPartition && prevParent != "" && (!currTbl.IsPartition || prevParent != currParent) {
+		res.Changes = append(res.Changes, DDLChange{
+			Table:          qn,
+			OriginalSchema: currTbl.Schema,
+			OriginalTable:  currTbl.Name,
+			Kind:           ddlKindDetachPartition,
+			Classification: DDLClassSafe,
+			ParentSchema:   prevTbl.ImmediateParentSchema,
+			ParentTable:    prevTbl.ImmediateParentTable,
+			Detail:         fmt.Sprintf("partition %s detached from %s", qn, prevParent),
+		})
+	}
+
+	if currTbl.IsPartition && currParent != "" && strings.TrimSpace(currTbl.PartitionBound) != "" &&
+		(!prevTbl.IsPartition || prevParent != currParent) {
+		res.Changes = append(res.Changes, DDLChange{
+			Table:          qn,
+			OriginalSchema: currTbl.Schema,
+			OriginalTable:  currTbl.Name,
+			Kind:           ddlKindAttachPartition,
+			Classification: DDLClassSafe,
+			ParentSchema:   currTbl.ImmediateParentSchema,
+			ParentTable:    currTbl.ImmediateParentTable,
+			PartitionBound: strings.TrimSpace(currTbl.PartitionBound),
+			Detail:         fmt.Sprintf("partition %s attached to %s (%s)", qn, currParent, strings.TrimSpace(currTbl.PartitionBound)),
+		})
+	}
+}
+
+func immediateParentQN(tbl models.TableSchema) string {
+	if strings.TrimSpace(tbl.ImmediateParentTable) == "" {
+		return ""
+	}
+
+	return models.NormalizeTableName(tbl.ImmediateParentSchema, tbl.ImmediateParentTable)
 }
 
 func diffTableColumns(
 	qn string,
 	origSchema, origTable string,
 	prevColList, currColList []models.ColumnSchema,
+	prevExtras, currExtras *SchemaExtras,
 	res *CatalogDiffResult,
 	resyncSet map[string]bool,
 ) {
@@ -483,14 +589,17 @@ func diffTableColumns(
 		currCol, hasCol := currCols[colName]
 
 		if !hadCol && hasCol {
+			defaultExpr := currExtras.ColumnDefault(qn, currCol.Name)
+
 			res.NewColumns = append(res.NewColumns, NewColumnChange{
 				Table:          qn,
 				OriginalSchema: origSchema,
 				OriginalTable:  origTable,
 				Column:         currCol,
+				DefaultExpr:    defaultExpr,
 			})
 
-			if !currCol.Nullable && !currCol.HasDefault {
+			if !currCol.Nullable && !currCol.HasDefault && defaultExpr == "" {
 				res.Changes = append(res.Changes, DDLChange{
 					Table:          qn,
 					OriginalSchema: origSchema,
@@ -509,6 +618,8 @@ func diffTableColumns(
 				continue
 			}
 
+			nullableCopy := currCol.Nullable
+
 			res.Changes = append(res.Changes, DDLChange{
 				Table:          qn,
 				OriginalSchema: origSchema,
@@ -518,6 +629,8 @@ func diffTableColumns(
 				Kind:           "add_column",
 				Classification: DDLClassSafe,
 				RequiresResync: false,
+				DefaultExpr:    defaultExpr,
+				Nullable:       &nullableCopy,
 				Detail:         fmt.Sprintf("column %s.%s (%s) added", qn, colName, currCol.DataType),
 			})
 
@@ -540,23 +653,80 @@ func diffTableColumns(
 			continue
 		}
 
-		if !strings.EqualFold(strings.TrimSpace(prevCol.DataType), strings.TrimSpace(currCol.DataType)) {
-			res.Changes = append(res.Changes, DDLChange{
-				Table:          qn,
-				OriginalSchema: origSchema,
-				OriginalTable:  origTable,
-				Column:         currCol.Name,
-				ColumnDataType: currCol.DataType,
-				Kind:           ddlKindAlterColumnType,
-				Classification: DDLClassBreaking,
-				RequiresResync: true,
-				Detail: fmt.Sprintf(
-					"column %s.%s type changed from %s to %s; table resync required",
-					qn, colName, prevCol.DataType, currCol.DataType,
-				),
-			})
-			resyncSet[qn] = true
+		diffExistingColumn(qn, origSchema, origTable, colName, prevCol, currCol, prevExtras, currExtras, res, resyncSet)
+	}
+}
+
+func diffExistingColumn(
+	qn, origSchema, origTable, colName string,
+	prevCol, currCol models.ColumnSchema,
+	prevExtras, currExtras *SchemaExtras,
+	res *CatalogDiffResult,
+	resyncSet map[string]bool,
+) {
+	if !strings.EqualFold(strings.TrimSpace(prevCol.DataType), strings.TrimSpace(currCol.DataType)) {
+		res.Changes = append(res.Changes, DDLChange{
+			Table:          qn,
+			OriginalSchema: origSchema,
+			OriginalTable:  origTable,
+			Column:         currCol.Name,
+			ColumnDataType: currCol.DataType,
+			Kind:           ddlKindAlterColumnType,
+			Classification: DDLClassBreaking,
+			RequiresResync: true,
+			Detail: fmt.Sprintf(
+				"column %s.%s type changed from %s to %s; table resync required",
+				qn, colName, prevCol.DataType, currCol.DataType,
+			),
+		})
+		resyncSet[qn] = true
+	}
+
+	if prevCol.Nullable != currCol.Nullable {
+		nullableCopy := currCol.Nullable
+		action := "set not null"
+
+		if currCol.Nullable {
+			action = "drop not null"
 		}
+
+		res.Changes = append(res.Changes, DDLChange{
+			Table:          qn,
+			OriginalSchema: origSchema,
+			OriginalTable:  origTable,
+			Column:         currCol.Name,
+			Kind:           ddlKindAlterColumnNull,
+			Classification: DDLClassSafe,
+			Nullable:       &nullableCopy,
+			Detail:         fmt.Sprintf("column %s.%s altered (%s)", qn, colName, action),
+		})
+	}
+
+	prevDef := strings.TrimSpace(prevExtras.ColumnDefault(qn, prevCol.Name))
+	currDef := strings.TrimSpace(currExtras.ColumnDefault(qn, currCol.Name))
+
+	defaultChanged := prevDef != currDef
+	if prevExtras == nil && currExtras == nil {
+		defaultChanged = prevCol.HasDefault && !currCol.HasDefault
+	}
+
+	if defaultChanged {
+		detail := fmt.Sprintf("column %s.%s default dropped", qn, colName)
+		if currDef != "" {
+			detail = fmt.Sprintf("column %s.%s default set to %s", qn, colName, currDef)
+		}
+
+		res.Changes = append(res.Changes, DDLChange{
+			Table:           qn,
+			OriginalSchema:  origSchema,
+			OriginalTable:   origTable,
+			Column:          currCol.Name,
+			Kind:            ddlKindAlterColumnDefault,
+			Classification:  DDLClassSafe,
+			DefaultExpr:     currDef,
+			PreviousDefault: prevDef,
+			Detail:          detail,
+		})
 	}
 }
 

@@ -208,6 +208,7 @@ func TestStartRefusesATargetOfAnotherMaskingAlgorithm_Integration(t *testing.T) 
 		dst.exec(
 			"create function refuse() returns trigger language plpgsql as $$ begin raise exception 'refused'; end $$",
 			"create trigger refuse before insert on loose for each row execute function public.refuse()",
+			"alter table loose enable always trigger refuse",
 		)
 
 		cfg := cdcTestConfig(src, dst, "algo_slot")
@@ -249,6 +250,7 @@ func TestStartKeepsFirstStartsAndCrashedCopiesWorking_Integration(t *testing.T) 
 		dst.exec(
 			"create function refuse() returns trigger language plpgsql as $$ begin raise exception 'refused'; end $$",
 			"create trigger refuse before insert on loose for each row execute function public.refuse()",
+			"alter table loose enable always trigger refuse",
 		)
 
 		cfg := cdcTestConfig(src, dst, "redo_new")
@@ -281,6 +283,7 @@ func TestStartKeepsFirstStartsAndCrashedCopiesWorking_Integration(t *testing.T) 
 		dst.exec(
 			"create function refuse() returns trigger language plpgsql as $$ begin raise exception 'refused'; end $$",
 			"create trigger refuse before insert on _dblab_cdc.masking_state for each row execute function public.refuse()",
+			"alter table _dblab_cdc.masking_state enable always trigger refuse",
 		)
 
 		cfg := cdcTestConfig(src, dst, "failed_slot")

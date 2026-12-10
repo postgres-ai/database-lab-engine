@@ -631,7 +631,10 @@ func TestPreflightGradesTheStoredMaskingState_Integration(t *testing.T) {
 		cfg := cdcTestConfig(src, dst, "pre_denied")
 
 		streamCDC(ctx, t, cfg).stop()
-		dst.exec("create role pre_denied login password '" + cdcTestPassword + "'")
+		dst.exec(
+			"create role pre_denied login password '"+cdcTestPassword+"'",
+			"grant set on parameter session_replication_role to pre_denied",
+		)
 		cfg.TargetDSN = fmt.Sprintf("host=%s port=%s user=pre_denied password=%s dbname=pre_denied_dst sslmode=disable",
 			cluster.host, cluster.port, cdcTestPassword)
 

@@ -541,6 +541,24 @@ func buildCreateSchemaSQL(schema string) string {
 }
 
 func buildCreateTableSQL(tbl models.TableSchema, droppedCols map[string]bool) string {
+	return buildCreateTableSQLWithExtras(tbl, droppedCols, nil)
+}
+
+func buildCreateTableSQLWithExtras(
+	tbl models.TableSchema,
+	droppedCols map[string]bool,
+	colDefaults map[string]string,
+) string {
+	return buildCreateTableSQLForTarget(tbl, droppedCols, colDefaults, nil, nil)
+}
+
+func buildCreateTableSQLForTarget(
+	tbl models.TableSchema,
+	droppedCols map[string]bool,
+	colDefaults map[string]string,
+	skipCheckCols map[string]bool,
+	nullifyCols map[string]bool,
+) string {
 	if tbl.IsPartition &&
 		strings.TrimSpace(tbl.ImmediateParentTable) != "" &&
 		strings.TrimSpace(tbl.PartitionBound) != "" {
@@ -565,13 +583,20 @@ func buildCreateTableSQL(tbl models.TableSchema, droppedCols map[string]bool) st
 			continue
 		}
 
-		if droppedCols != nil && droppedCols[strings.ToLower(strings.TrimSpace(col.Name))] {
+		colLower := strings.ToLower(strings.TrimSpace(col.Name))
+		if droppedCols != nil && droppedCols[colLower] {
 			continue
 		}
 
 		def := fmt.Sprintf("%s %s", quoteIdent(col.Name), col.DataType)
-		if !col.Nullable {
+		if !col.Nullable && !(nullifyCols != nil && nullifyCols[colLower]) {
 			def += " not null"
+		}
+
+		if colDefaults != nil && !nullifyCols[colLower] {
+			if expr := strings.TrimSpace(colDefaults[colLower]); expr != "" {
+				def += " default " + expr
+			}
 		}
 
 		colDefs = append(colDefs, def)
@@ -584,6 +609,14 @@ func buildCreateTableSQL(tbl models.TableSchema, droppedCols map[string]bool) st
 		}
 
 		colDefs = append(colDefs, fmt.Sprintf("primary key (%s)", strings.Join(pkParts, ", ")))
+	}
+
+	for _, chk := range tbl.CheckConstraints {
+		if chk.NotValid || chk.Unsafe || checkConstraintSkipped(chk, droppedCols) || checkConstraintSkipped(chk, skipCheckCols) {
+			continue
+		}
+
+		colDefs = append(colDefs, formatCheckConstraintClause(chk))
 	}
 
 	stmt := fmt.Sprintf(
@@ -599,13 +632,168 @@ func buildCreateTableSQL(tbl models.TableSchema, droppedCols map[string]bool) st
 	return stmt
 }
 
+func checkConstraintSkipped(chk models.CheckConstraint, droppedCols map[string]bool) bool {
+	if strings.TrimSpace(chk.Expression) == "" {
+		return true
+	}
+
+	if len(droppedCols) == 0 {
+		return false
+	}
+
+	for _, col := range chk.Columns {
+		if droppedCols[strings.ToLower(strings.TrimSpace(col))] {
+			return true
+		}
+	}
+
+	return false
+}
+
+func formatCheckConstraintClause(chk models.CheckConstraint) string {
+	expr := strings.TrimSpace(chk.Expression)
+	if !strings.HasPrefix(strings.ToLower(expr), "check") {
+		expr = "check (" + expr + ")"
+	}
+
+	if chk.NotValid && !strings.HasSuffix(strings.ToLower(expr), " not valid") {
+		expr += " not valid"
+	}
+
+	name := strings.TrimSpace(chk.Name)
+	if name == "" {
+		return expr
+	}
+
+	return fmt.Sprintf("constraint %s %s", quoteIdent(name), expr)
+}
+
 func buildAddColumnSQL(schema, table string, col models.ColumnSchema) string {
-	return fmt.Sprintf(
+	return buildAddColumnSQLWithDefault(schema, table, col, "")
+}
+
+func buildAddColumnSQLWithDefault(schema, table string, col models.ColumnSchema, defaultExpr string) string {
+	stmt := fmt.Sprintf(
 		"alter table %s add column if not exists %s %s",
 		quoteQualifiedTable(schema, table),
 		quoteIdent(col.Name),
 		col.DataType,
 	)
+
+	if strings.TrimSpace(defaultExpr) != "" {
+		if !col.Nullable {
+			stmt += " not null"
+		}
+
+		stmt += " default " + strings.TrimSpace(defaultExpr)
+	}
+
+	return stmt
+}
+
+func buildAlterColumnNullSQL(schema, table, column string, nullable bool) string {
+	action := "set not null"
+	if nullable {
+		action = "drop not null"
+	}
+
+	return fmt.Sprintf(
+		"alter table %s alter column %s %s",
+		quoteQualifiedTable(schema, table),
+		quoteIdent(column),
+		action,
+	)
+}
+
+func buildAlterColumnDefaultSQL(schema, table, column, defaultExpr string) string {
+	trimmed := strings.TrimSpace(defaultExpr)
+	if trimmed == "" {
+		return fmt.Sprintf(
+			"alter table %s alter column %s drop default",
+			quoteQualifiedTable(schema, table),
+			quoteIdent(column),
+		)
+	}
+
+	return fmt.Sprintf(
+		"alter table %s alter column %s set default %s",
+		quoteQualifiedTable(schema, table),
+		quoteIdent(column),
+		trimmed,
+	)
+}
+
+func buildAttachPartitionSQL(parentSchema, parentTable, childSchema, childTable, bound string) string {
+	return fmt.Sprintf(
+		"alter table %s attach partition %s %s",
+		quoteQualifiedTable(parentSchema, parentTable),
+		quoteQualifiedTable(childSchema, childTable),
+		strings.TrimSpace(bound),
+	)
+}
+
+func buildDetachPartitionSQL(parentSchema, parentTable, childSchema, childTable string) string {
+	return fmt.Sprintf(
+		"alter table %s detach partition %s",
+		quoteQualifiedTable(parentSchema, parentTable),
+		quoteQualifiedTable(childSchema, childTable),
+	)
+}
+
+func buildAddForeignKeySQL(tbl models.TableSchema, fk models.ForeignKey, fkDef string) string {
+	target := quoteQualifiedTable(tbl.Schema, tbl.Name)
+	conName := quoteIdent(fk.Name)
+
+	if strings.TrimSpace(fkDef) != "" {
+		return fmt.Sprintf("alter table %s add constraint %s %s", target, conName, strings.TrimSpace(fkDef))
+	}
+
+	cols := make([]string, len(fk.Columns))
+	for i, col := range fk.Columns {
+		cols[i] = quoteIdent(col)
+	}
+
+	refCols := make([]string, len(fk.ReferencedColumns))
+	for i, col := range fk.ReferencedColumns {
+		refCols[i] = quoteIdent(col)
+	}
+
+	return fmt.Sprintf(
+		"alter table %s add constraint %s foreign key (%s) references %s (%s)",
+		target,
+		conName,
+		strings.Join(cols, ", "),
+		quoteQualifiedTable(fk.ReferencedSchema, fk.ReferencedTable),
+		strings.Join(refCols, ", "),
+	)
+}
+
+// buildSecondaryIndexSQL turns a pg_get_indexdef statement into an idempotent CREATE [UNIQUE] INDEX
+// IF NOT EXISTS statement.
+func buildSecondaryIndexSQL(idx SecondaryIndex) string {
+	def := strings.TrimSpace(idx.Definition)
+	if def == "" {
+		return ""
+	}
+
+	upper := strings.ToUpper(def)
+	if strings.Contains(upper, "IF NOT EXISTS") {
+		return def
+	}
+
+	const (
+		prefixUnique = "CREATE UNIQUE INDEX "
+		prefixPlain  = "CREATE INDEX "
+	)
+
+	switch {
+	case strings.HasPrefix(upper, prefixUnique):
+		return def[:len(prefixUnique)] + "IF NOT EXISTS " + def[len(prefixUnique):]
+	case strings.HasPrefix(upper, prefixPlain):
+		return def[:len(prefixPlain)] + "IF NOT EXISTS " + def[len(prefixPlain):]
+	default:
+		return def
+	}
 }
 
 func buildDropColumnSQL(schema, table, column string) string {

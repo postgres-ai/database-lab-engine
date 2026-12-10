@@ -40,8 +40,8 @@ var reservedLabels = map[string]bool{
 }
 
 // safeYAMLValue matches strings safe to embed in YAML: alphanumeric,
-// hyphens, underscores, dots, colons, forward slashes, and at signs.
-var safeYAMLValue = regexp.MustCompile(`^[a-zA-Z0-9._:/@\-]+$`)
+// hyphens, underscores, dots, colons, forward slashes, at signs, and plus signs.
+var safeYAMLValue = regexp.MustCompile(`^[a-zA-Z0-9._:/@+\-]+$`)
 
 // safeLabelKey matches characters allowed in Teleport label keys.
 var safeLabelKey = regexp.MustCompile(`^[a-zA-Z0-9._/\-]+$`)
@@ -75,7 +75,7 @@ func sanitizeYAMLValue(value, fieldName string) (string, error) {
 
 	if !safeYAMLValue.MatchString(value) {
 		return "", fmt.Errorf(
-			"%s contains invalid characters: only alphanumeric, hyphens, underscores, dots, colons, slashes are allowed",
+			"%s contains invalid characters: only alphanumeric, hyphens, underscores, dots, colons, slashes, @, and + are allowed",
 			fieldName,
 		)
 	}

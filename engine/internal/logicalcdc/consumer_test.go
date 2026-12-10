@@ -5,10 +5,13 @@
 package logicalcdc
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -470,6 +474,7 @@ func (r *fakeRows) CommandTag() pgconn.CommandTag                { return pgconn
 func (r *fakeRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
 func (r *fakeRows) RawValues() [][]byte                          { return nil }
 func (r *fakeRows) Conn() *pgx.Conn                              { return nil }
+func (r *fakeRows) TypeMap() *pgtype.Map                         { return nil }
 func (r *fakeRows) Values() ([]any, error)                       { return r.data[r.pos], nil }
 
 func (r *fakeRows) Next() bool {
@@ -773,7 +778,7 @@ func TestRunnerAsyncStartCancelPrepareReconnectAndTeardown(t *testing.T) {
 
 	runner := NewRunner(nil)
 	runner.reconnectInitial = 5 * time.Millisecond
-	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (cdcWorker, error) {
+	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (Worker, error) {
 		return &stubWorker{
 			state:      "initial_copy",
 			teardownCh: teardownCh,
@@ -804,7 +809,7 @@ func TestRunnerAsyncStartCancelPrepareReconnectAndTeardown(t *testing.T) {
 	runner2 := NewRunner(nil)
 	runner2.reconnectInitial = 5 * time.Millisecond
 	runner2.reconnectMax = 10 * time.Millisecond
-	runner2.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (cdcWorker, error) {
+	runner2.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (Worker, error) {
 		return &stubWorker{
 			state: "streaming",
 			runFn: func(_ context.Context) error {
@@ -956,6 +961,18 @@ func TestRestoreStateAutoReleasesHoldWhenGitOpsPRAddsMaskingRule(t *testing.T) {
 	pipe2.RestoreState(heldState)
 
 	assert.False(t, pipe2.IsHeld(), "explicit GitOps rule covering all held columns must release fail_closed hold")
+	assert.False(t, pipe2.PolicySHAMismatched(), "adding only the held column rule preserves the prior policy")
+
+	changedConfig := *cfgAfterPR
+	changedConfig.Rules = slices.Clone(cfgAfterPR.Rules)
+	changedConfig.Rules[0].Transform = models.TransformRedact
+	changedEngine, err := masking.NewEngine(&changedConfig, "gitops-salt")
+	require.NoError(t, err)
+	changedPipeline, err := NewPipeline(&changedConfig, changedEngine, driftedSchema, nil, DDLCaptureModeEventTrigger)
+	require.NoError(t, err)
+	changedPipeline.RestoreState(heldState)
+	assert.False(t, changedPipeline.IsHeld())
+	assert.True(t, changedPipeline.PolicySHAMismatched(), "releasing the hold must not hide changes to existing rules")
 
 	res, err := pipe2.ProcessCDCEvent(CDCEvent{
 		Operation: OpInsert,
@@ -1576,7 +1593,7 @@ func TestRunnerFailsOnPermanentErrorAndStartsAgain(t *testing.T) {
 			teardownCh := make(chan TeardownOptions, 1)
 			runner := NewRunner(nil)
 			runner.reconnectInitial = time.Millisecond
-			runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (cdcWorker, error) {
+			runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (Worker, error) {
 				return &stubWorker{
 					state:      "streaming",
 					teardownCh: teardownCh,
@@ -1600,7 +1617,7 @@ func TestRunnerFailsOnPermanentErrorAndStartsAgain(t *testing.T) {
 			assert.Equal(t, int32(1), attempts.Load())
 			assert.Empty(t, teardownCh, "a failed run leaves the replication slot in place")
 
-			runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (cdcWorker, error) {
+			runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (Worker, error) {
 				return &stubWorker{state: "streaming"}, nil
 			}
 
@@ -1622,7 +1639,7 @@ func TestRunnerFailsAfterAttemptsWithoutProgress(t *testing.T) {
 	runner.reconnectInitial = time.Millisecond
 	runner.reconnectMax = time.Millisecond
 	runner.maxStalledAttempts = 3
-	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (cdcWorker, error) {
+	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (Worker, error) {
 		w := &stubWorker{state: "streaming"}
 		w.setAppliedLSN(0x100)
 		w.runFn = func(context.Context) error {
@@ -1660,7 +1677,7 @@ func TestRunnerKeepsRetryingWhileAttemptsApplyChanges(t *testing.T) {
 	runner.reconnectInitial = time.Millisecond
 	runner.reconnectMax = time.Millisecond
 	runner.maxStalledAttempts = 2
-	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (cdcWorker, error) {
+	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (Worker, error) {
 		w := &stubWorker{state: "streaming"}
 		w.prepareFn = func(context.Context) error {
 			w.setAppliedLSN(pglogrepl.LSN(checkpoint.Load()))
@@ -2378,7 +2395,7 @@ func TestSupervisorCountsALongHealthyRunAsProgress(t *testing.T) {
 	runner.reconnectInitial = time.Millisecond
 	runner.reconnectMax = time.Millisecond
 	runner.maxStalledAttempts = 2
-	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (cdcWorker, error) {
+	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (Worker, error) {
 		return &stubWorker{state: "streaming", runFn: func(context.Context) error {
 			if attempts.Add(1) == 5 {
 				return ErrSnapshotPromotionHeld
@@ -2405,7 +2422,7 @@ func TestSupervisorCountsALongHealthyRunAsProgress(t *testing.T) {
 func TestRunnerStopEndsAFailedRun(t *testing.T) {
 	runner := NewRunner(nil)
 	runner.reconnectInitial = time.Millisecond
-	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (cdcWorker, error) {
+	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (Worker, error) {
 		return &stubWorker{state: "streaming", prepareFn: func(context.Context) error { return ErrSlotMissing }}, nil
 	}
 
@@ -2431,7 +2448,7 @@ func TestRunnerReportsStartingWhileAWorkerHasNoStateYet(t *testing.T) {
 	runner := NewRunner(nil)
 	runner.reconnectInitial = time.Millisecond
 	runner.reconnectMax = time.Millisecond
-	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (cdcWorker, error) {
+	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (Worker, error) {
 		return &stubWorker{state: "stopped", prepareFn: func(ctx context.Context) error {
 			prepareEntered <- struct{}{}
 
@@ -2546,7 +2563,7 @@ func TestRunnerReportsStartingUntilTheConsumerLoadsItsOwnHold(t *testing.T) {
 
 	worker := &preparingConsumer{entered: make(chan struct{}), release: make(chan struct{})}
 	runner := NewRunner(tracker)
-	runner.workerFactory = func(cfg ConsumerConfig, tr *StatusTracker) (cdcWorker, error) {
+	runner.workerFactory = func(cfg ConsumerConfig, tr *StatusTracker) (Worker, error) {
 		c, err := NewConsumer(cfg, tr)
 		if err != nil {
 			return nil, err
@@ -2585,7 +2602,7 @@ func TestRunnerApproveColumnWaitsOnlyForASupervisedConsumer(t *testing.T) {
 		MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}}
 	worker := &preparingConsumer{entered: make(chan struct{}), release: make(chan struct{})}
 	runner := NewRunner(nil)
-	runner.workerFactory = func(cfg ConsumerConfig, tr *StatusTracker) (cdcWorker, error) {
+	runner.workerFactory = func(cfg ConsumerConfig, tr *StatusTracker) (Worker, error) {
 		c, err := NewConsumer(cfg, tr)
 		if err != nil {
 			return nil, err
@@ -2644,7 +2661,7 @@ func TestCatalogPollerChecksReplicaIdentityInEveryMode(t *testing.T) {
 func TestRunnerStartCancelsTheContextOfAHeldRun(t *testing.T) {
 	runs := make(chan context.Context, 2)
 	runner := NewRunner(nil)
-	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (cdcWorker, error) {
+	runner.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (Worker, error) {
 		return &stubWorker{state: cdcStateHeld, runFn: func(ctx context.Context) error {
 			runs <- ctx
 
@@ -2703,7 +2720,7 @@ func TestRunnerRepeatsForceResyncUntilAStartRecordsIt(t *testing.T) {
 	runner.reconnectInitial = time.Millisecond
 	runner.reconnectMax = time.Millisecond
 	runner.maxStalledAttempts = 10
-	runner.workerFactory = func(cfg ConsumerConfig, _ *StatusTracker) (cdcWorker, error) {
+	runner.workerFactory = func(cfg ConsumerConfig, _ *StatusTracker) (Worker, error) {
 		mu.Lock()
 		forceResyncs = append(forceResyncs, cfg.ForceResync)
 		mu.Unlock()
@@ -2945,4 +2962,833 @@ func TestConfiguredRuleOfAPartitionWinsOverADynamicRuleOfItsRoot(t *testing.T) {
 		assert.NotEqual(t, "raw", res.MaskedNewRow["remark"])
 		assert.Equal(t, table == "public.events_1", res.MaskedNewRow["remark"] == "[REDACTED]", table)
 	}
+}
+
+type fakeCopyTarget struct {
+	sqls    []string
+	payload []string
+	failErr error
+}
+
+func (f *fakeCopyTarget) CopyFrom(_ context.Context, r io.Reader, sql string) (pgconn.CommandTag, error) {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+
+	if f.failErr != nil {
+		return pgconn.CommandTag{}, f.failErr
+	}
+
+	f.sqls = append(f.sqls, sql)
+	f.payload = append(f.payload, string(raw))
+
+	return pgconn.NewCommandTag("COPY"), nil
+}
+
+type fakeRawTextRows struct {
+	rows [][][]byte
+	pos  int
+}
+
+func (r *fakeRawTextRows) Close()                                       {}
+func (r *fakeRawTextRows) Err() error                                   { return nil }
+func (r *fakeRawTextRows) CommandTag() pgconn.CommandTag                { return pgconn.NewCommandTag("SELECT") }
+func (r *fakeRawTextRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *fakeRawTextRows) RawValues() [][]byte                          { return r.rows[r.pos] }
+func (r *fakeRawTextRows) Conn() *pgx.Conn                              { return nil }
+func (r *fakeRawTextRows) TypeMap() *pgtype.Map                         { return nil }
+func (r *fakeRawTextRows) Values() ([]any, error)                       { return nil, nil }
+func (r *fakeRawTextRows) Scan(...any) error                            { return nil }
+func (r *fakeRawTextRows) Next() bool {
+	r.pos++
+
+	return r.pos < len(r.rows)
+}
+
+func TestStreamMaskedCopyRowsBatchedAndEscaped(t *testing.T) {
+	cfg := &models.MaskingConfig{
+		Version: "1",
+		SaltEnv: "SALT",
+		Rules: []models.MaskingRule{
+			{Table: "public.customers", Column: "email", Transform: models.TransformFormatPreservingEmail, Domain: "masked.invalid"},
+		},
+	}
+	tbl := models.TableSchema{
+		Schema:     "public",
+		Name:       "customers",
+		PrimaryKey: []string{"id"},
+		Columns: []models.ColumnSchema{
+			{Name: "id", DataType: "bigint"},
+			{Name: "email", DataType: "text"},
+			{Name: "note", DataType: "text", Nullable: true},
+		},
+	}
+
+	c, _ := newFakeTargetConsumer(t, cfg, &models.DatabaseSchema{Tables: []models.TableSchema{tbl}})
+
+	const totalRows = 2500
+	rawRows := make([][][]byte, totalRows)
+	for i := range totalRows {
+		var note []byte
+		if i%2 == 0 {
+			note = []byte(fmt.Sprintf("a\tb\nc\\d_%d", i))
+		}
+		rawRows[i] = [][]byte{[]byte(fmt.Sprintf("%d", i+1)), []byte(fmt.Sprintf("u%d@prod.io", i+1)), note}
+	}
+
+	target := &fakeCopyTarget{}
+	copied, err := c.streamMaskedCopyRows(
+		context.Background(),
+		&fakeRawTextRows{rows: rawRows, pos: -1},
+		target,
+		tbl,
+		[]string{"id", "email", "note"},
+		initialCopyBatchSize,
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, int64(totalRows), copied)
+	require.Len(t, target.sqls, 3, "2500 rows with batch size 1000 flushes in 3 COPY FROM STDIN calls")
+	assert.Equal(t, `copy "public"."customers" ("email", "id", "note") from stdin`, target.sqls[0])
+
+	lines := strings.Split(strings.TrimSuffix(target.payload[0], "\n"), "\n")
+	require.Len(t, lines, 1000)
+	assert.Contains(t, lines[0], "@masked.invalid\t1\ta\\tb\\nc\\\\d_0")
+	assert.Contains(t, lines[1], "@masked.invalid\t2\t\\N")
+
+	var buf bytes.Buffer
+	writeCopyTextRow(&buf, []string{"b", "flag", "n"}, map[string]any{"b": []byte{0xde, 0xad}, "flag": true, "n": nil})
+	assert.Equal(t, "\\\\xdead\tt\t\\N\n", buf.String())
+}
+
+func BenchmarkStreamMaskedCopyRows10k(b *testing.B) {
+	cfg := &models.MaskingConfig{
+		Version: "1",
+		SaltEnv: "SALT",
+		Rules: []models.MaskingRule{
+			{Table: "public.customers", Column: "email", Transform: models.TransformFormatPreservingEmail, Domain: "masked.invalid"},
+		},
+	}
+	tbl := models.TableSchema{
+		Schema:     "public",
+		Name:       "customers",
+		PrimaryKey: []string{"id"},
+		Columns: []models.ColumnSchema{
+			{Name: "id", DataType: "bigint"},
+			{Name: "email", DataType: "text"},
+			{Name: "note", DataType: "text", Nullable: true},
+		},
+	}
+	schema := &models.DatabaseSchema{Tables: []models.TableSchema{tbl}}
+	c, err := NewConsumer(ConsumerConfig{
+		SourceDSN: "postgres://src", TargetDSN: "postgres://dst", MaskingConfig: cfg, MaskingSalt: "bench-salt",
+	}, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	c.pipeline, err = NewPipeline(cfg, c.engine, schema, c.guard, DDLCaptureModeEventTrigger)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	const nRows = 10000
+	rawRows := make([][][]byte, nRows)
+	for i := range nRows {
+		rawRows[i] = [][]byte{[]byte(fmt.Sprintf("%d", i+1)), []byte(fmt.Sprintf("user%d@prod.io", i+1)), []byte("note")}
+	}
+
+	b.ResetTimer()
+	for range b.N {
+		target := &fakeCopyTarget{}
+		copied, copyErr := c.streamMaskedCopyRows(
+			context.Background(),
+			&fakeRawTextRows{rows: rawRows, pos: -1},
+			target,
+			tbl,
+			[]string{"id", "email", "note"},
+			initialCopyBatchSize,
+		)
+		if copyErr != nil || copied != nRows {
+			b.Fatalf("unexpected copy result: %d, %v", copied, copyErr)
+		}
+	}
+}
+
+func TestBuildAddColumnAndCreateTableWithDefaultsChecksIndexesAndFKs(t *testing.T) {
+	t.Run("ADD COLUMN preserves NOT NULL when it has a replayable DEFAULT", func(t *testing.T) {
+		assert.Equal(t,
+			`alter table "public"."users" add column if not exists "status" text not null default 'active'::text`,
+			buildAddColumnSQLWithDefault("public", "users", models.ColumnSchema{Name: "status", DataType: "text", Nullable: false, HasDefault: true}, "'active'::text"),
+		)
+		assert.Equal(t,
+			`alter table "public"."users" add column if not exists "note" text default 'none'::text`,
+			buildAddColumnSQLWithDefault("public", "users", models.ColumnSchema{Name: "note", DataType: "text", Nullable: true, HasDefault: true}, "'none'::text"),
+		)
+		assert.Equal(t,
+			`alter table "public"."users" add column if not exists "seq_id" bigint`,
+			buildAddColumnSQLWithDefault("public", "users", models.ColumnSchema{Name: "seq_id", DataType: "bigint", Nullable: false, HasDefault: true}, ""),
+		)
+	})
+
+	t.Run("CREATE TABLE preserves DEFAULT, NOT NULL, PK, CHECK and skips dropped-column checks", func(t *testing.T) {
+		tbl := models.TableSchema{
+			Schema:     "public",
+			Name:       "orders",
+			PrimaryKey: []string{"id"},
+			Columns: []models.ColumnSchema{
+				{Name: "id", DataType: "bigint", Nullable: false, HasDefault: true},
+				{Name: "status", DataType: "text", Nullable: false, HasDefault: true},
+				{Name: "amount", DataType: "numeric(10,2)", Nullable: false},
+				{Name: "raw_secret", DataType: "text", Nullable: true},
+			},
+			CheckConstraints: []models.CheckConstraint{
+				{Name: "orders_amount_pos", Expression: "CHECK ((amount > (0)::numeric))", Columns: []string{"amount"}},
+				{Name: "orders_secret_len", Expression: "CHECK ((length(raw_secret) > 0))", Columns: []string{"raw_secret"}},
+			},
+		}
+		defaults := map[string]string{
+			"status": "'pending'::text",
+		}
+		sql := buildCreateTableSQLWithExtras(tbl, map[string]bool{"raw_secret": true}, defaults)
+		assert.Contains(t, sql, `"id" bigint not null`)
+		assert.NotContains(t, sql, "nextval")
+		assert.Contains(t, sql, `"status" text not null default 'pending'::text`)
+		assert.Contains(t, sql, `primary key ("id")`)
+		assert.Contains(t, sql, `constraint "orders_amount_pos" CHECK ((amount > (0)::numeric))`)
+		assert.NotContains(t, sql, "orders_secret_len")
+	})
+
+	t.Run("secondary index SQL becomes idempotent IF NOT EXISTS", func(t *testing.T) {
+		assert.Equal(t,
+			`CREATE INDEX IF NOT EXISTS idx_orders_status ON public.orders USING btree (status)`,
+			buildSecondaryIndexSQL(SecondaryIndex{Name: "idx_orders_status", Definition: "CREATE INDEX idx_orders_status ON public.orders USING btree (status)"}),
+		)
+		assert.Equal(t,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_code ON public.orders USING btree (code)`,
+			buildSecondaryIndexSQL(SecondaryIndex{Name: "idx_orders_code", Definition: "CREATE UNIQUE INDEX idx_orders_code ON public.orders USING btree (code)", Unique: true}),
+		)
+	})
+}
+
+func TestCatalogDiffAndApply_NullabilityDefaultPartitionsAndFKs(t *testing.T) {
+	prev := &models.DatabaseSchema{
+		Tables: []models.TableSchema{
+			{
+				Schema: "public", Name: "users", PrimaryKey: []string{"id"},
+				Columns: []models.ColumnSchema{
+					{Name: "id", DataType: "bigint", Nullable: false},
+					{Name: "status", DataType: "text", Nullable: true, HasDefault: true},
+					{Name: "bio", DataType: "text", Nullable: false},
+				},
+			},
+			{Schema: "public", Name: "events", IsPartitioned: true, PartitionKey: "RANGE (id)", Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}}},
+			{Schema: "public", Name: "events_p1", IsPartition: true, ImmediateParentSchema: "public", ImmediateParentTable: "events", PartitionBound: "FOR VALUES FROM (0) TO (100)", Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}}},
+			{Schema: "public", Name: "events_p2", IsPartition: false, Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}}},
+		},
+	}
+	prevExtras := &SchemaExtras{
+		ColumnDefaults: map[string]map[string]string{
+			"public.users": {"status": "'draft'::text"},
+		},
+	}
+
+	curr := &models.DatabaseSchema{
+		Tables: []models.TableSchema{
+			{
+				Schema: "public", Name: "users", PrimaryKey: []string{"id"},
+				Columns: []models.ColumnSchema{
+					{Name: "id", DataType: "bigint", Nullable: false},
+					{Name: "status", DataType: "text", Nullable: false, HasDefault: true},
+					{Name: "bio", DataType: "text", Nullable: true},
+					{Name: "tier", DataType: "text", Nullable: false, HasDefault: true},
+					{Name: "secret", DataType: "text", Nullable: false, HasDefault: true},
+				},
+			},
+			{
+				Schema: "public", Name: "orders", PrimaryKey: []string{"id"},
+				Columns: []models.ColumnSchema{
+					{Name: "id", DataType: "bigint", Nullable: false},
+					{Name: "user_id", DataType: "bigint", Nullable: false},
+				},
+				ForeignKeys: []models.ForeignKey{{
+					Name: "orders_user_id_fkey", Columns: []string{"user_id"},
+					ReferencedSchema: "public", ReferencedTable: "users", ReferencedColumns: []string{"id"},
+				}},
+			},
+			{Schema: "public", Name: "events", IsPartitioned: true, PartitionKey: "RANGE (id)", Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}}},
+			{Schema: "public", Name: "events_p1", IsPartition: false, Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}}},
+			{Schema: "public", Name: "events_p2", IsPartition: true, ImmediateParentSchema: "public", ImmediateParentTable: "events", PartitionBound: "FOR VALUES FROM (100) TO (200)", Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}}},
+		},
+	}
+	currExtras := &SchemaExtras{
+		ColumnDefaults: map[string]map[string]string{
+			"public.users": {"status": "'active'::text", "tier": "'free'::text", "secret": "'private'::text"},
+		},
+		SecondaryIndexes: map[string][]SecondaryIndex{
+			"public.orders": {{
+				Name:       "idx_orders_user_id",
+				Definition: "CREATE INDEX idx_orders_user_id ON public.orders USING btree (user_id)",
+				Columns:    []string{"user_id"},
+			}},
+		},
+		ForeignKeyDefs: map[string]map[string]string{
+			"public.orders": {"orders_user_id_fkey": "FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE"},
+		},
+	}
+
+	diff := CatalogDiffFallbackWithExtras(prev, curr, prevExtras, currExtras)
+	var kinds []string
+	for _, ch := range diff.Changes {
+		kinds = append(kinds, ch.Table+":"+ch.Kind+":"+ch.Column)
+	}
+
+	assert.Contains(t, kinds, "public.users:alter_column_nullability:status")
+	assert.Contains(t, kinds, "public.users:alter_column_nullability:bio")
+	assert.Contains(t, kinds, "public.users:alter_column_default:status")
+	assert.Contains(t, kinds, "public.users:add_column:tier")
+	assert.Contains(t, kinds, "public.events_p1:detach_partition:")
+	assert.Contains(t, kinds, "public.events_p2:attach_partition:")
+
+	cfg := &models.MaskingConfig{
+		Version: "1", SaltEnv: "SALT", NewColumnPolicy: models.NewColumnPolicyAutoObfuscate,
+		Rules: []models.MaskingRule{
+			{Table: "public.users", Column: "id", Transform: models.TransformDeterministicFKHash, FKGroup: "users"},
+			{Table: "public.users", Column: "secret", Transform: models.TransformNullify},
+			{Table: "public.orders", Column: "user_id", Transform: models.TransformDeterministicFKHash, FKGroup: "users"},
+		},
+	}
+	c, fake := newFakeTargetConsumer(t, cfg, prev)
+	c.pipeline.SetKnownExtras(prevExtras)
+	fake.answer = func(sql string, _ []any) [][]any {
+		if strings.Contains(sql, "to_regclass") && strings.Contains(sql, "'free'") {
+			return [][]any{{"free"}}
+		}
+		if strings.Contains(sql, "pg_catalog.pg_constraint") {
+			return [][]any{{false}}
+		}
+		return nil
+	}
+
+	require.NoError(t, c.applySchemaDeltaWithExtras(context.Background(), nil, curr, currExtras))
+
+	joined := strings.Join(fake.queries, "\n")
+	assert.Contains(t, joined, `create table if not exists "public"."orders"`)
+	assert.Contains(t, joined, `CREATE INDEX IF NOT EXISTS idx_orders_user_id ON public.orders USING btree (user_id)`)
+	assert.Contains(t, joined, `alter table "public"."users" alter column "status" set not null`)
+	assert.Contains(t, joined, `alter table "public"."users" alter column "bio" drop not null`)
+	assert.Contains(t, joined, `alter table "public"."users" alter column "status" set default 'active'::text`)
+	assert.Contains(t, joined, `alter table "public"."users" add column if not exists "tier" text not null default 'free'::text`)
+	assert.Contains(t, fake.queries, `alter table "public"."users" add column if not exists "secret" text`)
+	assert.Contains(t, joined, `alter table "public"."events" detach partition "public"."events_p1"`)
+	assert.Contains(t, joined, `alter table "public"."events" attach partition "public"."events_p2" FOR VALUES FROM (100) TO (200)`)
+	assert.Contains(t, joined, `alter table "public"."orders" add constraint "orders_user_id_fkey" FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE`)
+}
+
+func TestVerifySchemaOwnerRoleManagedPlatforms(t *testing.T) {
+	assert.NoError(t, verifySchemaOwnerRole("_dblab_cdc", "postgres", "postgres"))
+	assert.NoError(t, verifySchemaOwnerRole("_dblab_cdc", "rdsadmin", "gate_admin"))
+	assert.NoError(t, verifySchemaOwnerRole("_dblab_cdc", "supabase_admin", "postgres"))
+	assert.NoError(t, verifySchemaOwnerRole("_dblab_cdc", "cloudsqladmin", "dblab_user"))
+
+	err := verifySchemaOwnerRole("_dblab_cdc", "mallory", "gate_admin")
+	require.ErrorIs(t, err, ErrOwnershipVerificationFailed)
+	assert.Contains(t, err.Error(), "mallory")
+}
+
+func TestApproveColumnWithOptionsAndHoldYAMLDiffs(t *testing.T) {
+	cfg := &models.MaskingConfig{
+		Version:         "1",
+		SaltEnv:         "SALT",
+		NewColumnPolicy: models.NewColumnPolicyFailClosed,
+	}
+	initial := &models.DatabaseSchema{
+		Tables: []models.TableSchema{{
+			Schema: "public", Name: "users", PrimaryKey: []string{"id"},
+			Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}},
+		}},
+	}
+	eng, err := masking.NewEngine(cfg, "approve-salt")
+	require.NoError(t, err)
+
+	pipe, err := NewPipeline(cfg, eng, initial, nil, DDLCaptureModeEventTrigger)
+	require.NoError(t, err)
+
+	pipe.ApplyNewColumnPolicy([]NewColumnChange{
+		{Table: "public.users", Column: models.ColumnSchema{Name: "ssn", DataType: "text"}},
+		{Table: "public.users", Column: models.ColumnSchema{Name: "nickname", DataType: "text"}},
+	})
+
+	require.True(t, pipe.IsHeld())
+	diffs := pipe.HoldYAMLDiffs()
+	require.Len(t, diffs, 2)
+	assert.Contains(t, strings.Join(diffs, "\n"), "column: ssn")
+	assert.Contains(t, strings.Join(diffs, "\n"), "column: nickname")
+
+	// YAML diffs survive ExportState / RestoreState.
+	snap := pipe.ExportState()
+	pipe2, err := NewPipeline(cfg, eng, initial, nil, DDLCaptureModeEventTrigger)
+	require.NoError(t, err)
+	pipe2.RestoreState(snap)
+	assert.Equal(t, diffs, pipe2.HoldYAMLDiffs())
+
+	// Silent unmasked pass-through is refused without rule or allow_unmasked=true.
+	require.ErrorIs(t, pipe2.ApproveColumnWithOptions("public.users", "ssn", ApproveColumnOptions{}), ErrApprovalRuleRequired)
+	assert.True(t, pipe2.IsHeld())
+
+	// Approving with an explicit rule applies dynamic masking and removes that column's YAML diff.
+	require.NoError(t, pipe2.ApproveColumnWithOptions("public.users", "ssn", ApproveColumnOptions{Rule: "ssn"}))
+	assert.True(t, pipe2.IsHeld(), "nickname is still held")
+	assert.Len(t, pipe2.HoldYAMLDiffs(), 1)
+
+	// Approving the last held column with allow_unmasked=true releases the hold and clears YAML diffs.
+	require.NoError(t, pipe2.ApproveColumnWithOptions("public.users", "nickname", ApproveColumnOptions{AllowUnmasked: true}))
+	assert.False(t, pipe2.IsHeld())
+	assert.Empty(t, pipe2.HoldYAMLDiffs())
+
+	res, err := pipe2.ProcessCDCEvent(CDCEvent{
+		Operation: OpInsert,
+		Table:     "public.users",
+		NewRow:    map[string]any{"id": "1", "ssn": "123-45-6789", "nickname": "ally"},
+	})
+	require.NoError(t, err)
+	assert.NotEqual(t, "123-45-6789", res.MaskedNewRow["ssn"], "ssn must be masked by approved rule")
+	assert.True(t, strings.HasPrefix(fmt.Sprint(res.MaskedNewRow["ssn"]), "000-00-"))
+	assert.Equal(t, "ally", res.MaskedNewRow["nickname"], "nickname was explicitly approved allow_unmasked")
+}
+
+func TestSlotGuardMaxLagBytesEmitsAlertWithoutStopping(t *testing.T) {
+	c, err := NewConsumer(ConsumerConfig{
+		SourceDSN: "postgres://src", TargetDSN: "postgres://dst",
+		MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, MaskingSalt: "s",
+		GuardConfig: SlotGuardConfig{
+			SlotName:    "dblab_lag_slot",
+			WarnPct:     60,
+			PausePct:    80,
+			MaxLagBytes: 1000,
+		},
+	}, nil)
+	require.NoError(t, err)
+
+	// Below pause threshold: warning only, never paused.
+	dWarn := c.tracker.RecordSample(SlotLagSnapshot{SlotName: "dblab_lag_slot", RestartLSN: "0/1", LagBytes: 700})
+	assert.Equal(t, SlotActionWarn, dWarn.Action)
+	exceeded, _ := c.guard.LagExceeded()
+	assert.False(t, exceeded)
+	assert.False(t, c.Status().Paused)
+
+	c.mu.Lock()
+	c.running = true
+	c.phase = cdcStateStreaming
+	c.mu.Unlock()
+
+	// Crossing PausePct with MaxLagBytes configured emits critical lag alert, NEVER pauses or
+	// stops consumption (stopping holds the slot open and fills source disk faster).
+	dCrit := c.tracker.RecordSample(SlotLagSnapshot{SlotName: "dblab_lag_slot", RestartLSN: "0/1", LagBytes: 850})
+	assert.Equal(t, SlotActionCritical, dCrit.Action)
+	assert.True(t, dCrit.Critical)
+	assert.Contains(t, dCrit.Alert, "consumption continues")
+
+	exceeded, reason := c.guard.LagExceeded()
+	assert.True(t, exceeded)
+	assert.Contains(t, reason, "consumption continues")
+
+	// streamLoop exits only on context cancellation.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	streamErr := c.streamLoop(ctx)
+	assert.ErrorIs(t, streamErr, context.Canceled)
+
+	st := c.Status()
+	assert.Equal(t, "critical", st.State)
+	assert.False(t, st.Paused)
+	assert.Contains(t, st.PauseReason, "consumption continues")
+	assert.NotEmpty(t, st.Alerts)
+}
+
+func TestCheckTargetTablesEmpty_RefusesNonEmptyFirstStart(t *testing.T) {
+	tables := []models.TableSchema{
+		{Schema: "public", Name: "users"},
+		{Schema: "public", Name: "events"},
+		{Schema: "public", Name: "fresh_table"},
+	}
+
+	t.Run("refuses pre-existing table with rows and skips newly added tables", func(t *testing.T) {
+		exec := &fakeTargetExec{
+			answer: func(sql string, _ []any) [][]any {
+				if strings.Contains(sql, `"public"."events"`) {
+					return [][]any{{true}}
+				}
+
+				return [][]any{{false}}
+			},
+		}
+
+		err := checkTargetTablesEmpty(context.Background(), exec, tables, map[string]bool{"public.fresh_table": true})
+		require.ErrorIs(t, err, ErrTargetNotEmpty)
+		assert.Contains(t, err.Error(), "public.events")
+		assert.True(t, isPermanentError(err), "non-empty target must fail permanently instead of retry-looping")
+
+		for _, q := range exec.reads {
+			assert.NotContains(t, q, `"public"."fresh_table"`, "newly created tables need no empty check")
+		}
+	})
+
+	t.Run("allows empty pre-existing target tables", func(t *testing.T) {
+		exec := &fakeTargetExec{
+			answer: func(string, []any) [][]any { return [][]any{{false}} },
+		}
+
+		require.NoError(t, checkTargetTablesEmpty(context.Background(), exec, tables, nil))
+	})
+}
+
+func TestFinalizeInitialCopy_RestoresFKsOnMultiTableRetry(t *testing.T) {
+	schema := &models.DatabaseSchema{
+		Tables: []models.TableSchema{
+			{
+				Schema:     "public",
+				Name:       "users",
+				PrimaryKey: []string{"id"},
+				Columns:    []models.ColumnSchema{{Name: "id", DataType: "bigint"}},
+			},
+			{
+				Schema:     "public",
+				Name:       "orders",
+				PrimaryKey: []string{"id"},
+				Columns: []models.ColumnSchema{
+					{Name: "id", DataType: "bigint"},
+					{Name: "user_id", DataType: "bigint"},
+				},
+				ForeignKeys: []models.ForeignKey{{
+					Name:              "orders_user_id_fkey",
+					Columns:           []string{"user_id"},
+					ReferencedSchema:  "public",
+					ReferencedTable:   "users",
+					ReferencedColumns: []string{"id"},
+				}},
+			},
+		},
+	}
+
+	c, exec := newFakeTargetConsumer(t, &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, schema)
+	c.indexSchemaWithExtras(schema, &SchemaExtras{
+		ForeignKeyDefs: map[string]map[string]string{
+			"public.orders": {"orders_user_id_fkey": `FOREIGN KEY (user_id) REFERENCES public.users(id)`},
+		},
+	})
+
+	// Attempt 1: CopyFrom succeeds on table 1 (users) and fails on table 2 (orders).
+	copyTarget := &fakeCopyTarget{}
+	_, err := c.streamMaskedCopyRows(
+		context.Background(),
+		&fakeRawTextRows{rows: [][][]byte{{[]byte("1")}}, pos: -1},
+		copyTarget,
+		schema.Tables[0],
+		[]string{"id"},
+		10,
+	)
+	require.NoError(t, err)
+
+	copyTarget.failErr = errors.New("simulated network error on table 2")
+	_, err = c.streamMaskedCopyRows(
+		context.Background(),
+		&fakeRawTextRows{rows: [][][]byte{{[]byte("10"), []byte("1")}}, pos: -1},
+		copyTarget,
+		schema.Tables[1],
+		[]string{"id", "user_id"},
+		10,
+	)
+	require.Error(t, err, "simulated failure on table 2 CopyFrom")
+
+	// Attempt 2 (retry): both tables already exist on target, so plan.addedTables is empty,
+	// yet orders_user_id_fkey has not been created yet (constraintExists returns false).
+	fkCreated := false
+	exec.answer = func(sql string, _ []any) [][]any {
+		if strings.Contains(sql, "pg_constraint") && strings.Contains(sql, "conname") {
+			return [][]any{{fkCreated}}
+		}
+
+		return nil
+	}
+
+	plan := copyPlan{
+		tables:      schema.Tables,
+		members:     schema.Tables,
+		names:       []string{"public.users", "public.orders"},
+		addedTables: map[string]bool{}, // empty on retry!
+	}
+
+	require.NoError(t, c.finalizeInitialCopyTx(context.Background(), nil, schema, schema, 0x100, plan))
+
+	var fkStmts []string
+	for _, q := range exec.queries {
+		if strings.Contains(strings.ToLower(q), "add constraint") && strings.Contains(q, "orders_user_id_fkey") {
+			fkStmts = append(fkStmts, q)
+			fkCreated = true
+		}
+	}
+
+	require.Len(t, fkStmts, 1, "FK must be created on retry even when addedTables is empty")
+
+	// Second call is idempotent because constraintExists now reports true.
+	exec.queries = nil
+	require.NoError(t, c.finalizeInitialCopyTx(context.Background(), nil, schema, schema, 0x100, plan))
+
+	for _, q := range exec.queries {
+		assert.NotContains(t, q, "orders_user_id_fkey", "idempotent finalize must skip existing FK")
+	}
+}
+
+func TestSecondaryIndexes_SkipsDroppedExpressionAndPartialColumns(t *testing.T) {
+	dropped := map[string]bool{"secret_email": true, "secret_flag": true}
+
+	assert.True(t, indexUsesDroppedColumn(SecondaryIndex{
+		Name:       "idx_lower_email",
+		Definition: "CREATE INDEX idx_lower_email ON public.users USING btree (lower(secret_email))",
+		Columns:    nil, // expression column has attnum=0 in indkey
+	}, dropped))
+
+	assert.True(t, indexUsesDroppedColumn(SecondaryIndex{
+		Name:       "idx_partial_flag",
+		Definition: "CREATE INDEX idx_partial_flag ON public.users USING btree (id) WHERE (secret_flag IS NOT NULL)",
+		Columns:    []string{"id"},
+	}, dropped))
+
+	assert.True(t, indexUsesDroppedColumn(SecondaryIndex{
+		Name:       "idx_quoted_expr",
+		Definition: `CREATE INDEX idx_quoted_expr ON public.users USING btree (lower("Secret_Email"))`,
+	}, dropped))
+
+	assert.False(t, indexUsesDroppedColumn(SecondaryIndex{
+		Name:       "idx_secret_email_unrelated_name",
+		Definition: "CREATE INDEX idx_secret_email_unrelated_name ON public.users USING btree (id) WHERE (status = 'secret_email')",
+		Columns:    []string{"id"},
+	}, dropped), "index name and string literals must not trigger false positive")
+
+	assert.Contains(t, introspectSecondaryIndexesQuery, "pg_catalog.pg_depend",
+		"live catalog introspection must include pg_depend column dependencies for expression/partial indexes")
+}
+
+func TestCreateTableAndSecondaryIndexes_SkipIncompatibleMaskingConstraints(t *testing.T) {
+	tbl := models.TableSchema{
+		Schema:     "public",
+		Name:       "accounts",
+		PrimaryKey: []string{"id"},
+		Columns: []models.ColumnSchema{
+			{Name: "id", DataType: "bigint", Nullable: false},
+			{Name: "email", DataType: "text", Nullable: false},
+			{Name: "notes", DataType: "text", Nullable: false},
+			{Name: "tier", DataType: "text", Nullable: false},
+			{Name: "balance", DataType: "integer", Nullable: false},
+			{Name: "phone", DataType: "text", Nullable: false},
+			{Name: "ref", DataType: "integer", Nullable: false},
+			{Name: "nickname", DataType: "text", Nullable: false},
+			{Name: "runtime_secret", DataType: "text", Nullable: false},
+		},
+		CheckConstraints: []models.CheckConstraint{
+			{Name: "accounts_email_at", Expression: "CHECK (email LIKE '%@%')", Columns: []string{"email"}},
+			{Name: "accounts_notes_nonempty", Expression: "CHECK (length(notes) > 0)", Columns: []string{"notes"}},
+			{Name: "accounts_tier_valid", Expression: "CHECK (tier IN ('free','pro'))", Columns: []string{"tier"}},
+			{Name: "accounts_balance_pos", Expression: "CHECK (balance >= 0)", Columns: []string{"balance"}},
+		},
+	}
+
+	cfg := &models.MaskingConfig{
+		Version: "1",
+		SaltEnv: "SALT",
+		Rules: []models.MaskingRule{
+			{Table: "public.accounts", Column: "email", Transform: models.TransformRedact},
+			{Table: "public.accounts", Column: "notes", Transform: models.TransformNullify},
+			{Table: "public.accounts", Column: "tier", Transform: models.TransformCheckPreserving},
+			{Table: "public.accounts", Column: "phone", Transform: models.TransformFormatPreservingPhone},
+			{Table: "public.accounts", Column: "ref", Transform: models.TransformDeterministicFKHash, FKGroup: "accounts"},
+		},
+	}
+
+	schema := &models.DatabaseSchema{Tables: []models.TableSchema{tbl}}
+	c, exec := newFakeTargetConsumer(t, cfg, schema)
+	c.pipeline.dynamicRules["public.accounts"] = map[string]models.MaskingRule{
+		"nickname":       {Table: "public.accounts", Column: "nickname", Transform: models.TransformAutoObfuscate},
+		"runtime_secret": {Table: "public.accounts", Column: "runtime_secret", Transform: models.TransformDropColumn},
+	}
+	c.indexSchemaWithExtras(schema, &SchemaExtras{
+		SecondaryIndexes: map[string][]SecondaryIndex{
+			"public.accounts": {
+				{
+					Name:       "idx_accounts_email_uniq",
+					Definition: "CREATE UNIQUE INDEX idx_accounts_email_uniq ON public.accounts USING btree (email)",
+					Columns:    []string{"email"},
+					Unique:     true,
+				},
+				{
+					Name:       "idx_accounts_email_nonuniq",
+					Definition: "CREATE INDEX idx_accounts_email_nonuniq ON public.accounts USING btree (email)",
+					Columns:    []string{"email"},
+					Unique:     false,
+				},
+				{
+					Name:       "idx_accounts_balance_uniq",
+					Definition: "CREATE UNIQUE INDEX idx_accounts_balance_uniq ON public.accounts USING btree (balance)",
+					Columns:    []string{"balance"},
+					Unique:     true,
+				},
+				{Name: "idx_accounts_phone_uniq", Definition: "CREATE UNIQUE INDEX idx_accounts_phone_uniq ON public.accounts (phone)",
+					Columns: []string{"phone"}, Unique: true},
+				{Name: "idx_accounts_ref_uniq", Definition: "CREATE UNIQUE INDEX idx_accounts_ref_uniq ON public.accounts (ref)",
+					Columns: []string{"ref"}, Unique: true},
+				{Name: "idx_accounts_nickname_uniq", Definition: "CREATE UNIQUE INDEX idx_accounts_nickname_uniq ON public.accounts (nickname)",
+					Columns: []string{"nickname"}, Unique: true},
+			},
+		},
+	})
+
+	exec.answer = func(sql string, _ []any) [][]any {
+		if strings.Contains(sql, "to_regclass") {
+			return [][]any{{"free"}}
+		}
+
+		return nil
+	}
+
+	_, err := c.applyCreateTables(context.Background(), nil, []DDLChange{{Kind: ddlKindAddTable, Table: "public.accounts"}})
+	require.NoError(t, err)
+
+	joined := strings.Join(exec.queries, "\n")
+	// CHECK constraints on redacted/nullified columns are skipped, while check_preserving and unmasked columns keep theirs.
+	assert.NotContains(t, joined, "runtime_secret", "a runtime-approved drop removes the column from CREATE TABLE")
+	assert.NotContains(t, joined, "accounts_email_at")
+	assert.NotContains(t, joined, "accounts_notes_nonempty")
+	assert.Contains(t, joined, "accounts_tier_valid")
+	assert.Contains(t, joined, "accounts_balance_pos")
+	// Nullified column omits NOT NULL so nullify doesn't fail with 23502.
+	assert.Contains(t, joined, `"notes" text,`)
+	// Secondary UNIQUE index on redacted column is skipped (prevents 23505), while non-unique and unmasked unique indexes remain.
+	assert.NotContains(t, joined, "idx_accounts_email_uniq")
+	assert.Contains(t, joined, "idx_accounts_email_nonuniq")
+	assert.Contains(t, joined, "idx_accounts_balance_uniq")
+	// only an integer permutation keeps a UNIQUE index; a lossy static or dynamic rule drops it.
+	assert.NotContains(t, joined, "idx_accounts_phone_uniq")
+	assert.Contains(t, joined, "idx_accounts_ref_uniq")
+	assert.NotContains(t, joined, "idx_accounts_nickname_uniq")
+}
+
+func TestApproveColumn_RefusesUnheldAndDoesNotResumeAfterStop(t *testing.T) {
+	t.Run("pipeline refuses approving a column that is not held", func(t *testing.T) {
+		cfg := &models.MaskingConfig{Version: "1", SaltEnv: "SALT", NewColumnPolicy: models.NewColumnPolicyFailClosed}
+		eng, err := masking.NewEngine(cfg, "salt")
+		require.NoError(t, err)
+
+		pipe, err := NewPipeline(cfg, eng, &models.DatabaseSchema{
+			Tables: []models.TableSchema{{
+				Schema: "public", Name: "users",
+				Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}},
+			}},
+		}, NewSlotGuard(SlotGuardConfig{}), DDLCaptureModeEventTrigger)
+		require.NoError(t, err)
+
+		err = pipe.ApproveColumnWithOptions("public.users", "not_held", ApproveColumnOptions{AllowUnmasked: true})
+		require.ErrorIs(t, err, ErrColumnNotHeld)
+	})
+
+	t.Run("runner does not auto-resume after Stop even with resume=true", func(t *testing.T) {
+		starts := 0
+		r := NewRunner(NewStatusTracker(SlotGuardConfig{}, DDLCaptureModeEventTrigger))
+		r.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (Worker, error) {
+			starts++
+
+			return &stubWorker{state: cdcStateStreaming}, nil
+		}
+
+		cfg := ConsumerConfig{
+			SourceDSN: "postgres://src", TargetDSN: "postgres://dst",
+			MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, MaskingSalt: "s",
+		}
+		_, err := r.Start(cfg)
+		require.NoError(t, err)
+
+		_, err = r.Stop(context.Background(), TeardownOptions{})
+		require.NoError(t, err)
+		assert.False(t, r.EndedOnHold())
+
+		_, err = r.ApproveColumnWithOptions(context.Background(), "public.users", "ssn", ApproveColumnOptions{AllowUnmasked: true}, true)
+		require.NoError(t, err)
+		assert.Equal(t, 1, starts, "approve-column after Stop must NOT auto-resume CDC")
+	})
+
+	t.Run("runner auto-resumes when supervision ended on ErrSnapshotPromotionHeld", func(t *testing.T) {
+		starts := 0
+		secondStarted := make(chan struct{}, 1)
+		r := NewRunner(NewStatusTracker(SlotGuardConfig{}, DDLCaptureModeEventTrigger))
+		r.workerFactory = func(_ ConsumerConfig, _ *StatusTracker) (Worker, error) {
+			starts++
+			if starts == 1 {
+				return &stubWorker{
+					state: cdcStateHeld,
+					runFn: func(context.Context) error { return ErrSnapshotPromotionHeld },
+				}, nil
+			}
+
+			secondStarted <- struct{}{}
+
+			return &stubWorker{state: cdcStateStreaming}, nil
+		}
+
+		cfg := ConsumerConfig{
+			SourceDSN: "postgres://src", TargetDSN: "postgres://dst",
+			MaskingConfig: &models.MaskingConfig{Version: "1", SaltEnv: "SALT"}, MaskingSalt: "s",
+		}
+		_, err := r.Start(cfg)
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool { return r.EndedOnHold() }, 2*time.Second, 5*time.Millisecond)
+
+		_, err = r.ApproveColumnWithOptions(context.Background(), "public.users", "ssn", ApproveColumnOptions{AllowUnmasked: true}, true)
+		require.NoError(t, err)
+
+		select {
+		case <-secondStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected runner to auto-resume after approving held column")
+		}
+
+		_, _ = r.Stop(context.Background(), TeardownOptions{})
+	})
+}
+
+func TestPipeline_PolicySHAMismatchFlaggedUntilRecopy(t *testing.T) {
+	schema := &models.DatabaseSchema{
+		Tables: []models.TableSchema{{
+			Schema: "public", Name: "users",
+			Columns: []models.ColumnSchema{{Name: "id", DataType: "bigint"}, {Name: "email", DataType: "text"}},
+		}},
+	}
+
+	cfgV1 := &models.MaskingConfig{
+		Version: "1", SaltEnv: "SALT", NewColumnPolicy: models.NewColumnPolicyFailClosed,
+		Rules: []models.MaskingRule{{Table: "public.users", Column: "email", Transform: models.TransformRedact}},
+	}
+	engV1, err := masking.NewEngine(cfgV1, "salt")
+	require.NoError(t, err)
+	pipeV1, err := NewPipeline(cfgV1, engV1, schema, NewSlotGuard(SlotGuardConfig{}), DDLCaptureModeEventTrigger)
+	require.NoError(t, err)
+
+	saved := pipeV1.ExportState()
+
+	cfgV2 := &models.MaskingConfig{
+		Version: "1", SaltEnv: "SALT", NewColumnPolicy: models.NewColumnPolicyFailClosed,
+		Rules: []models.MaskingRule{{Table: "public.users", Column: "email", Transform: models.TransformFormatPreservingEmail}},
+	}
+	engV2, err := masking.NewEngine(cfgV2, "salt")
+	require.NoError(t, err)
+	pipeV2, err := NewPipeline(cfgV2, engV2, schema, NewSlotGuard(SlotGuardConfig{}), DDLCaptureModeEventTrigger)
+	require.NoError(t, err)
+
+	pipeV2.RestoreState(saved)
+	assert.True(t, pipeV2.PolicySHAMismatched(), "restoring target populated under different policy SHA must flag mismatch")
+	assert.NotEmpty(t, pipeV2.Status().Alerts)
+
+	pipeV2.recordCopiedAlgorithm()
+	assert.False(t, pipeV2.PolicySHAMismatched(), "full copy clears policy SHA mismatch")
 }

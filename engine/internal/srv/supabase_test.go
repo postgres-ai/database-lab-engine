@@ -526,7 +526,7 @@ func TestSupabaseHTTPHandlers_AllErrorPathsAndHelpers(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 
 	// - Non-dryRun with real empty cloning.Base -> 404 (clone not found).
-	s.Cloning = cloning.NewBase(&cloning.Config{}, &global.Config{}, nil, nil, nil, nil)
+	s.Cloning = cloning.NewBase(&cloning.Config{}, &global.Config{}, nil, nil, nil)
 	rec = doSupabaseReq(router, http.MethodPost, "/supabase/branch/b1/sinks/apply", `{}`, true)
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 

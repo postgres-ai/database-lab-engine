@@ -1,12 +1,16 @@
 package srv
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/thinclones"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/zfscmd"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -421,7 +425,89 @@ func TestFilterSnapshotsByBranch_EdgeCases(t *testing.T) {
 
 	t.Run("empty input returns empty", func(t *testing.T) {
 		pool := &resources.Pool{Name: "pool1/pg14"}
-		result := filterSnapshotsByBranch(pool, "main", []models.Snapshot{})
+		input := []models.Snapshot{}
+		result := filterSnapshotsByBranch(pool, "main", input)
 		assert.Empty(t, result)
+	})
+}
+
+type fakeReceivedBranchFSM struct {
+	pool.FSManager
+	poolObj          *resources.Pool
+	datasets         map[string]bool
+	createdDatasets  []string
+	deletedBranches  []string
+	protectedTillSet map[string]string
+}
+
+func (f *fakeReceivedBranchFSM) Pool() *resources.Pool { return f.poolObj }
+
+func (f *fakeReceivedBranchFSM) CreateDataset(datasetName string) error {
+	if f.datasets == nil {
+		f.datasets = make(map[string]bool)
+	}
+
+	f.datasets[datasetName] = true
+	f.createdDatasets = append(f.createdDatasets, datasetName)
+
+	return nil
+}
+
+func (f *fakeReceivedBranchFSM) SetProtectedTill(value, target string) error {
+	if !f.datasets[target] {
+		return fmt.Errorf("error when trying to set property: %w", zfscmd.ErrNotFound)
+	}
+
+	if f.protectedTillSet == nil {
+		f.protectedTillSet = make(map[string]string)
+	}
+
+	f.protectedTillSet[target] = value
+
+	return nil
+}
+
+func (f *fakeReceivedBranchFSM) DeleteBranchProp(branch, snapshotName string) error {
+	f.deletedBranches = append(f.deletedBranches, branch+"@"+snapshotName)
+	return nil
+}
+
+func (f *fakeReceivedBranchFSM) GetProtection(target string) (thinclones.ProtectionProperties, error) {
+	if !f.datasets[target] {
+		return thinclones.ProtectionProperties{}, fmt.Errorf("failed to get protection properties: %w", zfscmd.ErrNotFound)
+	}
+
+	return thinclones.ProtectionProperties{ProtectedTill: f.protectedTillSet[target]}, nil
+}
+
+func TestReceivedBranchLifecycle_PatchAndCleanup(t *testing.T) {
+	t.Run("branchProtectionWrite lazily creates missing branch dataset on ErrNotFound", func(t *testing.T) {
+		fsm := &fakeReceivedBranchFSM{
+			poolObj:  resources.NewPool("dblab_pool"),
+			datasets: map[string]bool{},
+		}
+		ref := branchDatasetRef{fsm: fsm, dataset: "dblab_pool/branch/received-feat"}
+
+		err := branchProtectionWrite([]branchDatasetRef{ref}, func(d branchDatasetRef) error {
+			return d.fsm.SetProtectedTill("forever", d.dataset)
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"dblab_pool/branch/received-feat"}, fsm.createdDatasets)
+		assert.Equal(t, "forever", fsm.protectedTillSet["dblab_pool/branch/received-feat"])
+	})
+
+	t.Run("cleanupSnapshotProperties removes dle:branch even when snapshot lacks dle:root", func(t *testing.T) {
+		fsm := &fakeReceivedBranchFSM{poolObj: resources.NewPool("dblab_pool")}
+		repo := &models.Repo{
+			Snapshots: map[string]models.SnapshotDetails{
+				"dblab_pool/received@snap1": {
+					ID:     "dblab_pool/received@snap1",
+					Branch: []string{"received-feat"},
+				},
+			},
+		}
+
+		require.NoError(t, cleanupSnapshotProperties(repo, fsm, "received-feat"))
+		assert.Equal(t, []string{"received-feat@dblab_pool/received@snap1"}, fsm.deletedBranches)
 	})
 }

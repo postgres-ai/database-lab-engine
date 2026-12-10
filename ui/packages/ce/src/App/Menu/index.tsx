@@ -5,6 +5,7 @@ import { observer } from 'mobx-react-lite'
 import { linksConfig } from '@postgres.ai/shared/config/links'
 import { Button } from '@postgres.ai/shared/components/MenuButton'
 import { ROUTES } from 'config/routes'
+import { localStorage as authStorage } from 'helpers/localStorage'
 
 import { SignOutModal } from './SignOutModal'
 import { Header } from './Header'
@@ -39,7 +40,7 @@ export const Menu = observer(
     }
 
     const handleSignOut = () => {
-      localStorage.removeItem('token')
+      authStorage.removeAuthToken()
       window.location.href = ROUTES.AUTH.path
     }
 

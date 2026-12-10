@@ -692,27 +692,43 @@ func (r *Retrieval) isHeldRunSkipped(err error) bool {
 
 // SnapshotData runs a group of data snapshot jobs.
 func (r *Retrieval) SnapshotData(ctx context.Context, poolName string) error {
+	_, err := r.SnapshotDataWithIDs(ctx, poolName)
+
+	return err
+}
+
+// SnapshotDataWithIDs runs a group of data snapshot jobs and returns the exact snapshot ID(s)
+// created by those jobs, avoiding races with concurrent snapshot creation.
+func (r *Retrieval) SnapshotDataWithIDs(ctx context.Context, poolName string) ([]string, error) {
 	if err := r.refuseHeldSnapshot(poolName); err != nil {
-		return err
+		return nil, err
 	}
 
-	return r.runSnapshotJobs(ctx, poolName)
+	return r.runSnapshotJobsWithIDs(ctx, poolName)
 }
 
 // runSnapshotJobs runs the snapshot jobs of a pool without asking the promotion gate.
 func (r *Retrieval) runSnapshotJobs(ctx context.Context, poolName string) error {
+	_, err := r.runSnapshotJobsWithIDs(ctx, poolName)
+
+	return err
+}
+
+// runSnapshotJobsWithIDs runs the snapshot jobs of a pool without asking the promotion gate and
+// returns the exact snapshot ID(s) created by those jobs.
+func (r *Retrieval) runSnapshotJobsWithIDs(ctx context.Context, poolName string) ([]string, error) {
 	fsm, err := r.poolManager.GetFSManager(poolName)
 	if err != nil {
-		return fmt.Errorf("failed to get %q FSManager: %w", poolName, err)
+		return nil, fmt.Errorf("failed to get %q FSManager: %w", poolName, err)
 	}
 
 	if status := r.State.Status(); status != models.Inactive && status != models.Renewed && status != models.Finished {
-		return fmt.Errorf("pool is not ready to take a snapshot: %s", status)
+		return nil, fmt.Errorf("pool is not ready to take a snapshot: %s", status)
 	}
 
 	jobs, err := r.buildJobs(fsm, snapshotJobs)
 	if err != nil {
-		return fmt.Errorf("failed to build snapshot jobs for %s: %w", poolName, err)
+		return nil, fmt.Errorf("failed to build snapshot jobs for %s: %w", poolName, err)
 	}
 
 	if r.State.Mode() == models.Physical {
@@ -721,7 +737,7 @@ func (r *Retrieval) runSnapshotJobs(ctx context.Context, poolName string) error 
 
 	if len(jobs) == 0 {
 		log.Dbg(errNoJobs, fsm.Pool())
-		return errNoJobs
+		return nil, errNoJobs
 	}
 
 	log.Dbg("Taking a snapshot on the pool: ", fsm.Pool())
@@ -746,15 +762,36 @@ func (r *Retrieval) runSnapshotJobs(ctx context.Context, poolName string) error 
 		r.State.SetCurrentJob(nil)
 	}()
 
-	for _, j := range jobs {
-		r.State.SetCurrentJob(j)
+	ids, err := r.collectSnapshotIDs(ctx, jobs)
 
-		if err = j.Run(ctx); err != nil {
-			return err
+	return ids, err
+}
+
+// collectSnapshotIDs trusts only the jobs that made the snapshots. Comparing pool
+// listings would include snapshots taken concurrently by other operations.
+func (r *Retrieval) collectSnapshotIDs(ctx context.Context, jobs []components.JobRunner) ([]string, error) {
+	var createdIDs []string
+
+	for _, job := range jobs {
+		r.State.SetCurrentJob(job)
+
+		if err := job.Run(ctx); err != nil {
+			return nil, err
+		}
+
+		reporter, ok := job.(components.SnapshotReporter)
+		if !ok {
+			continue
+		}
+
+		for _, id := range reporter.CreatedSnapshotIDs() {
+			if id != "" && !slices.Contains(createdIDs, id) {
+				createdIDs = append(createdIDs, id)
+			}
 		}
 	}
 
-	return nil
+	return createdIDs, nil
 }
 
 // buildJobs processes the configuration spec to build data retrieval jobs.
@@ -873,7 +910,7 @@ func (r *Retrieval) refreshFunc(ctx context.Context) func() {
 			return
 		}
 
-		alert := telemetry.Alert{Level: models.RefreshFailed, Message: err.Error()}
+		alert := telemetry.Alert{Level: models.RefreshFailed, Message: tools.SanitizePGOutput(err.Error())}
 		r.State.addAlert(alert)
 		r.tm.SendEvent(ctx, telemetry.AlertEvent, telemetry.Alert{Level: models.RefreshFailed, Message: "Failed to run full-refresh"})
 		log.Err(alert.Message)

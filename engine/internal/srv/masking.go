@@ -263,25 +263,37 @@ type cdcStopRequest struct {
 }
 
 type cdcApproveColumnRequest struct {
-	Table  string `json:"table"`
-	Column string `json:"column"`
+	Table         string `json:"table"`
+	Column        string `json:"column"`
+	Rule          string `json:"rule,omitempty"`
+	AllowUnmasked bool   `json:"allow_unmasked,omitempty"`
+	Resume        *bool  `json:"resume,omitempty"`
+}
+
+type cdcStatusResponse struct {
+	models.CDCStatus
+	HoldYAMLDiffs []string `json:"hold_yaml_diffs,omitempty"`
 }
 
 func (s *Server) getCDCStatus(w http.ResponseWriter, r *http.Request) {
-	status := s.CDCRunner().Status()
+	resp := cdcStatusResponse{
+		CDCStatus:     s.CDCRunner().Status(),
+		HoldYAMLDiffs: s.CDCRunner().HoldYAMLDiffs(),
+	}
 
 	// hide raw SQL error strings from non-admin personal-token callers so PostgreSQL
 	// conversion errors cannot leak unmasked column literals.
 	if _, hasPersonalIdentity := mw.UserIdentityFromContext(r.Context()); hasPersonalIdentity &&
 		!s.isAdminRequest(r) {
-		if status.LastError != "" {
-			status.LastError = "error details restricted to admin token"
+		if resp.LastError != "" {
+			resp.LastError = "error details restricted to admin token"
 		}
 
-		status.Alerts = nil
+		resp.Alerts = nil
+		resp.HoldYAMLDiffs = nil
 	}
 
-	if err := api.WriteJSON(w, http.StatusOK, status); err != nil {
+	if err := api.WriteJSON(w, http.StatusOK, resp); err != nil {
 		api.SendError(w, r, err)
 	}
 }
@@ -513,7 +525,29 @@ func (s *Server) approveCDCColumn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	status, err := s.CDCRunner().ApproveColumn(r.Context(), req.Table, req.Column)
+	if strings.TrimSpace(req.Rule) != "" {
+		if _, err := logicalcdc.NormalizeApproveTransform(req.Rule); err != nil {
+			api.SendBadRequestError(w, r, err.Error())
+
+			return
+		}
+	}
+
+	resume := true
+	if req.Resume != nil {
+		resume = *req.Resume
+	}
+
+	opts := logicalcdc.ApproveColumnOptions{
+		Rule:          req.Rule,
+		AllowUnmasked: req.AllowUnmasked,
+	}
+
+	runner := s.CDCRunner()
+	endedOnHold := runner.EndedOnHold()
+	resumeCfg, hasResumeCfg := runner.ResumeConfig()
+
+	status, err := runner.ApproveColumnWithOptions(r.Context(), req.Table, req.Column, opts, false)
 
 	// a start that has not loaded the masking state of its target yet accepts the same request shortly.
 	if errors.Is(err, logicalcdc.ErrConsumerNotPrepared) {
@@ -528,7 +562,30 @@ func (s *Server) approveCDCColumn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := api.WriteJSON(w, http.StatusOK, status); err != nil {
+	// Only auto-resume when the runner exited specifically due to ErrSnapshotPromotionHeld
+	// (never after an explicit POST /cdc/stop) and go through startCDCRunner so server-side
+	// hold/pool/stopped state stays synchronized.
+	if resume && endedOnHold && hasResumeCfg && !status.HeldPromotion && !runner.Active() {
+		s.cdcHoldMu.Lock()
+		pool := s.cdcPool
+		s.cdcHoldMu.Unlock()
+
+		resumed, startErr := s.startCDCRunner(resumeCfg, pool)
+		if startErr == nil {
+			status = resumed
+		} else if !errors.Is(startErr, logicalcdc.ErrConsumerAlreadyRunning) {
+			api.SendBadRequestError(w, r, fmt.Sprintf("column approved, but automatic CDC resume failed: %v", startErr))
+
+			return
+		}
+	}
+
+	resp := cdcStatusResponse{
+		CDCStatus:     status,
+		HoldYAMLDiffs: runner.HoldYAMLDiffs(),
+	}
+
+	if err := api.WriteJSON(w, http.StatusOK, resp); err != nil {
 		api.SendError(w, r, err)
 	}
 }

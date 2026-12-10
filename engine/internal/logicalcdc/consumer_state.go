@@ -55,6 +55,12 @@ var ErrSlotNotRecorded = errors.New("the replication slot exists but this target
 // masking algorithm: rows masked now would not match them, so keys would collide or stop matching.
 var ErrMaskingAlgorithmChanged = errors.New("the target was masked by another version of the masking algorithm")
 
+// ErrTargetNotEmpty is returned when starting a fresh initial copy without force_resync (truncate=false)
+// against target tables that already contain rows, preventing key collisions or silent keyless duplicates.
+var ErrTargetNotEmpty = errors.New(
+	"target tables already contain rows; empty them or start with force_resync=true and run_initial_copy=true",
+)
+
 // checkMaskingAlgorithm refuses a start into a target whose rows the masking algorithm version
 // stored masked, when that is not this build's version and the start does not empty every copied
 // table and copy it again (recopies). A state that records no version counts as another version.
@@ -158,6 +164,8 @@ func (c *Consumer) readSlotRecord(ctx context.Context) (slotRecord, error) {
 	if err != nil {
 		return slotRecord{}, err
 	}
+
+	c.tracker.SetCopyPending(copyPending)
 
 	savedLSN, hasCheckpoint, err := loadCheckpoint(ctx, c.targetConn, c.cfg.SlotName)
 	if err != nil {
@@ -263,6 +271,11 @@ func (c *Consumer) resolveStartPoint(
 		return 0, "", false, false, err
 	}
 
+	c.copyPendingAtStart = rec.inputs.copyPending
+	if !rec.inputs.copyPending && !action.copies() {
+		c.tracker.SetCopyPending(false)
+	}
+
 	switch action {
 	case startActionExplicitLSN:
 		lsn, err := pglogrepl.ParseLSN(strings.TrimSpace(c.cfg.StartLSN))
@@ -340,6 +353,7 @@ func (c *Consumer) markCopyStart(ctx context.Context, exec targetExecutor, actio
 		return err
 	}
 
+	c.tracker.SetCopyPending(true)
 	c.truncateBeforeCopy = truncate
 	c.resyncRecorded()
 
@@ -589,10 +603,14 @@ func verifySchemaOwnership(ctx context.Context, conn *pgx.Conn, schemaName strin
 		return fmt.Errorf("verify ownership of schema %q: %w", schemaName, err)
 	}
 
-	if owner != currentUser {
+	return verifySchemaOwnerRole(schemaName, owner, currentUser)
+}
+
+func verifySchemaOwnerRole(schemaName, owner, currentUser string) error {
+	if _, err := VerifyBootstrapOwnership(currentUser, owner, KnownPlatformTriggerOwners); err != nil {
 		return fmt.Errorf(
-			"schema %q is owned by %q instead of current_user %q; refusing to execute DDL",
-			schemaName, owner, currentUser,
+			"schema %q is owned by %q instead of current_user %q; refusing to execute DDL: %w",
+			schemaName, owner, currentUser, err,
 		)
 	}
 

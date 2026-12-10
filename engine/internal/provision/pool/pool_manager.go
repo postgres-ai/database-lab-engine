@@ -133,6 +133,62 @@ func (pm *Manager) MakeActive(element *list.Element) {
 	}
 }
 
+// ActivateIfPopulated promotes an empty pool to active when it already holds snapshots (for example,
+// after zfs receive on a pull-only node that has no mounted dbmarker file on disk).
+func (pm *Manager) ActivateIfPopulated(poolName string) bool {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+
+	fsm, ok := pm.fsManagerPool[poolName]
+	if !ok || fsm == nil || fsm.Pool() == nil {
+		return false
+	}
+
+	pool := fsm.Pool()
+	if pool.Status() != resources.EmptyPool {
+		return false
+	}
+
+	if !activatePoolFromSnapshots(pool, fsm.SnapshotList()) {
+		return false
+	}
+
+	if elem := pm.findElement(poolName); elem != nil {
+		if first := pm.first(); first == nil || first.Pool().DataStateAt().Before(pool.DataStateAt()) {
+			pm.fsManagerList.MoveToFront(elem)
+		}
+	}
+
+	return true
+}
+
+func activatePoolFromSnapshots(pool *resources.Pool, snapshots []resources.Snapshot) bool {
+	if pool == nil || len(snapshots) == 0 {
+		return false
+	}
+
+	var newest time.Time
+
+	for _, snap := range snapshots {
+		candidate := snap.DataStateAt
+		if candidate.IsZero() {
+			candidate = snap.CreatedAt
+		}
+
+		if candidate.After(newest) {
+			newest = candidate
+		}
+	}
+
+	if !newest.IsZero() {
+		pool.SetDSA(newest)
+	}
+
+	pool.SetStatus(resources.ActivePool)
+
+	return true
+}
+
 // BeginRefresh records the pool a data refresh runs on, so a reload keeps its state.
 func (pm *Manager) BeginRefresh(poolName string) {
 	pm.mu.Lock()
@@ -467,6 +523,10 @@ func (pm *Manager) examineEntries(entries []os.DirEntry) (map[string]FSManager, 
 		}
 
 		fsm.RefreshSnapshotList()
+
+		if pool.Status() == resources.EmptyPool {
+			activatePoolFromSnapshots(pool, fsm.SnapshotList())
+		}
 
 		fsManagers[pool.Name] = fsm
 

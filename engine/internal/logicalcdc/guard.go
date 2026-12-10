@@ -429,10 +429,12 @@ func (g *SlotGuard) Evaluate(snap SlotLagSnapshot) SlotGuardDecision {
 	if limit > 0 && pct >= g.cfg.PausePct {
 		g.critical = true
 		g.reason = fmt.Sprintf(
-			"replication slot %q lag reached %.2f%% (%d / %d bytes), exceeding critical threshold %.1f%%; "+
-				"consumption continues, the slot keeps retaining WAL on the source until the consumer catches up",
+			"CRITICAL: replication slot %q lag reached %.2f%% (%d / %d bytes), exceeding critical threshold %.1f%%; "+
+				"consumption continues so the slot can drain WAL — inspect target write throughput "+
+				"or stop CDC with drop_slot=true to protect source disk",
 			slotName, pct, lag, limit, g.cfg.PausePct,
 		)
+
 		g.lastAction = SlotActionCritical
 		decision.Action = SlotActionCritical
 		decision.Critical = true
@@ -470,8 +472,17 @@ func (g *SlotGuard) SlotLost() (bool, string) {
 	return g.slotLost, g.reason
 }
 
+// LagExceeded reports whether the last sample showed replication slot lag at or above the
+// critical threshold (PausePct). It is informational only: consumption continues so the slot
+// can drain WAL instead of stalling and filling the source disk faster.
+func (g *SlotGuard) LagExceeded() (bool, string) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	return g.critical && !g.slotLost, g.reason
+}
+
 // Status returns a models.CDCStatus snapshot populated with current slot lag metrics.
-// Paused stays false: slot lag never stops consumption.
 func (g *SlotGuard) Status() models.CDCStatus {
 	g.mu.RLock()
 	defer g.mu.RUnlock()

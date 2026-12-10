@@ -52,7 +52,7 @@ const useStyles = makeStyles(
       width: '64px',
     },
     collapseBtn: {
-      background: '#f9f9f9 !important',
+      background: 'var(--bg-surface, #f9f9f9) !important',
       margin: '20px 0 10px 0',
       fontWeight: 500,
 
@@ -61,7 +61,7 @@ const useStyles = makeStyles(
       },
 
       '&:hover': {
-        background: '#f1f1f1',
+        background: 'var(--bg-hover, #f1f1f1)',
       },
     },
     arrowImage: {
@@ -69,7 +69,7 @@ const useStyles = makeStyles(
       height: '16px',
 
       '& path': {
-        fill: '#000',
+        fill: 'var(--text-primary, #000)',
       },
     },
   }),

@@ -54,7 +54,7 @@ From the repository root:
 
 ```bash
 cd engine
-GOOS=linux GOARCH=arm64 make build
+GOOS=linux make GOARCH=arm64 build
 make build-image
 ```
 
@@ -130,12 +130,13 @@ poolManager:
   preSnapshotSuffix: "_pre"
   selectedPool: "dataset_1"
 
-databaseContainer:
+databaseContainer: &db_container
   dockerImage: "dblab-postgres:17-arm64"
   containerConfig:
     "shm-size": 256mb
 
 provision:
+  <<: *db_container
   portPool:
     from: 6000
     to: 6010

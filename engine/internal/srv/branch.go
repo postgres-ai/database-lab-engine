@@ -323,6 +323,8 @@ func (s *Server) getSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	snapshot = s.filterAuthorizedSnapshot(r.Context(), snapshot)
+
 	if err := api.WriteJSON(w, http.StatusOK, snapshot); err != nil {
 		api.SendError(w, r, err)
 		return
@@ -355,6 +357,8 @@ func (s *Server) getCommit(w http.ResponseWriter, r *http.Request) {
 		api.SendNotFoundError(w, r)
 		return
 	}
+
+	s.filterAuthorizedSnapshotDetails(r.Context(), fsm.Pool().Name, &snapshotPointer)
 
 	if err := api.WriteJSON(w, http.StatusOK, snapshotPointer); err != nil {
 		api.SendError(w, r, err)
@@ -485,6 +489,10 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if createdSnap, getErr := s.Cloning.GetSnapshotByID(snapshotName); getErr == nil {
+		s.getGovernance().stampCloneSnapshot(createdSnap, clone)
+	}
+
 	s.tm.SendEvent(context.Background(), telemetry.SnapshotCreatedEvent, telemetry.SnapshotCreated{})
 
 	if err := api.WriteJSON(w, http.StatusOK, types.SnapshotResponse{SnapshotID: snapshotName}); err != nil {
@@ -569,6 +577,10 @@ func (s *Server) log(w http.ResponseWriter, r *http.Request) {
 		logList = append(logList, snapshotPointer)
 	}
 
+	for i := range logList {
+		s.filterAuthorizedSnapshotDetails(r.Context(), fsm.Pool().Name, &logList[i])
+	}
+
 	if err := api.WriteJSON(w, http.StatusOK, logList); err != nil {
 		api.SendError(w, r, err)
 		return
@@ -649,7 +661,7 @@ func (s *Server) destroyBranchOnPool(fsm pool.FSManager, branchName string) erro
 
 	branchDataset := fsm.Pool().BranchName(fsm.Pool().Name, branchName)
 
-	if err := ensureNotProtected(fsm, branchDataset, "branch", branchName); err != nil {
+	if err := ensureNotProtected(fsm, branchDataset, "branch", branchName); err != nil && !errors.Is(err, zfscmd.ErrNotFound) {
 		return err
 	}
 
@@ -664,7 +676,7 @@ func (s *Server) destroyBranchOnPool(fsm pool.FSManager, branchName string) erro
 	destroyErr := s.Cloning.WithBranchDeletionLock(toRemove, func() error {
 		return fsm.DestroyBranchDataset(branchDataset)
 	})
-	if destroyErr != nil {
+	if destroyErr != nil && !errors.Is(destroyErr, zfscmd.ErrNotFound) {
 		return destroyErr
 	}
 
@@ -743,14 +755,26 @@ func readProtection(fsm pool.FSManager, target string) (bool, *models.LocalTime,
 }
 
 // branchProtectionWrite applies write to every pool's branch dataset, attempting all pools even
-// when one fails, and returns the combined per-pool error. Not stopping at the first failure
+// when one fails, and returns the combined per-pool error. For received branches whose
+// <pool>/branch/<name> dataset has never been created, it creates the dataset lazily on ErrNotFound
+// and retries the write so protection metadata can be stored. Not stopping at the first failure
 // avoids leaving the branch protected on the pools written before the error and unprotected on
 // the rest, so a retry can converge the remaining pools.
 func branchProtectionWrite(datasets []branchDatasetRef, write func(branchDatasetRef) error) error {
 	errs := make([]error, 0, len(datasets))
 
 	for _, d := range datasets {
-		if err := write(d); err != nil {
+		err := write(d)
+		if errors.Is(err, zfscmd.ErrNotFound) {
+			if createErr := d.fsm.CreateDataset(d.dataset); createErr != nil {
+				errs = append(errs, fmt.Errorf("pool %s: %w", d.fsm.Pool().Name, createErr))
+				continue
+			}
+
+			err = write(d)
+		}
+
+		if err != nil {
 			errs = append(errs, fmt.Errorf("pool %s: %w", d.fsm.Pool().Name, err))
 		}
 	}
@@ -834,6 +858,8 @@ func (s *Server) patchBranch(w http.ResponseWriter, r *http.Request) {
 
 func cleanupSnapshotProperties(repo *models.Repo, fsm pool.FSManager, branchName string) error {
 	for _, snap := range repo.Snapshots {
+		cleanedBranch := false
+
 		for _, rootBranch := range snap.Root {
 			if rootBranch == branchName {
 				if err := fsm.DeleteRootProp(branchName, snap.ID); err != nil {
@@ -844,6 +870,8 @@ func cleanupSnapshotProperties(repo *models.Repo, fsm pool.FSManager, branchName
 					return err
 				}
 
+				cleanedBranch = true
+
 				for _, child := range snap.Child {
 					if _, ok := repo.Snapshots[child]; !ok {
 						if err := fsm.DeleteChildProp(child, snap.ID); err != nil {
@@ -853,6 +881,13 @@ func cleanupSnapshotProperties(repo *models.Repo, fsm pool.FSManager, branchName
 				}
 
 				break
+			}
+		}
+
+		// Received branches may have dle:branch=<branchName> on snapshots with no dle:root entry.
+		if !cleanedBranch && containsString(snap.Branch, branchName) {
+			if err := fsm.DeleteBranchProp(branchName, snap.ID); err != nil {
+				return err
 			}
 		}
 	}

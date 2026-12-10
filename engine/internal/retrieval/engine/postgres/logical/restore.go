@@ -17,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -299,7 +300,7 @@ func (r *RestoreJob) Run(ctx context.Context) (err error) {
 
 	if err := tools.ExecCommand(ctx, r.dockerClient, containerID, client.ExecCreateOptions{
 		Cmd: analyzeCmd,
-		Env: []string{"PGAPPNAME=" + dleRetrieval},
+		Env: []string{"PGAPPNAME=" + dleRetrieval, "LC_ALL=C", "LC_MESSAGES=C"},
 	}); err != nil {
 		return errors.Wrap(err, "failed to recalculate statistics after restore")
 	}
@@ -586,18 +587,20 @@ func (r *RestoreJob) restoreDB(ctx context.Context, contID, dbName string, dbDef
 	output, err := tools.ExecCommandWithOutput(ctx, r.dockerClient, contID, client.ExecCreateOptions{
 		TTY: true,
 		Cmd: restoreCommand,
-		Env: []string{"PGAPPNAME=" + dleRetrieval},
+		Env: []string{"PGAPPNAME=" + dleRetrieval, "LC_ALL=C", "LC_MESSAGES=C"},
 	})
 
-	if err != nil && !r.RestoreOptions.IgnoreErrors {
-		log.Err("restore command failed: ", output)
+	sanitizedOutput := tools.SanitizePGOutput(output)
 
-		return withHint(fmt.Errorf("failed to exec restore command: %w. Output: %s", err, output),
+	if err != nil && !r.RestoreOptions.IgnoreErrors {
+		log.Err("restore command failed: ", sanitizedOutput)
+
+		return withHint(fmt.Errorf("failed to exec restore command: %w. Output: %s", err, sanitizedOutput),
 			r.dumpVersionHint(ctx, contID, dbName, dbDefinition))
 	}
 
-	if output != "" {
-		log.Dbg("Output of the restore command: ", output)
+	if sanitizedOutput != "" {
+		log.Dbg("Output of the restore command: ", sanitizedOutput)
 	}
 
 	if err := r.defineDSA(ctx, dbDefinition, contID, dbName); err != nil {
@@ -657,7 +660,7 @@ func (r *RestoreJob) createPolicyListFile(ctx context.Context, contID, dbName st
 	output, err := tools.ExecCommandWithOutput(ctx, r.dockerClient, contID, client.ExecCreateOptions{
 		TTY: true,
 		Cmd: preCmd,
-		Env: []string{"PGAPPNAME=" + dleRetrieval},
+		Env: []string{"PGAPPNAME=" + dleRetrieval, "LC_ALL=C", "LC_MESSAGES=C"},
 	})
 	if err != nil {
 		_ = tmpListFile.Close()
@@ -792,16 +795,22 @@ func formatDBName(fileName string) string {
 }
 
 func (r *RestoreJob) buildContainerConfig(password string) *container.Config {
+	env := slices.DeleteFunc(tools.FilterEnv(os.Environ()), func(entry string) bool {
+		return strings.HasPrefix(entry, "LC_ALL=") || strings.HasPrefix(entry, "LC_MESSAGES=")
+	})
+
 	return &container.Config{
 		Labels: map[string]string{
 			cont.DBLabControlLabel:    cont.DBLabRestoreLabel,
 			cont.DBLabInstanceIDLabel: r.engineProps.InstanceID,
 			cont.DBLabEngineNameLabel: r.engineProps.ContainerName,
 		},
-		Env: append(os.Environ(), []string{
-			"PGDATA=" + r.fsPool.DataDir(),
-			"POSTGRES_PASSWORD=" + password,
-		}...),
+		Env: append(env,
+			"PGDATA="+r.fsPool.DataDir(),
+			"POSTGRES_PASSWORD="+password,
+			"LC_ALL=C",
+			"LC_MESSAGES=C",
+		),
 		Image:       r.RestoreOptions.DockerImage,
 		Healthcheck: health.GetConfig(r.globalCfg.Database.User(), r.globalCfg.Database.Name()),
 	}
@@ -829,8 +838,12 @@ func (r *RestoreJob) defineDSA(ctx context.Context, dbDefinition DumpDefinition,
 	return nil
 }
 
+func buildRetrieveDataStateAtCommand(dumpLocation string) []string {
+	return []string{"pg_restore", "--list", dumpLocation}
+}
+
 func (r *RestoreJob) retrieveDataStateAt(ctx context.Context, contID, dumpLocation string) (string, error) {
-	restoreMetaCmd := []string{"sh", "-c", "pg_restore --list " + dumpLocation + " | head -n 10"}
+	restoreMetaCmd := buildRetrieveDataStateAtCommand(dumpLocation)
 
 	log.Dbg("Running a restore metadata command: ", restoreMetaCmd)
 

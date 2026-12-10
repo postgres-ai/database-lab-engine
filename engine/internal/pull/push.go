@@ -54,6 +54,14 @@ func (e *PushPolicyDeniedError) Unwrap() error {
 // net.Dialer.Control so DNS rebinding cannot reach loopback, RFC 1918 private, link-local,
 // cloud metadata, or CGNAT addresses.
 func SafeDialContext(allowLoopback func() bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return SafeDialContextWithPolicy(func() RemotePolicy {
+		return RemotePolicy{AllowLoopback: allowLoopback != nil && allowLoopback()}
+	})
+}
+
+// SafeDialContextWithPolicy returns a DialContext function that enforces dial-time IP validation
+// according to the policy returned by policyFn.
+func SafeDialContextWithPolicy(policyFn func() RemotePolicy) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{
 		Timeout:   pullDialTimeout,
 		KeepAlive: pullKeepAlive,
@@ -68,9 +76,12 @@ func SafeDialContext(allowLoopback func() bool) func(ctx context.Context, networ
 				return fmt.Errorf("blocked dial to non-IP address %q", address)
 			}
 
-			allow := allowLoopback != nil && allowLoopback()
+			var policy RemotePolicy
+			if policyFn != nil {
+				policy = policyFn()
+			}
 
-			return validateRemoteIP(ip, allow)
+			return validateRemoteIPWithPolicy(ip, policy)
 		},
 	}
 
@@ -84,6 +95,12 @@ func noPushRedirects(_ *http.Request, _ []*http.Request) error {
 // newPushHTTPClient builds an SSRF-hardened HTTP client for outbound push requests with
 // dial-time IP checks and redirects completely disabled so Verification-Token never leaks.
 func newPushHTTPClient(allowLoopback func() bool) *http.Client {
+	return newPushHTTPClientWithPolicy(func() RemotePolicy {
+		return RemotePolicy{AllowLoopback: allowLoopback != nil && allowLoopback()}
+	})
+}
+
+func newPushHTTPClientWithPolicy(policyFn func() RemotePolicy) *http.Client {
 	var transport *http.Transport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		transport = base.Clone()
@@ -91,7 +108,8 @@ func newPushHTTPClient(allowLoopback func() bool) *http.Client {
 		transport = &http.Transport{}
 	}
 
-	transport.DialContext = SafeDialContext(allowLoopback)
+	transport.Proxy = nil
+	transport.DialContext = SafeDialContextWithPolicy(policyFn)
 
 	return &http.Client{
 		Transport:     transport,
@@ -107,7 +125,7 @@ func (s *Syncer) pushHTTPClient() *http.Client {
 		return &cloned
 	}
 
-	return newPushHTTPClient(s.allowLoopback)
+	return newPushHTTPClientWithPolicy(s.remotePolicy)
 }
 
 // Push orchestrates pushing a local branch snapshot to a configured remote engine:
@@ -132,7 +150,7 @@ func (s *Syncer) Push(
 		return nil, err
 	}
 
-	if err := ValidateRemoteURL(remote.URL, s.allowLoopback()); err != nil {
+	if err := ValidateRemoteURLWithPolicy(remote.URL, s.remotePolicy()); err != nil {
 		return nil, err
 	}
 
@@ -141,13 +159,13 @@ func (s *Syncer) Push(
 		return nil, err
 	}
 
-	if (req.RequireMasked || s.LocalEnv.RequireMasked) && !manifest.MaskedOnly {
+	if (req.RequireMasked || s.effectiveLocalEnv().RequireMasked) && !manifest.MaskedOnly {
 		return nil, &PushPolicyDeniedError{
 			Message: "unmasked snapshot rejected: require_masked policy requires masked-only snapshots",
 		}
 	}
 
-	mode, baseGUID, baseSnap, err := s.resolvePushSendMode(ctx, req, manifest)
+	mode, baseGUID, baseSnap, err := s.resolvePushSendMode(ctx, req, &manifest)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +197,14 @@ func (s *Syncer) Push(
 		return nil, err
 	}
 
+	if mode == models.PullModeFull && len(planRes.RemoteSnapshots) > 0 {
+		if autoGUID, autoSnap, ok := s.negotiateAutoPushBase(ctx, &manifest, planRes.RemoteSnapshots); ok {
+			mode = models.PullModeIncremental
+			baseGUID = autoGUID
+			baseSnap = autoSnap
+		}
+	}
+
 	if req.DryRun {
 		compat := planRes.Compatibility
 
@@ -206,6 +232,7 @@ func (s *Syncer) Push(
 		BaseSnapshot:       baseSnap,
 		TargetGUID:         manifest.GUID,
 		TargetSnapshot:     manifest.SnapshotName,
+		TargetOrigin:       strings.TrimSpace(manifest.OriginSnapshot),
 		ResumeToken:        strings.TrimSpace(req.ResumeToken),
 		SkipIntermediaries: req.SkipIntermediaries,
 	}
@@ -305,8 +332,7 @@ func resolvePushManifestTarget(manifest models.SnapshotManifest, req models.Push
 
 		for _, entry := range manifest.AvailableSnapshots {
 			if entry.SnapshotName == requestedSnap {
-				manifest.SnapshotName = entry.SnapshotName
-				manifest.GUID = entry.GUID
+				manifest = SelectSnapshotEntry(manifest, entry)
 				matched = true
 
 				break
@@ -357,7 +383,7 @@ func resolvePushManifestTarget(manifest models.SnapshotManifest, req models.Push
 func (s *Syncer) resolvePushSendMode(
 	ctx context.Context,
 	req models.PushRequest,
-	manifest models.SnapshotManifest,
+	manifest *models.SnapshotManifest,
 ) (models.PullMode, string, string, error) {
 	if strings.TrimSpace(req.ResumeToken) != "" {
 		return models.PullModeResume, "", "", nil
@@ -368,21 +394,124 @@ func (s *Syncer) resolvePushSendMode(
 		return models.PullModeFull, "", "", nil
 	}
 
+	targetDataset := SnapshotDataset(manifest.SnapshotName)
+	targetOrigin := strings.TrimSpace(manifest.OriginSnapshot)
+
+	resolveOrigin := func() string {
+		if targetOrigin == "" {
+			targetOrigin = ReadDatasetOrigin(ctx, s.StreamRunner, targetDataset)
+			manifest.OriginSnapshot = targetOrigin
+		}
+
+		return targetOrigin
+	}
+
 	for _, entry := range manifest.AvailableSnapshots {
 		if entry.GUID == baseGUID && IsValidSnapshotName(entry.SnapshotName) {
+			if !isValidIncrementalBase(entry.SnapshotName, manifest.SnapshotName, targetOrigin) {
+				if !isValidIncrementalBase(entry.SnapshotName, manifest.SnapshotName, resolveOrigin()) {
+					return "", "", "", fmt.Errorf(
+						"base_guid %q (%s) and target snapshot (%s) belong to different ZFS datasets",
+						baseGUID,
+						entry.SnapshotName,
+						manifest.SnapshotName,
+					)
+				}
+			}
+
 			return models.PullModeIncremental, baseGUID, entry.SnapshotName, nil
 		}
 	}
 
-	if ds, _, ok := strings.Cut(manifest.SnapshotName, "@"); ok && IsValidDatasetName(ds) {
-		if localSnaps, err := ListLocalSnapshots(ctx, s.StreamRunner, ds); err == nil {
+	if IsValidDatasetName(targetDataset) {
+		if localSnaps, err := ListLocalSnapshots(ctx, s.StreamRunner, targetDataset); err == nil {
 			if localSnap := findLocalSnapshotByGUID(localSnaps, baseGUID); localSnap != "" {
+				if isValidIncrementalBase(localSnap, manifest.SnapshotName, targetOrigin) {
+					return models.PullModeIncremental, baseGUID, localSnap, nil
+				}
+			}
+		}
+	}
+
+	if originDS := SnapshotDataset(resolveOrigin()); IsValidDatasetName(originDS) && originDS != targetDataset {
+		if originSnaps, err := ListLocalSnapshots(ctx, s.StreamRunner, originDS); err == nil {
+			if localSnap := findLocalSnapshotByGUID(originSnaps, baseGUID); localSnap == targetOrigin {
 				return models.PullModeIncremental, baseGUID, localSnap, nil
 			}
 		}
 	}
 
 	return "", "", "", fmt.Errorf("base_guid %q not found among local snapshots", baseGUID)
+}
+
+func (s *Syncer) negotiateAutoPushBase(
+	ctx context.Context,
+	manifest *models.SnapshotManifest,
+	remoteSnapshots []models.SnapshotEntry,
+) (string, string, bool) {
+	remoteByGUID := make(map[string]LocalSnapshot, len(remoteSnapshots))
+
+	for _, entry := range remoteSnapshots {
+		if IsValidGUID(entry.GUID) {
+			remoteByGUID[entry.GUID] = LocalSnapshot{
+				GUID:     entry.GUID,
+				Name:     entry.SnapshotName,
+				Creation: entry.Creation,
+			}
+		}
+	}
+
+	if len(remoteByGUID) == 0 {
+		return "", "", false
+	}
+
+	targetDataset := SnapshotDataset(manifest.SnapshotName)
+	targetOrigin := strings.TrimSpace(manifest.OriginSnapshot)
+
+	if targetOrigin == "" {
+		targetOrigin = ReadDatasetOrigin(ctx, s.StreamRunner, targetDataset)
+		manifest.OriginSnapshot = targetOrigin
+	}
+
+	localCandidates := manifest.AvailableSnapshots
+	if len(localCandidates) == 0 {
+		if IsValidDatasetName(targetDataset) && s.StreamRunner != nil {
+			if snaps, err := ListLocalSnapshots(ctx, s.StreamRunner, targetDataset); err == nil {
+				localCandidates = make([]models.SnapshotEntry, 0, len(snaps)+1)
+
+				for _, sn := range snaps {
+					localCandidates = append(localCandidates, models.SnapshotEntry{
+						GUID:         sn.GUID,
+						SnapshotName: sn.Name,
+						Creation:     sn.Creation,
+					})
+				}
+			}
+
+			if originDS := SnapshotDataset(targetOrigin); IsValidDatasetName(originDS) && originDS != targetDataset {
+				if originSnaps, err := ListLocalSnapshots(ctx, s.StreamRunner, originDS); err == nil {
+					for _, sn := range originSnaps {
+						if sn.Name == targetOrigin {
+							localCandidates = append(localCandidates, models.SnapshotEntry{
+								GUID:         sn.GUID,
+								SnapshotName: sn.Name,
+								Creation:     sn.Creation,
+							})
+
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	base, ok := findLatestCommonBase(remoteByGUID, localCandidates, manifest.GUID, manifest.SnapshotName, targetOrigin)
+	if !ok {
+		return "", "", false
+	}
+
+	return base.GUID, base.SnapshotName, true
 }
 
 func (s *Syncer) callRemotePushPlan(
@@ -589,6 +718,16 @@ func parseRemotePushResponse(statusCode int, body []byte, opName string) (*model
 		}
 
 	case http.StatusConflict:
+		var conflict models.PushReceiveError
+		if json.Unmarshal(body, &conflict) == nil {
+			switch conflict.Code {
+			case models.PullCodeBranchOwnedLocally:
+				return nil, wrapRemoteError(ErrBranchOwnedLocally, conflict.Message)
+			case models.PullCodePartialReceiveExists:
+				return nil, wrapRemoteError(ErrPartialReceiveExists, conflict.Message)
+			}
+		}
+
 		var planRes models.PushReceiveResult
 		if err := json.Unmarshal(body, &planRes); err == nil {
 			planRes.Compatible = false

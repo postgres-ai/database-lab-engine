@@ -479,7 +479,7 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 
 		if err := tools.ExecCommand(ctx, d.dockerClient, containerID, client.ExecCreateOptions{
 			Cmd: analyzeCmd,
-			Env: []string{"PGAPPNAME=" + dleRetrieval},
+			Env: []string{"PGAPPNAME=" + dleRetrieval, "LC_ALL=C", "LC_MESSAGES=C"},
 		}); err != nil {
 			return errors.Wrap(err, "failed to recalculate statistics after restore")
 		}
@@ -659,9 +659,10 @@ func (d *DumpJob) dumpDatabase(ctx context.Context, dumpContID, dbName string, d
 		Cmd: dumpCommand,
 		Env: d.getExecEnvironmentVariables(),
 	}); err != nil {
-		log.Err("dump command failed: ", output)
+		sanitizedOutput := tools.SanitizePGOutput(output)
+		log.Err("dump command failed: ", sanitizedOutput)
 
-		return fmt.Errorf("failed to dump a database: %w. Output: %s", err, output)
+		return fmt.Errorf("failed to dump a database: %w. Output: %s", err, sanitizedOutput)
 	}
 
 	log.Msg(fmt.Sprintf("Dumping job for the database %q has been finished", dbName))
@@ -944,7 +945,7 @@ func (d *DumpJob) getContainerNetworkMode() container.NetworkMode {
 }
 
 func (d *DumpJob) getExecEnvironmentVariables() []string {
-	execEnvs := append(os.Environ(), d.dumper.GetCmdEnvVariables()...)
+	execEnvs := append(tools.FilterEnv(os.Environ(), "PG", "AWS_"), d.dumper.GetCmdEnvVariables()...)
 
 	if d.config.db.Password != "" && os.Getenv("PGPASSWORD") == "" {
 		execEnvs = append(execEnvs, "PGPASSWORD="+d.config.db.Password)
@@ -954,7 +955,7 @@ func (d *DumpJob) getExecEnvironmentVariables() []string {
 	// because there is a risk of dump failure due to exceeding the statement_timeout.
 	//
 	// PGAPPNAME marks the dumping command to detect retrieval events in pg_stat_activity.
-	execEnvs = append(execEnvs, "PGOPTIONS=-c statement_timeout=0", "PGAPPNAME="+dleRetrieval)
+	execEnvs = append(execEnvs, "PGOPTIONS=-c statement_timeout=0", "PGAPPNAME="+dleRetrieval, "LC_ALL=C", "LC_MESSAGES=C")
 
 	return execEnvs
 }

@@ -36,6 +36,19 @@ var (
 	// Only DBLAB_REMOTE_* environment variables may be referenced as remote verification tokens
 	// to prevent exfiltrating arbitrary secrets such as PGPASSWORD or AWS_SECRET_ACCESS_KEY.
 	envVarRegexp = regexp.MustCompile(`^DBLAB_REMOTE_[A-Z0-9_]+$`)
+
+	// cloudMetadataIPs lists cloud instance metadata endpoints that must be blocked unconditionally,
+	// even when AllowPrivateRemotes is enabled (AWS/GCP/Azure, AWS IPv6 IMDS, GCP IPv6, EKS Pod Identity,
+	// Alibaba Cloud, Azure WireServer, and OCI classic).
+	cloudMetadataIPs = []net.IP{
+		net.ParseIP("169.254.169.254").To4(),
+		net.ParseIP("168.63.129.16").To4(),
+		net.ParseIP("192.0.0.192").To4(),
+		net.ParseIP("100.100.100.200").To4(),
+		net.ParseIP("fd00:ec2::254"),
+		net.ParseIP("fd20:ce::254"),
+		net.ParseIP("fd00:ec2::23"),
+	}
 )
 
 // IsValidRemoteName reports whether name is a safe remote identifier.
@@ -48,13 +61,26 @@ func IsValidTokenEnv(envName string) bool {
 	return envVarRegexp.MatchString(envName)
 }
 
+// RemotePolicy controls which non-public remote IP classes are allowed for pull/push sync.
+// Both flags default to false (SSRF-safe). Cloud metadata and link-local ranges remain blocked unconditionally.
+type RemotePolicy struct {
+	AllowLoopback       bool
+	AllowPrivateRemotes bool
+}
+
 // ValidateRemoteURL verifies that rawURL is a safe https remote endpoint. Plain http is rejected
 // because the remote's token travels in a request header; it is accepted only for a loopback host
 // when allowLoopback is enabled. The function also rejects
 // userinfo, query parameters, URL fragments, private/CGNAT/link-local/cloud metadata endpoints
 // (e.g. 169.254.169.254, 10/8, 172.16/12, 192.168/16, 100.64/10, fe80::/10), unspecified
-// addresses, and loopback addresses unless allowLoopback is explicitly enabled (tests only).
+// addresses, and loopback addresses unless allowLoopback is explicitly enabled.
 func ValidateRemoteURL(rawURL string, allowLoopback bool) error {
+	return ValidateRemoteURLWithPolicy(rawURL, RemotePolicy{AllowLoopback: allowLoopback})
+}
+
+// ValidateRemoteURLWithPolicy validates rawURL according to policy. Cloud metadata hostnames,
+// link-local addresses, userinfo, queries, and fragments are always rejected regardless of policy.
+func ValidateRemoteURLWithPolicy(rawURL string, policy RemotePolicy) error {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return fmt.Errorf("invalid remote url %q: must be http or https with a host", rawURL)
@@ -73,7 +99,10 @@ func ValidateRemoteURL(rawURL string, allowLoopback bool) error {
 	}
 
 	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
-	if parsed.Scheme == "http" && !(allowLoopback && isLoopbackHost(host)) {
+	allowPlainHTTP := (policy.AllowLoopback && isLoopbackHost(host)) ||
+		(policy.AllowPrivateRemotes && isPrivateOrCGNATLiteral(host))
+
+	if parsed.Scheme == "http" && !allowPlainHTTP {
 		return fmt.Errorf("invalid remote url %q: must use https, the remote's token would be sent in clear text", rawURL)
 	}
 
@@ -87,7 +116,7 @@ func ValidateRemoteURL(rawURL string, allowLoopback bool) error {
 	}
 
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		if !allowLoopback {
+		if !policy.AllowLoopback {
 			return fmt.Errorf("invalid remote url %q: loopback host is not allowed", rawURL)
 		}
 
@@ -95,12 +124,51 @@ func ValidateRemoteURL(rawURL string, allowLoopback bool) error {
 	}
 
 	if ip := net.ParseIP(host); ip != nil {
-		if err := validateRemoteIP(ip, allowLoopback); err != nil {
+		if err := validateRemoteIPWithPolicy(ip, policy); err != nil {
 			return fmt.Errorf("invalid remote url %q: %w", rawURL, err)
 		}
 	}
 
 	return nil
+}
+
+// isPrivateOrCGNATLiteral reports whether host is an IP literal in RFC 1918, IPv6 ULA, or RFC 6598 CGNAT/Tailscale space,
+// excluding unconditionally blocked cloud metadata endpoints.
+func isPrivateOrCGNATLiteral(host string) bool {
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+
+	if isCloudMetadataIP(ip) {
+		return false
+	}
+
+	return ip.IsPrivate() || isCGNATIP(ip)
+}
+
+// isCloudMetadataIP reports whether ip is a known cloud instance metadata endpoint
+// (AWS/GCP/Azure 169.254.169.254, AWS IPv6 IMDS fd00:ec2::254, Alibaba Cloud 100.100.100.200).
+func isCloudMetadataIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+
+	for _, meta := range cloudMetadataIPs {
+		if meta != nil && ip.Equal(meta) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // isLoopbackHost reports whether host names the local machine.
@@ -114,9 +182,10 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// validateRemoteIP rejects loopback (unless allowLoopback), RFC 1918 / IPv6 ULA private,
-// link-local (169.254.0.0/16, fe80::/10), CGNAT (100.64.0.0/10), multicast, and unspecified IPs.
-func validateRemoteIP(ip net.IP, allowLoopback bool) error {
+// validateRemoteIPWithPolicy rejects loopback (unless AllowLoopback), RFC 1918 / IPv6 ULA private
+// and CGNAT (100.64.0.0/10) (unless AllowPrivateRemotes), cloud metadata endpoints (always),
+// link-local (169.254.0.0/16, fe80::/10), multicast, and unspecified IPs.
+func validateRemoteIPWithPolicy(ip net.IP, policy RemotePolicy) error {
 	if ip == nil {
 		return errors.New("empty IP address")
 	}
@@ -130,6 +199,10 @@ func validateRemoteIP(ip net.IP, allowLoopback bool) error {
 		return fmt.Errorf("unspecified IP %s is not allowed", ip)
 	}
 
+	if isCloudMetadataIP(ip) {
+		return fmt.Errorf("cloud metadata IP %s is not allowed", ip)
+	}
+
 	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return fmt.Errorf("link-local / metadata IP %s is not allowed", ip)
 	}
@@ -139,7 +212,7 @@ func validateRemoteIP(ip net.IP, allowLoopback bool) error {
 	}
 
 	if ip.IsLoopback() {
-		if !allowLoopback {
+		if !policy.AllowLoopback {
 			return fmt.Errorf("loopback IP %s is not allowed", ip)
 		}
 
@@ -147,11 +220,19 @@ func validateRemoteIP(ip net.IP, allowLoopback bool) error {
 	}
 
 	if ip.IsPrivate() {
-		return fmt.Errorf("private IP %s is not allowed", ip)
+		if !policy.AllowPrivateRemotes {
+			return fmt.Errorf("private IP %s is not allowed", ip)
+		}
+
+		return nil
 	}
 
 	if isCGNATIP(ip) {
-		return fmt.Errorf("CGNAT IP %s is not allowed", ip)
+		if !policy.AllowPrivateRemotes {
+			return fmt.Errorf("CGNAT IP %s is not allowed", ip)
+		}
+
+		return nil
 	}
 
 	return nil
@@ -173,10 +254,14 @@ type remotesFile struct {
 
 // RemoteStore persists configured DBLab pull remotes in a JSON file (remotes.json).
 type RemoteStore struct {
-	path          string
-	mu            sync.RWMutex
-	now           func() time.Time
-	AllowLoopback bool
+	path                string
+	mu                  sync.RWMutex
+	now                 func() time.Time
+	AllowLoopback       bool
+	AllowPrivateRemotes bool
+	// PolicyFunc, when set, dynamically resolves the active SSRF remote policy on every call
+	// so live config reloads take effect immediately without restarting the engine.
+	PolicyFunc func() RemotePolicy
 }
 
 // NewRemoteStore creates a RemoteStore backed by the JSON file at path.
@@ -187,9 +272,21 @@ func NewRemoteStore(path string) *RemoteStore {
 	}
 }
 
+// Policy returns the active RemotePolicy for this store.
+func (s *RemoteStore) Policy() RemotePolicy {
+	if s.PolicyFunc != nil {
+		return s.PolicyFunc()
+	}
+
+	return RemotePolicy{
+		AllowLoopback:       s.AllowLoopback,
+		AllowPrivateRemotes: s.AllowPrivateRemotes,
+	}
+}
+
 // AddRemote validates and stores a new remote configuration.
 func (s *RemoteStore) AddRemote(cfg models.RemoteConfig) (models.RemoteConfig, error) {
-	normalized, err := validateRemoteConfig(cfg, s.AllowLoopback)
+	normalized, err := validateRemoteConfig(cfg, s.Policy())
 	if err != nil {
 		return models.RemoteConfig{}, err
 	}
@@ -305,7 +402,7 @@ func ResolveToken(remote models.RemoteConfig) string {
 	return os.Getenv(remote.TokenEnv)
 }
 
-func validateRemoteConfig(cfg models.RemoteConfig, allowLoopback bool) (models.RemoteConfig, error) {
+func validateRemoteConfig(cfg models.RemoteConfig, policy RemotePolicy) (models.RemoteConfig, error) {
 	cfg.Name = strings.TrimSpace(cfg.Name)
 	cfg.URL = strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
 	cfg.TokenEnv = strings.TrimSpace(cfg.TokenEnv)
@@ -314,7 +411,7 @@ func validateRemoteConfig(cfg models.RemoteConfig, allowLoopback bool) (models.R
 		return models.RemoteConfig{}, fmt.Errorf("invalid remote name %q", cfg.Name)
 	}
 
-	if err := ValidateRemoteURL(cfg.URL, allowLoopback); err != nil {
+	if err := ValidateRemoteURLWithPolicy(cfg.URL, policy); err != nil {
 		return models.RemoteConfig{}, err
 	}
 

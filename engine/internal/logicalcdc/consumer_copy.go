@@ -5,9 +5,14 @@
 package logicalcdc
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,9 +24,22 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
-// runInitialCopy copies every table from the snapshot a newly created slot exported and commits
-// the rows, the slot's consistent LSN as checkpoint, the cleared pending-copy mark, the cleared
-// divergence of the copied tables and the masking state in one target transaction.
+const (
+	initialCopyBatchSize = 1000
+	copyFloat32BitSize   = 32
+	copyFloat64BitSize   = 64
+)
+
+// copyStreamTarget abstracts pgconn.PgConn.CopyFrom so batched COPY FROM STDIN
+// formatting and flushing can be unit-tested without a live PostgreSQL server.
+type copyStreamTarget interface {
+	CopyFrom(ctx context.Context, r io.Reader, sql string) (pgconn.CommandTag, error)
+}
+
+// runInitialCopy copies every table from the snapshot a newly created slot exported using batched
+// COPY FROM STDIN, committing per table on multi-table copies so no giant target transaction is
+// held open, releasing source snapshot locks as soon as reads finish, and finally committing the
+// slot's consistent LSN checkpoint, cleared pending-copy mark, cleared divergence and masking state.
 func (c *Consumer) runInitialCopy(
 	ctx context.Context,
 	snapshotName string,
@@ -41,7 +59,17 @@ func (c *Consumer) runInitialCopy(
 		return fmt.Errorf("begin source snapshot tx: %w", err)
 	}
 
-	defer func() { _ = srcTx.Rollback(context.Background()) }()
+	srcOpen := true
+	releaseSrc := func() {
+		if !srcOpen {
+			return
+		}
+
+		srcOpen = false
+		_ = srcTx.Rollback(context.Background())
+	}
+
+	defer releaseSrc()
 
 	setSnap := fmt.Sprintf("set transaction snapshot '%s'", strings.ReplaceAll(snapshotName, "'", "''"))
 	if _, err := srcTx.Exec(ctx, setSnap); err != nil {
@@ -50,7 +78,7 @@ func (c *Consumer) runInitialCopy(
 
 	// the schema is read on the connection of the snapshot transaction, inside the snapshot, so
 	// the tables and columns copied are exactly those of the rows copied.
-	snapSchema, err := IntrospectSchema(ctx, srcTx.Conn())
+	snapSchema, snapExtras, err := IntrospectSchemaWithExtras(ctx, srcTx.Conn())
 	if err != nil {
 		return fmt.Errorf("introspect source schema in the copy snapshot: %w", err)
 	}
@@ -60,7 +88,7 @@ func (c *Consumer) runInitialCopy(
 	}
 
 	// what was renamed since Prepare read the schema is renamed before the target is read.
-	c.indexSchema(snapSchema)
+	c.indexSchemaWithExtras(snapSchema, snapExtras)
 
 	if err := c.followRenames(ctx, nil, snapSchema); err != nil {
 		return err
@@ -76,7 +104,17 @@ func (c *Consumer) runInitialCopy(
 		return fmt.Errorf("begin target initial copy tx: %w", err)
 	}
 
-	defer func() { _ = dstTx.Rollback(context.Background()) }()
+	dstOpen := true
+	rollbackDst := func() {
+		if !dstOpen {
+			return
+		}
+
+		dstOpen = false
+		_ = dstTx.Rollback(context.Background())
+	}
+
+	defer rollbackDst()
 
 	plan, err := c.copyPlanFromSnapshot(ctx, dstTx, snapSchema, targetSchema)
 	if err != nil {
@@ -87,35 +125,238 @@ func (c *Consumer) runInitialCopy(
 		if err := truncateCopiedTables(ctx, dstTx, plan.members); err != nil {
 			return err
 		}
-	}
+	} else if !c.truncateBeforeCopy && len(plan.tables) > 0 {
+		if err := checkTargetTablesEmpty(ctx, dstTx, plan.tables, plan.addedTables); err != nil {
+			rollbackDst()
 
-	var totalRows int64
+			if !c.copyPendingAtStart {
+				_ = clearCopyPending(context.Background(), c.targetConn, c.cfg.SlotName)
+				c.tracker.SetCopyPending(false)
+			}
 
-	for _, tbl := range plan.tables {
-		copied, copyErr := c.copySingleTable(ctx, srcTx, dstTx, tbl)
-		if copyErr != nil {
-			return copyErr
+			return err
 		}
-
-		totalRows += copied
 	}
 
-	// a key the target lacks is added over the copied rows: before the truncate it could fail on old ones.
-	if err := c.applyKeyChanges(ctx, dstTx, CatalogDiffFallback(targetSchema, snapSchema).Changes, false); err != nil {
+	if err := c.suspendDeferredChecks(ctx, dstTx, plan, targetSchema); err != nil {
 		return err
 	}
 
-	if err := c.commitCopyState(ctx, dstTx, consistentLSN, plan); err != nil {
+	totalRows, err := c.executeInitialCopyPlan(ctx, srcTx, dstTx, &dstOpen, releaseSrc, plan, targetSchema, snapSchema, consistentLSN)
+	if err != nil {
 		return err
-	}
-
-	if err := dstTx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit initial copy: %w", err)
 	}
 
 	c.copyCommitted(consistentLSN, totalRows, plan)
 
 	return nil
+}
+
+// executeInitialCopyPlan copies all planned tables via batched COPY FROM STDIN. Single-table copies
+// commit atomically with DDL, keys, and checkpoint state; multi-table copies commit each table in
+// its own transaction and release source snapshot locks before building target keys and committing
+// the final checkpoint.
+func (c *Consumer) executeInitialCopyPlan(
+	ctx context.Context,
+	srcTx pgx.Tx,
+	firstTx pgx.Tx,
+	firstTxOpen *bool,
+	releaseSrc func(),
+	plan copyPlan,
+	targetSchema, snapSchema *models.DatabaseSchema,
+	consistentLSN pglogrepl.LSN,
+) (int64, error) {
+	var totalRows int64
+
+	if len(plan.tables) <= 1 {
+		if len(plan.tables) == 1 {
+			copied, copyErr := c.copySingleTable(ctx, srcTx, firstTx, plan.tables[0])
+			if copyErr != nil {
+				return 0, copyErr
+			}
+
+			totalRows += copied
+		}
+
+		// release source snapshot locks before building target keys and committing.
+		releaseSrc()
+
+		if err := c.finalizeInitialCopyTx(ctx, firstTx, targetSchema, snapSchema, consistentLSN, plan); err != nil {
+			return 0, err
+		}
+
+		if err := firstTx.Commit(ctx); err != nil {
+			return 0, fmt.Errorf("commit initial copy: %w", err)
+		}
+
+		*firstTxOpen = false
+
+		return totalRows, nil
+	}
+
+	copied, copyErr := c.copySingleTable(ctx, srcTx, firstTx, plan.tables[0])
+	if copyErr != nil {
+		return 0, copyErr
+	}
+
+	totalRows += copied
+
+	// mark truncate_target so any retry after a later table fails truncates already-committed tables.
+	if err := markCopyPending(ctx, firstTx, c.cfg.SlotName, true); err != nil {
+		return 0, err
+	}
+
+	if err := firstTx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit initial copy table %s: %w", plan.tables[0].QualifiedName(), err)
+	}
+
+	*firstTxOpen = false
+
+	for _, tbl := range plan.tables[1:] {
+		n, err := c.copyTableInTx(ctx, srcTx, tbl)
+		if err != nil {
+			return 0, err
+		}
+
+		totalRows += n
+	}
+
+	// release source snapshot locks before building target keys and committing final copy state.
+	releaseSrc()
+
+	finalTx, err := c.targetConn.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin target initial copy finalize tx: %w", err)
+	}
+
+	defer func() { _ = finalTx.Rollback(context.Background()) }()
+
+	if err := c.finalizeInitialCopyTx(ctx, finalTx, targetSchema, snapSchema, consistentLSN, plan); err != nil {
+		return 0, err
+	}
+
+	if err := finalTx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit initial copy state: %w", err)
+	}
+
+	return totalRows, nil
+}
+
+func (c *Consumer) finalizeInitialCopyTx(
+	ctx context.Context,
+	dstTx pgx.Tx,
+	targetSchema, snapSchema *models.DatabaseSchema,
+	consistentLSN pglogrepl.LSN,
+	plan copyPlan,
+) error {
+	// a key the target lacks is added over the copied rows: before the truncate it could fail on old ones.
+	if err := c.applyKeyChanges(ctx, dstTx, CatalogDiffFallback(targetSchema, snapSchema).Changes, false); err != nil {
+		return err
+	}
+
+	// foreign keys are applied idempotently (via constraintExists) for every copied table, not
+	// only plan.addedTables, so retries after a mid-copy failure still create all missing FKs.
+	fkTables := make(map[string]bool, len(plan.names)+len(plan.addedTables))
+	for _, qn := range plan.names {
+		fkTables[qn] = true
+	}
+
+	for qn, ok := range plan.addedTables {
+		if ok {
+			fkTables[qn] = true
+		}
+	}
+
+	if err := c.applyDeferredChecks(ctx, dstTx, fkTables); err != nil {
+		return err
+	}
+
+	if err := c.applyForeignKeys(ctx, dstTx, fkTables); err != nil {
+		return err
+	}
+
+	return c.commitCopyState(ctx, c.targetExec(dstTx), consistentLSN, plan)
+}
+
+// suspendDeferredChecks lets a full re-copy load old rows despite a NOT VALID
+// check that was installed by a prior copy. Only matching source checks on
+// tables covered by this copy are suspended. The final copy transaction reinstalls them.
+func (c *Consumer) suspendDeferredChecks(ctx context.Context, tx pgx.Tx, plan copyPlan, target *models.DatabaseSchema) error {
+	byName := indexSchemaTables(target)
+
+	for _, tbl := range plan.members {
+		qn := tbl.QualifiedName()
+		for _, sourceCheck := range c.deferredChecks(qn, tbl) {
+			for _, targetCheck := range byName[qn].CheckConstraints {
+				if targetCheck.Name != sourceCheck.Name || !targetCheck.NotValid || targetCheck.Expression != sourceCheck.Expression {
+					continue
+				}
+
+				stmt := fmt.Sprintf("alter table %s drop constraint %s",
+					quoteQualifiedTable(tbl.Schema, tbl.Name), quoteIdent(sourceCheck.Name))
+				if err := c.execTarget(ctx, tx, stmt); err != nil {
+					return fmt.Errorf("suspend CHECK %s on target %s: %w", sourceCheck.Name, qn, err)
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+// checkTargetTablesEmpty probes pre-existing target tables before a non-truncating initial copy
+// and refuses to proceed with ErrTargetNotEmpty if any table already holds rows.
+func checkTargetTablesEmpty(
+	ctx context.Context,
+	exec targetExecutor,
+	tables []models.TableSchema,
+	addedTables map[string]bool,
+) error {
+	var nonEmpty []string
+
+	for _, tbl := range tables {
+		qn := tbl.QualifiedName()
+		if addedTables[qn] {
+			continue
+		}
+
+		q := fmt.Sprintf("select exists (select 1 from only %s limit 1)", quoteQualifiedTable(tbl.Schema, tbl.Name))
+
+		hasRows, err := queryBool(ctx, exec, q)
+		if err != nil {
+			return fmt.Errorf("check whether target table %s is empty before initial copy: %w", qn, err)
+		}
+
+		if hasRows {
+			nonEmpty = append(nonEmpty, qn)
+		}
+	}
+
+	if len(nonEmpty) > 0 {
+		return fmt.Errorf("%w: %s", ErrTargetNotEmpty, namedTables(nonEmpty))
+	}
+
+	return nil
+}
+
+func (c *Consumer) copyTableInTx(ctx context.Context, srcTx pgx.Tx, tbl models.TableSchema) (int64, error) {
+	tx, err := c.targetConn.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin target copy tx for %s: %w", tbl.QualifiedName(), err)
+	}
+
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	copied, err := c.copySingleTable(ctx, srcTx, tx, tbl)
+	if err != nil {
+		return 0, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit initial copy table %s: %w", tbl.QualifiedName(), err)
+	}
+
+	return copied, nil
 }
 
 // errSourceChangedDuringCopy marks a source table that was rewritten, replaced or altered between
@@ -151,6 +392,10 @@ func (c *Consumer) lockCopiedTables(ctx context.Context, srcTx pgx.Tx, schema *m
 	for _, tbl := range schema.Tables {
 		qn := tbl.QualifiedName()
 		if tbl.IsPartitioned || c.engine.IsTableExcluded(qn) {
+			continue
+		}
+
+		if len(filterWritableColumns(c.engine.FilterActiveColumns(qn, tbl.Columns))) == 0 {
 			continue
 		}
 
@@ -227,6 +472,8 @@ func (c *Consumer) copyCommitted(consistentLSN pglogrepl.LSN, totalRows int64, p
 	for _, name := range plan.names {
 		delete(c.divergence, name)
 	}
+
+	c.tracker.SetCopyPending(false)
 }
 
 // errExportedSnapshotGone marks a slot snapshot that no longer exists when the copy imports it: the
@@ -248,9 +495,10 @@ func snapshotImportError(snapshotName string, err error) error {
 
 // copyPlan is what an initial copy does on the target, all taken from the snapshot schema.
 type copyPlan struct {
-	tables  []models.TableSchema // copied, in FK load order
-	members []models.TableSchema // every table the copy rewrites, partitioned tables included
-	names   []string             // qualified names of members, whose divergence the copy clears
+	tables      []models.TableSchema // copied, in FK load order
+	members     []models.TableSchema // every table the copy rewrites, partitioned tables included
+	names       []string             // qualified names of members, whose divergence the copy clears
+	addedTables map[string]bool      // tables created on target during copy planning (for deferred FKs)
 }
 
 // copyPlanFromSnapshot brings the pipeline and the target up to the snapshot schema inside the copy
@@ -264,9 +512,10 @@ func (c *Consumer) copyPlanFromSnapshot(
 	dstTx pgx.Tx,
 	snapSchema, targetSchema *models.DatabaseSchema,
 ) (copyPlan, error) {
-	c.indexSchema(snapSchema)
+	snapExtras := c.getSchemaExtras()
+	c.indexSchemaWithExtras(snapSchema, snapExtras)
 
-	_, drifts, err := c.pipeline.HandleSchemaSnapshot(snapSchema)
+	_, drifts, err := c.pipeline.HandleSchemaSnapshotWithExtras(snapSchema, snapExtras)
 	if err != nil {
 		return copyPlan{}, err
 	}
@@ -280,9 +529,17 @@ func (c *Consumer) copyPlanFromSnapshot(
 		return copyPlan{}, err
 	}
 
-	onTarget, err := c.reconcileTargetSchema(ctx, dstTx, targetSchema, snapSchema)
+	addedTables, err := c.reconcileTargetSchema(ctx, dstTx, targetSchema, snapSchema)
 	if err != nil {
 		return copyPlan{}, err
+	}
+
+	onTarget := make(map[string]bool, len(addedTables)+len(targetSchema.Tables))
+
+	for qn, ok := range addedTables {
+		if ok {
+			onTarget[qn] = true
+		}
 	}
 
 	for _, t := range targetSchema.Tables {
@@ -299,7 +556,7 @@ func (c *Consumer) copyPlanFromSnapshot(
 		tableByQN[t.QualifiedName()] = t
 	}
 
-	var plan copyPlan
+	plan := copyPlan{addedTables: addedTables}
 
 	for _, qn := range order.LoadOrder {
 		tbl, ok := tableByQN[qn]
@@ -407,9 +664,48 @@ func (c *Consumer) copySingleTable(
 	}
 	defer rows.Close()
 
+	return c.streamMaskedCopyRows(ctx, rows, dstTx.Conn().PgConn(), tbl, colNames, initialCopyBatchSize)
+}
+
+func (c *Consumer) streamMaskedCopyRows(
+	ctx context.Context,
+	rows pgx.Rows,
+	target copyStreamTarget,
+	tbl models.TableSchema,
+	colNames []string,
+	batchSize int,
+) (int64, error) {
+	if batchSize <= 0 {
+		batchSize = initialCopyBatchSize
+	}
+
+	qn := tbl.QualifiedName()
 	meta := buildTableMeta(tbl)
 
-	var count int64
+	var (
+		count     int64
+		batchRows int
+		batchCols []string
+		copySQL   string
+		buf       bytes.Buffer
+	)
+
+	flush := func() error {
+		if batchRows == 0 {
+			return nil
+		}
+
+		if _, copyErr := target.CopyFrom(ctx, &buf, copySQL); copyErr != nil {
+			return rowWriteError(copyErr, "copy initial masked rows", qn)
+		}
+
+		count += int64(batchRows)
+		batchRows = 0
+
+		buf.Reset()
+
+		return nil
+	}
 
 	for rows.Next() {
 		rowMap := textRow(colNames, rows.RawValues())
@@ -423,29 +719,177 @@ func (c *Consumer) copySingleTable(
 			continue
 		}
 
-		insertSQL, args, buildErr := buildInsertSQL(
-			tbl.Schema,
-			tbl.Name,
-			res.MaskedNewRow,
-			meta.GeneratedCols,
-			meta.AlwaysIdentityCols,
-		)
-		if buildErr != nil {
-			return count, buildErr
+		rowCols := writableRowColumns(res.MaskedNewRow, meta.GeneratedCols)
+		if len(rowCols) == 0 {
+			continue
 		}
 
-		if _, execErr := dstTx.Exec(ctx, insertSQL, args...); execErr != nil {
-			return count, rowWriteError(execErr, "insert initial masked row", qn)
+		if len(batchCols) == 0 {
+			batchCols = rowCols
+			copySQL = buildCopyFromSQL(tbl.Schema, tbl.Name, batchCols)
 		}
 
-		count++
+		if !slices.Equal(batchCols, rowCols) {
+			if err := flush(); err != nil {
+				return count, err
+			}
+
+			batchCols = rowCols
+			copySQL = buildCopyFromSQL(tbl.Schema, tbl.Name, batchCols)
+		}
+
+		writeCopyTextRow(&buf, batchCols, res.MaskedNewRow)
+
+		batchRows++
+
+		if batchRows >= batchSize {
+			if err := flush(); err != nil {
+				return count, err
+			}
+		}
 	}
 
 	if err := rows.Err(); err != nil {
 		return count, sourceReadError(err, qn)
 	}
 
+	if err := flush(); err != nil {
+		return count, err
+	}
+
 	return count, nil
+}
+
+func writableRowColumns(row map[string]any, generatedCols map[string]bool) []string {
+	cols := make([]string, 0, len(row))
+
+	for _, col := range sortedKeys(row) {
+		if generatedCols != nil && generatedCols[strings.ToLower(col)] {
+			continue
+		}
+
+		cols = append(cols, col)
+	}
+
+	return cols
+}
+
+func buildCopyFromSQL(schema, table string, cols []string) string {
+	quotedCols := make([]string, len(cols))
+	for i, col := range cols {
+		quotedCols[i] = quoteIdent(col)
+	}
+
+	return fmt.Sprintf(
+		"copy %s (%s) from stdin",
+		quoteQualifiedTable(schema, table),
+		strings.Join(quotedCols, ", "),
+	)
+}
+
+// writeCopyTextRow encodes one masked row in PostgreSQL COPY text format (\t-delimited, \N for NULL).
+func writeCopyTextRow(buf *bytes.Buffer, cols []string, row map[string]any) {
+	for i, col := range cols {
+		if i > 0 {
+			buf.WriteByte('\t')
+		}
+
+		val := row[col]
+		if val == nil {
+			buf.WriteString(`\N`)
+			continue
+		}
+
+		writeCopyTextValue(buf, val)
+	}
+
+	buf.WriteByte('\n')
+}
+
+func writeCopyTextValue(buf *bytes.Buffer, val any) {
+	switch v := val.(type) {
+	case string:
+		writeEscapedCopyText(buf, v)
+	case []byte:
+		buf.WriteString(`\\x`)
+		buf.WriteString(hex.EncodeToString(v))
+	case bool:
+		if v {
+			buf.WriteByte('t')
+
+			return
+		}
+
+		buf.WriteByte('f')
+	case int:
+		buf.WriteString(strconv.FormatInt(int64(v), 10))
+	case int8:
+		buf.WriteString(strconv.FormatInt(int64(v), 10))
+	case int16:
+		buf.WriteString(strconv.FormatInt(int64(v), 10))
+	case int32:
+		buf.WriteString(strconv.FormatInt(int64(v), 10))
+	case int64:
+		buf.WriteString(strconv.FormatInt(v, 10))
+	case uint:
+		buf.WriteString(strconv.FormatUint(uint64(v), 10))
+	case uint8:
+		buf.WriteString(strconv.FormatUint(uint64(v), 10))
+	case uint16:
+		buf.WriteString(strconv.FormatUint(uint64(v), 10))
+	case uint32:
+		buf.WriteString(strconv.FormatUint(uint64(v), 10))
+	case uint64:
+		buf.WriteString(strconv.FormatUint(v, 10))
+	case float32:
+		buf.WriteString(strconv.FormatFloat(float64(v), 'g', -1, copyFloat32BitSize))
+	case float64:
+		buf.WriteString(strconv.FormatFloat(v, 'g', -1, copyFloat64BitSize))
+	case time.Time:
+		writeEscapedCopyText(buf, v.Format(time.RFC3339Nano))
+	default:
+		writeEscapedCopyText(buf, fmt.Sprint(val))
+	}
+}
+
+// writeEscapedCopyText writes s escaped for PostgreSQL COPY text format.
+func writeEscapedCopyText(buf *bytes.Buffer, s string) {
+	start := 0
+
+	for i := 0; i < len(s); i++ {
+		var esc string
+
+		switch s[i] {
+		case '\\':
+			esc = `\\`
+		case '\b':
+			esc = `\b`
+		case '\f':
+			esc = `\f`
+		case '\n':
+			esc = `\n`
+		case '\r':
+			esc = `\r`
+		case '\t':
+			esc = `\t`
+		case '\v':
+			esc = `\v`
+		default:
+			continue
+		}
+
+		if i > start {
+			buf.WriteString(s[start:i])
+		}
+
+		buf.WriteString(esc)
+
+		start = i + 1
+	}
+
+	if start < len(s) {
+		buf.WriteString(s[start:])
+	}
 }
 
 // textRow names the text format values of one row; a nil value is NULL. The bytes are copied: they

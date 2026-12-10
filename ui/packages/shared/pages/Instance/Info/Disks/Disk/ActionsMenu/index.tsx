@@ -23,7 +23,7 @@ const useStyles = makeStyles(
   {
     root: {
       padding: '3px 1px',
-      border: `1px solid ${colors.consoleStroke}`,
+      border: '1px solid var(--border-default, ' + colors.consoleStroke + ')',
       borderRadius: '4px',
     },
   },

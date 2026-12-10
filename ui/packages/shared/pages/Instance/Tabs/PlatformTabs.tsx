@@ -19,12 +19,14 @@ type Props = {
   hasLogs: boolean
   isPlatform?: boolean
   hideInstanceTabs?: boolean
+  hasStudio?: boolean
 }
 
 export const PlatformTabs = ({
   value,
   handleChange,
   hideInstanceTabs,
+  hasStudio,
 }: Props) => {
   const classes = useTabsStyles()
   const { org, instanceId } = useParams<{ org: string; instanceId: string }>()
@@ -35,6 +37,16 @@ export const PlatformTabs = ({
       to: 'overview',
       value: TABS_INDEX.OVERVIEW,
     },
+    ...(hasStudio
+      ? [
+          {
+            label: 'Agent Studio',
+            to: 'studio',
+            value: TABS_INDEX.STUDIO,
+            hide: false,
+          },
+        ]
+      : []),
     {
       label: '🖖 Branches',
       to: 'branches',
@@ -66,16 +78,14 @@ export const PlatformTabs = ({
       classes={{ root: classes.tabsRoot, indicator: classes.tabsIndicator }}
     >
       {tabs.map(({ label, to, value, hide }) => (
-        <Link key={value} to={`/${org}/instances/${instanceId}/${to}`}>
-          <TabComponent
-            label={label}
-            value={value}
-            classes={{
-              root: hide ? classes.tabHidden : classes.tabRoot,
-            }}
-            onClick={(event) => handleChange(event, value)}
-          />
-        </Link>
+        <TabComponent
+          key={value}
+          component={Link}
+          to={`/${org}/instances/${instanceId}/${to}`}
+          label={label}
+          value={value}
+          classes={{ root: hide ? classes.tabHidden : classes.tabRoot }}
+        />
       ))}
     </TabsComponent>
   )

@@ -26,6 +26,7 @@ const (
 	guidColumn             = "guid"
 	creationColumn         = "creation"
 	clonesColumn           = "clones"
+	originColumn           = "origin"
 	resumeTokenProperty    = "receive_resume_token"
 	allProperties          = "all"
 	localSource            = "local"
@@ -122,6 +123,16 @@ func IsValidSnapshotName(name string) bool {
 	return zfscmd.IsSnapshotName(name)
 }
 
+// SnapshotDataset returns the ZFS dataset prefix before '@' in snapshotName, or empty if absent.
+func SnapshotDataset(snapshotName string) string {
+	dataset, _, ok := strings.Cut(strings.TrimSpace(snapshotName), "@")
+	if !ok {
+		return ""
+	}
+
+	return dataset
+}
+
 // IsValidBookmarkName reports whether name is a safe ZFS bookmark identifier (dataset#bookmark).
 func IsValidBookmarkName(name string) bool {
 	return zfscmd.IsBookmarkName(name)
@@ -215,6 +226,7 @@ func NegotiatePlan(
 		Branch:         manifest.Branch,
 		TargetGUID:     manifest.GUID,
 		TargetSnapshot: manifest.SnapshotName,
+		TargetOrigin:   strings.TrimSpace(manifest.OriginSnapshot),
 		Compatibility:  compat,
 	}
 
@@ -261,8 +273,14 @@ func NegotiatePlan(
 		return plan, nil
 	}
 
-	// Find the most recent common snapshot GUID between remote history and local pool.
-	if base, ok := findLatestCommonBase(localByGUID, manifest.AvailableSnapshots, manifest.GUID); ok {
+	// Find the most recent common snapshot GUID on the target's dataset or its ZFS origin snapshot.
+	if base, ok := findLatestCommonBase(
+		localByGUID,
+		manifest.AvailableSnapshots,
+		manifest.GUID,
+		manifest.SnapshotName,
+		manifest.OriginSnapshot,
+	); ok {
 		plan.Mode = models.PullModeIncremental
 		plan.BaseGUID = base.GUID
 		plan.BaseSnapshot = base.SnapshotName
@@ -275,11 +293,98 @@ func NegotiatePlan(
 	return plan, nil
 }
 
+// ReadDatasetOrigin reads the ZFS origin snapshot of dataset, returning empty if dataset is not a clone
+// or its origin cannot be determined.
+func ReadDatasetOrigin(ctx context.Context, runner runners.StreamRunner, dataset string) string {
+	if runner == nil || !IsValidDatasetName(dataset) {
+		return ""
+	}
+
+	origin, err := zfscmd.New(runner).GetValue(ctx, dataset, originColumn)
+	if err != nil {
+		return ""
+	}
+
+	origin = strings.TrimSpace(origin)
+	if !IsValidSnapshotName(origin) {
+		return ""
+	}
+
+	return origin
+}
+
+// ReadDatasetOrigins reads the clone origins within a pool in one ZFS query.
+func ReadDatasetOrigins(ctx context.Context, runner runners.StreamRunner, pool string) map[string]string {
+	if runner == nil || !IsValidDatasetName(pool) {
+		return nil
+	}
+
+	properties, err := zfscmd.New(runner).Get(ctx, zfscmd.GetOptions{
+		Scope: zfscmd.Scope{
+			Targets:   []string{pool},
+			Types:     []zfscmd.DatasetType{zfscmd.TypeFilesystem},
+			Recursive: true,
+		},
+		Properties: []string{originColumn},
+	})
+	if err != nil {
+		return nil
+	}
+
+	origins := make(map[string]string)
+
+	for _, property := range properties {
+		origin := strings.TrimSpace(property.Value())
+		if IsValidDatasetName(property.Dataset) && IsValidSnapshotName(origin) {
+			origins[property.Dataset] = origin
+		}
+	}
+
+	return origins
+}
+
+// isValidIncrementalBase reports whether baseSnapshot can be used as the `zfs send -I/-i` base
+// for targetSnapshot: either both snapshots live on the same ZFS dataset, or baseSnapshot is
+// the target dataset's ZFS origin snapshot.
+func isValidIncrementalBase(baseSnapshot, targetSnapshot, targetOrigin string) bool {
+	if !IsValidSnapshotName(baseSnapshot) || !IsValidSnapshotName(targetSnapshot) {
+		return false
+	}
+
+	if baseSnapshot == targetSnapshot {
+		return false
+	}
+
+	targetDataset := SnapshotDataset(targetSnapshot)
+	if targetDataset != "" && SnapshotDataset(baseSnapshot) == targetDataset {
+		return true
+	}
+
+	trimmedOrigin := strings.TrimSpace(targetOrigin)
+
+	return trimmedOrigin != "" && IsValidSnapshotName(trimmedOrigin) && baseSnapshot == trimmedOrigin
+}
+
 func findLatestCommonBase(
 	localByGUID map[string]LocalSnapshot,
 	remoteAvailable []models.SnapshotEntry,
 	targetGUID string,
+	targetSnapshot string,
+	targetOrigin string,
 ) (models.SnapshotEntry, bool) {
+	var targetCreation int64
+
+	for _, entry := range remoteAvailable {
+		if (targetGUID != "" && entry.GUID == targetGUID) ||
+			(targetSnapshot != "" && entry.SnapshotName == targetSnapshot) {
+			if entry.Creation > 0 {
+				targetCreation = entry.Creation
+			}
+
+			break
+		}
+	}
+
 	candidates := make([]models.SnapshotEntry, 0, len(remoteAvailable))
 
 	for _, entry := range remoteAvailable {
@@ -287,7 +392,12 @@ func findLatestCommonBase(
 			continue
 		}
 
-		if !IsValidSnapshotName(entry.SnapshotName) {
+		if !isValidIncrementalBase(entry.SnapshotName, targetSnapshot, targetOrigin) {
+			continue
+		}
+
+		// Never select a base that is not strictly older than the requested target snapshot.
+		if targetCreation > 0 && entry.Creation > 0 && entry.Creation >= targetCreation {
 			continue
 		}
 
@@ -326,6 +436,14 @@ func BuildSendOptions(plan models.PullPlan) (zfscmd.SendOptions, error) {
 
 		if !IsValidSnapshotName(plan.TargetSnapshot) {
 			return zfscmd.SendOptions{}, fmt.Errorf("invalid target snapshot %q", plan.TargetSnapshot)
+		}
+
+		if !isValidIncrementalBase(plan.BaseSnapshot, plan.TargetSnapshot, plan.TargetOrigin) {
+			return zfscmd.SendOptions{}, fmt.Errorf(
+				"incremental base snapshot %q and target snapshot %q must belong to the same ZFS dataset or target origin",
+				plan.BaseSnapshot,
+				plan.TargetSnapshot,
+			)
 		}
 
 		return zfscmd.SendOptions{
