@@ -210,11 +210,11 @@ func TestRegistry_FallbackOnError(t *testing.T) {
 
 			reg := newTestRegistry(srv)
 
-			// the embedded snapshot lists generic 16-0.7.0, so resolution still
+			// the embedded snapshot lists generic 16-0.8.3, so resolution still
 			// succeeds without any reachable registry.
 			ref, tag := reg.ResolveImage(context.Background(), "generic", 16, "")
-			assert.Equal(t, "postgresai/extended-postgres:16-0.7.0", ref)
-			assert.Equal(t, "16-0.7.0", tag)
+			assert.Equal(t, "postgresai/extended-postgres:16-0.8.3", ref)
+			assert.Equal(t, "16-0.8.3", tag)
 		})
 	}
 }
@@ -250,7 +250,7 @@ func TestLoadFallback_ParsesEmbeddedSnapshot(t *testing.T) {
 
 	require.Contains(t, fb, "postgresai/extended-postgres")
 	require.Contains(t, fb, "registry.gitlab.com/postgres-ai/se-images/google-cloud-sql")
-	assert.Contains(t, fb["postgresai/extended-postgres"], "16-0.7.0")
+	assert.Contains(t, fb["postgresai/extended-postgres"], "16-0.8.3")
 }
 
 func TestProviderRepoMatchesFallbackKeys(t *testing.T) {

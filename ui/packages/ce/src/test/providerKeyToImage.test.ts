@@ -4,12 +4,12 @@ import { providerKeyToImage } from '@postgres.ai/shared/pages/Instance/Configura
 describe('providerKeyToImage', () => {
   it('resolves generic to Generic Postgres with default tag', () => {
     const out = providerKeyToImage('generic', 15)
-    expect(out).toEqual({ imageType: 'Generic Postgres', defaultTag: '15-0.5.3', fallback: false })
+    expect(out).toEqual({ imageType: 'Generic Postgres', defaultTag: '15-0.8.3', fallback: false })
   })
 
-  it('resolves pg 18 to the dedicated 0.6.1 tag', () => {
+  it('resolves pg 18 to the latest 0.8.3 tag', () => {
     const out = providerKeyToImage('generic', 18)
-    expect(out.defaultTag).toBe('18-0.6.1')
+    expect(out.defaultTag).toBe('18-0.8.3')
   })
 
   const seCases = [
@@ -29,7 +29,7 @@ describe('providerKeyToImage', () => {
 
   it('falls back to Generic Postgres with warning for azure (no SE mapping yet)', () => {
     const out = providerKeyToImage('azure', 15)
-    expect(out).toEqual({ imageType: 'Generic Postgres', defaultTag: '15-0.5.3', fallback: true })
+    expect(out).toEqual({ imageType: 'Generic Postgres', defaultTag: '15-0.8.3', fallback: true })
   })
 
   it('falls back with warning for an unknown provider key', () => {

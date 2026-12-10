@@ -280,8 +280,8 @@ describe('buildProjectionFromProposed', () => {
     )
     expect(out).toMatchObject({
       dockerImageType: 'Generic Postgres',
-      dockerTag: '15-0.5.3',
-      dockerPath: 'postgresai/extended-postgres:15-0.5.3',
+      dockerTag: '15-0.8.3',
+      dockerPath: 'postgresai/extended-postgres:15-0.8.3',
       dockerImage: '15',
       host: 'db.example.com',
       port: '5432',
@@ -299,7 +299,7 @@ describe('buildProjectionFromProposed', () => {
     expect(out).toMatchObject({
       dockerImageType: 'rds',
       dockerTag: '',
-      dockerPath: 'postgresai/extended-postgres:15-0.5.3',
+      dockerPath: 'postgresai/extended-postgres:15-0.8.3',
       dockerImage: 'rds',
     })
   })
@@ -349,7 +349,7 @@ describe('resolveProbeImage', () => {
     const getSeImages = vi.fn().mockResolvedValue(undefined)
     const out = await resolveProbeImage(proposedSample, getSeImages)
     expect(out).toMatchObject({
-      dockerPath: 'postgresai/extended-postgres:15-0.5.3',
+      dockerPath: 'postgresai/extended-postgres:15-0.8.3',
       sharedPreloadLibraries: 'pg_stat_statements,pgaudit',
       isSe: false,
     })
@@ -359,7 +359,7 @@ describe('resolveProbeImage', () => {
     const getSeImages = vi.fn().mockResolvedValue([{ ...seImageSample[0], pg_major_version: '14' }])
     const out = await resolveProbeImage(proposedSample, getSeImages)
     expect(out.isSe).toBe(false)
-    expect(out.dockerPath).toBe('postgresai/extended-postgres:15-0.5.3')
+    expect(out.dockerPath).toBe('postgresai/extended-postgres:15-0.8.3')
   })
 
   it('does not query the SE catalog for a generic provider', async () => {
