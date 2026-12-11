@@ -127,3 +127,21 @@
   color: #f57c00;
   font-weight: 500;
 }
+
+.subcloneWarning {
+  border: 1px solid #f0c36d;
+  background-color: #fff8e6;
+  color: #6b4c00;
+  border-radius: 4px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.warningActions {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}

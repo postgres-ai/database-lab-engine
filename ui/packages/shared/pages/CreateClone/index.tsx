@@ -1,5 +1,5 @@
 import cn from 'classnames'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useHistory } from 'react-router-dom'
 import { observer } from 'mobx-react-lite'
 import { useTimer } from 'use-timer'
@@ -34,6 +34,11 @@ import { compareSnapshotsDesc } from '@postgres.ai/shared/utils/snapshot'
 
 import styles from './styles.module.scss'
 import { InstanceTabs, TABS_INDEX } from "../Instance/Tabs";
+import type { InstanceV5Config } from '../Instance/context'
+import { markInstanceClonesDirty } from '../Instance/clonesRefreshSignal'
+import { createV5Client } from '@postgres.ai/shared/v5/client'
+import { isV5EngineVersion } from '@postgres.ai/shared/v5/version'
+import { CreateCloneV5 } from './CreateCloneV5'
 
 type Host = {
   instanceId: string
@@ -46,7 +51,16 @@ type Host = {
   }
 }
 
-type Props = Host & { isPlatform?: boolean, hideBranchingFeatures?: boolean }
+type Props = Host & {
+  isPlatform?: boolean
+  hideBranchingFeatures?: boolean
+  hasV5?: boolean
+  v5?: InstanceV5Config
+  isAdmin?: boolean
+  org?: string
+  project?: string
+  onCloneCreated?: (cloneId: string) => void
+}
 
 export const CreateClone = observer((props: Props) => {
   const history = useHistory()
@@ -58,6 +72,22 @@ export const CreateClone = observer((props: Props) => {
   const [selectedBranchKey, setSelectedBranchKey] = useState<string>('')
   const [showPassword, setShowPassword] = useState(false)
   const [passwordGenerated, setPasswordGenerated] = useState(false)
+  const [isCreatingSubclones, setIsCreatingSubclones] = useState(false)
+  const [subcloneWarning, setSubcloneWarning] = useState<string | null>(null)
+  const handledCloneIdRef = useRef<string | null>(null)
+  const isMountedRef = useRef(true)
+
+  useEffect(
+    () => () => {
+      isMountedRef.current = false
+    },
+    [],
+  )
+
+  const hasV5 = Boolean(
+    props.hasV5 ?? props.v5 ?? isV5EngineVersion(stores.main.instance?.state?.engine?.version),
+  )
+  const canSeeAdmin = !props.isPlatform || Boolean(props.isAdmin)
 
   // Form.
   const onSubmit = async (values: FormValues) => {
@@ -159,11 +189,64 @@ export const CreateClone = observer((props: Props) => {
     fetchData(branchId, snapshotId)
   }, [history.location.search, formik.initialValues])
 
-  // Redirect when clone is created and stable.
+  // Redirect (after optional PG18 subclone minting) when clone is created and stable.
   useEffect(() => {
-    if (!stores.main.clone || !stores.main.isCloneStable) return
+    const clone = stores.main.clone
+    if (!clone || !stores.main.isCloneStable) return
+    if (handledCloneIdRef.current === clone.id) return
+    handledCloneIdRef.current = clone.id
 
-    history.push(props.routes.clone(stores.main.clone.id))
+    const finalizeCloneCreation = async () => {
+      markInstanceClonesDirty(props.instanceId)
+
+      if (props.api.refreshInstance) {
+        try {
+          await props.api.refreshInstance({ instanceId: props.instanceId })
+        } catch {
+          // Non-fatal: Clones tab will still refresh via clonesRefreshSignal.
+        }
+      }
+
+      props.onCloneCreated?.(clone.id)
+
+      const requestedSubclones =
+        hasV5 && props.v5?.transport
+          ? Math.max(0, Math.min(64, Math.floor(Number(formik.values.subcloneCount) || 0)))
+          : 0
+
+      if (requestedSubclones > 0 && props.v5?.transport) {
+        if (isMountedRef.current) setIsCreatingSubclones(true)
+        try {
+          const client = createV5Client(props.v5.transport)
+          const res = await client.createSubclones(clone.id, {
+            count: requestedSubclones,
+          })
+          if (!isMountedRef.current) return
+          if (res.error) {
+            setSubcloneWarning(
+              `Clone "${clone.id}" was created, but pre-creating ${requestedSubclones} PG18 subclone(s) failed: ${res.error}`,
+            )
+            setIsCreatingSubclones(false)
+            return
+          }
+        } catch (err) {
+          if (!isMountedRef.current) return
+          const msg = err instanceof Error ? err.message : String(err)
+          setSubcloneWarning(
+            `Clone "${clone.id}" was created, but pre-creating ${requestedSubclones} PG18 subclone(s) failed: ${msg}`,
+          )
+          setIsCreatingSubclones(false)
+          return
+        }
+        setIsCreatingSubclones(false)
+      }
+
+      if (isMountedRef.current) {
+        history.push(props.routes.clone(clone.id))
+      }
+    }
+
+    finalizeCloneCreation()
   }, [stores.main.clone, stores.main.isCloneStable])
 
   // Stop clone status polling on unmount.
@@ -182,6 +265,8 @@ export const CreateClone = observer((props: Props) => {
           instanceId={props.instanceId}
           hasLogs={props.api.initWS !== undefined}
           hideInstanceTabs={props.hideBranchingFeatures}
+          hasV5={hasV5}
+          canSeeAdmin={canSeeAdmin}
         />
       </SectionTitle>
     </>
@@ -224,7 +309,59 @@ export const CreateClone = observer((props: Props) => {
   )
 
   const isCreatingClone =
-    (formik.isSubmitting || isCloneUnstable) && !stores.main.cloneError
+    ((formik.isSubmitting || isCloneUnstable) && !stores.main.cloneError) ||
+    isCreatingSubclones
+
+  const cliOptions = {
+    org: props.isPlatform ? props.org : undefined,
+    project: props.isPlatform
+      ? props.project || props.v5?.project || stores.main.instance?.projectName || undefined
+      : undefined,
+  }
+
+  const cliFormValues: FormValues = hasV5
+    ? formik.values
+    : { ...formik.values, subcloneCount: 0 }
+
+  const isV5Layout = isV5EngineVersion(stores.main.instance?.state?.engine?.version)
+
+  if (isV5Layout) {
+    return (
+      <>
+        {headRendered}
+        <CreateCloneV5
+          instance={stores.main.instance}
+          isPlatform={props.isPlatform}
+          org={props.org}
+          project={props.project}
+          v5={props.v5}
+          branchesList={branchesList}
+          selectedBranchKey={selectedBranchKey}
+          snapshots={snapshots}
+          values={formik.values}
+          errors={formik.errors}
+          isCreatingClone={isCreatingClone}
+          isCreatingSubclones={isCreatingSubclones}
+          cloneError={stores.main.cloneError ?? null}
+          subcloneWarning={subcloneWarning}
+          createdCloneId={stores.main.clone?.id ?? null}
+          showPassword={showPassword}
+          passwordGenerated={passwordGenerated}
+          onToggleShowPassword={() => setShowPassword((prev) => !prev)}
+          onSelectBranch={(compositeKey) =>
+            handleSelectBranch({
+              target: { value: compositeKey },
+            } as React.ChangeEvent<{ value: string }>)
+          }
+          onChangeField={(field, value) => formik.setFieldValue(field, value)}
+          onClearPasswordError={() => formik.setFieldError('dbPassword', '')}
+          onPasswordGenerated={setPasswordGenerated}
+          onSubmit={formik.submitForm}
+          onOpenClone={(cloneId) => history.push(props.routes.clone(cloneId))}
+        />
+      </>
+    )
+  }
 
   return (
     <>
@@ -252,6 +389,7 @@ export const CreateClone = observer((props: Props) => {
             )}
 
             <TextField
+              id="clone-id"
               fullWidth
               label="Clone ID"
               value={formik.values.cloneId}
@@ -312,6 +450,7 @@ export const CreateClone = observer((props: Props) => {
             </p>
 
             <TextField
+              id="db-user"
               fullWidth
               label="Database username *"
               value={formik.values.dbUser}
@@ -321,6 +460,7 @@ export const CreateClone = observer((props: Props) => {
             />
 
             <TextField
+              id="db-password"
               fullWidth
               label="Database password *"
               type={showPassword ? 'text' : 'password'}
@@ -437,6 +577,40 @@ export const CreateClone = observer((props: Props) => {
             </p>
           </div>
 
+          {hasV5 && (
+            <div className={styles.section}>
+              <TextField
+                id="subclone-count"
+                fullWidth
+                type="number"
+                label="Pre-create PG18 subclones (count)"
+                value={formik.values.subcloneCount}
+                onChange={(e) => {
+                  const raw = e.target.value
+                  if (raw === '') {
+                    formik.setFieldValue('subcloneCount', 0)
+                    return
+                  }
+                  const parsed = parseInt(raw, 10)
+                  if (!Number.isNaN(parsed)) {
+                    formik.setFieldValue(
+                      'subcloneCount',
+                      Math.max(0, Math.min(64, parsed)),
+                    )
+                  }
+                }}
+                inputProps={{ min: 0, max: 64, step: 1 }}
+                error={Boolean(formik.errors.subcloneCount)}
+                helperText={formik.errors.subcloneCount}
+                disabled={isCreatingClone}
+              />
+              <p className={styles.remark}>
+                Optional (Postgres 18+): create copy-on-write databases inside this
+                clone for parallel test workers or agents. Leave 0 to skip.
+              </p>
+            </div>
+          )}
+
           <div className={cn(styles.marginBottom, styles.section)}>
             <Paper className={styles.summary}>
               <InfoIcon className={styles.summaryIcon} />
@@ -469,6 +643,25 @@ export const CreateClone = observer((props: Props) => {
                 <ErrorStub message={stores.main.cloneError} />
               </div>
             )}
+            {subcloneWarning && stores.main.clone && (
+              <div
+                role="alert"
+                className={styles.subcloneWarning}
+              >
+                <div>{subcloneWarning}</div>
+                <div className={styles.warningActions}>
+                  <Button
+                    variant="secondary"
+                    size="small"
+                    onClick={() =>
+                      history.push(props.routes.clone(stores.main.clone!.id))
+                    }
+                  >
+                    Open clone
+                  </Button>
+                </div>
+              </div>
+            )}
             <div className={styles.controls}>
               <Button
                 onClick={formik.submitForm}
@@ -476,7 +669,7 @@ export const CreateClone = observer((props: Props) => {
                 size="medium"
                 isDisabled={isCreatingClone}
               >
-                Create clone
+                {isCreatingSubclones ? 'Pre-creating subclones...' : 'Create clone'}
                 {isCreatingClone && (
                   <Spinner size="sm" className={styles.spinner} />
                 )}
@@ -499,7 +692,7 @@ export const CreateClone = observer((props: Props) => {
             </p>
             <SyntaxHighlight
               wrapLines
-              content={getCliCreateCloneCommand(formik.values, showPassword)}
+              content={getCliCreateCloneCommand(cliFormValues, showPassword, cliOptions)}
             />
 
             <SectionTitle
@@ -513,7 +706,7 @@ export const CreateClone = observer((props: Props) => {
               below.
             </p>
             <SyntaxHighlight
-              content={getCliCloneStatus(formik.values.cloneId)}
+              content={getCliCloneStatus(formik.values.cloneId, cliOptions)}
             />
           </div>
         </div>

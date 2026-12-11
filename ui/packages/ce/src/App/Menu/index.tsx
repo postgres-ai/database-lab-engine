@@ -17,7 +17,6 @@ import {
   ExitIcon,
   Github,
   InstanceIcon,
-  StudioIcon,
 } from './icons'
 
 import styles from './styles.module.scss'
@@ -59,16 +58,6 @@ export const Menu = observer(
                 isCollapsed={isCollapsed}
               >
                 Instance
-              </Button>
-              <Button
-                type="link"
-                to={ROUTES.STUDIO.path}
-                activeClassName={styles.navActive}
-                className={styles.navLink}
-                icon={<StudioIcon />}
-                isCollapsed={isCollapsed}
-              >
-                Tools
               </Button>
             </nav>
           )}

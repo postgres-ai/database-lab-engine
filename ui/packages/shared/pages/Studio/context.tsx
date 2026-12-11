@@ -8,6 +8,7 @@ export type StudioContextValue = {
   client: V5Client
   apiUrl: string
   embedded: boolean
+  org?: string
   project?: string
   status: Result<StudioStatus> | null
   cloneId: string | null
@@ -23,6 +24,7 @@ const StudioContext = createContext<StudioContextValue>({
   client: fallbackClient,
   apiUrl: '/api',
   embedded: false,
+  org: undefined,
   project: undefined,
   status: null,
   cloneId: null,
@@ -37,8 +39,10 @@ export type StudioProviderProps = {
   transport?: V5ApiTransport
   apiUrl?: string
   embedded?: boolean
+  org?: string
   project?: string
   initialDemoMode?: boolean
+  initialCloneId?: string
 }
 
 export const StudioProvider = ({
@@ -46,8 +50,10 @@ export const StudioProvider = ({
   transport,
   apiUrl,
   embedded = false,
+  org,
   project,
   initialDemoMode = false,
+  initialCloneId,
 }: StudioProviderProps) => {
   const client = useMemo(
     () => (transport ? createV5Client(transport) : createV5Client(() => getDefaultV5Transport())),
@@ -63,9 +69,15 @@ export const StudioProvider = ({
   }, [apiUrl])
 
   const [status, setStatus] = useState<Result<StudioStatus> | null>(null)
-  const [cloneId, setCloneId] = useState<string | null>(null)
+  const [cloneId, setCloneId] = useState<string | null>(initialCloneId ?? null)
   const [demoMode, setDemoMode] = useState(initialDemoMode)
   const generationRef = useRef(0)
+
+  useEffect(() => {
+    if (initialCloneId) {
+      setCloneId(initialCloneId)
+    }
+  }, [initialCloneId])
 
   const reload = useCallback(() => {
     const gen = generationRef.current + 1
@@ -75,9 +87,14 @@ export const StudioProvider = ({
       setStatus(result)
       const clones = result.data?.clones ?? []
       const first = clones[0]?.id ?? null
-      setCloneId((current) => (current && clones.some((c) => c.id === current) ? current : first))
+      setCloneId((current) => {
+        if (initialCloneId && clones.some((c) => c.id === initialCloneId)) {
+          return initialCloneId
+        }
+        return current && clones.some((c) => c.id === current) ? current : first
+      })
     })
-  }, [client, demoMode])
+  }, [client, demoMode, initialCloneId])
 
   useEffect(reload, [reload])
 
@@ -87,6 +104,7 @@ export const StudioProvider = ({
         client,
         apiUrl: resolvedApiUrl,
         embedded,
+        org,
         project,
         status,
         cloneId,

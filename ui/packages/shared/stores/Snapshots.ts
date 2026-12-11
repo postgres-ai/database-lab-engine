@@ -48,7 +48,7 @@ export class SnapshotsStore {
     message: string,
     instanceId: string,
   ) => {
-    if (!this.api.createSnapshot || !cloneId) return
+    if (!this.api?.createSnapshot || !cloneId) return
     this.snapshotDataLoading = true
     this.snapshotDataError = null
 
@@ -77,7 +77,7 @@ export class SnapshotsStore {
     branchName?: string,
     silent?: boolean,
   ) => {
-    if (!this.api.getSnapshots) return
+    if (!this.api?.getSnapshots) return
 
     if (!silent) this.isLoading = true
 

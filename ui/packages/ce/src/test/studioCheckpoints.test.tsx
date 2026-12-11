@@ -93,7 +93,7 @@ describe('CheckpointTimeline', () => {
 
   it('shows an empty state', () => {
     render(<CheckpointTimeline checkpoints={[]} headId={null} busyId={null} onRewind={() => undefined} />)
-    expect(screen.getByText(/No checkpoints yet/)).toBeInTheDocument()
+    expect(screen.getByText(/No savepoints yet/)).toBeInTheDocument()
   })
 })
 
@@ -147,7 +147,7 @@ describe('Checkpoints panel error handling and stale-response guard', () => {
       </MemoryRouter>,
     )
 
-    const cpCard = screen.getByRole('region', { name: 'Checkpoints' })
+    const cpCard = screen.getByRole('region', { name: 'Savepoints' })
     await waitFor(() => expect(within(cpCard).getByText('demo data')).toBeInTheDocument())
     expect(screen.getAllByText('postgresql://agent@db.internal:6001/billing').length).toBeGreaterThan(0)
 
@@ -173,10 +173,10 @@ describe('Checkpoints panel error handling and stale-response guard', () => {
       </MemoryRouter>,
     )
 
-    const cpCard = screen.getByRole('region', { name: 'Checkpoints' })
+    const cpCard = screen.getByRole('region', { name: 'Savepoints' })
     await waitFor(() => expect(within(cpCard).getByText('demo data')).toBeInTheDocument())
-    fireEvent.change(within(cpCard).getByLabelText('Checkpoint label'), { target: { value: 'after-seed' } })
-    fireEvent.click(within(cpCard).getByRole('button', { name: 'Create checkpoint' }))
+    fireEvent.change(within(cpCard).getByLabelText('Savepoint label'), { target: { value: 'after-seed' } })
+    fireEvent.click(within(cpCard).getByRole('button', { name: 'Create savepoint' }))
 
     await waitFor(() => expect(within(cpCard).getByRole('alert')).toHaveTextContent('504'))
     expect(within(cpCard).queryByText('after-seed')).toBeNull()
@@ -204,7 +204,7 @@ describe('Checkpoints panel error handling and stale-response guard', () => {
       </MemoryRouter>,
     )
 
-    const cpCard = screen.getByRole('region', { name: 'Checkpoints' })
+    const cpCard = screen.getByRole('region', { name: 'Savepoints' })
     await waitFor(() => expect(within(cpCard).getByRole('button', { name: 'Rewind to first' })).toBeInTheDocument())
     fireEvent.click(within(cpCard).getByRole('button', { name: 'Rewind to first' }))
     expect(within(cpCard).getByText('Rewinding…')).toBeInTheDocument()

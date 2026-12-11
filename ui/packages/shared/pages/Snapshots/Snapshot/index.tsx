@@ -47,8 +47,18 @@ import { useCreatedStores } from './useCreatedStores'
 import { Host } from './context'
 import { DestroySnapshot } from '@postgres.ai/shared/types/api/endpoints/destroySnapshot'
 import { InstanceTabs, TABS_INDEX } from "../../Instance/Tabs";
+import type { InstanceV5Config } from '../../Instance/context'
+import { SnapshotV5 } from './SnapshotV5'
 
-type Props = Host & { isPlatform?: boolean, hideBranchingFeatures?: boolean }
+type Props = Host & {
+  isPlatform?: boolean
+  hideBranchingFeatures?: boolean
+  hasV5?: boolean
+  v5?: InstanceV5Config
+  isAdmin?: boolean
+  org?: string
+  project?: string
+}
 
 const useStyles = makeStyles(
   () => ({
@@ -191,13 +201,18 @@ export const SnapshotPage = observer((props: Props) => {
     ? parseDate(snapshot.protectedTill)
     : null
 
-  const handleProtectionChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const value = e.target.value
+  const hasV5 = Boolean(props.hasV5 ?? props.v5)
+
+  const handleProtectionSelectValue = (value: string) => {
     updateSnapshotProtection(
       props.snapshotId,
       props.instanceId,
       value === 'none' ? null : parseInt(value, 10),
     )
+  }
+
+  const handleProtectionChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    handleProtectionSelectValue(e.target.value)
   }
 
   const headRendered = (
@@ -218,6 +233,8 @@ export const SnapshotPage = observer((props: Props) => {
           instanceId={props.instanceId}
           hasLogs={props.api.initWS !== undefined}
           hideInstanceTabs={props.hideBranchingFeatures}
+          hasV5={Boolean(props.hasV5 ?? props.v5)}
+          canSeeAdmin={!props.isPlatform || Boolean(props.isAdmin)}
         />
       </SectionTitle>
     </>
@@ -238,6 +255,73 @@ export const SnapshotPage = observer((props: Props) => {
           message={snapshotError?.message || branchSnapshotError?.message}
           className={classes.marginTop}
         />
+      </>
+    )
+  }
+
+  if (hasV5) {
+    const allProtectionItems =
+      snapshot?.protected && protectedTillDate
+        ? [
+            {
+              value: 'current',
+              children: `Protected until ${protectedTillDate.toLocaleString()}`,
+            },
+            ...protectionOptions,
+          ]
+        : protectionOptions
+
+    return (
+      <>
+        {headRendered}
+        <SnapshotV5
+          snapshotId={props.snapshotId}
+          snapshot={snapshot}
+          branchSnapshot={branchSnapshot}
+          isPlatform={props.isPlatform}
+          org={props.org}
+          project={props.project}
+          v5={props.v5}
+          isUpdatingSnapshot={isUpdatingSnapshot}
+          updateSnapshotError={updateSnapshotError}
+          protectionItems={allProtectionItems}
+          currentProtectionValue={getProtectionSelectValue(
+            Boolean(snapshot?.protected),
+            protectedTillDate,
+          )}
+          onProtectionChange={handleProtectionSelectValue}
+          onCreateClone={() =>
+            history.push(
+              props.routes.createClone(
+                snapshot?.branch as string,
+                snapshot?.id as string,
+              ),
+            )
+          }
+          onCreateBranch={
+            props.routes.createBranch
+              ? () =>
+                  history.push(
+                    props.routes.createBranch!(snapshot?.branch, snapshot?.id),
+                  )
+              : undefined
+          }
+          onDelete={() => setIsOpenDestroyModal(true)}
+          onOpenBranch={(branchName) =>
+            history.push(props.routes.branch(branchName))
+          }
+          onOpenClone={(cloneId) => history.push(props.routes.clone(cloneId))}
+        />
+        {snapshot && (
+          <DestroySnapshotModal
+            isOpen={isOpenDestroyModal}
+            onClose={() => setIsOpenDestroyModal(false)}
+            snapshotId={snapshot.id}
+            instanceId={props.instanceId}
+            afterSubmitClick={afterSubmitClick}
+            destroySnapshot={stores.main.destroySnapshot as DestroySnapshot}
+          />
+        )}
       </>
     )
   }

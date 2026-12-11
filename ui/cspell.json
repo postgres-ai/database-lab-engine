@@ -235,6 +235,8 @@
     "nums",
     "Cond",
     "subclones",
+    "savepoint",
+    "savepoints",
     "sqlstate",
     "openapi",
     "libpq"

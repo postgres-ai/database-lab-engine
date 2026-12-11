@@ -10,6 +10,8 @@ export type V5ApiTransport = {
   request: (method: V5HttpMethod, path: string, body?: unknown) => Promise<Response>
 }
 
+export type V5Transport = V5ApiTransport
+
 export type LegacyRequestFn = (path: string, init?: RequestInit) => Promise<Response>
 
 /**

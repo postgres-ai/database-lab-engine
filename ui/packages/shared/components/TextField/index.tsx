@@ -27,10 +27,11 @@ export type TextFieldProps = {
   onKeyDown?: TextFieldPropsBase['onKeyDown']
   onChange?: TextFieldPropsBase['onChange']
   InputProps?: InputProps
+  inputProps?: TextFieldPropsBase['inputProps']
   InputLabelProps?: TextFieldPropsBase['InputLabelProps']
   children?: TextFieldPropsBase['children']
   select?: TextFieldPropsBase['select']
-  type?: 'text' | 'password'
+  type?: 'text' | 'password' | 'number'
   error?: boolean
   placeholder?: string
   onBlur?: TextFieldPropsBase['onBlur']
@@ -88,6 +89,7 @@ export const TextField = (props: TextFieldProps) => {
           ...props.InputProps?.classes,
         },
       }}
+      inputProps={props.inputProps}
       SelectProps={{
         classes: {
           icon: classes.selectIcon,

@@ -48,8 +48,18 @@ import { useCreatedStores } from './useCreatedStores'
 import { Host } from './context'
 import { DeleteBranch } from '@postgres.ai/shared/types/api/endpoints/deleteBranch'
 import { InstanceTabs, TABS_INDEX } from "../../Instance/Tabs";
+import type { InstanceV5Config } from '../../Instance/context'
+import { BranchV5 } from './BranchV5'
 
-type Props = Host & { isPlatform?: boolean, hideBranchingFeatures?: boolean }
+type Props = Host & {
+  isPlatform?: boolean
+  hideBranchingFeatures?: boolean
+  hasV5?: boolean
+  v5?: InstanceV5Config
+  isAdmin?: boolean
+  org?: string
+  project?: string
+}
 
 const useStyles = makeStyles(
   () => ({
@@ -183,13 +193,18 @@ export const BranchesPage = observer((props: Props) => {
     ? parseDate(branch.protectedTill)
     : null
 
-  const handleProtectionChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const value = e.target.value
+  const hasV5 = Boolean(props.hasV5 ?? props.v5)
+
+  const handleProtectionSelectValue = (value: string) => {
     updateBranchProtection(
       props.branchId,
       props.instanceId,
       value === 'none' ? null : parseInt(value, 10),
     )
+  }
+
+  const handleProtectionChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    handleProtectionSelectValue(e.target.value)
   }
 
   const branchLogLength = snapshotList?.reduce((acc, snapshot) => {
@@ -218,6 +233,8 @@ export const BranchesPage = observer((props: Props) => {
           instanceId={props.instanceId}
           hasLogs={props.api.initWS !== undefined}
           hideInstanceTabs={props.hideBranchingFeatures}
+          hasV5={Boolean(props.hasV5 ?? props.v5)}
+          canSeeAdmin={!props.isPlatform || Boolean(props.isAdmin)}
         />
       </SectionTitle>
     </>
@@ -245,6 +262,67 @@ export const BranchesPage = observer((props: Props) => {
             snapshotListError?.message
           }
           className={classes.marginTop}
+        />
+      </>
+    )
+  }
+
+  if (hasV5) {
+    const allProtectionItems =
+      branch?.protected && protectedTillDate
+        ? [
+            {
+              value: 'current',
+              children: `Protected until ${protectedTillDate.toLocaleString()}`,
+            },
+            ...protectionOptions,
+          ]
+        : protectionOptions
+
+    return (
+      <>
+        {headRendered}
+        <BranchV5
+          branchId={props.branchId}
+          branch={branch}
+          snapshotList={snapshotList}
+          isPlatform={props.isPlatform}
+          org={props.org}
+          project={props.project}
+          v5={props.v5}
+          isReloading={isReloading}
+          isUpdatingBranch={isUpdatingBranch}
+          updateBranchError={updateBranchError}
+          protectionItems={allProtectionItems}
+          currentProtectionValue={getProtectionSelectValue(
+            Boolean(branch?.protected),
+            protectedTillDate,
+          )}
+          onProtectionChange={handleProtectionSelectValue}
+          onCreateClone={() =>
+            history.push(props.routes.createClone(props.branchId))
+          }
+          onCreateBranch={
+            props.routes.createBranch
+              ? () => history.push(props.routes.createBranch!(props.branchId))
+              : undefined
+          }
+          onDelete={() => setIsOpenDestroyModal(true)}
+          onRefresh={() => reload(props.branchId, props.instanceId)}
+          onOpenSnapshot={(snapshotPageId) =>
+            history.push(props.routes.snapshot(snapshotPageId))
+          }
+        />
+        <DeleteBranchModal
+          isOpen={isOpenDestroyModal}
+          onClose={() => setIsOpenDestroyModal(false)}
+          deleteBranch={deleteBranch as DeleteBranch}
+          branchName={props.branchId}
+          instanceId={props.instanceId}
+          afterSubmitClick={() => {
+            stores.main.reload(props.branchId, props.instanceId)
+            history.push(props.routes.branches())
+          }}
         />
       </>
     )

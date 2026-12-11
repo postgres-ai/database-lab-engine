@@ -49,6 +49,9 @@ import {
   getCreateSnapshotCommand,
 } from './utils'
 import { InstanceTabs, TABS_INDEX } from "../Instance/Tabs";
+import type { InstanceV5Config } from '../Instance/context'
+import { isV5EngineVersion } from '@postgres.ai/shared/v5/version'
+import { CloneV5 } from './CloneV5'
 
 const textFieldWidth = 525
 
@@ -192,7 +195,15 @@ const useStyles = makeStyles(
   { index: 1 },
 )
 
-type Props = Host & { isPlatform?: boolean, hideBranchingFeatures?: boolean }
+type Props = Host & {
+  isPlatform?: boolean
+  hideBranchingFeatures?: boolean
+  hasV5?: boolean
+  v5?: InstanceV5Config
+  isAdmin?: boolean
+  org?: string
+  project?: string
+}
 
 export const Clone = observer((props: Props) => {
   const classes = useStyles()
@@ -247,6 +258,8 @@ export const Clone = observer((props: Props) => {
           instanceId={props.instanceId}
           hasLogs={props.api.initWS !== undefined}
           hideInstanceTabs={props.hideBranchingFeatures}
+          hasV5={Boolean(props.hasV5 ?? props.v5 ?? isV5EngineVersion(instance?.state?.engine?.version))}
+          canSeeAdmin={!props.isPlatform || Boolean(props.isAdmin)}
         />
       </SectionTitle>
     </>
@@ -335,13 +348,16 @@ export const Clone = observer((props: Props) => {
     ...(allowForever ? [{ value: '0', children: 'Forever' }] : []),
   ]
 
-  const handleProtectionChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const value = e.target.value
+  const handleProtectionValue = (value: string) => {
     if (value === 'none') {
       stores.main.updateCloneProtection(null)
-    } else {
+    } else if (value !== 'current') {
       stores.main.updateCloneProtection(parseInt(value, 10))
     }
+  }
+
+  const handleProtectionChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    handleProtectionValue(e.target.value)
   }
 
   const getCurrentProtectionValue = () => {
@@ -366,6 +382,82 @@ export const Clone = observer((props: Props) => {
     isReloading ||
     isUpdatingClone ||
     !isCloneStable
+
+  const modalsRendered = (
+    <>
+      <DestroyCloneRestrictionModal
+        isOpen={isOpenRestrictionModal}
+        onClose={() => setIsOpenRestrictionModal(false)}
+        cloneId={clone.id}
+      />
+
+      <DestroyCloneModal
+        isOpen={isOpenDestroyModal}
+        onClose={() => setIsOpenDestroyModal(false)}
+        cloneId={clone.id}
+        onDestroyClone={destroyClone}
+      />
+
+      <ResetCloneModal
+        isOpen={isOpenResetModal}
+        onClose={() => setIsOpenResetModal(false)}
+        clone={clone}
+        snapshots={snapshots.data}
+        onResetClone={resetClone}
+        version={instance.state?.engine.version}
+      />
+
+      {isUpgradeSupported && upgradeTargetVersion && (
+        <UpgradeCloneModal
+          isOpen={isOpenUpgradeModal}
+          onClose={() => setIsOpenUpgradeModal(false)}
+          clone={clone}
+          targetVersion={upgradeTargetVersion}
+          onUpgradeClone={upgradeClone}
+        />
+      )}
+    </>
+  )
+
+  // Strictly gate the modernized DBLab 5 layout on engine version >= 5.0 so < 5.0 stays 100% untouched.
+  if (isV5EngineVersion(instance.state?.engine?.version)) {
+    return (
+      <>
+        {headRendered}
+        <CloneV5
+          instance={instance}
+          clone={clone}
+          isPlatform={props.isPlatform}
+          hideBranchingFeatures={props.hideBranchingFeatures}
+          org={props.org}
+          project={props.project}
+          v5={props.v5}
+          isDisabledControls={isDisabledControls}
+          isResettingClone={isResettingClone}
+          isUpgradingClone={isUpgradingClone}
+          isDestroyingClone={isDestroyingClone}
+          isReloading={isReloading}
+          isUpdatingClone={isUpdatingClone}
+          isCreatingSnapshot={Boolean(snapshots.snapshotDataLoading)}
+          isUpgradeSupported={isUpgradeSupported}
+          upgradeUnavailableReason={upgradeUnavailableReason}
+          resetCloneError={stores.main.resetCloneError}
+          destroyCloneError={stores.main.destroyCloneError}
+          upgradeCloneError={stores.main.upgradeCloneError}
+          updateCloneError={stores.main.updateCloneError}
+          protectionOptions={protectionOptions}
+          currentProtectionValue={getCurrentProtectionValue()}
+          onProtectionChange={handleProtectionValue}
+          onReset={requestResetClone}
+          onUpgrade={requestUpgradeClone}
+          onDestroy={requestDestroyClone}
+          onCreateSnapshot={createSnapshot}
+          onReload={reloadClone}
+        />
+        {modalsRendered}
+      </>
+    )
+  }
 
   return (
     <>
@@ -798,39 +890,7 @@ export const Clone = observer((props: Props) => {
           <SyntaxHighlight content={getCreateSnapshotCommand(props.cloneId)} />
         </div>
 
-        <>
-          <DestroyCloneRestrictionModal
-            isOpen={isOpenRestrictionModal}
-            onClose={() => setIsOpenRestrictionModal(false)}
-            cloneId={clone.id}
-          />
-
-          <DestroyCloneModal
-            isOpen={isOpenDestroyModal}
-            onClose={() => setIsOpenDestroyModal(false)}
-            cloneId={clone.id}
-            onDestroyClone={destroyClone}
-          />
-
-          <ResetCloneModal
-            isOpen={isOpenResetModal}
-            onClose={() => setIsOpenResetModal(false)}
-            clone={clone}
-            snapshots={snapshots.data}
-            onResetClone={resetClone}
-            version={instance.state?.engine.version}
-          />
-
-          {isUpgradeSupported && upgradeTargetVersion && (
-            <UpgradeCloneModal
-              isOpen={isOpenUpgradeModal}
-              onClose={() => setIsOpenUpgradeModal(false)}
-              clone={clone}
-              targetVersion={upgradeTargetVersion}
-              onUpgradeClone={upgradeClone}
-            />
-          )}
-        </>
+        {modalsRendered}
       </div>
     </>
   )

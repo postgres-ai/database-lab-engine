@@ -126,8 +126,8 @@ export const quickCommands = (input: McpInput) => {
         command: `npx -y ${PACKAGE} dblab probe "$PGAI_DB_URL" --project ${project}`,
       },
       {
-        label: 'Checkpoint before a risky step',
-        command: `npx -y ${PACKAGE} dblab checkpoint create "<clone-id>" --name before-migration --project ${project}`,
+        label: 'Savepoint before a risky step',
+        command: `npx -y ${PACKAGE} dblab savepoint create "<clone-id>" --name before-migration --project ${project}`,
       },
       {
         label: 'Verify a migration',
@@ -146,8 +146,8 @@ export const quickCommands = (input: McpInput) => {
       command: `npx -y ${PACKAGE} dblab probe "$PGAI_DB_URL" --engine-url ${engineUrl}`,
     },
     {
-      label: 'Checkpoint before a risky step',
-      command: `npx -y ${PACKAGE} dblab checkpoint create "<clone-id>" --name before-migration --engine-url ${engineUrl}`,
+      label: 'Savepoint before a risky step',
+      command: `npx -y ${PACKAGE} dblab savepoint create "<clone-id>" --name before-migration --engine-url ${engineUrl}`,
     },
     {
       label: 'Verify a migration',

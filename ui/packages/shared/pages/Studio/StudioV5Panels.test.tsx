@@ -328,6 +328,12 @@ describe('Shared DBLab 5 Agent Studio (embedded + new v5 panels)', () => {
     )
 
     await waitFor(() => expect(screen.getByTestId('cdc-held-badge')).toBeInTheDocument())
+    expect(screen.queryByTestId('cdc-loading-skeleton')).toBeNull()
+    const autoRefreshBtn = screen.getByRole('button', { name: /Auto-refresh: 5s/i })
+    expect(autoRefreshBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(autoRefreshBtn.className).not.toMatch(/primary/)
+    fireEvent.click(autoRefreshBtn)
+    expect(screen.getByRole('button', { name: /Auto-refresh: off/i })).toHaveAttribute('aria-pressed', 'false')
     expect(screen.getByTestId('quarantine-item-public.users.tax_id')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Approve with rule & resume' }))
@@ -540,5 +546,43 @@ describe('Shared DBLab 5 Agent Studio (embedded + new v5 panels)', () => {
 
     await waitFor(() => expect(screen.getAllByRole('alert').length).toBeGreaterThan(0))
     expect(screen.queryByTestId('governance-policy-form')).toBeNull()
+  })
+
+  it('shows skeleton shimmer preloaders in CdcMasking while /cdc/status is loading', async () => {
+    let resolveCdc!: (res: Response) => void
+    const pendingCdc = new Promise<Response>((resolve) => {
+      resolveCdc = resolve
+    })
+    const pendingTransport: V5ApiTransport = {
+      request: vi.fn(async (_method: V5HttpMethod, path: string) => {
+        if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, pools: [{ name: 'pool' }], cloning: { clones: [clone] } })
+        if (path === '/api/v5/capabilities') return json(200, { zfs: true, cdc: true, masking: true })
+        if (path === '/cdc/status') return pendingCdc
+        return json(404, {})
+      }),
+    }
+
+    render(
+      <MemoryRouter>
+        <Studio transport={pendingTransport} embedded initialPanel="cdc" />
+      </MemoryRouter>,
+    )
+
+    expect(screen.getByTestId('cdc-loading-skeleton')).toBeInTheDocument()
+
+    resolveCdc(
+      json(200, {
+        running: true,
+        slot_name: 'dblab_cdc_slot',
+        state: 'streaming',
+        slot_lost: false,
+        lag_bytes: 0,
+        max_slot_wal_keep_bytes: 1_000_000,
+        lag_percent: 0,
+      }),
+    )
+
+    await waitFor(() => expect(screen.getByTestId('cdc-state')).toBeInTheDocument())
+    expect(screen.queryByTestId('cdc-loading-skeleton')).toBeNull()
   })
 })

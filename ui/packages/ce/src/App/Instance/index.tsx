@@ -1,5 +1,7 @@
 import { Switch, Route, Redirect } from 'react-router-dom'
 
+import { TABS_INDEX } from '@postgres.ai/shared/pages/Instance/Tabs'
+
 import { ROUTES } from 'config/routes'
 
 import { Logs } from './Logs'
@@ -29,6 +31,15 @@ export const Instance = () => {
       </Route>
       <Route path={ROUTES.INSTANCE.CONFIGURATION.path}>
         <Configuration />
+      </Route>
+      <Route path={ROUTES.INSTANCE.SQL.path}>
+        <Page renderCurrentTab={TABS_INDEX.SQL_PLANS} />
+      </Route>
+      <Route path={ROUTES.INSTANCE.CDC.path}>
+        <Page renderCurrentTab={TABS_INDEX.CDC_MASKING} />
+      </Route>
+      <Route path={ROUTES.INSTANCE.GOVERNANCE.path}>
+        <Page renderCurrentTab={TABS_INDEX.SYNC_GOVERNANCE} />
       </Route>
       <Redirect to={ROUTES.path} />
     </Switch>

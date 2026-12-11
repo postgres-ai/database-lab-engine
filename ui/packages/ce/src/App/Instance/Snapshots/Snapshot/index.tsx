@@ -1,6 +1,9 @@
 import { useParams } from 'react-router-dom'
+import { observer } from 'mobx-react-lite'
 
 import { SnapshotPage } from '@postgres.ai/shared/pages/Snapshots/Snapshot'
+import { isV5EngineVersion } from '@postgres.ai/shared/v5/version'
+import { appStore } from 'stores/app'
 
 import { NavPath } from 'components/NavPath'
 import { ROUTES } from 'config/routes'
@@ -16,8 +19,9 @@ type Params = {
   snapshotId: string
 }
 
-export const Snapshot = () => {
+export const Snapshot = observer(() => {
   const { snapshotId } = useParams<Params>()
+  const isV5 = isV5EngineVersion(appStore.engine.data?.version)
 
   const api = {
     destroySnapshot,
@@ -55,10 +59,20 @@ export const Snapshot = () => {
           clone: (cloneId: string) =>
             ROUTES.INSTANCE.CLONES.CLONE.createPath(cloneId),
           createClone: (branchId: string, snapshotId: string) => ROUTES.INSTANCE.CLONES.CREATE.createPath(branchId, snapshotId),
+          createBranch: (baseBranch?: string, snapId?: string) => {
+            const params = new URLSearchParams()
+            if (baseBranch) params.set('base_branch', baseBranch)
+            if (snapId) params.set('snapshot_id', snapId)
+            const query = params.toString()
+            return query
+              ? `${ROUTES.INSTANCE.BRANCHES.CREATE.path}?${query}`
+              : ROUTES.INSTANCE.BRANCHES.CREATE.path
+          },
         }}
         api={api}
         elements={elements}
+        hasV5={isV5}
       />
     </PageContainer>
   )
-}
+})

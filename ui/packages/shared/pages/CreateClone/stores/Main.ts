@@ -17,6 +17,7 @@ import { ClonePoller } from '@postgres.ai/shared/utils/clonePoller'
 
 import { FormValues } from '../useForm'
 import { InitWS } from '@postgres.ai/shared/types/api/endpoints/initWS'
+import { RefreshInstance } from '@postgres.ai/shared/types/api/endpoints/refreshInstance'
 
 export type MainStoreApi = SnapshotsApi & {
   getInstance: GetInstance
@@ -25,6 +26,7 @@ export type MainStoreApi = SnapshotsApi & {
   getBranches?: GetBranches
   getSnapshots?: GetSnapshots
   initWS?: InitWS
+  refreshInstance?: RefreshInstance
 }
 
 export class MainStore {

@@ -23,22 +23,32 @@ type TimelineProps = {
   checkpoints: Checkpoint[]
   headId: string | null
   busyId: string | null
+  busyAction?: 'rewind' | 'delete' | null
   onRewind: (id: string) => void
   onDelete?: (id: string) => void
 }
 
-export const CheckpointTimeline = ({ checkpoints, headId, busyId, onRewind, onDelete }: TimelineProps) => {
-  if (checkpoints.length === 0) return <div className={styles.notice}>No checkpoints yet. Create one before a risky step.</div>
+export const CheckpointTimeline = ({
+  checkpoints,
+  headId,
+  busyId,
+  busyAction = 'rewind',
+  onRewind,
+  onDelete,
+}: TimelineProps) => {
+  if (checkpoints.length === 0) return <div className={styles.notice}>No savepoints yet. Create one before a risky step.</div>
   return (
-    <ol className={local.timeline} aria-label="checkpoint timeline">
+    <ol className={local.timeline} aria-label="savepoint timeline">
       {sortTimeline(checkpoints).map((cp) => {
         const display = cp.label || cp.name || cp.id
+        const isRewinding = busyId === cp.id && busyAction !== 'delete'
+        const isDeleting = busyId === cp.id && busyAction === 'delete'
         return (
           <li key={cp.id} className={cn(local.item, cp.id === headId && local.head)}>
             <span className={local.dot} aria-hidden />
             <div className={local.body}>
               <div className={styles.row}>
-                <strong>{display}</strong>
+                <strong className={local.title}>{display}</strong>
                 {cp.id === headId && <Pill tone="info">current</Pill>}
               </div>
               {cp.message && cp.message !== display && <span className={styles.muted}>{cp.message}</span>}
@@ -46,7 +56,7 @@ export const CheckpointTimeline = ({ checkpoints, headId, busyId, onRewind, onDe
                 {relativeTime(cp.createdAt)}
               </span>
             </div>
-            <div className={styles.row}>
+            <div className={local.actions}>
               <button
                 type="button"
                 className={btn(undefined, 'small')}
@@ -54,17 +64,17 @@ export const CheckpointTimeline = ({ checkpoints, headId, busyId, onRewind, onDe
                 disabled={busyId !== null}
                 aria-label={`Rewind to ${display}`}
               >
-                {busyId === cp.id ? 'Rewinding…' : 'Rewind'}
+                {isRewinding ? 'Rewinding…' : 'Rewind'}
               </button>
               {onDelete && (
                 <button
                   type="button"
-                  className={btn(undefined, 'small')}
+                  className={btn('danger', 'small')}
                   onClick={() => onDelete(cp.id)}
                   disabled={busyId !== null}
                   aria-label={`Delete ${display}`}
                 >
-                  Delete
+                  {isDeleting ? 'Deleting…' : 'Delete'}
                 </button>
               )}
             </div>
@@ -94,13 +104,28 @@ export const RewindSummary = ({ result, expectedDsn }: { result: RewindResult; e
   )
 }
 
-export const Checkpoints = () => {
-  const { client, clone, demoMode, setDemoMode } = useStudio()
+export type CheckpointsProps = {
+  fixedCloneId?: string
+  hideCloneSelect?: boolean
+  hideConnectionCard?: boolean
+}
+
+export const Checkpoints = ({
+  fixedCloneId,
+  hideCloneSelect = false,
+  hideConnectionCard = false,
+}: CheckpointsProps = {}) => {
+  const { client, clone: selectedClone, clones, demoMode, setDemoMode } = useStudio()
+  const clone = fixedCloneId
+    ? clones.find((c) => c.id === fixedCloneId) ??
+      (selectedClone?.id === fixedCloneId ? selectedClone : null)
+    : selectedClone
   const [items, setItems] = useState<Checkpoint[]>([])
   const [source, setSource] = useState<Source | null>(null)
   const [label, setLabel] = useState('')
   const [creating, setCreating] = useState(false)
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [busyAction, setBusyAction] = useState<'rewind' | 'delete' | null>(null)
   const [rewind, setRewind] = useState<RewindResult | null>(null)
   const [error, setError] = useState<string | null>(null)
   const activeCloneIdRef = useRef<string | null>(null)
@@ -114,6 +139,7 @@ export const Checkpoints = () => {
 
     setRewind(null)
     setBusyId(null)
+    setBusyAction(null)
     setCreating(false)
     setError(null)
     if (!clone) {
@@ -153,10 +179,12 @@ export const Checkpoints = () => {
     const targetClone = clone
     const gen = generationRef.current
     setBusyId(checkpointId)
+    setBusyAction('rewind')
     setError(null)
     const r = await client.rewindCheckpoint(targetClone, checkpointId, { demo: demoMode })
     if (generationRef.current !== gen || activeCloneIdRef.current !== targetClone.id) return
     setBusyId(null)
+    setBusyAction(null)
     setSource(r.source)
     setError(r.error)
     setRewind(r.data)
@@ -167,10 +195,12 @@ export const Checkpoints = () => {
     const targetCloneId = clone.id
     const gen = generationRef.current
     setBusyId(checkpointId)
+    setBusyAction('delete')
     setError(null)
     const r = await client.deleteCheckpoint(targetCloneId, checkpointId, { demo: demoMode })
     if (generationRef.current !== gen || activeCloneIdRef.current !== targetCloneId) return
     setBusyId(null)
+    setBusyAction(null)
     setSource(r.source)
     setError(r.error)
     if (r.error === null) {
@@ -181,40 +211,60 @@ export const Checkpoints = () => {
 
   const headId = rewind?.checkpointId ?? sortTimeline(items).at(-1)?.id ?? null
 
-  return (
-    <div className={styles.split}>
-      <Card
-        eyebrow="Checkpoints · Rewind"
-        title="Checkpoints"
-        description="Snapshot the clone in place. Rewind swaps data under the same DSN."
-        actions={source && <SourceBadge source={source} />}
-      >
+  const savepointsCard = (
+    <Card
+      eyebrow="Savepoints · Rewind"
+      title="Savepoints"
+      description="Save the clone state in place. Rewind swaps data under the same DSN."
+      actions={source && <SourceBadge source={source} />}
+    >
+      {!hideCloneSelect && !fixedCloneId && (
         <div className={styles.row}>
           <CloneSelect />
         </div>
-        <form
-          className={styles.row}
-          onSubmit={(e) => {
-            e.preventDefault()
-            onCreate()
-          }}
-        >
-          <input
-            className={styles.input}
-            style={{ flex: 1 }}
-            placeholder="Name, e.g. before-migration"
-            aria-label="Checkpoint label"
-            value={label}
-            onChange={(e) => setLabel(e.target.value)}
-            disabled={!clone || creating}
-          />
-          <button type="submit" className={btn('primary')} disabled={!clone || !normalizeLabel(label) || creating}>
-            {creating ? 'Creating…' : 'Create checkpoint'}
-          </button>
-        </form>
-        <ErrorNotice error={error} onTryDemo={!demoMode ? () => setDemoMode(true) : undefined} />
-        <CheckpointTimeline checkpoints={items} headId={headId} busyId={busyId} onRewind={onRewind} onDelete={onDelete} />
-      </Card>
+      )}
+      <form
+        className={styles.row}
+        onSubmit={(e) => {
+          e.preventDefault()
+          onCreate()
+        }}
+      >
+        <input
+          className={styles.input}
+          style={{ flex: 1 }}
+          placeholder="Name, e.g. before-migration"
+          aria-label="Savepoint label"
+          value={label}
+          onChange={(e) => setLabel(e.target.value)}
+          disabled={!clone || creating}
+        />
+        <button type="submit" className={btn('primary')} disabled={!clone || !normalizeLabel(label) || creating}>
+          {creating ? 'Creating…' : 'Create savepoint'}
+        </button>
+      </form>
+      <ErrorNotice error={error} onTryDemo={!demoMode ? () => setDemoMode(true) : undefined} />
+      <CheckpointTimeline
+        checkpoints={items}
+        headId={headId}
+        busyId={busyId}
+        busyAction={busyAction}
+        onRewind={onRewind}
+        onDelete={onDelete}
+      />
+      {hideConnectionCard && clone && rewind && (
+        <RewindSummary result={rewind} expectedDsn={stableDsn(clone)} />
+      )}
+    </Card>
+  )
+
+  if (hideConnectionCard) {
+    return savepointsCard
+  }
+
+  return (
+    <div className={styles.split}>
+      {savepointsCard}
       <Card title="Connection" description="Host, port and user stay fixed for the life of the clone.">
         {clone ? <CodeBlock title={`${clone.id} · DSN`} code={stableDsn(clone)} /> : <div className={styles.notice}>Pick a clone.</div>}
         {clone && rewind && <RewindSummary result={rewind} expectedDsn={stableDsn(clone)} />}

@@ -620,7 +620,7 @@ describe('Studio panels render verbatim real Go engine responses without crashes
       </MemoryRouter>,
     )
 
-    const cpCard = screen.getByRole('region', { name: 'Checkpoints' })
+    const cpCard = screen.getByRole('region', { name: 'Savepoints' })
     await waitFor(() => expect(within(cpCard).getByText('before-ddl')).toBeInTheDocument())
     expect(within(cpCard).getByText('live')).toBeInTheDocument()
     expect(within(cpCard).queryByText('demo data')).toBeNull()

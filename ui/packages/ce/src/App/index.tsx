@@ -11,7 +11,6 @@ import { Layout } from './Layout'
 import { Menu } from './Menu'
 import { Instance } from './Instance'
 import { Auth } from './Auth'
-import { Studio } from './Studio'
 
 export const App = observer(() => {
   useEffect(() => {
@@ -35,7 +34,7 @@ export const App = observer(() => {
         {appStore.isValidAuthToken ? (
           <Switch>
             <Route path={ROUTES.STUDIO.path}>
-              <Studio />
+              <Redirect to={ROUTES.INSTANCE.path} />
             </Route>
             <Route path={ROUTES.INSTANCE.path}>
               <Instance />
