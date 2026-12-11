@@ -496,7 +496,7 @@ export const PlanVisualizer = () => {
               />
               {(mode === 'explain' || mode === 'plan') && (
                 <label className={styles.label}>
-                  Supabase RLS JWT claims (optional)
+                  RLS JWT claims (optional)
                   <input
                     className={styles.input}
                     placeholder='{"role": "authenticated", "sub": "…"}'

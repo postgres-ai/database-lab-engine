@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }))
@@ -147,14 +147,15 @@ describe('Checkpoints panel error handling and stale-response guard', () => {
       </MemoryRouter>,
     )
 
-    await waitFor(() => expect(screen.getByText('demo data')).toBeInTheDocument())
-    expect(screen.getByText('postgresql://agent@db.internal:6001/billing')).toBeInTheDocument()
+    const cpCard = screen.getByRole('region', { name: 'Checkpoints' })
+    await waitFor(() => expect(within(cpCard).getByText('demo data')).toBeInTheDocument())
+    expect(screen.getAllByText('postgresql://agent@db.internal:6001/billing').length).toBeGreaterThan(0)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Rewind to before-migration' }))
+    fireEvent.click(within(cpCard).getByRole('button', { name: 'Rewind to before-migration' }))
 
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(expectedText))
+    await waitFor(() => expect(within(cpCard).getByRole('alert')).toHaveTextContent(expectedText))
     expect(screen.queryByTestId('rewind-summary')).toBeNull()
-    expect(screen.getByText('live')).toBeInTheDocument()
+    expect(within(cpCard).getByText('live')).toBeInTheDocument()
   })
 
   it('never fakes createCheckpoint success on error and updates source badge', async () => {
@@ -172,13 +173,14 @@ describe('Checkpoints panel error handling and stale-response guard', () => {
       </MemoryRouter>,
     )
 
-    await waitFor(() => expect(screen.getByText('demo data')).toBeInTheDocument())
-    fireEvent.change(screen.getByLabelText('Checkpoint label'), { target: { value: 'after-seed' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Create checkpoint' }))
+    const cpCard = screen.getByRole('region', { name: 'Checkpoints' })
+    await waitFor(() => expect(within(cpCard).getByText('demo data')).toBeInTheDocument())
+    fireEvent.change(within(cpCard).getByLabelText('Checkpoint label'), { target: { value: 'after-seed' } })
+    fireEvent.click(within(cpCard).getByRole('button', { name: 'Create checkpoint' }))
 
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('504'))
-    expect(screen.queryByText('after-seed')).toBeNull()
-    expect(screen.getByText('live')).toBeInTheDocument()
+    await waitFor(() => expect(within(cpCard).getByRole('alert')).toHaveTextContent('504'))
+    expect(within(cpCard).queryByText('after-seed')).toBeNull()
+    expect(within(cpCard).getByText('live')).toBeInTheDocument()
   })
 
   it('ignores stale rewind responses when switching clones mid-rewind', async () => {
@@ -202,19 +204,20 @@ describe('Checkpoints panel error handling and stale-response guard', () => {
       </MemoryRouter>,
     )
 
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Rewind to first' })).toBeInTheDocument())
-    fireEvent.click(screen.getByRole('button', { name: 'Rewind to first' }))
-    expect(screen.getByText('Rewinding…')).toBeInTheDocument()
+    const cpCard = screen.getByRole('region', { name: 'Checkpoints' })
+    await waitFor(() => expect(within(cpCard).getByRole('button', { name: 'Rewind to first' })).toBeInTheDocument())
+    fireEvent.click(within(cpCard).getByRole('button', { name: 'Rewind to first' }))
+    expect(within(cpCard).getByText('Rewinding…')).toBeInTheDocument()
 
     // Switch to clone c2 while clone c1's rewind is still in flight.
-    fireEvent.change(screen.getByLabelText('Clone'), { target: { value: 'c2' } })
-    await waitFor(() => expect(screen.getByText('c2-init')).toBeInTheDocument())
+    fireEvent.change(within(cpCard).getByLabelText('Clone'), { target: { value: 'c2' } })
+    await waitFor(() => expect(within(cpCard).getByText('c2-init')).toBeInTheDocument())
 
     // Now resolve the stale c1 rewind response.
     resolveRewind(json(200, { checkpointId: 'a', dsn: stableDsn(clone), durationMs: 120 }))
     await new Promise((r) => setTimeout(r, 20))
 
     expect(screen.queryByTestId('rewind-summary')).toBeNull()
-    expect(screen.getByText('postgresql://agent@db.internal:6002/postgres')).toBeInTheDocument()
+    expect(screen.getAllByText('postgresql://agent@db.internal:6002/postgres').length).toBeGreaterThan(0)
   })
 })

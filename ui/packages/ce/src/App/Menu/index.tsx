@@ -68,7 +68,7 @@ export const Menu = observer(
                 icon={<StudioIcon />}
                 isCollapsed={isCollapsed}
               >
-                Agent Studio
+                DBLab 5
               </Button>
             </nav>
           )}

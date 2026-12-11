@@ -253,17 +253,9 @@ export const CdcMasking = () => {
   return (
     <div className={styles.stack}>
       <Card
-        eyebrow="Logical CDC · Production Boundary"
-        title="Continuous logical replication & slot health"
+        title="Logical replication & slot health"
         description="Monitor WAL lag, replication slot guard, DDL capture, and masking provenance."
-        actions={
-          <div className={styles.row}>
-            {cdcSource && <SourceBadge source={cdcSource} />}
-            <button type="button" className={btn(undefined, 'small')} onClick={loadCdc} disabled={cdcBusy}>
-              Refresh
-            </button>
-          </div>
-        }
+        actions={cdcSource && <SourceBadge source={cdcSource} />}
       >
         <ErrorNotice error={cdcError} onTryDemo={tryDemo} />
         {cdc && (

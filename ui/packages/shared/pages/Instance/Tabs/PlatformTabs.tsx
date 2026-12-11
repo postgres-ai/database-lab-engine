@@ -40,7 +40,40 @@ export const PlatformTabs = ({
     ...(hasStudio
       ? [
           {
-            label: 'Agent Studio',
+            label: (
+              <div className={classes.flexRow}>
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                  style={{ marginRight: 6, flexShrink: 0 }}
+                >
+                  <path
+                    d="M8 1.75L2 5L8 8.25L14 5L8 1.75Z"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    strokeLinejoin="round"
+                  />
+                  <path
+                    d="M2 8.25L8 11.5L14 8.25"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                  <path
+                    d="M2 11.25L8 14.5L14 11.25"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+                DBLab 5
+              </div>
+            ),
             to: 'studio',
             value: TABS_INDEX.STUDIO,
             hide: false,

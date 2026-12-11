@@ -531,7 +531,7 @@ export const SnapshotPage = observer((props: Props) => {
             You can delete this snapshot using CLI. To do this, run the command
             below:
           </p>
-          <SyntaxHighlight content={`dblab snapshot delete ${snapshot?.id}`} />
+          <SyntaxHighlight content={`npx pgai dblab snapshot delete ${snapshot?.id}`} />
           <SectionTitle
             className={classes.marginTop}
             tag="h2"
@@ -542,7 +542,7 @@ export const SnapshotPage = observer((props: Props) => {
             You can get a list of all snapshots using CLI. To do this, run the
             command below:
           </p>
-          <SyntaxHighlight content={`dblab snapshot list`} />
+          <SyntaxHighlight content={`npx pgai dblab snapshot list`} />
         </div>
         {snapshot && (
           <DestroySnapshotModal

@@ -214,12 +214,11 @@ describe('pgprism.dev handoff', () => {
 
     render(
       <MemoryRouter initialEntries={['/studio/plan']}>
-        <Studio />
+        <Studio initialDemoMode />
       </MemoryRouter>,
     )
 
-    // Switch to Demo Mode so Explain runs locally against the demo buffers-first plan.
-    fireEvent.click(await screen.findByRole('button', { name: /demo mode/i }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /^explain$/i })).toBeEnabled())
     fireEvent.click(screen.getByRole('button', { name: /^explain$/i }))
 
     const planCard = await screen.findByRole('region', { name: 'Plan' })

@@ -465,7 +465,7 @@ export const BranchesPage = observer((props: Props) => {
             You can delete this branch using CLI. To do this, run the command
             below:
           </p>
-          <SyntaxHighlight content={`dblab branch delete ${props.branchId}`} />
+          <SyntaxHighlight content={`npx pgai dblab branch delete ${props.branchId}`} />
 
           <SectionTitle
             className={classes.marginTop}
@@ -489,7 +489,7 @@ export const BranchesPage = observer((props: Props) => {
             You can get a list of snapshots for this branch using CLI. To do
             this, run the command below:
           </p>
-          <SyntaxHighlight content={`dblab branch log ${props.branchId}`} />
+          <SyntaxHighlight content={`npx pgai dblab snapshot list --branch ${props.branchId}`} />
         </div>
         <DeleteBranchModal
           isOpen={isOpenDestroyModal}

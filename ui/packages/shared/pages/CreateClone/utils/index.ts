@@ -19,7 +19,7 @@ export const getCliCreateCloneCommand = (values: FormValues, showPassword?: bool
 
   const protectedFlag = protectionDurationMinutes !== 'none' ? `--protected ${protectionDurationMinutes}` : ''
 
-  return `dblab clone create \
+  return `npx pgai dblab clone create \
 
   --username ${usernameDisplay} \
 
@@ -34,5 +34,5 @@ export const getCliCreateCloneCommand = (values: FormValues, showPassword?: bool
 
 export const getCliCloneStatus = (cloneId: string) => {
   const cloneIdDisplay = cloneId ? shellEscape(cloneId) : `<CLONE_ID>`
-  return `dblab clone status ${cloneIdDisplay}`
+  return `npx pgai dblab clone status ${cloneIdDisplay}`
 }

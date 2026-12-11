@@ -8,11 +8,11 @@ export const getCliCreateBranchCommand = (
       ? `--parent-branch ${parentBranchName}`
       : ``;
 
-  return `dblab branch ${branchArg} ${parentBranchArg}`.trim();
+  return `npx pgai dblab branch create ${branchArg} ${parentBranchArg}`.trim();
 };
 
 
 
 export const getCliBranchListCommand = () => {
-  return `dblab branch`
+  return `npx pgai dblab branch list`
 }

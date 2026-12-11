@@ -97,18 +97,10 @@ export const SourceBadge = ({ source }: { source: Source }) =>
     </Pill>
   )
 
-export const ErrorNotice = ({ error, onTryDemo }: { error: string | null; onTryDemo?: () => void }) =>
+export const ErrorNotice = ({ error }: { error: string | null; onTryDemo?: () => void }) =>
   error ? (
     <div role="alert" className={cn(styles.notice, styles.errorNotice)}>
       <span>{error}</span>
-      {onTryDemo && (
-        <>
-          <span className={styles.spacer} />
-          <button type="button" className={btn(undefined, 'small')} onClick={onTryDemo}>
-            Try Demo Mode
-          </button>
-        </>
-      )}
     </div>
   ) : null
 

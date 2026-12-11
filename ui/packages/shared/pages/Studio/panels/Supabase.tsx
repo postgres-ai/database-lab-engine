@@ -266,8 +266,9 @@ const URL_ENTRIES: { key: keyof NonNullable<SupabaseState['urls']>; label: strin
 ]
 
 export const Supabase = () => {
-  const { client, clone, demoMode, setDemoMode } = useStudio()
+  const { client, status, clone, demoMode } = useStudio()
   const branchId = clone?.id || clone?.branch || 'main'
+  const hasSupabaseCap = Boolean(status?.data?.capabilities?.some((c) => c.key === 'supabase' && c.enabled))
 
   // Supabase stack state
   const [state, setState] = useState<SupabaseState | null>(null)
@@ -300,9 +301,8 @@ export const Supabase = () => {
   const policyGenRef = useRef(0)
   const provGenRef = useRef(0)
 
-  const tryDemo = !demoMode ? () => setDemoMode(true) : undefined
-
   const loadMail = useCallback(() => {
+    if (!hasSupabaseCap) return
     const gen = mailGenRef.current + 1
     mailGenRef.current = gen
     client.listMail(branchId, { demo: demoMode }).then((r) => {
@@ -311,7 +311,7 @@ export const Supabase = () => {
       setMailSource(r.source)
       setMailError(r.error)
     })
-  }, [client, branchId, demoMode])
+  }, [client, branchId, demoMode, hasSupabaseCap])
 
   const loadGovernance = useCallback(() => {
     const gen = policyGenRef.current + 1
@@ -355,20 +355,22 @@ export const Supabase = () => {
     setProvResult(null)
     setProvError(null)
     setEvalDecision(null)
-    client.getSupabaseState(branchId, { demo: demoMode }).then((r) => {
-      if (stateGenRef.current !== gen) return
-      setSource(r.source)
-      setError(r.error)
-      setState(r.data)
-      if (r.data) {
-        setProfile(r.data.profile)
-        setPiiIsolated(Boolean(r.data.networkIsolated))
-      }
-    })
-    loadMail()
+    if (hasSupabaseCap) {
+      client.getSupabaseState(branchId, { demo: demoMode }).then((r) => {
+        if (stateGenRef.current !== gen) return
+        setSource(r.source)
+        setError(r.error)
+        setState(r.data)
+        if (r.data) {
+          setProfile(r.data.profile)
+          setPiiIsolated(Boolean(r.data.networkIsolated))
+        }
+      })
+      loadMail()
+    }
     setProvId(branchId)
     loadProvenance(branchId)
-  }, [client, branchId, demoMode, loadMail, loadProvenance])
+  }, [client, branchId, demoMode, hasSupabaseCap, loadMail, loadProvenance])
 
   useEffect(loadGovernance, [loadGovernance])
 
@@ -495,156 +497,13 @@ export const Supabase = () => {
 
   return (
     <div className={styles.stack}>
-      <Card
-        eyebrow="Supabase Companion Stack"
-        title="Real-data branch profile"
-        description="Pick how much of the Supabase stack each branch runs, optionally enforce zero-egress PII isolation and attach an app container."
-        actions={
-          <div className={styles.row}>
-            {source && <SourceBadge source={source} />}
-            {state && state.state !== 'stopped' && (
-              <button type="button" className={btn(undefined, 'small')} onClick={onStopStack} disabled={updatingStack}>
-                Stop stack
-              </button>
-            )}
-          </div>
-        }
-      >
-        <ErrorNotice error={error} onTryDemo={tryDemo} />
-        <div className={styles.row}>
-          {state && (
-            <Pill tone="neutral" plain>
-              RAM budget <span className={styles.num}>{state.budgetMiB} MiB</span>
-            </Pill>
-          )}
-          {state?.state && (
-            <Pill tone={state.state === 'running' ? 'ok' : 'neutral'} plain testId="stack-state">
-              {state.state}
-            </Pill>
-          )}
-          {state?.networkIsolated && (
-            <Pill tone="ok" testId="pii-isolated-badge">
-              PII isolated{state.internalNetwork ? ` · ${state.internalNetwork}` : ''}
-            </Pill>
-          )}
-          <span className={styles.spacer} />
-          <label className={styles.row}>
-            <input
-              type="checkbox"
-              aria-label="PII isolated (--pii-isolated)"
-              checked={piiIsolated}
-              disabled={updatingStack}
-              onChange={(e) => onTogglePiiIsolated(e.target.checked)}
-            />
-            <span>PII isolated (--pii-isolated)</span>
-          </label>
-        </div>
-
-        <ProfileSwitcher value={profile} budgetMiB={state?.budgetMiB ?? 0} onChange={onProfileChange} disabled={updatingStack} />
-
-        <div className={styles.row}>
-          <label className={styles.label} style={{ flex: 2 }}>
-            Preview app container image (app_container_image, optional)
-            <input
-              className={styles.input}
-              aria-label="App container image"
-              placeholder="ghcr.io/org/app:pr-42"
-              value={appContainerImage}
-              onChange={(e) => setAppContainerImage(e.target.value)}
-              disabled={updatingStack}
-            />
-          </label>
-          <label className={styles.label}>
-            Port
-            <input
-              className={styles.input}
-              style={{ width: 90 }}
-              aria-label="App container port"
-              value={appContainerPort}
-              onChange={(e) => setAppContainerPort(e.target.value)}
-              disabled={updatingStack}
-            />
-          </label>
-          <button
-            type="button"
-            className={btn('primary')}
-            style={{ alignSelf: 'flex-end' }}
-            disabled={updatingStack}
-            onClick={() => applyStack(profile, piiIsolated, true)}
-          >
-            {updatingStack ? 'Applying…' : 'Apply stack'}
-          </button>
-        </div>
-
-        {visibleUrls.length > 0 && (
-          <table className={styles.table} aria-label="Supabase stack endpoints">
-            <tbody>
-              {visibleUrls.map((entry) => (
-                <tr key={entry.key}>
-                  <td className={styles.muted}>{entry.label}</td>
-                  <td>
-                    <code className={styles.num}>{urls?.[entry.key]}</code>
-                  </td>
-                  <td className={styles.right}>
-                    <span className={styles.copyGroup}>
-                      <CopyButton text={urls?.[entry.key] ?? ''} />
-                    </span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </Card>
-
-      <div className={styles.split}>
-        <Card eyebrow="Auth Impersonation" title="Impersonate an auth user" description="Mint a JWT for anon, a real auth.users row or service_role.">
-          <JwtMinter branchId={branchId} demoMode={demoMode} onTryDemo={tryDemo} />
-        </Card>
-        <div className={styles.stack}>
-          <Card
-            eyebrow="Mailpit Sink"
-            title="Mailpit inbox"
-            description="Auth email is captured, never sent."
-            actions={
-              <div className={styles.row}>
-                {mailSource && <SourceBadge source={mailSource} />}
-                <button type="button" className={btn(undefined, 'small')} onClick={loadMail}>
-                  Refresh
-                </button>
-              </div>
-            }
-          >
-            <ErrorNotice error={mailError} onTryDemo={tryDemo} />
-            {!mailError && <MailInbox messages={mail} />}
-          </Card>
-          <Card
-            eyebrow="Safe Sinks"
-            title="Safe sinks"
-            description="pg_net and webhooks are captured on branches."
-            actions={
-              <div className={styles.row}>
-                {source && <SourceBadge source={source} />}
-                <button type="button" className={btn(undefined, 'small')} onClick={onApplySinks} disabled={updatingStack}>
-                  Apply sinks
-                </button>
-              </div>
-            }
-          >
-            <ErrorNotice error={error} onTryDemo={tryDemo} />
-            {state ? <SinkBadges state={state} source={source} /> : !error && <div className={styles.notice}>Sink status unavailable.</div>}
-          </Card>
-        </div>
-      </div>
-
       <div className={styles.split}>
         <Card
-          eyebrow="Governance Policy · GET/PUT /governance/policy"
           title="Quotas & PII guardrails"
-          description="Enforce clone/agent quotas, masking mandates, and zero-egress isolation for unmasked previews."
+          description="Enforce clone quotas, masking mandates, and zero-egress isolation."
           actions={policySource && <SourceBadge source={policySource} />}
         >
-          <ErrorNotice error={policyError} onTryDemo={tryDemo} />
+          <ErrorNotice error={policyError} />
           {policySaved && (
             <div className={cn(styles.notice, styles.okNotice)} role="status">
               Governance policy saved.
@@ -733,9 +592,8 @@ export const Supabase = () => {
         </Card>
 
         <Card
-          eyebrow="Snapshot & Clone Provenance"
           title="Provenance & policy check"
-          description="Verify stamped masking provenance (masked, policy_sha) on any snapshot, branch, or clone."
+          description="Verify masking provenance on any snapshot, branch, or clone."
         >
           <div className={styles.row}>
             <input
@@ -753,7 +611,7 @@ export const Supabase = () => {
               Evaluate policy
             </button>
           </div>
-          <ErrorNotice error={provError} onTryDemo={tryDemo} />
+          <ErrorNotice error={provError} />
           {provResult?.provenance && (
             <div className={styles.subPanel} data-testid="provenance-card">
               <div className={styles.row}>
@@ -772,7 +630,7 @@ export const Supabase = () => {
               {provResult.provenance.maskingPolicySha && (
                 <div className={styles.row}>
                   <span className={styles.muted}>policy_sha</span>
-                  <code className={styles.num} data-testid="provenance-policy-sha">
+                  <code className={styles.monoWrap} data-testid="provenance-policy-sha">
                     {provResult.provenance.maskingPolicySha}
                   </code>
                 </div>
@@ -790,6 +648,146 @@ export const Supabase = () => {
           )}
         </Card>
       </div>
+
+      {hasSupabaseCap && (
+        <>
+          <Card
+            title="Real-data branch profile"
+            description="Configure companion stack services, zero-egress PII isolation, and preview app containers."
+            actions={
+              <div className={styles.row}>
+                {source && <SourceBadge source={source} />}
+                {state && state.state !== 'stopped' && (
+                  <button type="button" className={btn(undefined, 'small')} onClick={onStopStack} disabled={updatingStack}>
+                    Stop stack
+                  </button>
+                )}
+              </div>
+            }
+          >
+            <ErrorNotice error={error} />
+            <div className={styles.row}>
+              {state && (
+                <Pill tone="neutral" plain>
+                  RAM budget <span className={styles.num}>{state.budgetMiB} MiB</span>
+                </Pill>
+              )}
+              {state?.state && (
+                <Pill tone={state.state === 'running' ? 'ok' : 'neutral'} plain testId="stack-state">
+                  {state.state}
+                </Pill>
+              )}
+              {state?.networkIsolated && (
+                <Pill tone="ok" testId="pii-isolated-badge">
+                  PII isolated{state.internalNetwork ? ` · ${state.internalNetwork}` : ''}
+                </Pill>
+              )}
+              <span className={styles.spacer} />
+              <label className={styles.row}>
+                <input
+                  type="checkbox"
+                  aria-label="PII isolated (--pii-isolated)"
+                  checked={piiIsolated}
+                  disabled={updatingStack}
+                  onChange={(e) => onTogglePiiIsolated(e.target.checked)}
+                />
+                <span>PII isolated (--pii-isolated)</span>
+              </label>
+            </div>
+
+            <ProfileSwitcher value={profile} budgetMiB={state?.budgetMiB ?? 0} onChange={onProfileChange} disabled={updatingStack} />
+
+            <div className={styles.row}>
+              <label className={styles.label} style={{ flex: 2 }}>
+                Preview app container image (optional)
+                <input
+                  className={styles.input}
+                  aria-label="App container image"
+                  placeholder="ghcr.io/org/app:pr-42"
+                  value={appContainerImage}
+                  onChange={(e) => setAppContainerImage(e.target.value)}
+                  disabled={updatingStack}
+                />
+              </label>
+              <label className={styles.label}>
+                Port
+                <input
+                  className={styles.input}
+                  style={{ width: 90 }}
+                  aria-label="App container port"
+                  value={appContainerPort}
+                  onChange={(e) => setAppContainerPort(e.target.value)}
+                  disabled={updatingStack}
+                />
+              </label>
+              <button
+                type="button"
+                className={btn('primary')}
+                style={{ alignSelf: 'flex-end' }}
+                disabled={updatingStack}
+                onClick={() => applyStack(profile, piiIsolated, true)}
+              >
+                {updatingStack ? 'Applying…' : 'Apply stack'}
+              </button>
+            </div>
+
+            {visibleUrls.length > 0 && (
+              <div className={styles.tableWrap}>
+                <table className={styles.table} aria-label="Companion stack endpoints">
+                  <tbody>
+                    {visibleUrls.map((entry) => (
+                      <tr key={entry.key}>
+                        <td className={styles.muted}>{entry.label}</td>
+                        <td>
+                          <code className={styles.monoWrap}>{urls?.[entry.key]}</code>
+                        </td>
+                        <td className={styles.right}>
+                          <span className={styles.copyGroup}>
+                            <CopyButton text={urls?.[entry.key] ?? ''} />
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+
+          <div className={styles.split}>
+            <Card title="Impersonate an auth user" description="Mint a JWT for anon, a real auth.users row or service_role.">
+              <JwtMinter branchId={branchId} demoMode={demoMode} />
+            </Card>
+            <div className={styles.stack}>
+              <Card
+                title="Mailpit inbox"
+                description="Auth email is captured, never sent."
+                actions={mailSource && <SourceBadge source={mailSource} />}
+              >
+                <ErrorNotice error={mailError} />
+                {!mailError && <MailInbox messages={mail} />}
+              </Card>
+              <Card
+                title="Safe sinks"
+                description="pg_net and webhooks are captured on branches."
+                actions={
+                  <div className={styles.row}>
+                    {source && <SourceBadge source={source} />}
+                    <button type="button" className={btn(undefined, 'small')} onClick={onApplySinks} disabled={updatingStack}>
+                      Apply sinks
+                    </button>
+                  </div>
+                }
+              >
+                <ErrorNotice error={error} />
+                {state ? <SinkBadges state={state} source={source} /> : !error && <div className={styles.notice}>Sink status unavailable.</div>}
+              </Card>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   )
 }
+
+export const Governance = Supabase
