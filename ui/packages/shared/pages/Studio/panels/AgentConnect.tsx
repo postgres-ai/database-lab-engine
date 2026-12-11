@@ -9,7 +9,7 @@ import {
   worktreeCommands,
 } from '@postgres.ai/shared/v5/lib/mcp'
 
-import { Card, CodeBlock, CopyButton, Pill, Segmented, SourceBadge } from '../components'
+import { Card, CodeBlock, CopyButton, Pill, Segmented } from '../components'
 import { useStudio } from '../context'
 import styles from '../styles.module.scss'
 
@@ -26,22 +26,20 @@ const SURFACES: { value: McpSurface; label: string }[] = [
 ]
 
 export const AgentConnect = () => {
-  const { status, clones, apiUrl } = useStudio()
+  const { clones, apiUrl, embedded, project } = useStudio()
   const [client, setClient] = useState<McpClient>('claude')
   const [surface, setSurface] = useState<McpSurface>('all')
   const [wtBranch, setWtBranch] = useState('feat/my-task')
   const [wtCloneId, setWtCloneId] = useState('wt-feat-my-task')
 
-  const snippet = mcpSnippet(client, { apiUrl, surface })
-  const capabilities = status?.data?.capabilities ?? []
+  const snippet = mcpSnippet(client, { apiUrl, surface, embedded, project })
 
   return (
     <div className={styles.split}>
       <div className={styles.stack}>
         <Card
-          eyebrow="Agent Connect · MCP"
-          title="Connect an agent over MCP"
-          description="Paste into your agent config. The token stays a placeholder: keep secrets in your shell or secret store."
+          title="MCP setup"
+          description="Paste into your editor or agent config. Keep tokens in your shell or secret store."
           actions={<Segmented label="MCP surface" value={surface} options={SURFACES} onChange={setSurface} />}
         >
           <div className={styles.row}>
@@ -51,9 +49,8 @@ export const AgentConnect = () => {
         </Card>
 
         <Card
-          eyebrow="Git Worktree Binding"
-          title="Bind a git worktree to an isolated clone"
-          description="Give every parallel coding agent its own git worktree and thin Postgres clone."
+          title="Git worktree binding"
+          description="Pair a git worktree with an isolated thin Postgres clone."
         >
           <div className={styles.row}>
             <label className={styles.label} style={{ flex: 1 }}>
@@ -77,89 +74,84 @@ export const AgentConnect = () => {
               />
             </label>
           </div>
-          <table className={styles.table}>
-            <tbody>
-              {worktreeCommands(wtBranch || 'feat/my-task', wtCloneId || 'wt-feat-my-task').map((c) => (
-                <tr key={c.label}>
-                  <td className={styles.muted}>{c.label}</td>
-                  <td>
-                    <code className={styles.num}>{c.command}</code>
-                  </td>
-                  <td className={styles.right}>
-                    <span className={styles.copyGroup}>
-                      <CopyButton text={c.command} />
-                    </span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </Card>
-
-        <Card title="Capabilities" actions={status && <SourceBadge source={status.source} />}>
-          <div className={styles.row} aria-label="capabilities">
-            {capabilities.map((c) => (
-              <Pill key={c.key} tone={c.enabled ? 'ok' : 'neutral'} title={c.detail}>
-                {c.label}
-                <span className={styles.muted}>{c.enabled ? 'on' : 'off'}</span>
-              </Pill>
-            ))}
+          <div className={styles.tableWrap}>
+            <table className={styles.table}>
+              <tbody>
+                {worktreeCommands(wtBranch || 'feat/my-task', wtCloneId || 'wt-feat-my-task', { embedded, project }).map((c) => (
+                  <tr key={c.label}>
+                    <td className={styles.muted}>{c.label}</td>
+                    <td>
+                      <code className={styles.monoWrap}>{c.command}</code>
+                    </td>
+                    <td className={styles.right}>
+                      <span className={styles.copyGroup}>
+                        <CopyButton text={c.command} />
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </Card>
       </div>
 
       <div className={styles.stack}>
-        <Card title="Quick commands" description="npx -y postgresai@latest runs with zero install step.">
-          <table className={styles.table}>
-            <tbody>
-              {quickCommands({ apiUrl, surface }).map((c) => (
-                <tr key={c.label}>
-                  <td className={styles.muted}>{c.label}</td>
-                  <td>
-                    <code className={styles.num}>{c.command}</code>
-                  </td>
-                  <td className={styles.right}>
-                    <span className={styles.copyGroup}>
-                      <CopyButton text={c.command} />
-                    </span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </Card>
-
-        <Card title="Active clone DSNs" description="Stable across reset and rewind. Agents can keep them in .env.local.">
-          {clones.length === 0 && (
-            <div className={styles.notice}>No clones yet. Create one from Branches & Clones or via pgai CLI.</div>
-          )}
-          {clones.length > 0 && (
+        <Card title="CLI quickstart" description="Run via npx with zero local install.">
+          <div className={styles.tableWrap}>
             <table className={styles.table}>
               <tbody>
-                {clones.map((c) => {
-                  const dsn = stableDsn(c)
-                  return (
-                    <tr key={c.id}>
-                      <td>
-                        <strong>{c.id}</strong>
-                        <div className={styles.muted}>{c.branch ?? '—'}</div>
-                      </td>
-                      <td>
-                        <code className={styles.num}>{dsn}</code>
-                      </td>
-                      <td className={styles.right}>
-                        <div className={styles.row} style={{ justifyContent: 'flex-end' }}>
-                          <Pill tone={c.status.code === 'OK' ? 'ok' : 'warn'}>{c.status.code}</Pill>
-                          <span className={styles.copyGroup}>
-                            <CopyButton text={dsn} label="Copy DSN" />
-                          </span>
-                        </div>
-                      </td>
-                    </tr>
-                  )
-                })}
+                {quickCommands({ apiUrl, surface, embedded, project }).map((c) => (
+                  <tr key={c.label}>
+                    <td className={styles.muted}>{c.label}</td>
+                    <td>
+                      <code className={styles.monoWrap}>{c.command}</code>
+                    </td>
+                    <td className={styles.right}>
+                      <span className={styles.copyGroup}>
+                        <CopyButton text={c.command} />
+                      </span>
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
+          </div>
+        </Card>
+
+        <Card title="Active clone DSNs" description="Stable across reset and rewind.">
+          {clones.length === 0 && (
+            <div className={styles.notice}>No active clones yet. Create one in Branches & Clones or via npx pgai.</div>
+          )}
+          {clones.length > 0 && (
+            <div className={styles.tableWrap}>
+              <table className={styles.table}>
+                <tbody>
+                  {clones.map((c) => {
+                    const dsn = stableDsn(c)
+                    return (
+                      <tr key={c.id}>
+                        <td>
+                          <strong>{c.id}</strong>
+                          <div className={styles.muted}>{c.branch ?? '—'}</div>
+                        </td>
+                        <td>
+                          <code className={styles.monoWrap}>{dsn}</code>
+                        </td>
+                        <td className={styles.right}>
+                          <div className={styles.row} style={{ justifyContent: 'flex-end' }}>
+                            <Pill tone={c.status.code === 'OK' ? 'ok' : 'warn'}>{c.status.code}</Pill>
+                            <span className={styles.copyGroup}>
+                              <CopyButton text={dsn} label="Copy DSN" />
+                            </span>
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
         </Card>
       </div>

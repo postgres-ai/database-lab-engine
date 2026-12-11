@@ -14,9 +14,13 @@ import { icons } from '@postgres.ai/shared/styles/icons'
 import { Link } from '@postgres.ai/shared/components/Link2'
 import { TextField } from '@postgres.ai/shared/components/TextField'
 import { Tooltip } from '@postgres.ai/shared/components/Tooltip'
-import { useStores } from '@postgres.ai/shared/pages/Instance/context'
+import { useHost, useStores } from '@postgres.ai/shared/pages/Instance/context'
 
-import { getCliInitCommand, getSshPortForwardingCommand } from './utils'
+import {
+  getCliInitCommand,
+  getCliStatusCommand,
+  getSshPortForwardingCommand,
+} from './utils'
 
 const useStyles = makeStyles(
   {
@@ -62,13 +66,14 @@ const useStyles = makeStyles(
 export const Content = observer(() => {
   const classes = useStyles()
   const stores = useStores()
+  const host = useHost()
 
   const { instance } = stores.main
   if (!instance) return null
 
-  const cliInitCommand = getCliInitCommand(instance)
+  const cliInitCommand = getCliInitCommand(instance, host.isPlatform)
   const sshPortForwardingCommand = getSshPortForwardingCommand(instance)
-  const dblabStatusCommand = 'dblab instance status'
+  const dblabStatusCommand = getCliStatusCommand(instance, host.isPlatform)
 
   return (
     <div className={classes.root}>

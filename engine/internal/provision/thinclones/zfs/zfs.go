@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	stderrors "errors"
 	"fmt"
+	"os"
 	"path"
 	"slices"
 	"sort"
@@ -353,8 +354,23 @@ func (m *Manager) isAboveReceivePending(snapshotID string) (bool, error) {
 // EnsureDataOwnership makes dataDir and its contents owned by the engine OS user, walking the tree
 // only when it is not already owned by that user. Running it once while preparing a snapshot lets
 // every clone created from that snapshot inherit correct ownership and skip the recursive walk.
+//
+// It skips ownership changes when the engine runs as root (which would clobber non-root postgres
+// ownership on PGDATA) or when dataDir belongs to a live PostgreSQL instance (postmaster.pid present),
+// such as a continuous-CDC target.
 func (m *Manager) EnsureDataOwnership(dataDir string) error {
-	cmd := shellCommand(ensureOwnershipCommand(dataDir, m.Config().OSUsername))
+	osUsername := m.Config().OSUsername
+	if osUsername == "" || osUsername == "root" {
+		log.Dbg("Skip ensuring data ownership for root/empty OS user:", dataDir)
+		return nil
+	}
+
+	if _, err := os.Stat(path.Join(dataDir, "postmaster.pid")); err == nil {
+		log.Dbg("Skip ensuring data ownership for live PostgreSQL data directory:", dataDir)
+		return nil
+	}
+
+	cmd := shellCommand(ensureOwnershipCommand(dataDir, osUsername))
 
 	log.Dbg(cmd)
 

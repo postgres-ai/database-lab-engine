@@ -43,7 +43,8 @@ const (
 	// LogicalSnapshotType declares a job type for preparing a logical initial snapshot.
 	LogicalSnapshotType = "logicalSnapshot"
 
-	patchContainerPrefix = "dblab_patch_"
+	patchContainerPrefix        = "dblab_patch_"
+	maxSnapshotCollisionRetries = 60
 )
 
 // LogicalInitial describes a job for preparing a logical initial snapshot.
@@ -185,14 +186,8 @@ func (s *LogicalInitial) Run(ctx context.Context) error {
 		return errors.Wrap(err, "failed to ensure data ownership")
 	}
 
-	createdSnapshotID, err := s.cloneManager.CreateSnapshot("", dataStateAt)
+	createdSnapshotID, resolvedDSA, err := s.createSnapshotWithMonotonicFallback(dataStateAt)
 	if err != nil {
-		var existsError *thinclones.SnapshotExistsError
-		if errors.As(err, &existsError) {
-			log.Msg("Skip snapshotting: ", existsError.Error())
-			return err
-		}
-
 		return errors.Wrap(err, "failed to create a snapshot")
 	}
 
@@ -202,7 +197,7 @@ func (s *LogicalInitial) Run(ctx context.Context) error {
 		s.createdMu.Unlock()
 	}
 
-	if err := s.markDatabaseData(dataStateAt); err != nil {
+	if err := s.markDatabaseData(resolvedDSA, resolvedDSA != dataStateAt); err != nil {
 		return errors.Wrap(err, "failed to mark logical data")
 	}
 
@@ -211,9 +206,69 @@ func (s *LogicalInitial) Run(ctx context.Context) error {
 	return nil
 }
 
-func (s *LogicalInitial) markDatabaseData(dataStateAt string) error {
-	if dataStateAt != "" {
+func (s *LogicalInitial) createSnapshotWithMonotonicFallback(dataStateAt string) (string, string, error) {
+	createdSnapshotID, err := s.cloneManager.CreateSnapshot("", dataStateAt)
+	if err == nil {
+		return createdSnapshotID, dataStateAt, nil
+	}
+
+	var existsError *thinclones.SnapshotExistsError
+	if !errors.As(err, &existsError) {
+		return "", "", err
+	}
+
+	// On continuous-CDC pools, logicalDump does not rewrite .dblab/dbmarker between manual
+	// snapshots, so the marker's dataStateAt collides with the previous snapshot. Fall back
+	// to a fresh monotonic UTC timestamp and persist it to .dblab/dbmarker after creation.
+	log.Msg("Snapshot already exists for dataStateAt, retrying with fresh monotonic timestamp:", existsError.Error())
+
+	candidate := nextMonotonicDataStateAt(dataStateAt, time.Now().UTC())
+
+	for attempt := 0; attempt < maxSnapshotCollisionRetries; attempt++ {
+		freshDSA := candidate.Format(util.DataStateAtFormat)
+
+		createdSnapshotID, err = s.cloneManager.CreateSnapshot("", freshDSA)
+		if err == nil {
+			return createdSnapshotID, freshDSA, nil
+		}
+
+		if !errors.As(err, &existsError) {
+			return "", "", err
+		}
+
+		candidate = candidate.Add(time.Second)
+	}
+
+	return "", "", err
+}
+
+func nextMonotonicDataStateAt(previous string, now time.Time) time.Time {
+	candidate := now.UTC().Truncate(time.Second)
+
+	if prev, err := util.ParseCustomTime(previous); err == nil && !candidate.After(prev) {
+		candidate = prev.Add(time.Second)
+	}
+
+	return candidate
+}
+
+func (s *LogicalInitial) markDatabaseData(dataStateAt string, forceUpdate bool) error {
+	if s.dbMarker == nil {
 		return nil
+	}
+
+	if !forceUpdate && dataStateAt != "" {
+		return nil
+	}
+
+	targetDSA := dataStateAt
+	if targetDSA == "" {
+		targetDSA = time.Now().UTC().Format(util.DataStateAtFormat)
+	}
+
+	dataType := dbmarker.LogicalDataType
+	if existing, err := s.dbMarker.GetConfig(); err == nil && existing != nil && existing.DataType != "" {
+		dataType = existing.DataType
 	}
 
 	if err := s.dbMarker.CreateConfig(); err != nil {
@@ -221,8 +276,8 @@ func (s *LogicalInitial) markDatabaseData(dataStateAt string) error {
 	}
 
 	return s.dbMarker.SaveConfig(&dbmarker.Config{
-		DataType:    dbmarker.LogicalDataType,
-		DataStateAt: time.Now().Format(util.DataStateAtFormat),
+		DataType:    dataType,
+		DataStateAt: targetDSA,
 	})
 }
 

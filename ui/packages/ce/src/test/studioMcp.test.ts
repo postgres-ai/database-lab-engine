@@ -50,9 +50,9 @@ describe('mcp snippets', () => {
   it('offers copy-ready v5 npx -y postgresai@latest dblab commands', () => {
     const commands = quickCommands(input).map((c) => c.command)
     expect(commands.some((c) => c.includes('DBLAB_ENGINE_URL=') && c.includes('npx -y postgresai@latest mcp start --surface dblab'))).toBe(true)
-    expect(commands).toContain('npx -y postgresai@latest dblab probe')
-    expect(commands).toContain('npx -y postgresai@latest dblab checkpoint create <clone-id> --name before-migration')
-    expect(commands.some((c) => c.startsWith('npx -y postgresai@latest dblab verify'))).toBe(true)
+    expect(commands).toContain('npx -y postgresai@latest dblab probe "$PGAI_DB_URL" --engine-url "https://dblab.example.com/api"')
+    expect(commands).toContain('npx -y postgresai@latest dblab checkpoint create "<clone-id>" --name before-migration --engine-url "https://dblab.example.com/api"')
+    expect(commands).toContain('npx -y postgresai@latest dblab verify "<clone-id>" --file migration.sql --engine-url "https://dblab.example.com/api"')
   })
 
   it.each([

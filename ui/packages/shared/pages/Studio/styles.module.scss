@@ -1,4 +1,4 @@
-// DBLab 5 Agent Studio design tokens.
+// DBLab 5 UI design tokens.
 // Scoped to .root so standalone CE and embedded Platform Console stay cleanly isolated.
 // Strictly uses uniform 4-sided 1px neutral borders, subtle surface layering, and hairline dividers.
 
@@ -88,19 +88,14 @@
 .topBar {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
-  padding: 14px 24px;
+  padding: 12px 24px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
   position: sticky;
   top: 0;
   z-index: 4;
-}
-
-.embedded .topBar {
-  position: static;
-  padding: 12px 18px;
 }
 
 .brand {
@@ -113,22 +108,23 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
   border: 1px solid var(--border-strong);
   background: var(--surface-2);
   color: var(--accent);
   font-family: var(--font-mono);
   font-weight: 700;
-  font-size: 12px;
+  font-size: 11px;
   letter-spacing: -0.02em;
   flex-shrink: 0;
 }
 
 .brandText {
   display: flex;
-  flex-direction: column;
+  align-items: baseline;
+  gap: 8px;
 
   h1 {
     margin: 0;
@@ -137,38 +133,53 @@
     letter-spacing: -0.015em;
     line-height: 1.25;
   }
-
-  span {
-    color: var(--text-muted);
-    font-size: 12px;
-    line-height: 1.3;
-  }
 }
 
 .spacer {
   flex: 1;
 }
 
-.tabs {
+.tabsBar {
   display: flex;
   align-items: center;
-  gap: 2px;
+  justify-content: space-between;
+  gap: 12px;
   padding: 0 24px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
-  overflow-x: auto;
-  scrollbar-width: thin;
+  min-width: 0;
 }
 
-.embedded .tabs {
+.embedded .tabsBar {
   padding: 0 18px;
+}
+
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+.tabsActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 6px 0;
 }
 
 .tab {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 10px 11px;
+  gap: 6px;
+  padding: 11px 10px;
   color: var(--text-muted);
   text-decoration: none;
   font: inherit;
@@ -179,6 +190,7 @@
   border-bottom: 2px solid transparent;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: color 0.12s ease, border-color 0.12s ease;
 
   &:hover {
@@ -663,10 +675,18 @@
   }
 }
 
+.tableWrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  min-width: 0;
+}
+
 .table {
   width: 100%;
   border-collapse: collapse;
   font-size: 13px;
+  table-layout: auto;
 
   th {
     text-align: left;
@@ -675,19 +695,86 @@
     letter-spacing: 0.04em;
     text-transform: uppercase;
     color: var(--text-faint);
-    padding: 6px 8px;
+    padding: 7px 8px;
     border-bottom: 1px solid var(--border);
+    white-space: nowrap;
   }
 
   td {
-    padding: 8px;
+    padding: 9px 8px;
     border-bottom: 1px solid var(--border);
     vertical-align: middle;
+    min-width: 0;
   }
 
   tr:last-child td {
     border-bottom: 0;
   }
+}
+
+.tableFixed {
+  table-layout: fixed;
+}
+
+.monoWrap {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.monoEllipsis {
+  display: block;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.sectionBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.disclosure {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+
+  summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 18px;
+    cursor: pointer;
+    list-style: none;
+    font-weight: 600;
+    font-size: 13.5px;
+    color: var(--text);
+
+    &::-webkit-details-marker {
+      display: none;
+    }
+  }
+}
+
+.disclosureBody {
+  padding: 0 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
 }
 
 .listItem {

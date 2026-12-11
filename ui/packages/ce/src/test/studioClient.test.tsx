@@ -231,15 +231,16 @@ describe('v5 client', () => {
 describe('Studio shell', () => {
   it('maps number keys to panels', () => {
     expect(shortcutTarget('0')).toBe('/studio')
-    expect(shortcutTarget('3')).toBe('/studio/plan')
-    expect(shortcutTarget('6')).toBe('/studio/branches')
-    expect(shortcutTarget('7')).toBe('/studio/cdc')
-    expect(shortcutTarget('8')).toBe('/studio/pull')
-    expect(shortcutTarget('9')).toBeNull()
+    expect(shortcutTarget('1')).toBe('/studio/connect')
+    expect(shortcutTarget('2')).toBe('/studio/branches')
+    expect(shortcutTarget('3')).toBe('/studio/sql')
+    expect(shortcutTarget('4')).toBe('/studio/cdc')
+    expect(shortcutTarget('5')).toBe('/studio/sync')
+    expect(shortcutTarget('6')).toBeNull()
     expect(shortcutTarget('x')).toBeNull()
   })
 
-  it('renders the command center on demo data when endpoint is 501 and navigates with the keyboard', async () => {
+  it('renders the overview on demo data when endpoint is 501 and navigates with the keyboard', async () => {
     request.mockResolvedValue(json(501, {}))
     render(
       <MemoryRouter initialEntries={['/studio']}>
@@ -247,9 +248,12 @@ describe('Studio shell', () => {
       </MemoryRouter>,
     )
     await waitFor(() => expect(screen.getAllByText('demo data').length).toBeGreaterThan(0))
-    expect(screen.getByRole('heading', { name: 'Command Center' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Database Lab' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Active clones' })).toBeInTheDocument()
 
-    fireEvent.keyDown(window, { key: '4' })
+    fireEvent.keyDown(window, { key: '3' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Verify & Diff' })).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'Verify & Diff' }))
     await waitFor(() => expect(screen.getByRole('heading', { name: 'Verify a migration' })).toBeInTheDocument())
 
     fireEvent.keyDown(window, { key: 't' })
@@ -257,7 +261,7 @@ describe('Studio shell', () => {
     expect(window.localStorage.getItem('studioTheme')).toBe(theme)
   })
 
-  it('surfaces real error on verify 404 and only runs static demo after clicking Try Demo Mode', async () => {
+  it('surfaces real error on verify 404 without showing Try Demo Mode in production UI', async () => {
     request.mockImplementation(async (path: string) => {
       if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, cloning: { clones: [clone] } })
       if (path === '/api/v5/capabilities') return json(200, { zfs: true })
@@ -273,12 +277,6 @@ describe('Studio shell', () => {
 
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('404'))
     expect(screen.queryByTestId('verdict-banner')).toBeNull()
-
-    fireEvent.click(screen.getAllByRole('button', { name: 'Try Demo Mode' })[0])
-    await waitFor(() => expect(screen.getByText('demo mode')).toBeInTheDocument())
-
-    fireEvent.click(screen.getByRole('button', { name: 'Run verify' }))
-    await waitFor(() => expect(screen.getByTestId('verdict-banner')).toHaveTextContent('FAIL'))
-    expect(screen.getByText(/Static analysis only/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Try Demo Mode' })).toBeNull()
   })
 })

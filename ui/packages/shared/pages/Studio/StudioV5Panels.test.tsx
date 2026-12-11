@@ -456,7 +456,74 @@ describe('Shared DBLab 5 Agent Studio (embedded + new v5 panels)', () => {
     ])
   })
 
-  it('clears stale demo governance policy when demoMode toggles off and live endpoint errors', async () => {
+  it('does not render Supabase controls when supabase capability is disabled and hides outer header in embedded mode', async () => {
+    const noSupabaseTransport: V5ApiTransport = {
+      request: vi.fn(async (_method: V5HttpMethod, path: string) => {
+        if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, pools: [{ name: 'pool' }], cloning: { clones: [clone] } })
+        if (path === '/api/v5/capabilities') return json(200, { zfs: true, joe: true, governance: true, supabase: false })
+        if (path === '/governance/policy') {
+          return json(200, {
+            maxClonesPerUser: 5,
+            maxClonesPerAgent: 10,
+            defaultIdleTTLMinutes: 60,
+            requireMaskedForAgents: true,
+            requireMaskedForPull: true,
+            require_network_isolation_for_pii: true,
+            allowedMaskingShas: [],
+          })
+        }
+        return json(404, {})
+      }),
+    }
+
+    render(
+      <MemoryRouter>
+        <Studio transport={noSupabaseTransport} embedded initialPanel="supabase" />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByTestId('governance-policy-form')).toBeInTheDocument())
+    expect(screen.queryByText(/Agent Studio/i)).toBeNull()
+    expect(screen.queryByText(/Command Center/i)).toBeNull()
+    expect(screen.queryByText(/Try Demo Mode/i)).toBeNull()
+    expect(screen.queryByText(/Supabase/i)).toBeNull()
+    expect(screen.queryByRole('region', { name: 'Real-data branch profile' })).toBeNull()
+  })
+
+  it('renders Cloud snippets when embedded with a project and CE snippets otherwise', async () => {
+    const transport: V5ApiTransport = {
+      request: vi.fn(async (_method: V5HttpMethod, path: string) => {
+        if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, cloning: { clones: [] } })
+        if (path === '/api/v5/capabilities') return json(200, { zfs: true })
+        return json(404, {})
+      }),
+    }
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <Studio transport={transport} embedded project="acme-prod" initialPanel="connect" />
+      </MemoryRouter>,
+    )
+
+    // Claude is the default MCP client; the quick commands and worktree tables carry --project.
+    await waitFor(() => expect(screen.getAllByText(/PGAI_API_KEY/).length).toBeGreaterThan(0))
+    expect(screen.getAllByText(/--project "acme-prod"/).length).toBeGreaterThan(0)
+    expect(screen.queryAllByText(/DBLAB_ENGINE_URL/).length).toBe(0)
+    expect(screen.queryAllByText(/DBLAB_TOKEN/).length).toBe(0)
+    unmount()
+
+    render(
+      <MemoryRouter initialEntries={['/studio/connect']}>
+        <Studio transport={transport} initialPanel="connect" />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getAllByText(/DBLAB_ENGINE_URL/).length).toBeGreaterThan(0))
+    expect(screen.queryAllByText(/PGAI_API_KEY/).length).toBe(0)
+    expect(screen.queryAllByText(/auth login/).length).toBe(0)
+  })
+
+  it('does not render governance policy form when live endpoint returns 401', async () => {
     const failingTransport: V5ApiTransport = {
       request: vi.fn(async (_method: V5HttpMethod, path: string) => {
         if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, pools: [{ name: 'pool' }], cloning: { clones: [clone] } })
@@ -471,15 +538,7 @@ describe('Shared DBLab 5 Agent Studio (embedded + new v5 panels)', () => {
       </MemoryRouter>,
     )
 
-    // Initially live fails so governance policy form must not render.
-    await waitFor(() => expect(screen.queryByTestId('governance-policy-form')).toBeNull())
-
-    // Toggle demo mode on -> demo policy loads and renders form.
-    fireEvent.click(screen.getAllByRole('button', { name: 'Try Demo Mode' })[0])
-    await waitFor(() => expect(screen.getByTestId('governance-policy-form')).toBeInTheDocument())
-
-    // Toggle demo mode back off -> stale demo policy must clear so it cannot be PUT to live engine.
-    fireEvent.click(screen.getByRole('button', { name: 'Exit Demo Mode' }))
-    await waitFor(() => expect(screen.queryByTestId('governance-policy-form')).toBeNull())
+    await waitFor(() => expect(screen.getAllByRole('alert').length).toBeGreaterThan(0))
+    expect(screen.queryByTestId('governance-policy-form')).toBeNull()
   })
 })

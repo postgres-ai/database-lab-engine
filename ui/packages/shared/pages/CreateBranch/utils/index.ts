@@ -2,17 +2,17 @@ export const getCliCreateBranchCommand = (
   branchName: string,
   parentBranchName: string,
 ) => {
-  const branchArg = branchName || `<BRANCH_NAME>`;
+  const branchArg = branchName || `"<BRANCH_NAME>"`;
   const parentBranchArg =
     parentBranchName && parentBranchName !== `main`
-      ? `--parent-branch ${parentBranchName}`
+      ? `--base-branch ${parentBranchName}`
       : ``;
 
-  return `dblab branch ${branchArg} ${parentBranchArg}`.trim();
+  return `npx pgai dblab branch create ${branchArg} ${parentBranchArg} --project "<PROJECT>"`.trim();
 };
 
 
 
 export const getCliBranchListCommand = () => {
-  return `dblab branch`
+  return `npx pgai dblab branch list --project "<PROJECT>"`
 }

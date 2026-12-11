@@ -18,6 +18,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval"
 	retrievalCfg "gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/config"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval/dbmarker"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
 	dblabCfg "gitlab.com/postgres-ai/database-lab/v3/pkg/config"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
@@ -247,4 +248,68 @@ func TestCreateSnapshotStampsOnlyTheSnapshotItsJobCreated(t *testing.T) {
 		_, stamped := stamper.Get(governance.KindSnapshot, id)
 		assert.False(t, stamped, "pre-existing snapshot %s must not be stamped", id)
 	}
+}
+
+func TestCreateSnapshotRepeatedCallsDoNotCollide(t *testing.T) {
+	env := newGitLabCompatEnv(t)
+	require.NoError(t, os.WriteFile(filepath.Join(env.mountDir, compatPoolName, "data", "PG_VERSION"), []byte("16\n"), 0o600))
+
+	standardDir, err := filepath.Abs("../../configs/standard")
+	require.NoError(t, err)
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Symlink(standardDir, "standard"))
+
+	r, err := retrieval.New(&dblabCfg.Config{
+		Global: env.server.globalCfg,
+		Retrieval: retrievalCfg.Config{
+			Jobs:     []string{"logicalSnapshot"},
+			JobsSpec: map[string]retrievalCfg.JobSpec{"logicalSnapshot": {Name: "logicalSnapshot"}},
+		},
+	}, env.server.engProps, nil, env.server.pm, env.server.tm, nil)
+	require.NoError(t, err)
+	env.server.Retrieval = r
+
+	code1, _, body1 := env.rawRequest(t, http.MethodPost, "/snapshot", compatSharedToken, nil)
+	require.Equal(t, http.StatusOK, code1, string(body1))
+
+	var snap1 models.Snapshot
+	require.NoError(t, json.Unmarshal(body1, &snap1))
+	require.NotEmpty(t, snap1.ID)
+
+	code2, _, body2 := env.rawRequest(t, http.MethodPost, "/snapshot", compatSharedToken, nil)
+	require.Equal(t, http.StatusOK, code2, string(body2))
+
+	var snap2 models.Snapshot
+	require.NoError(t, json.Unmarshal(body2, &snap2))
+	require.NotEmpty(t, snap2.ID)
+	assert.NotEqual(t, snap1.ID, snap2.ID)
+
+	// The second POST collided on the marker's dataStateAt and fell back to a fresh
+	// timestamp, so the pool DBMarker must now hold the fallback dataStateAt of the
+	// snapshot this job created.
+	marker := dbmarker.NewMarker(filepath.Join(env.mountDir, compatPoolName, "data"))
+	cfg, err := marker.GetConfig()
+	require.NoError(t, err)
+
+	dsa2, ok := strings.CutPrefix(snap2.ID, compatPoolName+"@snapshot_")
+	require.True(t, ok, "unexpected snapshot ID %q", snap2.ID)
+	assert.Equal(t, dsa2, cfg.DataStateAt)
+	assert.Greater(t, cfg.DataStateAt, "20261125010000")
+
+	// A third POST derives from the updated marker and stays monotonic.
+	code3, _, body3 := env.rawRequest(t, http.MethodPost, "/snapshot", compatSharedToken, nil)
+	require.Equal(t, http.StatusOK, code3, string(body3))
+
+	var snap3 models.Snapshot
+	require.NoError(t, json.Unmarshal(body3, &snap3))
+	require.NotEmpty(t, snap3.ID)
+	assert.NotEqual(t, snap2.ID, snap3.ID)
+
+	cfg, err = marker.GetConfig()
+	require.NoError(t, err)
+
+	dsa3, ok := strings.CutPrefix(snap3.ID, compatPoolName+"@snapshot_")
+	require.True(t, ok, "unexpected snapshot ID %q", snap3.ID)
+	assert.Equal(t, dsa3, cfg.DataStateAt)
+	assert.Greater(t, dsa3, dsa2)
 }

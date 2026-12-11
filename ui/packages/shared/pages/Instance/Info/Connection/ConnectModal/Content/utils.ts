@@ -7,8 +7,15 @@
 
 import { Instance } from '@postgres.ai/shared/types/api/entities/instance'
 
-export const getCliInitCommand = (instance: Instance) =>
-  `dblab init --url ${instance.url} --token TOKEN  --environment-id ${instance.projectName}`
+export const getCliInitCommand = (instance: Instance, isPlatform?: boolean) =>
+  isPlatform
+    ? 'npx pgai auth login'
+    : `npx pgai dblab status --engine-url ${instance.url}`
+
+export const getCliStatusCommand = (instance: Instance, isPlatform?: boolean) =>
+  isPlatform
+    ? `npx pgai dblab status --project ${instance.projectName || '<PROJECT>'}`
+    : `npx pgai dblab status --engine-url ${instance.url}`
 
 export const getSshPortForwardingCommand = (instance: Instance) => {
   if (instance.sshServerUrl) {

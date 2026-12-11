@@ -9,9 +9,10 @@ import { btn, Card, CopyButton, ErrorNotice, Pill, SourceBadge } from '../compon
 import { CloneSelect } from '../components/CloneSelect'
 import { useStudio } from '../context'
 import styles from '../styles.module.scss'
+import { Checkpoints } from './Checkpoints'
 
 export const BranchesClones = () => {
-  const { client, clones, clone, setCloneId, demoMode, setDemoMode, reload } = useStudio()
+  const { client, status, clones, clone, setCloneId, demoMode, reload } = useStudio()
 
   const [branches, setBranches] = useState<BranchMap>({})
   const [branchSource, setBranchSource] = useState<Source | null>(null)
@@ -161,212 +162,66 @@ export const BranchesClones = () => {
   }
 
   const branchEntries = Object.entries(branches)
-  const tryDemo = !demoMode ? () => setDemoMode(true) : undefined
+  const capabilities = status?.data?.capabilities ?? []
+  const hasPg18Cap =
+    capabilities.some((c) => (c.key === 'pg19' || c.key === 'subclones') && c.enabled) ||
+    subclones.length > 0
 
-  return (
-    <div className={styles.stack}>
-      <div className={styles.split}>
-        <Card
-          eyebrow="Branch Lineage"
-          title="Branches"
-          description="Copy-on-write database branches tracked by this DBLab engine."
-          actions={
-            <div className={styles.row}>
-              {branchSource && <SourceBadge source={branchSource} />}
-              <button type="button" className={btn(undefined, 'small')} onClick={loadBranches}>
-                Refresh
-              </button>
-            </div>
-          }
-        >
-          <ErrorNotice error={branchError} onTryDemo={tryDemo} />
-          {branchEntries.length === 0 && !branchError ? (
-            <div className={styles.notice}>No branches reported by the engine.</div>
-          ) : (
-            <table className={styles.table} aria-label="branches">
-              <thead>
-                <tr>
-                  <th>Branch</th>
-                  <th>Head snapshot</th>
-                  <th className={styles.right}>Clones</th>
-                </tr>
-              </thead>
-              <tbody>
-                {branchEntries.map(([name, headSnap]) => {
-                  const branchClones = clones.filter((c) => c.branch === name)
-                  return (
-                    <tr key={name}>
-                      <td>
-                        <strong>{name}</strong>
-                      </td>
-                      <td>
-                        <code className={styles.num}>{headSnap || '—'}</code>
-                      </td>
-                      <td className={cn(styles.right, styles.num)}>{branchClones.length}</td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          )}
-        </Card>
-
-        <Card
-          eyebrow="Active Clones"
-          title="Thin clones"
-          description="Instant DSN copy, protection toggles, provenance badges, and one-click reset."
-          actions={
-            <button type="button" className={btn(undefined, 'small')} onClick={reload}>
-              Refresh
-            </button>
-          }
-        >
-          <ErrorNotice error={cloneError} onTryDemo={tryDemo} />
-          {clones.length === 0 ? (
-            <div className={styles.notice}>No active clones. Create one via the CLI or Clones tab.</div>
-          ) : (
-            <table className={styles.table} aria-label="clones overview">
-              <thead>
-                <tr>
-                  <th>Clone</th>
-                  <th>Status & Provenance</th>
-                  <th className={styles.right}>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {clones.map((c) => {
-                  const dsn = stableDsn(c)
-                  const prov = provenanceMap[c.id]?.provenance
-                  const isProtected = Boolean(c.protected)
-                  return (
-                    <tr key={c.id}>
-                      <td>
-                        <div className={styles.row}>
-                          <button
-                            type="button"
-                            className={btn(undefined, 'small')}
-                            onClick={() => setCloneId(c.id)}
-                            aria-label={`Select clone ${c.id}`}
-                          >
-                            {c.id}
-                          </button>
-                          {c.branch && <Pill tone="neutral" plain>{c.branch}</Pill>}
-                          {isProtected && <Pill tone="info">protected</Pill>}
-                        </div>
-                        <div className={cn(styles.muted, styles.num)} style={{ marginTop: 4 }}>
-                          {dsn}
-                          {c.metadata?.cloneDiffSize ? ` · diff ${formatBytes(c.metadata.cloneDiffSize)}` : ''}
-                        </div>
-                      </td>
-                      <td>
-                        <div className={styles.row}>
-                          <Pill tone={c.status.code === 'OK' ? 'ok' : 'warn'}>{c.status.code}</Pill>
-                          {prov && (
-                            <Pill
-                              tone={prov.masked ? 'ok' : 'warn'}
-                              title={prov.maskingPolicySha ? `policy_sha: ${prov.maskingPolicySha}` : 'Unmasked or unstamped'}
-                            >
-                              {prov.masked ? 'masked' : 'unmasked'}
-                              {prov.maskingPolicySha ? ` · ${prov.maskingPolicySha.slice(0, 8)}` : ''}
-                            </Pill>
-                          )}
-                        </div>
-                      </td>
-                      <td className={styles.right}>
-                        <div className={styles.row} style={{ justifyContent: 'flex-end' }}>
-                          <span className={styles.copyGroup}>
-                            <CopyButton text={dsn} label="Copy DSN" />
-                          </span>
-                          <button
-                            type="button"
-                            className={btn(undefined, 'small')}
-                            disabled={cloneBusyId === c.id}
-                            onClick={() => onResetClone(c.id)}
-                          >
-                            Reset
-                          </button>
-                          <button
-                            type="button"
-                            className={btn(undefined, 'small')}
-                            disabled={cloneBusyId === c.id}
-                            onClick={() => onToggleProtection(c.id, isProtected)}
-                          >
-                            {isProtected ? 'Unprotect' : 'Protect'}
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          )}
-        </Card>
-      </div>
-
-      <Card
-        eyebrow="PG18 Subclones · file_copy_method = clone"
-        title="Logical database subclones"
-        description="Mint copy-on-write subclone databases inside a single Postgres 18+ clone for parallel tests and agent swarms."
-        actions={
-          <div className={styles.row}>
-            <CloneSelect inline label="Parent clone" />
-            {subSource && <SourceBadge source={subSource} />}
-          </div>
-        }
-      >
-        <form className={styles.row} onSubmit={onCreateSubclones}>
-          <label className={styles.label}>
-            Named subclone (optional)
-            <input
-              className={styles.input}
-              aria-label="Subclone name"
-              placeholder="e.g. test_worker_1"
-              value={subName}
-              onChange={(e) => setSubName(e.target.value)}
-              disabled={!clone || subBusy !== null}
-            />
-          </label>
-          <label className={styles.label}>
-            Or batch count
-            <input
-              className={styles.input}
-              style={{ width: 84 }}
-              type="number"
-              min={1}
-              max={64}
-              aria-label="Subclone count"
-              value={subCount}
-              onChange={(e) => setSubCount(e.target.value)}
-              disabled={!clone || Boolean(subName.trim()) || subBusy !== null}
-            />
-          </label>
-          <label className={styles.label}>
-            Template DB (optional)
-            <input
-              className={styles.input}
-              aria-label="Template database"
-              placeholder={clone?.db.dbName || 'postgres'}
-              value={subTemplate}
-              onChange={(e) => setSubTemplate(e.target.value)}
-              disabled={!clone || subBusy !== null}
-            />
-          </label>
-          <button
-            type="submit"
-            className={btn('primary')}
-            style={{ alignSelf: 'flex-end' }}
+  const subclonesContent = (
+    <>
+      <form className={styles.row} onSubmit={onCreateSubclones}>
+        <label className={styles.label}>
+          Named subclone (optional)
+          <input
+            className={styles.input}
+            aria-label="Subclone name"
+            placeholder="e.g. test_worker_1"
+            value={subName}
+            onChange={(e) => setSubName(e.target.value)}
             disabled={!clone || subBusy !== null}
-          >
-            {subBusy === 'create' ? 'Creating…' : 'Create subclones'}
-          </button>
-        </form>
+          />
+        </label>
+        <label className={styles.label}>
+          Batch count
+          <input
+            className={styles.input}
+            style={{ width: 84 }}
+            type="number"
+            min={1}
+            max={64}
+            aria-label="Subclone count"
+            value={subCount}
+            onChange={(e) => setSubCount(e.target.value)}
+            disabled={!clone || Boolean(subName.trim()) || subBusy !== null}
+          />
+        </label>
+        <label className={styles.label}>
+          Template DB (optional)
+          <input
+            className={styles.input}
+            aria-label="Template database"
+            placeholder={clone?.db.dbName || 'postgres'}
+            value={subTemplate}
+            onChange={(e) => setSubTemplate(e.target.value)}
+            disabled={!clone || subBusy !== null}
+          />
+        </label>
+        <button
+          type="submit"
+          className={btn('primary')}
+          style={{ alignSelf: 'flex-end' }}
+          disabled={!clone || subBusy !== null}
+        >
+          {subBusy === 'create' ? 'Creating…' : 'Create subclones'}
+        </button>
+      </form>
 
-        <ErrorNotice error={subError} onTryDemo={tryDemo} />
+      <ErrorNotice error={subError} />
 
-        {subclones.length === 0 && !subError ? (
-          <div className={styles.notice}>No subclones inside {clone?.id ?? 'the selected clone'} yet.</div>
-        ) : (
+      {subclones.length === 0 && !subError ? (
+        <div className={styles.notice}>No subclones inside {clone?.id ?? 'the selected clone'} yet.</div>
+      ) : (
+        <div className={styles.tableWrap}>
           <table className={styles.table} aria-label="subclones list">
             <thead>
               <tr>
@@ -386,7 +241,9 @@ export const BranchesClones = () => {
                   </td>
                   <td className={cn(styles.num, styles.muted)}>{sc.templateDb}</td>
                   <td>
-                    <code className={styles.num}>{sc.dsn}</code>
+                    <code className={styles.monoWrap} title={sc.dsn}>
+                      {sc.dsn}
+                    </code>
                   </td>
                   <td>
                     <Pill tone={sc.status === 'ready' ? 'ok' : 'neutral'}>{sc.status || 'ready'}</Pill>
@@ -421,8 +278,179 @@ export const BranchesClones = () => {
               ))}
             </tbody>
           </table>
-        )}
-      </Card>
+        </div>
+      )}
+    </>
+  )
+
+  return (
+    <div className={styles.stack}>
+      <div className={styles.split}>
+        <Card
+          title="Branches"
+          description="Copy-on-write database branches tracked by this engine."
+          actions={branchSource && <SourceBadge source={branchSource} />}
+        >
+          <ErrorNotice error={branchError} />
+          {branchEntries.length === 0 && !branchError ? (
+            <div className={styles.notice}>No branches reported by the engine.</div>
+          ) : (
+            <div className={styles.tableWrap}>
+              <table className={cn(styles.table, styles.tableFixed)} aria-label="branches">
+                <colgroup>
+                  <col style={{ width: '24%' }} />
+                  <col style={{ width: '60%' }} />
+                  <col style={{ width: '16%' }} />
+                </colgroup>
+                <thead>
+                  <tr>
+                    <th>Branch</th>
+                    <th>Head snapshot</th>
+                    <th className={styles.right}>Clones</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {branchEntries.map(([name, headSnap]) => {
+                    const branchClones = clones.filter((c) => c.branch === name)
+                    return (
+                      <tr key={name}>
+                        <td>
+                          <strong className={styles.monoWrap}>{name}</strong>
+                        </td>
+                        <td>
+                          <code className={styles.monoWrap} title={headSnap || undefined}>
+                            {headSnap || '—'}
+                          </code>
+                        </td>
+                        <td className={cn(styles.right, styles.num)}>{branchClones.length}</td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+
+        <Card
+          title="Thin clones"
+          description="Copy DSN, toggle protection, inspect provenance, or reset."
+        >
+          <ErrorNotice error={cloneError} />
+          {clones.length === 0 ? (
+            <div className={styles.notice}>No active clones. Create one via npx pgai or the Clones tab.</div>
+          ) : (
+            <div className={styles.tableWrap}>
+              <table className={styles.table} aria-label="clones overview">
+                <thead>
+                  <tr>
+                    <th>Clone</th>
+                    <th>Status</th>
+                    <th className={styles.right}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {clones.map((c) => {
+                    const dsn = stableDsn(c)
+                    const prov = provenanceMap[c.id]?.provenance
+                    const isProtected = Boolean(c.protected)
+                    return (
+                      <tr key={c.id}>
+                        <td>
+                          <div className={styles.row}>
+                            <button
+                              type="button"
+                              className={btn(c.id === clone?.id ? 'primary' : undefined, 'small')}
+                              onClick={() => setCloneId(c.id)}
+                              aria-label={`Select clone ${c.id}`}
+                            >
+                              {c.id}
+                            </button>
+                            {c.branch && <Pill tone="neutral" plain>{c.branch}</Pill>}
+                            {isProtected && <Pill tone="info">protected</Pill>}
+                          </div>
+                          <div className={cn(styles.muted, styles.monoWrap)} style={{ marginTop: 4 }} title={dsn}>
+                            {dsn}
+                            {c.metadata?.cloneDiffSize ? ` · diff ${formatBytes(c.metadata.cloneDiffSize)}` : ''}
+                          </div>
+                        </td>
+                        <td>
+                          <div className={styles.row}>
+                            <Pill tone={c.status.code === 'OK' ? 'ok' : 'warn'}>{c.status.code}</Pill>
+                            {prov && (
+                              <Pill
+                                tone={prov.masked ? 'ok' : 'warn'}
+                                title={prov.maskingPolicySha ? `policy_sha: ${prov.maskingPolicySha}` : 'Unmasked or unstamped'}
+                              >
+                                {prov.masked ? 'masked' : 'unmasked'}
+                                {prov.maskingPolicySha ? ` · ${prov.maskingPolicySha.slice(0, 8)}` : ''}
+                              </Pill>
+                            )}
+                          </div>
+                        </td>
+                        <td className={styles.right}>
+                          <div className={styles.row} style={{ justifyContent: 'flex-end' }}>
+                            <span className={styles.copyGroup}>
+                              <CopyButton text={dsn} label="Copy DSN" />
+                            </span>
+                            <button
+                              type="button"
+                              className={btn(undefined, 'small')}
+                              disabled={cloneBusyId === c.id}
+                              onClick={() => onResetClone(c.id)}
+                            >
+                              Reset
+                            </button>
+                            <button
+                              type="button"
+                              className={btn(undefined, 'small')}
+                              disabled={cloneBusyId === c.id}
+                              onClick={() => onToggleProtection(c.id, isProtected)}
+                            >
+                              {isProtected ? 'Unprotect' : 'Protect'}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+      </div>
+
+      <Checkpoints />
+
+      {hasPg18Cap ? (
+        <Card
+          title="PG18 logical subclones"
+          description="Copy-on-write subclone databases inside a Postgres 18+ clone."
+          actions={
+            <div className={styles.row}>
+              <CloneSelect inline label="Parent clone" />
+              {subSource && <SourceBadge source={subSource} />}
+            </div>
+          }
+        >
+          {subclonesContent}
+        </Card>
+      ) : (
+        <details className={styles.disclosure}>
+          <summary>
+            <span>PG18 logical subclones</span>
+            <span className={styles.muted}>Optional · Postgres 18+</span>
+          </summary>
+          <div className={styles.disclosureBody}>
+            <div className={styles.row}>
+              <CloneSelect inline label="Parent clone" />
+              {subSource && <SourceBadge source={subSource} />}
+            </div>
+            {subclonesContent}
+          </div>
+        </details>
+      )}
     </div>
   )
 }
