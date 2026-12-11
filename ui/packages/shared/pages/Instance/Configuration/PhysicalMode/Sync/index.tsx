@@ -27,7 +27,7 @@ export const Sync = ({ values, onChange, disabled }: Props) => {
         <TextField
           fullWidth
           label="Docker image"
-          placeholder="postgresai/extended-postgres:18-0.6.2"
+          placeholder="postgresai/extended-postgres:18-0.8.3"
           value={values.physicalDockerImage}
           disabled={disabled}
           onChange={(e) => onChange('physicalDockerImage', e.target.value)}
