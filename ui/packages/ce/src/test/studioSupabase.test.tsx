@@ -143,8 +143,12 @@ describe('mailpit and sinks', () => {
 })
 
 describe('Supabase panel honest badges and error handling', () => {
-  it('shows honest live stopped/empty state on 404 without inventing demo OTPs or claiming sinks blocked (H2)', async () => {
-    request.mockResolvedValue(json(404, {}))
+  it('hides companion stack controls when supabase capability is not enabled', async () => {
+    request.mockImplementation(async (path: string) => {
+      if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, cloning: { clones: [] } })
+      if (path === '/api/v5/capabilities') return json(200, { zfs: true, joe: true, supabase: false })
+      return json(404, {})
+    })
 
     render(
       <MemoryRouter initialEntries={['/studio/supabase']}>
@@ -152,7 +156,26 @@ describe('Supabase panel honest badges and error handling', () => {
       </MemoryRouter>,
     )
 
-    const mailCard = screen.getByRole('region', { name: 'Mailpit inbox' })
+    await waitFor(() => expect(screen.getByRole('region', { name: 'Quotas & PII guardrails' })).toBeInTheDocument())
+    expect(screen.queryByRole('region', { name: 'Mailpit inbox' })).toBeNull()
+    expect(screen.queryByRole('region', { name: 'Safe sinks' })).toBeNull()
+    expect(screen.queryByText(/Supabase/i)).toBeNull()
+  })
+
+  it('shows honest live stopped/empty state on 404 without inventing demo OTPs or claiming sinks blocked (H2)', async () => {
+    request.mockImplementation(async (path: string) => {
+      if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, cloning: { clones: [] } })
+      if (path === '/api/v5/capabilities') return json(200, { supabase: true })
+      return json(404, {})
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/studio/supabase']}>
+        <Studio />
+      </MemoryRouter>,
+    )
+
+    const mailCard = await screen.findByRole('region', { name: 'Mailpit inbox' })
     const sinksCard = screen.getByRole('region', { name: 'Safe sinks' })
 
     await waitFor(() => expect(within(mailCard).getByText('live')).toBeInTheDocument())
@@ -172,7 +195,7 @@ describe('Supabase panel honest badges and error handling', () => {
       </MemoryRouter>,
     )
 
-    const mailCard = screen.getByRole('region', { name: 'Mailpit inbox' })
+    const mailCard = await screen.findByRole('region', { name: 'Mailpit inbox' })
     const sinksCard = screen.getByRole('region', { name: 'Safe sinks' })
 
     await waitFor(() => expect(within(mailCard).getByText('demo data')).toBeInTheDocument())
@@ -182,7 +205,11 @@ describe('Supabase panel honest badges and error handling', () => {
   })
 
   it('surfaces real errors on Mailpit and Safe sinks when offline and never claims sinks are blocked', async () => {
-    request.mockResolvedValue(networkErr())
+    request.mockImplementation(async (path: string) => {
+      if (path === '/status') return json(200, { engine: { version: 'v5.0.0' }, cloning: { clones: [] } })
+      if (path === '/api/v5/capabilities') return json(200, { supabase: true })
+      return networkErr()
+    })
 
     render(
       <MemoryRouter initialEntries={['/studio/supabase']}>
@@ -190,7 +217,7 @@ describe('Supabase panel honest badges and error handling', () => {
       </MemoryRouter>,
     )
 
-    const mailCard = screen.getByRole('region', { name: 'Mailpit inbox' })
+    const mailCard = await screen.findByRole('region', { name: 'Mailpit inbox' })
     const sinksCard = screen.getByRole('region', { name: 'Safe sinks' })
 
     await waitFor(() => expect(within(mailCard).getByRole('alert')).toHaveTextContent('Network error'))

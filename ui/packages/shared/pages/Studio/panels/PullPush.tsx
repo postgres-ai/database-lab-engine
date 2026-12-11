@@ -185,49 +185,50 @@ const PullPushPanel = () => {
     <div className={styles.stack}>
       <div className={styles.split}>
         <Card
-          eyebrow="ZFS Remotes"
           title="Configured remotes"
           description="Cloud or peer DBLab engines for bidirectional ZFS send/receive."
           actions={remotesSource && <SourceBadge source={remotesSource} />}
         >
-          <ErrorNotice error={remotesError} onTryDemo={tryDemo} />
+          <ErrorNotice error={remotesError} />
           {remotes.length === 0 ? (
             <div className={styles.notice}>No ZFS remotes configured yet.</div>
           ) : (
-            <table className={styles.table} aria-label="pull remotes">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>URL</th>
-                  <th>Token env</th>
-                  <th className={styles.right}>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {remotes.map((rem) => (
-                  <tr key={rem.name}>
-                    <td>
-                      <strong>{rem.name}</strong>
-                    </td>
-                    <td>
-                      <code className={styles.num}>{rem.url}</code>
-                    </td>
-                    <td className={cn(styles.num, styles.muted)}>{rem.token_env || '—'}</td>
-                    <td className={styles.right}>
-                      <button
-                        type="button"
-                        className={btn('danger', 'small')}
-                        disabled={busy}
-                        onClick={() => onDeleteRemote(rem.name)}
-                        aria-label={`Remove remote ${rem.name}`}
-                      >
-                        Remove
-                      </button>
-                    </td>
+            <div className={styles.tableWrap}>
+              <table className={styles.table} aria-label="pull remotes">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>URL</th>
+                    <th>Token env</th>
+                    <th className={styles.right}>Action</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {remotes.map((rem) => (
+                    <tr key={rem.name}>
+                      <td>
+                        <strong>{rem.name}</strong>
+                      </td>
+                      <td>
+                        <code className={styles.monoWrap}>{rem.url}</code>
+                      </td>
+                      <td className={cn(styles.num, styles.muted)}>{rem.token_env || '—'}</td>
+                      <td className={styles.right}>
+                        <button
+                          type="button"
+                          className={btn('danger', 'small')}
+                          disabled={busy}
+                          onClick={() => onDeleteRemote(rem.name)}
+                          aria-label={`Remove remote ${rem.name}`}
+                        >
+                          Remove
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
 
           <hr className={styles.divider} />
@@ -309,41 +310,45 @@ const PullPushPanel = () => {
               </div>
 
               {(manifest.available_snapshots ?? []).length > 0 ? (
-                <table className={styles.table} aria-label="manifest snapshots">
-                  <thead>
-                    <tr>
-                      <th>Pick</th>
-                      <th>Snapshot</th>
-                      <th>GUID</th>
-                      <th className={styles.right}>Data state</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(manifest.available_snapshots ?? []).map((snap) => (
-                      <tr key={snap.guid}>
-                        <td>
-                          <input
-                            type="radio"
-                            name="pull-snapshot"
-                            checked={selectedSnapshot === snap.snapshot_name}
-                            onChange={() => setSelectedSnapshot(snap.snapshot_name)}
-                            aria-label={`Select snapshot ${snap.snapshot_name}`}
-                          />
-                        </td>
-                        <td>
-                          <code className={styles.num}>{snap.snapshot_name}</code>
-                        </td>
-                        <td className={cn(styles.num, styles.muted)}>{snap.guid.slice(0, 12)}…</td>
-                        <td className={cn(styles.num, styles.muted, styles.right)}>
-                          {snap.data_state_at ? relativeTime(snap.data_state_at) : '—'}
-                        </td>
+                <div className={styles.tableWrap}>
+                  <table className={styles.table} aria-label="manifest snapshots">
+                    <thead>
+                      <tr>
+                        <th>Pick</th>
+                        <th>Snapshot</th>
+                        <th>GUID</th>
+                        <th className={styles.right}>Data state</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {(manifest.available_snapshots ?? []).map((snap) => (
+                        <tr key={snap.guid}>
+                          <td>
+                            <input
+                              type="radio"
+                              name="pull-snapshot"
+                              checked={selectedSnapshot === snap.snapshot_name}
+                              onChange={() => setSelectedSnapshot(snap.snapshot_name)}
+                              aria-label={`Select snapshot ${snap.snapshot_name}`}
+                            />
+                          </td>
+                          <td>
+                            <code className={styles.monoWrap} title={snap.snapshot_name}>
+                              {snap.snapshot_name}
+                            </code>
+                          </td>
+                          <td className={cn(styles.num, styles.muted)}>{snap.guid.slice(0, 12)}…</td>
+                          <td className={cn(styles.num, styles.muted, styles.right)}>
+                            {snap.data_state_at ? relativeTime(snap.data_state_at) : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               ) : (
                 <div className={styles.notice}>
-                  Head snapshot: <code className={styles.num}>{manifest.snapshot_name}</code>
+                  Head snapshot: <code className={styles.monoWrap}>{manifest.snapshot_name}</code>
                 </div>
               )}
             </div>

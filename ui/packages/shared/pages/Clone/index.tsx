@@ -781,9 +781,9 @@ export const Clone = observer((props: Props) => {
             You can toggle deletion protection using CLI for this clone using
             the following command:
           </p>
-          <SyntaxHighlight content={getCliProtectedCloneCommand(true)} />
+          <SyntaxHighlight content={getCliProtectedCloneCommand(props.cloneId, true)} />
 
-          <SyntaxHighlight content={getCliProtectedCloneCommand(false)} />
+          <SyntaxHighlight content={getCliProtectedCloneCommand(props.cloneId, false)} />
 
           <SectionTitle
             className={classes.title}

@@ -7,6 +7,8 @@ import type { Result, StudioStatus } from '@postgres.ai/shared/v5/types'
 export type StudioContextValue = {
   client: V5Client
   apiUrl: string
+  embedded: boolean
+  project?: string
   status: Result<StudioStatus> | null
   cloneId: string | null
   setCloneId: (id: string) => void
@@ -20,6 +22,8 @@ const fallbackClient = createV5Client(() => getDefaultV5Transport())
 const StudioContext = createContext<StudioContextValue>({
   client: fallbackClient,
   apiUrl: '/api',
+  embedded: false,
+  project: undefined,
   status: null,
   cloneId: null,
   setCloneId: () => undefined,
@@ -32,6 +36,8 @@ export type StudioProviderProps = {
   children: React.ReactNode
   transport?: V5ApiTransport
   apiUrl?: string
+  embedded?: boolean
+  project?: string
   initialDemoMode?: boolean
 }
 
@@ -39,6 +45,8 @@ export const StudioProvider = ({
   children,
   transport,
   apiUrl,
+  embedded = false,
+  project,
   initialDemoMode = false,
 }: StudioProviderProps) => {
   const client = useMemo(
@@ -75,7 +83,18 @@ export const StudioProvider = ({
 
   return (
     <StudioContext.Provider
-      value={{ client, apiUrl: resolvedApiUrl, status, cloneId, setCloneId, demoMode, setDemoMode, reload }}
+      value={{
+        client,
+        apiUrl: resolvedApiUrl,
+        embedded,
+        project,
+        status,
+        cloneId,
+        setCloneId,
+        demoMode,
+        setDemoMode,
+        reload,
+      }}
     >
       {children}
     </StudioContext.Provider>

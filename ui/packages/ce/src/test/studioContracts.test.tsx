@@ -620,11 +620,12 @@ describe('Studio panels render verbatim real Go engine responses without crashes
       </MemoryRouter>,
     )
 
-    await waitFor(() => expect(screen.getByText('before-ddl')).toBeInTheDocument())
-    expect(screen.getByText('live')).toBeInTheDocument()
-    expect(screen.queryByText('demo data')).toBeNull()
+    const cpCard = screen.getByRole('region', { name: 'Checkpoints' })
+    await waitFor(() => expect(within(cpCard).getByText('before-ddl')).toBeInTheDocument())
+    expect(within(cpCard).getByText('live')).toBeInTheDocument()
+    expect(within(cpCard).queryByText('demo data')).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Rewind to before-ddl' }))
+    fireEvent.click(within(cpCard).getByRole('button', { name: 'Rewind to before-ddl' }))
     await waitFor(() => expect(screen.getByTestId('rewind-latency')).toHaveTextContent('sub-second · 185 ms'))
     expect(screen.getByTestId('rewind-dsn')).toHaveTextContent('DSN preserved')
   })
@@ -637,13 +638,13 @@ describe('Studio panels render verbatim real Go engine responses without crashes
       </MemoryRouter>,
     )
 
-    const mailCard = screen.getByRole('region', { name: 'Mailpit inbox' })
+    const mailCard = await screen.findByRole('region', { name: 'Mailpit inbox' })
     await waitFor(() => expect(within(mailCard).getByText('live')).toBeInTheDocument())
     expect(within(mailCard).getByText(/Alice <alice@example.com>, qa@example.com/)).toBeInTheDocument()
     expect(within(mailCard).getByTestId('otp')).toHaveTextContent('739104')
 
     expect(screen.getByTestId('pii-isolated-badge')).toHaveTextContent('dblab-pii-clone-alpha-01')
-    expect(screen.getByRole('table', { name: 'Supabase stack endpoints' })).toHaveTextContent(
+    expect(screen.getByRole('table', { name: 'Companion stack endpoints' })).toHaveTextContent(
       'http://localhost:8000/clone-alpha-01/rest/v1',
     )
     expect(screen.queryByText('demo data')).toBeNull()
