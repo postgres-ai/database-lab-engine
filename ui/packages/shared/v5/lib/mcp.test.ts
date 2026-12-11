@@ -56,7 +56,7 @@ describe('mcp helpers (standalone CE mode)', () => {
       `npx -y postgresai@latest dblab probe "$PGAI_DB_URL" --engine-url "${apiUrl}"`,
     )
     expect(quick[2].command).toBe(
-      `npx -y postgresai@latest dblab checkpoint create "<clone-id>" --name before-migration --engine-url "${apiUrl}"`,
+      `npx -y postgresai@latest dblab savepoint create "<clone-id>" --name before-migration --engine-url "${apiUrl}"`,
     )
     expect(quick[3].command).toBe(
       `npx -y postgresai@latest dblab verify "<clone-id>" --file migration.sql --engine-url "${apiUrl}"`,
@@ -116,7 +116,7 @@ describe('mcp helpers (embedded Cloud mode)', () => {
     )
     expect(quick[2].command).toBe(`npx -y postgresai@latest dblab probe "$PGAI_DB_URL" --project "acme-prod"`)
     expect(quick[3].command).toBe(
-      'npx -y postgresai@latest dblab checkpoint create "<clone-id>" --name before-migration --project "acme-prod"',
+      'npx -y postgresai@latest dblab savepoint create "<clone-id>" --name before-migration --project "acme-prod"',
     )
     expect(quick[4].command).toBe(
       'npx -y postgresai@latest dblab verify "<clone-id>" --file migration.sql --project "acme-prod"',

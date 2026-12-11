@@ -1,0 +1,242 @@
+.page {
+  container-type: inline-size;
+  display: grid;
+  gap: 16px;
+  max-width: 1200px;
+  margin-top: 16px;
+  min-width: 0;
+
+  p,
+  dl {
+    margin: 0;
+  }
+}
+
+.summaryHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.identity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.branchName {
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.toolbarEnd {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.protectionControl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.protectionLabel {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 14px 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+
+  dt {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+
+  dd {
+    margin: 2px 0 0;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--text);
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.monoFact {
+  font-family: var(--font-mono);
+  font-size: 12.5px !important;
+}
+
+.headSnapshotRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.snapshotLink {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+
+  &:hover {
+    text-decoration: underline;
+  }
+}
+
+.columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+
+  > * {
+    min-width: 0;
+  }
+}
+
+@container (max-width: 860px) {
+  .columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.timeline {
+  --dot: 12px;
+  --rail: 24px;
+  --row-pad: 10px;
+  --first-line: 20px;
+
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.item {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--rail) minmax(0, 1fr) auto;
+  column-gap: 12px;
+  align-items: start;
+  padding: var(--row-pad) 0;
+
+  &::before {
+    content: '';
+    position: absolute;
+    width: 2px;
+    top: 0;
+    bottom: 0;
+    left: calc(var(--rail) / 2 - 1px);
+    background: var(--border-strong);
+  }
+
+  &:first-child::before {
+    top: calc(var(--row-pad) + var(--first-line) / 2);
+  }
+
+  &:last-child::before {
+    bottom: auto;
+    height: calc(var(--row-pad) + var(--first-line) / 2);
+  }
+
+  &:only-child::before {
+    display: none;
+  }
+}
+
+.dot {
+  position: relative;
+  z-index: 1;
+  justify-self: center;
+  box-sizing: border-box;
+  width: var(--dot);
+  height: var(--dot);
+  margin-top: calc((var(--first-line) - var(--dot)) / 2);
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--surface);
+}
+
+.head .dot {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+
+.body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.itemTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-height: var(--first-line);
+}
+
+.itemMessage {
+  font-size: 13px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.itemMeta {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.itemActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+@container (max-width: 560px) {
+  .item {
+    grid-template-columns: var(--rail) minmax(0, 1fr);
+    row-gap: 8px;
+  }
+
+  .itemActions {
+    grid-column: 2;
+  }
+}

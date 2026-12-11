@@ -1,8 +1,16 @@
+import { useMemo } from 'react'
+import { observer } from 'mobx-react-lite'
+
 import { Instance } from '@postgres.ai/shared/pages/Instance'
+import { isV5EngineVersion } from '@postgres.ai/shared/v5/version'
+import { apiUrlFromLocation } from '@postgres.ai/shared/v5/lib/mcp'
 
 import { PageContainer } from 'components/PageContainer'
 import { NavPath } from 'components/NavPath'
+import { API_URL_PREFIX } from 'config/env'
 import { ROUTES } from 'config/routes'
+import { appStore } from 'stores/app'
+import { ceV5Transport } from 'api/v5/client'
 import { getInstance } from 'api/instances/getInstance'
 import { getInstanceRetrieval } from 'api/instances/getInstanceRetrieval'
 import { getSnapshots } from 'api/snapshots/getSnapshots'
@@ -25,7 +33,19 @@ import { deleteBranch } from 'api/branches/deleteBranch'
 import { destroySnapshot } from 'api/snapshots/destroySnapshot'
 import { fullRefresh } from 'api/instances/fullRefresh'
 
-export const Page = ({ renderCurrentTab }: { renderCurrentTab?: number }) => {
+export const Page = observer(({ renderCurrentTab }: { renderCurrentTab?: number }) => {
+  const isV5 = isV5EngineVersion(appStore.engine.data?.version)
+  const v5 = useMemo(
+    () =>
+      isV5
+        ? {
+            transport: ceV5Transport,
+            apiUrl: apiUrlFromLocation(window.location, API_URL_PREFIX),
+          }
+        : undefined,
+    [isV5],
+  )
+
   const routes = {
     createClone: () => ROUTES.INSTANCE.CLONES.CREATE.path,
     createBranch: () => ROUTES.INSTANCE.BRANCHES.CREATE.path,
@@ -77,7 +97,8 @@ export const Page = ({ renderCurrentTab }: { renderCurrentTab?: number }) => {
         api={api}
         elements={elements}
         renderCurrentTab={renderCurrentTab}
+        v5={v5}
       />
     </PageContainer>
   )
-}
+})

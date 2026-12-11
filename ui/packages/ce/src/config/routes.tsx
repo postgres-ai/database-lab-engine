@@ -8,7 +8,7 @@ export const ROUTES = {
   },
 
   STUDIO: {
-    name: 'Agent Studio',
+    name: 'Instance',
     path: '/studio',
     createPath: (panel = ':panel') => `/studio/${panel}`,
   },
@@ -16,6 +16,21 @@ export const ROUTES = {
   INSTANCE: {
     path: `/instance`,
     name: 'Instance',
+
+    SQL: {
+      name: 'SQL & Plans',
+      path: `/instance/sql`,
+    },
+
+    CDC: {
+      name: 'CDC & Masking',
+      path: `/instance/cdc`,
+    },
+
+    GOVERNANCE: {
+      name: 'Sync & Governance',
+      path: `/instance/governance`,
+    },
 
     CONFIGURATION: {
       name: 'Configuration',

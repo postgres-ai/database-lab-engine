@@ -27,6 +27,8 @@ import { useCreatedStores } from './useCreatedStores'
 import { getCliBranchListCommand, getCliCreateBranchCommand } from './utils'
 import { Snapshot } from '@postgres.ai/shared/types/api/entities/snapshot'
 import { InstanceTabs, TABS_INDEX } from "../Instance/Tabs";
+import type { InstanceV5Config } from '../Instance/context'
+import { CreateBranchV5 } from './CreateBranchV5'
 
 interface CreateBranchProps {
   instanceId: string
@@ -39,6 +41,11 @@ interface CreateBranchProps {
   }
   isPlatform?: boolean
   hideBranchingFeatures?: boolean
+  hasV5?: boolean
+  v5?: InstanceV5Config
+  isAdmin?: boolean
+  org?: string
+  project?: string
 }
 
 const useStyles = makeStyles(
@@ -102,12 +109,13 @@ const useStyles = makeStyles(
 )
 
 export const CreateBranchPage = observer(
-  ({ instanceId, api, elements, routes, isPlatform, hideBranchingFeatures }: CreateBranchProps) => {
+  ({ instanceId, api, elements, routes, isPlatform, hideBranchingFeatures, hasV5: hasV5Prop, v5, isAdmin, org, project }: CreateBranchProps) => {
     const stores = useCreatedStores(api)
     const classes = useStyles()
     const history = useHistory()
     const [branchSnapshots, setBranchSnapshots] = useState<Snapshot[]>([])
     const [selectedBranchKey, setSelectedBranchKey] = useState<string>('main|')
+    const hasV5 = Boolean(hasV5Prop ?? v5)
 
     const {
       load,
@@ -132,24 +140,30 @@ export const CreateBranchPage = observer(
       })
     }
 
-    const fetchSnapshots = async (branchName: string, dataset?: string) => {
+    const fetchSnapshots = async (branchName: string, dataset?: string, initialSnapshotId?: string) => {
       await getSnapshots(instanceId, branchName, dataset).then((response) => {
         if (response) {
           setBranchSnapshots(response)
-          formik.setFieldValue('snapshotID', response[0]?.id)
+          const matched = initialSnapshotId
+            ? response.find((s) => s.id === initialSnapshotId)
+            : undefined
+          formik.setFieldValue('snapshotID', matched?.id ?? response[0]?.id)
         }
       })
     }
 
-    const handleParentBranchChange = async (
-      e: React.ChangeEvent<HTMLInputElement>,
-    ) => {
-      const compositeKey = e.target.value
+    const handleParentBranchSelect = async (compositeKey: string) => {
       const [branchName, dataset] = compositeKey.split('|')
 
       setSelectedBranchKey(compositeKey)
       formik.setFieldValue('baseBranch', branchName)
       await fetchSnapshots(branchName, dataset)
+    }
+
+    const handleParentBranchChange = async (
+      e: React.ChangeEvent<HTMLInputElement>,
+    ) => {
+      await handleParentBranchSelect(e.target.value)
     }
 
     const [{ formik }] = useForm(handleSubmit)
@@ -160,18 +174,25 @@ export const CreateBranchPage = observer(
 
       useEffect(() => {
           if (!branchesList?.length) return;
-          const selected = branchesList.find(b => b.name === formik.values.baseBranch);
+          const params = new URLSearchParams(history.location.search || '');
+          const requestedBranch = params.get('base_branch') || params.get('branch');
+          const requestedSnapshot = params.get('snapshot_id') || undefined;
+          const targetBranchName = requestedBranch || formik.values.baseBranch;
+          const selected = branchesList.find(b => b.name === targetBranchName) || branchesList[0];
           if (!selected) return;
           const compositeKey = `${selected.name}|${selected.baseDataset || ''}`;
           setSelectedBranchKey(compositeKey);
-          fetchSnapshots(selected.name, selected.baseDataset);
+          if (selected.name !== formik.values.baseBranch) {
+            formik.setFieldValue('baseBranch', selected.name);
+          }
+          fetchSnapshots(selected.name, selected.baseDataset, requestedSnapshot);
       }, [branchesList]);
 
     if (isBranchesLoading) {
       return <StubSpinner />
     }
 
-    return (
+    const headerRendered = (
       <>
         {elements.breadcrumbs}
         <SectionTitle tag="h1" level={1} text="Create branch" className={classes.title}>
@@ -181,8 +202,42 @@ export const CreateBranchPage = observer(
             instanceId={instanceId}
             hasLogs={api.initWS !== undefined}
             hideInstanceTabs={hideBranchingFeatures}
+            hasV5={hasV5}
+            canSeeAdmin={!isPlatform || Boolean(isAdmin)}
           />
         </SectionTitle>
+      </>
+    )
+
+    if (hasV5) {
+      return (
+        <>
+          {headerRendered}
+          <CreateBranchV5
+            isPlatform={isPlatform}
+            org={org}
+            project={project}
+            v5={v5}
+            branchesList={branchesList ?? []}
+            selectedBranchKey={selectedBranchKey}
+            branchSnapshots={branchSnapshots}
+            values={formik.values}
+            errors={formik.errors}
+            isSubmitting={formik.isSubmitting}
+            isCreatingBranch={isCreatingBranch}
+            loadError={snapshotsError?.message || getBranchesError?.message || null}
+            createBranchError={createBranchError || null}
+            onSelectParentBranch={handleParentBranchSelect}
+            onChangeField={(field, value) => formik.setFieldValue(field, value)}
+            onSubmit={formik.submitForm}
+          />
+        </>
+      )
+    }
+
+    return (
+      <>
+        {headerRendered}
         <div className={classes.wrapper}>
           <div className={classes.container}>
             {(snapshotsError || getBranchesError) && (

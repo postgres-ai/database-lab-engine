@@ -238,7 +238,7 @@ export const DiffResults = ({ diff }: { diff: DiffResponse }) => {
 type DiffMode = 'clones' | 'branches'
 
 const DIFF_MODES: { value: DiffMode; label: string }[] = [
-  { value: 'clones', label: 'Clone / Checkpoint' },
+  { value: 'clones', label: 'Clone / Savepoint' },
   { value: 'branches', label: 'Branch to Branch' },
 ]
 
@@ -406,7 +406,7 @@ export const Verdicts = () => {
       <Card
         eyebrow="Schema & Data Diff"
         title="Schema & data diff"
-        description="Compare branches, two clones, or a clone against a checkpoint via POST /diff."
+        description="Compare branches, two clones, or a clone against a savepoint via POST /diff."
         actions={
           <div className={styles.row}>
             <Segmented label="Diff mode" value={diffMode} options={DIFF_MODES} onChange={setDiffMode} />
@@ -438,10 +438,10 @@ export const Verdicts = () => {
                 </select>
               </label>
               <label className={styles.label}>
-                Or checkpoint name
+                Or savepoint name
                 <input
                   className={styles.input}
-                  aria-label="Diff checkpoint"
+                  aria-label="Diff savepoint"
                   placeholder="before-migration"
                   value={checkpointName}
                   onChange={(e) => setCheckpointName(e.target.value)}

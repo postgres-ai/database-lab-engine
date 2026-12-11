@@ -30,6 +30,28 @@ const MASKING_TRANSFORMS = [
   'auto_obfuscate',
 ]
 
+const formatCdcState = (state?: string, running?: boolean): string => {
+  const normalized = (state || '').trim().toLowerCase()
+  if (normalized === 'streaming') return 'replicating'
+  if (normalized) return normalized
+  return running ? 'replicating' : 'idle'
+}
+
+const formatTimeLag = (cdc: CDCStatus): string | null => {
+  const lastEventMs = cdc.last_event_at ? Date.parse(cdc.last_event_at) : NaN
+  if (Number.isNaN(lastEventMs)) return null
+  const refMs = cdc.last_sample_at ? Date.parse(cdc.last_sample_at) : Date.now()
+  const diffSec = Math.max(0, Math.round((refMs - lastEventMs) / 1000))
+  if (diffSec < 1) return '< 1s'
+  if (diffSec < 60) return `${diffSec}s`
+  const mins = Math.floor(diffSec / 60)
+  const secs = diffSec % 60
+  if (mins < 60) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`
+  const hrs = Math.floor(mins / 60)
+  const remMins = mins % 60
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`
+}
+
 export const CdcMasking = () => {
   const { client, demoMode, setDemoMode, status } = useStudio()
 
@@ -38,6 +60,9 @@ export const CdcMasking = () => {
   const [cdcSource, setCdcSource] = useState<Source | null>(null)
   const [cdcError, setCdcError] = useState<string | null>(null)
   const [cdcBusy, setCdcBusy] = useState(false)
+  const [autoRefresh, setAutoRefresh] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null)
 
   // Start / Preflight form
   const [sourceDsn, setSourceDsn] = useState('postgresql://repl@prod-primary:5432/app?sslmode=require')
@@ -69,16 +94,26 @@ export const CdcMasking = () => {
 
   const tryDemo = !demoMode ? () => setDemoMode(true) : undefined
 
-  const loadCdc = useCallback(() => {
-    const gen = cdcGenRef.current + 1
-    cdcGenRef.current = gen
-    client.getCDCStatus({ demo: demoMode }).then((r) => {
-      if (cdcGenRef.current !== gen) return
-      setCdcSource(r.source)
-      setCdcError(r.error)
-      setCdc(r.data)
-    })
-  }, [client, demoMode])
+  const loadCdc = useCallback(
+    (silent = false) => {
+      const gen = cdcGenRef.current + 1
+      cdcGenRef.current = gen
+      if (!silent) setRefreshing(true)
+      client.getCDCStatus({ demo: demoMode }).then((r) => {
+        if (cdcGenRef.current !== gen) return
+        setRefreshing(false)
+        setCdcSource(r.source)
+        setCdcError(r.error)
+        setCdc(r.data)
+        if (r.data) {
+          setLastUpdatedAt(new Date())
+          if (r.data.slot_name) setSlotName((prev) => (prev === 'dblab_cdc_slot' ? r.data!.slot_name! : prev))
+          if (r.data.publication) setPublicationName((prev) => (prev === 'dblab_pub' ? r.data!.publication! : prev))
+        }
+      })
+    },
+    [client, demoMode],
+  )
 
   useEffect(() => {
     cdcGenRef.current += 1
@@ -92,8 +127,16 @@ export const CdcMasking = () => {
     setValidateResult(null)
     setDiscoverResult(null)
     setSubsetResult(null)
-    loadCdc()
+    loadCdc(false)
   }, [loadCdc])
+
+  useEffect(() => {
+    if (!autoRefresh || !cdc?.running || demoMode) return undefined
+    const timer = window.setInterval(() => {
+      loadCdc(true)
+    }, 5000)
+    return () => window.clearInterval(timer)
+  }, [autoRefresh, cdc?.running, demoMode, loadCdc])
 
   const parseSchemaInput = (): { schema?: unknown; error: string | null } => {
     if (!schemaJson.trim()) return { error: null }
@@ -247,6 +290,7 @@ export const CdcMasking = () => {
   const walLimit = cdc?.max_slot_wal_keep_bytes ?? 0
   const lagPct = cdc?.lag_percent ?? 0
   const lagTone = cdc?.slot_lost || lagPct >= 80 ? 'bad' : lagPct >= 50 ? 'warn' : 'ok'
+  const timeLag = cdc ? formatTimeLag(cdc) : null
   const discoveries: MaskingDiscoverFinding[] =
     discoverResult?.findings ?? discoverResult?.candidates ?? discoverResult?.columns ?? []
 
@@ -254,23 +298,72 @@ export const CdcMasking = () => {
     <div className={styles.stack}>
       <Card
         title="Logical replication & slot health"
-        description="Monitor WAL lag, replication slot guard, DDL capture, and masking provenance."
-        actions={cdcSource && <SourceBadge source={cdcSource} />}
+        description="Monitor replication lag, slot guard, DDL capture, and masking provenance."
+        actions={
+          <div className={styles.row}>
+            {cdc?.running && !demoMode && (
+              <button
+                type="button"
+                className={btn(undefined, 'small')}
+                onClick={() => setAutoRefresh((prev) => !prev)}
+                aria-pressed={autoRefresh}
+              >
+                <span
+                  className={cn(styles.statusDot, autoRefresh ? styles.statusDotOn : styles.statusDotOff)}
+                  aria-hidden="true"
+                />
+                {autoRefresh ? 'Auto-refresh: 5s' : 'Auto-refresh: off'}
+              </button>
+            )}
+            <button
+              type="button"
+              className={btn(undefined, 'small')}
+              onClick={() => loadCdc(false)}
+              disabled={refreshing || cdcBusy}
+            >
+              {refreshing ? 'Refreshing…' : 'Refresh'}
+            </button>
+            {cdcSource && <SourceBadge source={cdcSource} />}
+          </div>
+        }
       >
         <ErrorNotice error={cdcError} onTryDemo={tryDemo} />
+        {cdc === null && !cdcError && (
+          <div
+            className={styles.stack}
+            data-testid="cdc-loading-skeleton"
+            aria-busy="true"
+            aria-label="Loading replication status"
+          >
+            <div className={styles.statsGrid}>
+              {[0, 1, 2, 3].map((idx) => (
+                <div key={idx} className={styles.statCard} aria-hidden="true">
+                  <span className={styles.skeletonBar} style={{ width: '56%', height: 12, margin: '2px 0' }} />
+                  <span className={styles.skeletonBar} style={{ width: '72%', height: 22, margin: '4px 0' }} />
+                  <span className={styles.skeletonBar} style={{ width: '64%', height: 13, margin: '2.5px 0' }} />
+                </div>
+              ))}
+            </div>
+            <div className={styles.row} aria-hidden="true">
+              <span className={styles.skeletonPill} style={{ width: 92 }} />
+              <span className={styles.skeletonPill} style={{ width: 104 }} />
+              <span className={styles.skeletonPill} style={{ width: 132 }} />
+            </div>
+          </div>
+        )}
         {cdc && (
           <>
             <div className={styles.statsGrid}>
               <StatCard
-                label="Phase / State"
-                value={cdc.state || (cdc.running ? 'running' : 'idle')}
+                label="Replication State"
+                value={formatCdcState(cdc.state, cdc.running)}
                 sub={cdc.running ? `slot ${cdc.slot_name || '—'}` : 'Consumer stopped'}
                 testId="cdc-state"
               />
               <StatCard
-                label="WAL Lag"
-                value={formatBytes(cdc.lag_bytes)}
-                sub={walLimit > 0 ? `${lagPct.toFixed(1)}% of ${formatBytes(walLimit)} limit` : 'No WAL limit configured'}
+                label="Replication Lag"
+                value={timeLag ? `${timeLag} · ${formatBytes(cdc.lag_bytes)}` : formatBytes(cdc.lag_bytes)}
+                sub={walLimit > 0 ? `${lagPct.toFixed(1)}% of ${formatBytes(walLimit)} WAL limit` : 'No WAL limit configured'}
               />
               <StatCard
                 label="Events Applied"
@@ -280,13 +373,17 @@ export const CdcMasking = () => {
               <StatCard
                 label="Applied LSN"
                 value={cdc.applied_lsn || '—'}
-                sub={cdc.last_event_at ? `last event ${relativeTime(cdc.last_event_at)}` : 'No events yet'}
+                sub={
+                  cdc.last_event_at
+                    ? `last event ${relativeTime(cdc.last_event_at)}${lastUpdatedAt ? ` · polled ${lastUpdatedAt.toLocaleTimeString()}` : ''}`
+                    : 'No events yet'
+                }
               />
             </div>
 
             <div className={styles.stack}>
               <div className={styles.row}>
-                <Pill tone={cdc.running ? 'ok' : 'neutral'}>{cdc.running ? 'running' : 'stopped'}</Pill>
+                <Pill tone={cdc.running ? 'ok' : 'neutral'}>{cdc.running ? 'replicating' : 'stopped'}</Pill>
                 <Pill tone={cdc.slot_lost ? 'bad' : 'ok'}>{cdc.slot_lost ? 'slot lost' : 'slot healthy'}</Pill>
                 {cdc.held_promotion && (
                   <Pill tone="warn" testId="cdc-held-badge">
@@ -349,17 +446,29 @@ export const CdcMasking = () => {
           </label>
           <span className={styles.spacer} />
           <div className={styles.row} style={{ alignSelf: 'flex-end' }}>
-            <button type="button" className={btn()} onClick={onCheckPreflight} disabled={cdcBusy || !pool}>
+            <button
+              type="button"
+              className={btn()}
+              onClick={onCheckPreflight}
+              disabled={cdcBusy || !pool}
+              title="Tests connectivity using the Source DSN and Target DSN entered above"
+            >
               Preflight check
             </button>
-            <button type="button" className={btn('primary')} onClick={onStartCdc} disabled={cdcBusy || !pool || cdc?.running}>
-              Start CDC
-            </button>
-            <button type="button" className={btn('danger')} onClick={onStopCdc} disabled={cdcBusy}>
-              Stop CDC
-            </button>
+            {cdc?.running ? (
+              <button type="button" className={btn('danger')} onClick={onStopCdc} disabled={cdcBusy}>
+                Stop CDC
+              </button>
+            ) : (
+              <button type="button" className={btn('primary')} onClick={onStartCdc} disabled={cdcBusy || !pool}>
+                Start CDC
+              </button>
+            )}
           </div>
         </div>
+        <span className={styles.muted}>
+          Preflight check tests the Source DSN and Target DSN entered above (replace the example hostnames with your real endpoints).
+        </span>
 
         {preflight && (
           <div className={styles.subPanel} data-testid="cdc-preflight">
@@ -535,7 +644,7 @@ export const CdcMasking = () => {
             />
           </label>
           <label className={styles.label}>
-            Introspected Schema JSON
+            Schema JSON (sample — paste your introspected schema)
             <textarea
               className={styles.textarea}
               aria-label="Schema JSON"
@@ -576,7 +685,9 @@ export const CdcMasking = () => {
 
         {discoverResult && (
           <div className={styles.subPanel} data-testid="masking-discover-result">
-            <span className={styles.eyebrow}>Discovered PII candidates ({discoveries.length})</span>
+            <span className={styles.eyebrow}>
+              Discovered PII candidates ({discoveries.length}) · evaluated against the Schema JSON above via POST /masking/discover
+            </span>
             {discoveries.length > 0 ? (
               <table className={styles.table}>
                 <thead>

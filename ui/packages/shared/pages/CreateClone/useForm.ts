@@ -9,6 +9,7 @@ export type FormValues = {
   dbUser: string
   dbPassword: string
   protectionDurationMinutes: string
+  subcloneCount: number
 }
 
 const Schema = Yup.object().shape({
@@ -28,6 +29,11 @@ const Schema = Yup.object().shape({
   dbUser: Yup.string().required('Database username is required'),
   dbPassword: Yup.string().required('Database password is required'),
   protectionDurationMinutes: Yup.string(),
+  subcloneCount: Yup.number()
+    .typeError('Subclone count must be a number between 0 and 64')
+    .integer('Subclone count must be a whole number')
+    .min(0, 'Subclone count must be between 0 and 64')
+    .max(64, 'Subclone count must be between 0 and 64'),
 })
 
 export const useForm = (onSubmit: (values: FormValues) => void) => {
@@ -40,6 +46,7 @@ export const useForm = (onSubmit: (values: FormValues) => void) => {
       dbUser: '',
       dbPassword: '',
       protectionDurationMinutes: 'none',
+      subcloneCount: 0,
     },
     validationSchema: Schema,
     onSubmit,

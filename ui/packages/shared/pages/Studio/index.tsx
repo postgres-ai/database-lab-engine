@@ -77,7 +77,7 @@ export const PANELS: PanelDef[] = [
   {
     id: 'branches',
     title: 'Branches & Clones',
-    summary: 'Branches, thin clones, checkpoints, and PG18 subclones',
+    summary: 'Branches, thin clones, savepoints, and PG18 subclones',
     tags: 'Clones',
     render: () => <BranchesClones />,
   },
@@ -267,7 +267,7 @@ const Overview = () => {
         )}
       </Card>
 
-      <Card title="Quick CLI connect" description="Manage clones, branches, checkpoints, and verification from your terminal.">
+      <Card title="Quick CLI connect" description="Manage clones, branches, savepoints, and verification from your terminal.">
         <div className={styles.row}>
           <code className={styles.monoWrap} style={{ flex: 1 }}>
             {quickCli}

@@ -12,6 +12,7 @@ export type Host = {
     branch: (branchName: string) => string
     clone: (cloneId: string) => string
     createClone: (branchId: string, snapshotId: string) => string
+    createBranch?: (branchId?: string, snapshotId?: string) => string
   }
   api: Api
   elements: {

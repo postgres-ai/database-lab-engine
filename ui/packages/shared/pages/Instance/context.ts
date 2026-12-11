@@ -6,9 +6,18 @@
  */
 
 import { createStrictContext } from '@postgres.ai/shared/utils/react'
+import type { V5Transport } from '@postgres.ai/shared/v5/transport'
 
 import { Api } from './stores/Main'
 import { Stores } from './useCreatedStores'
+
+export type InstanceV5Config = {
+  transport: V5Transport
+  apiUrl?: string
+  org?: string
+  project?: string
+  theme?: 'light' | 'dark'
+}
 
 export type Host = {
   instanceId: string
@@ -35,8 +44,20 @@ export type Host = {
   renderCurrentTab?: number
   isPlatform?: boolean
   setProjectAlias?: (alias: string) => void
-  /** Optional embedded DBLab 5 Agent Studio element rendered inside the Studio tab. */
-  studio?: React.ReactNode
+  /**
+   * Presence of `v5` gates all DBLab 5 unified UI extensions.
+   * When undefined, engines < 5.0 render the existing UI unchanged.
+   */
+  v5?: InstanceV5Config
+  /**
+   * Explicit v5 engine flag (optional; derived from `v5` or loaded engine version when omitted).
+   */
+  hasV5?: boolean
+  /**
+   * Controls visibility of admin-only v5 tabs (`CDC & Masking`, `Sync & Governance`).
+   * Defaults to `true` in standalone CE (`!isPlatform`) and `false` in embedded Platform (`isPlatform`).
+   */
+  isAdmin?: boolean
 }
 
 // Host context.

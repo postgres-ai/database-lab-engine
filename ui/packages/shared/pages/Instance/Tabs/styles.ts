@@ -35,8 +35,9 @@ export const useTabsStyles = makeStyles(
     flexRow: {
       display: 'flex',
       flexDirection: 'row',
+      alignItems: 'center',
       gap: '5px',
-      width: '100%',
+      width: 'auto',
     },
     tabsIndicator: {
       height: '3px',
@@ -46,11 +47,13 @@ export const useTabsStyles = makeStyles(
       fontWeight: 400,
       minWidth: 0,
       minHeight: 0,
-      width: '100%',
-      padding: '6px 16px',
+      width: 'auto',
+      flexShrink: 0,
+      whiteSpace: 'nowrap',
+      padding: '6px 12px',
       borderBottom: `3px solid ${theme.palette.divider}`,
       '& + $tabRoot': {
-        marginLeft: '10px',
+        marginLeft: '6px',
       },
       '&.Mui-disabled': {
         opacity: 1,

@@ -62,7 +62,15 @@ export const StatCard = ({ label, value, sub, testId }: StatCardProps) => (
   </div>
 )
 
-export const CopyButton = ({ text, label = 'Copy' }: { text: string; label?: string }) => {
+export const CopyButton = ({
+  text,
+  label = 'Copy',
+  className,
+}: {
+  text: string
+  label?: string
+  className?: string
+}) => {
   const [copied, setCopied] = useState(false)
   const onCopy = () => {
     copyToClipboard(text)
@@ -70,17 +78,33 @@ export const CopyButton = ({ text, label = 'Copy' }: { text: string; label?: str
     window.setTimeout(() => setCopied(false), 1200)
   }
   return (
-    <button type="button" onClick={onCopy} aria-label={`${label}: ${text.slice(0, 40)}`}>
+    <button
+      type="button"
+      className={className}
+      onClick={onCopy}
+      aria-label={`${label}: ${text.slice(0, 40)}`}
+      aria-live="polite"
+    >
       {copied ? 'Copied' : label}
     </button>
   )
 }
 
-export const CodeBlock = ({ title, code }: { title: string; code: string }) => (
-  <figure className={styles.code}>
+export const CodeBlock = ({
+  title,
+  code,
+  copyText,
+  testId,
+}: {
+  title: string
+  code: string
+  copyText?: string
+  testId?: string
+}) => (
+  <figure className={styles.code} data-testid={testId}>
     <figcaption className={styles.codeHeader}>
       <span>{title}</span>
-      <CopyButton text={code} />
+      <CopyButton text={copyText ?? code} />
     </figcaption>
     <pre>
       <code>{code}</code>

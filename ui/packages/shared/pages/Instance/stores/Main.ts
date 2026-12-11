@@ -110,7 +110,11 @@ export class MainStore {
     return this.instance.state?.status.code === 'NO_RESPONSE'
   }
 
-  load = (instanceId: string, isPlatform: boolean = false) => {
+  load = (
+    instanceId: string,
+    isPlatform: boolean = false,
+    options?: { refresh?: boolean },
+  ) => {
     this.instance = null
     this.instanceRetrieval = null
     this.isReloadingInstance = true
@@ -129,7 +133,7 @@ export class MainStore {
       })
     }
 
-    this.loadInstance(instanceId, false).then(() => {
+    this.loadInstance(instanceId, Boolean(options?.refresh)).then(() => {
       if (
         (this.instance?.createdAt && isInstanceReachable(this.instance)) ||
         !this.instance?.createdAt
@@ -155,7 +159,7 @@ export class MainStore {
     this.isLoadingInstanceRetrieval = false
     
     this.loadInstance(instanceId, false).then(() => {
-      if (this.api.refreshInstance)
+      if (this.api?.refreshInstance)
         this.api.refreshInstance({ instanceId: instanceId })
 
       if (
@@ -187,7 +191,7 @@ export class MainStore {
   }
 
   private loadInstanceRetrieval = async (instanceId: string) => {
-    if (!this.api.getInstanceRetrieval) {
+    if (!this.api?.getInstanceRetrieval) {
       this.isLoadingInstanceRetrieval = false
       return
     }
@@ -215,8 +219,13 @@ export class MainStore {
     this.instanceError = null
     this.isLoadingInstance = true
 
-    if (this.api.refreshInstance && refresh)
+    if (this.api?.refreshInstance && refresh)
       await this.api.refreshInstance({ instanceId: instanceId })
+
+    if (!this.api?.getInstance) {
+      this.isLoadingInstance = false
+      return false
+    }
 
     const { response, error } = await this.api.getInstance({
       instanceId: instanceId,
@@ -252,7 +261,7 @@ export class MainStore {
   }
 
   getConfig = async (instanceId: string) => {
-    if (!this.api.getConfig) return
+    if (!this.api?.getConfig) return
 
     this.isConfigurationLoading = true
     this.isConfigLoading = true
@@ -288,7 +297,7 @@ export class MainStore {
   }
 
   getFullConfig = async (instanceId: string) => {
-    if (!this.api.getFullConfig) return
+    if (!this.api?.getFullConfig) return
 
     const { response, error } = await this.api.getFullConfig(instanceId)
 
@@ -424,7 +433,7 @@ export class MainStore {
   }
 
   getBranches = async (instanceId: string, silent?: boolean) => {
-    if (!this.api.getBranches) return
+    if (!this.api?.getBranches) return
     if (!silent) this.isBranchesLoading = true
 
     const { response, error } = await this.api.getBranches(instanceId)

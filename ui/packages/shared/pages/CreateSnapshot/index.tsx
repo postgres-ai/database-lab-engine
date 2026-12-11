@@ -25,6 +25,9 @@ import { MainStoreApi } from './stores/Main'
 import { useCreatedStores } from './useCreatedStores'
 import { getCliCreateSnapshotCommand } from './utils'
 import { InstanceTabs, TABS_INDEX } from "../Instance/Tabs";
+import type { InstanceV5Config } from '../Instance/context'
+import { isV5EngineVersion } from '@postgres.ai/shared/v5/version'
+import { CreateSnapshotV5 } from './CreateSnapshotV5'
 
 interface CreateSnapshotProps {
   instanceId: string
@@ -37,6 +40,11 @@ interface CreateSnapshotProps {
   }
   isPlatform?: boolean
   hideBranchingFeatures?: boolean
+  hasV5?: boolean
+  v5?: InstanceV5Config
+  isAdmin?: boolean
+  org?: string
+  project?: string
 }
 
 const useStyles = makeStyles(
@@ -95,7 +103,7 @@ const useStyles = makeStyles(
 )
 
 export const CreateSnapshotPage = observer(
-  ({ instanceId, api, elements, routes, isPlatform, hideBranchingFeatures }: CreateSnapshotProps) => {
+  ({ instanceId, api, elements, routes, isPlatform, hideBranchingFeatures, hasV5: hasV5Prop, v5, isAdmin, org, project }: CreateSnapshotProps) => {
     const stores = useCreatedStores(api)
     const classes = useStyles()
     const history = useHistory()
@@ -151,7 +159,11 @@ export const CreateSnapshotPage = observer(
 
     }, [history.location.search, formik.initialValues])
 
-    return (
+    const hasV5 = Boolean(
+      hasV5Prop ?? v5 ?? isV5EngineVersion(instance?.instance?.state?.engine?.version),
+    )
+
+    const headerRendered = (
       <>
         {elements.breadcrumbs}
         <SectionTitle tag="h1" level={1} text="Create snapshot" className={classes.title}>
@@ -161,8 +173,42 @@ export const CreateSnapshotPage = observer(
             instanceId={instanceId}
             hasLogs={api.initWS !== undefined}
             hideInstanceTabs={hideBranchingFeatures}
+            hasV5={hasV5}
+            canSeeAdmin={!isPlatform || Boolean(isAdmin)}
           />
         </SectionTitle>
+      </>
+    )
+
+    if (hasV5) {
+      return (
+        <>
+          {headerRendered}
+          <CreateSnapshotV5
+            isPlatform={isPlatform}
+            org={org}
+            project={project || instance?.instance?.projectName || undefined}
+            v5={v5}
+            clonesList={clonesList}
+            values={formik.values}
+            errors={formik.errors}
+            isSubmitting={formik.isSubmitting}
+            isCreatingSnapshot={isCreatingSnapshot}
+            snapshotError={
+              typeof snapshotError === 'string'
+                ? snapshotError
+                : snapshotError?.message || null
+            }
+            onChangeField={(field, value) => formik.setFieldValue(field, value)}
+            onSubmit={formik.submitForm}
+          />
+        </>
+      )
+    }
+
+    return (
+      <>
+        {headerRendered}
         <div className={classes.wrapper}>
           <div className={classes.container}>
             <div className={classes.marginTop2x}>

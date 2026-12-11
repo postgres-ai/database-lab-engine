@@ -1,6 +1,13 @@
+import { useMemo } from 'react'
 import { useParams } from 'react-router-dom'
+import { observer } from 'mobx-react-lite'
 
 import { Clone as ClonePage } from '@postgres.ai/shared/pages/Clone'
+import { isV5EngineVersion } from '@postgres.ai/shared/v5/version'
+import { apiUrlFromLocation } from '@postgres.ai/shared/v5/lib/mcp'
+import { API_URL_PREFIX } from 'config/env'
+import { ceV5Transport } from 'api/v5/client'
+import { appStore } from 'stores/app'
 
 import { getSnapshots } from 'api/snapshots/getSnapshots'
 import { getInstance } from 'api/instances/getInstance'
@@ -22,8 +29,19 @@ type Params = {
   cloneId: string
 }
 
-export const Clone = () => {
+export const Clone = observer(() => {
   const { cloneId } = useParams<Params>()
+  const isV5 = isV5EngineVersion(appStore.engine.data?.version)
+  const v5 = useMemo(
+    () =>
+      isV5
+        ? {
+            transport: ceV5Transport,
+            apiUrl: apiUrlFromLocation(window.location, API_URL_PREFIX),
+          }
+        : undefined,
+    [isV5],
+  )
 
   const api = {
     getSnapshots,
@@ -67,7 +85,9 @@ export const Clone = () => {
         }}
         api={api}
         elements={elements}
+        hasV5={isV5}
+        v5={v5}
       />
     </PageContainer>
   )
-}
+})
