@@ -556,6 +556,12 @@ func (r *RestoreJob) restoreDB(ctx context.Context, contID, dbName string, dbDef
 		}
 	}
 
+	if dbDefinition.Format != plainFormat && restoreTargetName(dbName, dbDefinition) != defaults.DBName {
+		if err := r.prepareDatabaseRoles(ctx, contID, dbName, dbDefinition); err != nil {
+			return err
+		}
+	}
+
 	var tmpListFile *os.File
 
 	if r.RestoreOptions.SkipPolicies && dbDefinition.Format == plainFormat {
