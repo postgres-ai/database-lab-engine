@@ -108,6 +108,7 @@ Read more:
     - Expert-mode form for both logical (dump/restore) and physical (WAL-G, pgBackRest) retrieval
     - Physical (pg_basebackup, WAL-G, pgBackRest) and logical (dump/restore) provisioning
     - Partial data retrieval in logical mode (specific databases/tables)
+    - When `logicalRestore` creates a database from a custom or directory archive, it preserves per-role database settings. It creates missing roles referenced by those settings as `NOLOGIN` on the target. The restore user needs permission to create those roles. Existing login attributes stay unchanged.
     - Database renaming during snapshot creation (`databaseRename` option)
     - Continuous update in physical mode
     - Periodic full refresh in logical mode without downtime
