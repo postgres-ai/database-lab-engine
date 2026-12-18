@@ -13,7 +13,7 @@ import {
 } from '@postgres.ai/shared/stores/Snapshots'
 import { DestroySnapshot } from '@postgres.ai/shared/types/api/endpoints/destroySnapshot'
 import { UpdateSnapshot } from '@postgres.ai/shared/types/api/endpoints/updateSnapshot'
-import { SnapshotDto } from '@postgres.ai/shared/types/api/entities/snapshot'
+import { Snapshot } from '@postgres.ai/shared/types/api/entities/snapshot'
 import { GetBranchSnapshot } from '@postgres.ai/shared/types/api/endpoints/getBranchSnapshot'
 import { BranchSnapshotDto } from '@postgres.ai/shared/types/api/entities/branchSnapshot'
 import { generateSnapshotPageId } from '@postgres.ai/shared/pages/Instance/Snapshots/utils'
@@ -33,7 +33,7 @@ export type Api = SnapshotsApi & {
 }
 
 export class MainStore {
-  snapshot: SnapshotDto | null = null
+  snapshot: Snapshot | null = null
   branchSnapshot: BranchSnapshotDto | null = null
 
   snapshotError: Error | null = null
@@ -65,7 +65,7 @@ export class MainStore {
     if (!snapshotId) return
 
     const allSnapshots = this.snapshots.data
-    const snapshot = allSnapshots?.filter((s: SnapshotDto) => {
+    const snapshot = allSnapshots?.filter((s) => {
       return snapshotId === generateSnapshotPageId(s.id)
     })
 

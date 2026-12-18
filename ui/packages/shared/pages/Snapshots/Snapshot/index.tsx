@@ -315,7 +315,13 @@ export const SnapshotPage = observer((props: Props) => {
                   : '-'}
               </p>
               <p className={classes.text}>
-                <span className={classes.paramTitle}>Data lag:</span>
+                <span className={classes.paramTitle}>Data lag at creation:</span>
+                {snapshot?.createdAtDate
+                  ? formatDataLag(snapshot.dataStateAt, snapshot.createdAtDate)
+                  : '-'}
+              </p>
+              <p className={classes.text}>
+                <span className={classes.paramTitle}>Current data age:</span>
                 {formatDataLag(snapshot?.dataStateAt)}
               </p>
               {branchSnapshot?.message && (
