@@ -140,15 +140,15 @@ export const formatDistanceSafe = (dateObject: Date) => {
   }
 }
 
-// formatDataLag describes how far the data state time is behind now, e.g. '2 hours 3 minutes'.
-export const formatDataLag = (dataStateAt?: string, now: Date = new Date()) => {
-  if (!dataStateAt) return '-'
+// formatDataLag measures elapsed time from the data state to the reference time.
+export const formatDataLag = (dataStateAt?: string, referenceTime: Date = new Date()) => {
+  if (!dataStateAt || !isValidDate(referenceTime)) return '-'
 
   const dataStateAtDate = parseDate(dataStateAt)
   if (!isValidDate(dataStateAtDate)) return '-'
 
   // elapsed minutes, not calendar units: months, years and dst shifts must not change the value.
-  const lagMinutes = differenceInMinutes(now, dataStateAtDate)
+  const lagMinutes = differenceInMinutes(referenceTime, dataStateAtDate)
   if (lagMinutes < 1) return 'less than a minute'
 
   return formatDuration(
