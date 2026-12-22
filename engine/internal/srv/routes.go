@@ -573,11 +573,12 @@ func (s *Server) createSnapshotClone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clone, err := s.Cloning.GetClone(createRequest.CloneID)
+	clone, release, err := s.Cloning.BeginCloneSnapshot(createRequest.CloneID)
 	if err != nil {
 		api.SendBadRequestError(w, r, err.Error())
 		return
 	}
+	defer release()
 
 	// Mid-upgrade the data directory is half-swapped and carries no valid pg_control, so a
 	// snapshot taken now would be permanently unusable. The check is on the upgrade state rather
@@ -1073,6 +1074,11 @@ func (s *Server) startObservation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if clone.DB.Port == "" || clone.Status.Code == models.StatusDeleting {
+		api.SendBadRequestError(w, r, "clone has no active session")
+		return
+	}
+
 	globalCfg := s.GlobalConfig()
 
 	clone.DB.Username = globalCfg.Database.User()
@@ -1155,13 +1161,8 @@ func (s *Server) stopObservation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := s.Cloning.GetClone(observationRequest.CloneID); err != nil {
-		api.SendNotFoundError(w, r)
-		return
-	}
-
 	if err := s.Cloning.UpdateCloneStatus(observationRequest.CloneID, models.Status{Code: models.StatusExporting}); err != nil {
-		api.SendNotFoundError(w, r)
+		api.SendError(w, r, err)
 		return
 	}
 

@@ -2,10 +2,14 @@ package cloning
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -277,6 +281,60 @@ func TestSaveClonesStateFilePermissions(t *testing.T) {
 	info, err := os.Stat(sessionsPath)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+}
+
+func TestFilterInterruptedOperations(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("API-Version", "1.52")
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/json") {
+			_, _ = w.Write([]byte(`{"State":{"Running":true}}`))
+		}
+	}))
+	defer server.Close()
+
+	docker, err := client.New(client.WithHost("tcp://" + server.Listener.Addr().String()))
+	require.NoError(t, err)
+	defer docker.Close()
+
+	pm := pool.NewPoolManager(&pool.Config{}, runners.NewLocalRunner(false))
+	prov, err := provision.New(t.Context(), &provision.Config{PortPool: provision.PortPool{From: 1, To: 5}},
+		&resources.DB{}, docker, pm, "instance", "network", "")
+	require.NoError(t, err)
+
+	for _, code := range []models.StatusCode{models.StatusDeleting, models.StatusResetting, models.StatusExporting} {
+		t.Run(string(code), func(t *testing.T) {
+			base := NewBase(&Config{}, &global.Config{}, prov, nil, nil, nil)
+			w := startedWrapper("c1", code)
+			base.setWrapper("c1", w)
+			base.snapshotBox.items[w.Clone.Snapshot.ID] = w.Clone.Snapshot
+			base.filterRunningClones(t.Context())
+			require.Equal(t, 1, base.lenClones())
+			assert.Equal(t, models.StatusWarning, w.Clone.Status.Code)
+			require.NoError(t, base.destroyPreChecks("c1", w))
+		})
+	}
+}
+
+func TestFilterKeepsInterruptedCleanup(t *testing.T) {
+	w := startedWrapper("c1", models.StatusDeleting)
+	w.CleanupPending = true
+	w.Clone.DB.Port, w.Clone.DB.ConnStr = "6000", "port=6000"
+	id := w.Clone.Snapshot.ID
+	base := &Base{
+		clones:      map[string]*CloneWrapper{"c1": w},
+		snapshotBox: SnapshotBox{items: map[string]*models.Snapshot{id: {ID: id}}},
+	}
+
+	base.filterRunningClones(t.Context())
+	require.Equal(t, 1, base.lenClones())
+	assert.Equal(t, 1, base.GetCloneNumber(id))
+	assert.Equal(t, models.StatusFatal, w.Clone.Status.Code)
+	assert.Empty(t, w.Clone.DB.Port)
+	assert.Empty(t, w.Clone.DB.ConnStr)
+	retry, err := base.shouldDestroy(w)
+	require.NoError(t, err)
+	assert.True(t, retry)
 }
 
 func TestFilter(t *testing.T) {

@@ -20,7 +20,7 @@ This document covers the prerequisites and configuration required to run
 ```
 
 The sidecar:
-- Receives `clone_create` / `clone_delete` webhooks from DBLab Engine
+- Receives `clone_create` / `clone_stop` webhooks from DBLab Engine
 - Calls `tctl create` / `tctl rm` to register/deregister Teleport DB resources
 - Runs startup reconciliation to catch missed events
 
@@ -230,7 +230,14 @@ dblab teleport serve \
   ...
 ```
 
-**Configure webhooks in server.yml:**
+**Configure webhooks in server.yml**
+
+After upgrading the engine and sidecar, replace `clone_delete` with `clone_stop`
+in the Teleport hook. The sidecar then removes the registration when the
+session releases its port, even if dataset cleanup needs retries.
+The sidecar also accepts `clone_delete` for older engines. Subscribe to only
+one of these events to avoid duplicate removals.
+
 ```yaml
 webhooks:
   hooks:
@@ -238,7 +245,7 @@ webhooks:
       secret: "your-webhook-secret"
       trigger:
         - clone_create
-        - clone_delete
+        - clone_stop
 ```
 
 ---
@@ -265,7 +272,7 @@ webhooks:
       secret: "your-webhook-secret"
       trigger:
         - clone_create
-        - clone_delete
+        - clone_stop
 ```
 
 ## Running the sidecar

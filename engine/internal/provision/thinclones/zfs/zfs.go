@@ -290,63 +290,60 @@ func ensureOwnershipCommand(dataDir, osUsername string) string {
 func (m *Manager) DestroyClone(branchName, cloneName string, revision int) error {
 	cloneMountName := m.Pool().CloneName(branchName, cloneName, revision)
 
-	log.Dbg(cloneMountName)
-
 	exists, err := m.cloneExists(cloneMountName)
 	if err != nil {
-		return errors.Wrap(err, "clone does not exist")
+		return fmt.Errorf("failed to check clone %q: %w", cloneMountName, err)
 	}
 
 	if !exists {
-		log.Msg(fmt.Sprintf("clone %q is not exists; skipping", cloneMountName))
 		return nil
 	}
 
 	cloneDataset := m.Pool().CloneDataset(branchName, cloneName)
-	cloneOrigins := m.GetDatasetOrigins(cloneDataset)
 
-	if m.hasDependentSnapshots(cloneOrigins, cloneMountName) {
-		log.Msg(fmt.Sprintf("clone %q has dependent snapshot; skipping", cloneMountName))
+	origins, err := m.datasetOrigins(cloneDataset)
+	if err != nil {
+		return err
+	}
+
+	if len(origins) < branching.MinDatasetNumber {
+		return fmt.Errorf("incomplete origin list for clone %q", cloneMountName)
+	}
+
+	if m.hasDependentSnapshots(origins, cloneMountName) {
+		log.Msg(fmt.Sprintf("clone %q has dependent snapshots, skipping", cloneMountName))
 		return nil
 	}
 
-	// TODO: check pre-clone for physical mode.
-	if len(cloneOrigins) <= branching.MinDatasetNumber {
-		// There are no other revisions, so we can destroy the entire clone dataset.
+	// remove the parent dataset only when this is its last revision.
+	if len(origins) == branching.MinDatasetNumber {
 		cloneMountName = cloneDataset
 	}
 
-	// Delete the clone and all snapshots and clones depending on it.
-	// TODO(anatoly): right now, we are using this function only for
-	// deleting thin clones created by users. If we are going to use
-	// this function to delete clones used during the preparation
-	// of baseline snapshots, we need to omit `-R`, to avoid
-	// unexpected deletion of users' clones.
-	cmd := fmt.Sprintf("zfs destroy -r %s", cloneMountName)
-
-	if _, err = m.runner.Run(cmd); err != nil {
-		if strings.Contains(cloneName, "clone_pre") {
-			return errors.Wrap(err, "failed to run command")
-		}
-
-		log.Dbg(err)
+	if _, err := m.runner.Run("zfs destroy -r " + cloneMountName); err != nil {
+		return fmt.Errorf("failed to destroy dataset %q: %w", cloneMountName, err)
 	}
 
 	return nil
 }
 
+// GetDatasetOrigins lists the origins of the clone dataset and its revisions.
 func (m *Manager) GetDatasetOrigins(cloneDataset string) []string {
-	listZfsClonesCmd := "zfs list -H -o origin -r " + cloneDataset
-
-	out, err := m.runner.Run(listZfsClonesCmd, false)
+	origins, err := m.datasetOrigins(cloneDataset)
 	if err != nil {
-		log.Warn(fmt.Sprintf("failed to check clone dataset %s: %v", cloneDataset, err))
-		return nil
+		log.Warn(err)
 	}
 
-	lines := strings.Split(strings.TrimSpace(out), "\n")
+	return origins
+}
 
-	return lines
+func (m *Manager) datasetOrigins(cloneDataset string) ([]string, error) {
+	out, err := m.runner.Run("zfs list -H -o origin -r "+cloneDataset, false)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list origins of %q: %w", cloneDataset, err)
+	}
+
+	return strings.Split(strings.TrimSpace(out), "\n"), nil
 }
 
 func (m *Manager) GetActiveDatasets(cloneDataset string) ([]string, error) {
@@ -379,7 +376,7 @@ func (m *Manager) hasDependentSnapshots(origins []string, cloneMountName string)
 			continue
 		}
 
-		if strings.HasPrefix(name, cloneMountName) {
+		if strings.HasPrefix(name, cloneMountName+"@") {
 			log.Dbg(fmt.Sprintf("%s has dependent snapshot %s", cloneMountName, name))
 			return true
 		}
@@ -390,14 +387,14 @@ func (m *Manager) hasDependentSnapshots(origins []string, cloneMountName string)
 
 // cloneExists checks whether a ZFS clone exists.
 func (m *Manager) cloneExists(name string) (bool, error) {
-	listZfsClonesCmd := "zfs list -r " + m.Pool().Name
+	listZfsClonesCmd := "zfs list -H -o name -r " + m.Pool().Name
 
 	out, err := m.runner.Run(listZfsClonesCmd, false)
 	if err != nil {
 		return false, errors.Wrap(err, "failed to list clones")
 	}
 
-	return strings.Contains(out, name), nil
+	return slices.Contains(strings.Split(out, "\n"), name), nil
 }
 
 // ListClonesNames lists ZFS clones.

@@ -502,8 +502,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Snapshot'
         400:
-          description: "Bad request: invalid body, empty or unknown 'cloneID', the clone is being upgraded,
-            or the snapshot could not be created"
+          description: "The request is invalid, the clone is unknown, upgrading or being deleted,
+            cleanup is pending, or the snapshot could not be created."
           content:
             application/json:
               schema:
@@ -757,7 +757,11 @@ paths:
       tags:
       - Clones
       summary: Delete a clone
-      description: Permanently delete the specified clone. It cannot be undone.
+      description: |
+        Starts permanent clone deletion. Once the session stops, the clone releases its port
+        and reports an empty port and connection string. If dataset cleanup fails, the clone
+        remains visible with status FATAL. Repeat DELETE to retry immediately or wait for
+        the automatic retry every five minutes.
       operationId: deleteClone
       parameters:
       - name: Verification-Token
@@ -773,9 +777,12 @@ paths:
           type: string
       responses:
         200:
-          description: Successfully deleted the specified clone. The response has no body.
+          description: Deletion accepted. The response has no body.
         400:
-          description: "Bad request: the clone is protected or is being upgraded"
+          description: |
+            The clone is protected, has no origin snapshot, or is currently being
+            created, reset, exported, upgraded or deleted. If a snapshot or branch commit
+            is in progress, retry deletion after it finishes.
           content:
             application/json:
               schema:
@@ -861,7 +868,7 @@ paths:
                   cloningTime: 1.5250661829999999
                   maxIdleMinutes: 120
         400:
-          description: "Bad request: the request body cannot be parsed"
+          description: The request body is invalid, deletion is in progress or dataset cleanup is pending.
           content:
             application/json:
               schema:
@@ -1149,7 +1156,7 @@ paths:
                   snapshotID:
                     type: string
         400:
-          description: "Bad request: unknown clone, the clone is not on a branch, or it is being upgraded"
+          description: The clone is unknown, has no branch, is upgrading or being deleted, or has pending dataset cleanup.
           content:
             application/json:
               schema:

@@ -704,8 +704,13 @@ func (p *Provisioner) StopAllSessions(exceptClones map[string]struct{}) error {
 }
 
 func reviewDown(repo *models.Repo, cloneDataset string) string {
+	// lvm has no snapshot repository.
+	if repo == nil {
+		return ""
+	}
+
 	for snapshotID := range repo.Snapshots {
-		if strings.HasPrefix(snapshotID, cloneDataset) {
+		if strings.HasPrefix(snapshotID, cloneDataset+"@") {
 			return snapshotID
 		}
 	}
@@ -779,8 +784,9 @@ func (p *Provisioner) stopPoolSessions(fsm pool.FSManager, exceptClones map[stri
 			continue
 		}
 
+		// a single orphan must not prevent other datasets and pools from being checked.
 		if err := fsm.DestroyClone(clone.Branch, clone.Name, clone.Revision); err != nil {
-			return err
+			log.Errf("failed to remove untracked clone %q in pool %q during startup: %v", clone.Name, fsPool.Name, err)
 		}
 	}
 

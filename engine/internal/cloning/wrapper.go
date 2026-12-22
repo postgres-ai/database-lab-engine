@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
-
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -17,6 +16,12 @@ import (
 type CloneWrapper struct {
 	Clone   *models.Clone      `json:"clone"`
 	Session *resources.Session `json:"session"`
+
+	// cleanup pending means the session has stopped and its port may already be in use again.
+	CleanupPending bool `json:"cleanup_pending,omitempty"`
+
+	// guarded by cloneMutex and held only for the duration of snapshot requests.
+	snapshotsInProgress int
 
 	TimeCreatedAt time.Time `json:"time_created_at"`
 	TimeStartedAt time.Time `json:"time_started_at"`
@@ -30,6 +35,17 @@ func NewCloneWrapper(clone *models.Clone, createdAt time.Time) *CloneWrapper {
 	}
 
 	return w
+}
+
+func (cw *CloneWrapper) deleting() bool {
+	return cw.CleanupPending || cw.Clone.Status.Code == models.StatusDeleting
+}
+
+// the session retains the released port for the final deletion webhook.
+func (cw *CloneWrapper) markCleanupPending() {
+	cw.CleanupPending = true
+	cw.Clone.DB.Port = ""
+	cw.Clone.DB.ConnStr = ""
 }
 
 // IsProtected checks if clone is protected.

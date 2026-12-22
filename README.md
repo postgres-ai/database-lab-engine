@@ -115,6 +115,9 @@ Read more:
 - Recovery & management
     - Fast Point in Time Recovery (PITR) for physical mode
     - Auto-deletion of unused clones
+    - If dataset cleanup fails after a clone stops, the clone stays listed with the error. DBLab retries cleanup every five minutes, including after a restart. You can also retry by deleting the clone again. The stopped clone has an empty port and connection string. Restore access to a missing storage pool so retries can verify cleanup.
+    - Once deletion starts, DBLab rejects new snapshots, branch commits and protection changes for that clone, including while cleanup is pending. If a snapshot or branch commit is already in progress, retry deletion after it finishes.
+    - The `clone_stop` webhook signals port release during deletion. The `clone_delete` webhook signals completed cleanup. For [Teleport](engine/cmd/cli/commands/teleport/SETUP.md), subscribe to `clone_stop` to remove access as soon as the session stops.
     - Time-based auto-deletion of unused branches and snapshots (`retention` config; safe-only, never force-deletes dependents)
     - Snapshot retention policies in DBLab configuration
 - Clones, branches & snapshots

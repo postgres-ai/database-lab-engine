@@ -392,11 +392,12 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clone, err := s.Cloning.GetClone(snapshotRequest.CloneID)
+	clone, release, err := s.Cloning.BeginCloneSnapshot(snapshotRequest.CloneID)
 	if err != nil {
-		api.SendBadRequestError(w, r, "clone not found")
+		api.SendBadRequestError(w, r, err.Error())
 		return
 	}
+	defer release()
 
 	if clone.Branch == "" {
 		api.SendBadRequestError(w, r, "clone was not created on branch")

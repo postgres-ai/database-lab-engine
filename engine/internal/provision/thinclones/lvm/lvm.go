@@ -85,12 +85,39 @@ func RemoveVolume(r runners.Runner, vg, _, name, mountDir string) error {
 
 	out, err := r.Run(volumeRemoveCmd, true)
 	if err != nil {
-		return errors.Wrap(err, "failed to remove volume")
+		if volumeAbsent(r, vg, name) {
+			return nil
+		}
+
+		return fmt.Errorf("failed to remove volume %q: %w", fullName, err)
 	}
 
 	log.Dbg(out)
 
 	return nil
+}
+
+// a retry can follow a successful lvremove if the engine stopped before saving state.
+// only a complete inventory of the requested group can confirm the volume is gone.
+func volumeAbsent(r runners.Runner, vg, name string) bool {
+	out, err := r.Run("lvs --reportformat json -o vg_name,lv_name "+vg, false)
+	if err != nil {
+		return false
+	}
+
+	var inventory LvsOutput
+	if err := json.Unmarshal([]byte(out), &inventory); err != nil || len(inventory.Reports) != 1 {
+		return false
+	}
+
+	volumes := inventory.Reports[0].Volumes
+	for _, volume := range volumes {
+		if volume.GroupName != vg || volume.Name == "" || volume.Name == name {
+			return false
+		}
+	}
+
+	return volumes != nil
 }
 
 // ListVolumes lists LVM volumes.

@@ -5,6 +5,7 @@
 package lvm
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -51,6 +52,47 @@ func TestParseLVMOutput(t *testing.T) {
 				require.NotEmpty(t, volumes)
 				assert.Equal(t, tt.wantFirst, volumes[0].Name)
 			}
+		})
+	}
+}
+
+type removalRunner struct {
+	output             string
+	removeErr, listErr error
+}
+
+func (r removalRunner) Run(cmd string, _ ...bool) (string, error) {
+	switch cmd {
+	case "umount /mnt/c1":
+		return "", nil
+	case "lvremove --yes vg0/c1":
+		return "", r.removeErr
+	case "lvs --reportformat json -o vg_name,lv_name vg0":
+		return r.output, r.listErr
+	default:
+		return "", errors.New("unexpected command")
+	}
+}
+
+func TestRemoveVolume(t *testing.T) {
+	failed := errors.New("lvremove failed")
+	missing := `{"report":[{"lv":[{"vg_name":"vg0","lv_name":"c10"}]}]}`
+	for _, tc := range []struct {
+		name, output                string
+		removeErr, listErr, wantErr error
+	}{
+		{"removed", "", nil, nil, nil},
+		{"already absent", missing, failed, nil, nil},
+		{"still present", `{"report":[{"lv":[{"vg_name":"vg0","lv_name":"c1"}]}]}`, failed, nil, failed},
+		{"unavailable group", missing, failed, errors.New("no volume group"), failed},
+		{"different group", `{"report":[{"lv":[{"vg_name":"vg1","lv_name":"c10"}]}]}`, failed, nil, failed},
+		{"incomplete report", `{"report":[{}]}`, failed, nil, failed},
+		{"missing name", `{"report":[{"lv":[{"vg_name":"vg0"}]}]}`, failed, nil, failed},
+		{"invalid report", "invalid", failed, nil, failed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := removalRunner{output: tc.output, removeErr: tc.removeErr, listErr: tc.listErr}
+			require.ErrorIs(t, RemoveVolume(r, "vg0", "base", "c1", "/mnt"), tc.wantErr)
 		})
 	}
 }
