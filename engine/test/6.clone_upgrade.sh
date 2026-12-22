@@ -2,7 +2,7 @@
 set -euxo pipefail
 
 TAG=${TAG:-${CI_COMMIT_REF_SLUG:-"master"}}
-IMAGE2TEST="registry.gitlab.com/postgres-ai/database-lab/dblab-server:${TAG}"
+IMAGE2TEST="${CI_REGISTRY_IMAGE:-registry.gitlab.com/postgres-ai/database-lab}/dblab-server:${TAG}"
 DLE_SERVER_NAME="dblab_server_test"
 
 # Environment variables for replacement rules
@@ -18,7 +18,7 @@ export DLE_TEST_POOL_NAME="test_dblab_pool"
 TARGET_VERSION=$((POSTGRES_VERSION + 1))
 # Ref-scoped exactly like IMAGE2TEST above: the upgrade image carries this branch's copy of
 # pg_upgrade_clone.sh, and pulling the bare major would test whichever branch pushed last.
-export PG_UPGRADE_IMAGE="${PG_UPGRADE_IMAGE:-registry.gitlab.com/postgres-ai/database-lab/pg-upgrade:${TARGET_VERSION}-${TAG}}"
+export PG_UPGRADE_IMAGE="${PG_UPGRADE_IMAGE:-${CI_REGISTRY_IMAGE:-registry.gitlab.com/postgres-ai/database-lab}/pg-upgrade:${TARGET_VERSION}-${TAG}}"
 # The repository of the clone image is also the only repository an explicit upgrade image may name
 # while provision.upgradeImageAllowList is unset, which is how the config below leaves it.
 export CLONE_IMAGE_REPOSITORY="registry.gitlab.com/postgres-ai/custom-images/extended-postgres"
@@ -73,9 +73,12 @@ fi
 ### Step 1. Prepare a machine with disk, Docker, and ZFS
 source "${DIR}/_prerequisites.ubuntu.sh"
 
-# The pulls belong after the prerequisites, which install Docker. Both images are expected to exist
-# for a published target, so a failure here is a failure of the job.
-if ! sudo docker pull "${PG_UPGRADE_IMAGE}"; then
+# the fork test host builds the upgrade image locally without a registry.
+upgrade_image_command=(pull)
+if [[ $PG_UPGRADE_IMAGE == localhost/dblab/* ]]; then
+  upgrade_image_command=(image inspect --format '{{.Id}}')
+fi
+if ! sudo docker "${upgrade_image_command[@]}" "$PG_UPGRADE_IMAGE"; then
   report_upgrade_test "failed-upgrade-image-missing"
   echo "ERROR: the upgrade image for PostgreSQL ${TARGET_VERSION} must be published: ${PG_UPGRADE_IMAGE}"
   exit 1
@@ -145,12 +148,7 @@ mkdir -p "${configDir}"
 mkdir -p "${metaDir}"
 mkdir -p "${logsDir}"
 
-# Use CI_COMMIT_REF_NAME to get the original branch name, as CI_COMMIT_REF_SLUG replaces "/" with "-".
-# Fallback to TAG (which is CI_COMMIT_REF_SLUG) or "master".
-BRANCH_FOR_URL="${CI_COMMIT_REF_NAME:-${TAG:-master}}"
-ENCODED_BRANCH_FOR_URL=$(echo "${BRANCH_FOR_URL}" | sed 's|/|%2F|g')
-curl https://gitlab.com/postgres-ai/database-lab/-/raw/"${ENCODED_BRANCH_FOR_URL}"/engine/configs/config.example.logical_generic.yml \
- --output "${configDir}/server.yml"
+cp "${DIR}/../configs/config.example.logical_generic.yml" "${configDir}/server.yml"
 
 # Edit the following options
 yq eval -i '

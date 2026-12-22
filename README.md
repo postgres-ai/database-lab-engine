@@ -280,6 +280,8 @@ For darker backgrounds:
 
 ### Propose an idea or report a bug
 For proposals, bug reports, and participation in development, see our [Contributing Guide](./CONTRIBUTING.md).
+[Fork merge requests](./CONTRIBUTING.md#ci-for-fork-merge-requests) run CI in the contributor’s GitLab project.
+After review, a maintainer starts [ZFS verification](./engine/test/README.md#fork-verification) in upstream GitLab CI for that commit.
 
 
 ### Reference guides

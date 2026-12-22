@@ -13,6 +13,9 @@ sudo docker ps -aq --filter label="dblab_clone=test_dblab_pool" | xargs --no-run
   || echo "Failed to remove test Docker containers, continuing..."
 sudo docker ps -aq --filter label="dblab_test" | xargs --no-run-if-empty sudo docker rm -f \
   || echo "Failed to remove dblab_test Docker containers, continuing..."
+# the engine's own service containers carry none of the labels above and can keep the pool busy.
+sudo docker ps -aq --filter label="dblab_engine_name=dblab_server_test" | xargs --no-run-if-empty sudo docker rm -f \
+  || echo "Failed to remove engine service containers, continuing..."
 
 # Remove engine internal networks nothing uses any more. The engine removes its network only on a
 # graceful shutdown, and every run starts with a fresh meta directory and so a new instance ID, so

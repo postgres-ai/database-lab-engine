@@ -1,0 +1,62 @@
+# fork mr pipelines run only on gitlab-hosted runners.
+default:
+  tags: &hosted [saas-linux-small-amd64]
+
+# explicit job tags take precedence over defaults.
+test:
+  tags: *hosted
+
+lint:
+  tags: *hosted
+
+# scan the fork's own images with its job credentials.
+.trivy_image_scan:
+  stage: scan
+  image:
+    name: aquasec/trivy:0.73.0@sha256:7cced7cae583819fc7806d4cbc0dbbc7cad18b99f7d3e235192e6da8c091045c
+    entrypoint: [""]
+  variables:
+    GIT_STRATEGY: none
+    TRIVY_NO_PROGRESS: "true"
+  script:
+    - |
+      set -eu
+      printf '%s' "$CI_REGISTRY_PASSWORD" | trivy registry login --username "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+      mkdir -p trivy-reports
+      failed=0
+      for image in ${TRIVY_IMAGES:?}; do
+        report=$(printf '%s' "$image" | tr '/:@' '___')
+        trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+          --format json --output "trivy-reports/$report.json" "$image" || failed=1
+      done
+      exit "$failed"
+  artifacts:
+    when: always
+    paths: [trivy-reports/]
+    expire_in: 90 days
+
+# a service container would see a different filesystem from the test process.
+integration-test:
+  tags: [saas-linux-medium-amd64]
+  services: []
+  retry: 0
+  variables:
+    DBLAB_UPGRADE_TESTS_REQUIRED: "true"
+    TESTCONTAINERS_HOST_OVERRIDE: "127.0.0.1"
+    # the daemon ends with the job. a reaper shared by parallel packages can exit while one attaches.
+    TESTCONTAINERS_RYUK_DISABLED: "true"
+  before_script:
+    - unset DOCKER_API_VERSION
+    - bash engine/test/_fork_runner.sh
+  script:
+    - cd engine
+    - runuser -u tester -- make test-ci-integration
+
+# print the value only. a prefilled link from a fork could add variables that run code upstream.
+empty-job:
+  tags: *hosted
+  script:
+    - |
+      echo "After review and a successful fork pipeline, open New pipeline on upstream master."
+      echo "Check the reviewed commit and paste this value into the fork_verify input for ZFS verification."
+      echo "${CI_MERGE_REQUEST_IID}@${CI_COMMIT_SHA}"
