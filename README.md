@@ -128,6 +128,17 @@ Read more:
     - Prometheus metrics endpoint (`/metrics`) for monitoring
     - Netdata module for insights
 
+## SSH port forwarding
+
+`dblab port-forward` and `dblab clone port-forward` check the SSH forwarding server against
+`~/.ssh/known_hosts`. Before connecting, verify the server's host key fingerprint with the
+server administrator and save the verified key in that file. For a nonstandard SSH port,
+use the OpenSSH host format `[bastion.example.com]:2222`.
+
+For automation, provision the file in the home directory of the account running `dblab`.
+The CLI rejects unknown, mismatched, or revoked keys without prompting. The `--insecure`
+flag only affects HTTPS certificate checks.
+
 ## Clone major upgrade
 
 A single clone can be moved to a newer PostgreSQL major version without touching the rest of the

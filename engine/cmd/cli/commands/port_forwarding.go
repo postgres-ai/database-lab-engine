@@ -10,20 +10,35 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 
 	"github.com/urfave/cli/v2"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/portfwd"
 )
 
-// BuildTunnel creates a new instance of SSH tunnel.
+// BuildTunnel creates an SSH tunnel that verifies the forwarding server against ~/.ssh/known_hosts.
 func BuildTunnel(cliCtx *cli.Context, remoteHost *url.URL) (*portfwd.SSHTunnel, error) {
 	localEndpoint := forwardingLocalEndpoint(remoteHost, cliCtx.String(FwLocalPortKey))
 
 	serverURL, err := url.Parse(cliCtx.String(FwServerURLKey))
 	if err != nil {
 		return nil, err
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("cannot locate ~/.ssh/known_hosts: %w", err)
+	}
+
+	path := filepath.Join(home, ".ssh", "known_hosts")
+
+	verify, err := knownhosts.New(path)
+	if err != nil {
+		return nil, fmt.Errorf("cannot load ssh host keys for %s from %s: %w", serverURL.Host, path, err)
 	}
 
 	authMethod, err := getAuthMethod(cliCtx)
@@ -33,11 +48,12 @@ func BuildTunnel(cliCtx *cli.Context, remoteHost *url.URL) (*portfwd.SSHTunnel, 
 
 	sshConfig := &ssh.ClientConfig{
 		User: serverURL.User.Username(),
-		Auth: []ssh.AuthMethod{
-			authMethod,
-		},
+		Auth: []ssh.AuthMethod{authMethod},
 		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
-			// always accept key.
+			if err := verify(hostname, remote, key); err != nil {
+				return fmt.Errorf("cannot verify %s host key for %s in %s: %w", key.Type(), hostname, path, err)
+			}
+
 			return nil
 		},
 	}

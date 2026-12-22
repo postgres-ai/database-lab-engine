@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ssh"
 )
 
 type panicConn struct {
@@ -70,4 +71,13 @@ func TestForward_ClosesBothSidesWhenRemoteEnds(t *testing.T) {
 
 		return !strings.Contains(string(stacks[:runtime.Stack(stacks, true)]), "SSHTunnel).forward")
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestOpen_ReleasesLocalPortOnDialError(t *testing.T) {
+	tunnel := NewTunnel("127.0.0.1:0", "missing-port", "", &ssh.ClientConfig{})
+	require.ErrorContains(t, tunnel.Open(), "failed to start ssh server connection")
+
+	listener, err := net.Listen("tcp", tunnel.listener.Addr().String())
+	require.NoError(t, err)
+	require.NoError(t, listener.Close())
 }
