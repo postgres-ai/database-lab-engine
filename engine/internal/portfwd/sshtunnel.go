@@ -67,6 +67,8 @@ func (tunnel *SSHTunnel) Open() error {
 
 	serverConn, err := ssh.Dial("tcp", tunnel.Endpoints.Server, tunnel.Config)
 	if err != nil {
+		_ = listener.Close()
+
 		return errors.Wrapf(err, "failed to start ssh server connection: %q", tunnel.Endpoints.Server)
 	}
 
