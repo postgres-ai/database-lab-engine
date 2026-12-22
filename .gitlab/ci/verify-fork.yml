@@ -1,0 +1,21 @@
+spec:
+  inputs:
+    fork_verify:
+      regex: '\A[1-9][0-9]*@[0-9a-f]{40}\z'
+---
+workflow:
+  name: 'ZFS verification !$[[ inputs.fork_verify ]]'
+
+# a maintainer starts both jobs together on the protected upstream default branch.
+.fork-zfs:
+  stage: test
+  tags: [dle-fork-zfs]
+  resource_group: dle-fork-zfs
+
+verify-fork-zfs-17:
+  extends: .fork-zfs
+  script: bash .gitlab/ci/verify-fork.sh 17 '$[[ inputs.fork_verify ]]'
+
+verify-fork-zfs-18:
+  extends: .fork-zfs
+  script: bash .gitlab/ci/verify-fork.sh 18 '$[[ inputs.fork_verify ]]'

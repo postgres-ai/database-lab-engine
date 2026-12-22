@@ -96,7 +96,24 @@ Please follow these steps to have your contribution considered by the maintainer
 
 While the prerequisites above must be satisfied before having your MR/PR reviewed, the reviewer(s) may ask you to complete additional design work, tests, or other changes before your MR/PR can be ultimately accepted.
 
-Note: You would need to have a verified GitLab account to run CI/CD pipelines required to merge the MR/PR. Please, keep your fork repository public for the same reasons.
+### CI for fork merge requests
+
+Keep your fork public and enable GitLab-hosted runners and the container registry.
+Use a feature branch because CI reserves the image tags `master` and `latest`.
+GitLab may require account verification. Open a merge request to start CI. Push
+updates to the same branch to run it again. The account starting the pipeline
+needs permission to push images to the fork's registry.
+
+Engine changes run unit tests, lint, builds, image scans and Go integration tests
+in the fork. No upstream runner or review token is needed. The engine image scan
+is advisory and can fail while the pipeline stays green.
+A maintainer starts a [ZFS pipeline](engine/test/README.md#fork-verification)
+on protected upstream `master` with the reviewed MR number and SHA in the
+`fork_verify` input. Check both PostgreSQL results against the reviewed commit
+before merging. New commits require fresh verification.
+
+Merge requests between branches of the upstream project keep their automatic
+checks, including the review bot and the existing PostgreSQL jobs.
 
 Additional materials that are worth checking out:
 - [Git-related guidelines in the PostgreSQL project](https://wiki.postgresql.org/wiki/Working_with_Git)

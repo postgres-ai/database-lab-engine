@@ -1,0 +1,35 @@
+include:
+  - template: Security/SAST.gitlab-ci.yml
+    rules:
+      - if: $SECURITY_AUDIT != "1"
+  - local: 'engine/.gitlab-ci.yml'
+    rules:
+      - if: $SECURITY_AUDIT != "1"
+  - local: 'ui/.gitlab-ci.yml'
+    rules:
+      - if: $SECURITY_AUDIT != "1"
+  - local: '.gitlab-ci-security.yml'
+    rules:
+      - if: $SECURITY_AUDIT == "1"
+  - project: 'postgres-ai/infra'
+    file: '/ci/templates/approval-check.yml'
+    rules:
+      - if: '$CI_PROJECT_PATH == "postgres-ai/database-lab" && $SECURITY_AUDIT != "1"'
+  - project: 'postgres-ai/infra'
+    ref: '2f602b9f7df9e1100f095ef8e70823c216cb61a9'
+    file: '/ci/templates/trivy-image-scan.yml'
+    rules:
+      - if: '$CI_PROJECT_PATH == "postgres-ai/database-lab" && $SECURITY_AUDIT != "1"'
+
+empty-job:
+  stage: test
+  script:
+    - echo 'success'
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: always
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - engine/**/*
+        - ui/**/*
+      when: never
