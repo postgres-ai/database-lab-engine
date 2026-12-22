@@ -13,6 +13,34 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
+func TestCloneSnapshotBlocksDeletion(t *testing.T) {
+	w := startedWrapper("c1", models.StatusOK)
+	base := &Base{clones: map[string]*CloneWrapper{"c1": w}}
+
+	clone, release, err := base.BeginCloneSnapshot("c1")
+	require.NoError(t, err)
+	require.Equal(t, "c1", clone.ID)
+	_, releaseSecond, err := base.BeginCloneSnapshot("c1")
+	require.NoError(t, err)
+
+	require.ErrorContains(t, base.destroyPreChecks("c1", w), "snapshot is being created")
+	release()
+	require.ErrorContains(t, base.destroyPreChecks("c1", w), "snapshot is being created")
+	releaseSecond()
+
+	require.NoError(t, base.destroyPreChecks("c1", w))
+	_, _, err = base.BeginCloneSnapshot("c1")
+	require.ErrorContains(t, err, "being deleted")
+}
+
+func TestBeginCloneSnapshotMissingOrigin(t *testing.T) {
+	base := &Base{clones: map[string]*CloneWrapper{"c1": {Clone: &models.Clone{ID: "c1"}}}}
+	_, _, err := base.BeginCloneSnapshot("missing")
+	require.ErrorContains(t, err, "clone not found")
+	_, _, err = base.BeginCloneSnapshot("c1")
+	require.ErrorContains(t, err, "no origin snapshot")
+}
+
 func (s *BaseCloningSuite) TestLatestSnapshot() {
 	s.cloning.resetSnapshots(make(map[string]*models.Snapshot), nil)
 
@@ -246,6 +274,11 @@ func (s *BaseCloningSuite) TestHasDependentSnapshotsRevision() {
 	}
 	s.cloning.addSnapshot(r0Snap)
 	require.False(s.T(), s.cloning.hasDependentSnapshots(wrapper), "r0 snapshot should not match r1 clone")
+
+	r10 := *r0Snap
+	r10.ID = "pool1/branch/main/myclone/r10@snap"
+	s.cloning.addSnapshot(&r10)
+	require.False(s.T(), s.cloning.hasDependentSnapshots(wrapper), "r10 snapshot should not match r1 clone")
 
 	r1Snap := &models.Snapshot{
 		ID:          "pool1/branch/main/myclone/r1@snap2",

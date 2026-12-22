@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -704,6 +705,23 @@ func TestWebhookHandler_CloneCreateValidation(t *testing.T) {
 		handler(rr, req)
 		assert.Equal(t, http.StatusInternalServerError, rr.Code)
 	})
+}
+
+func TestWebhookHandler_CloneStop(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const script = "#!/bin/sh\necho \"$@\" > args\n"
+	require.NoError(t, os.WriteFile("tctl", []byte(script), 0700))
+	svc := &service{cfg: &Config{WebhookSecret: "secret", EnvironmentID: "prod", TctlPath: "./tctl"}}
+	body, err := json.Marshal(WebhookPayload{EventType: "clone_stop", EntityID: "old", Port: 6000})
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/teleport-sync", bytes.NewReader(body))
+	req.Header.Set("DBLab-Webhook-Token", "secret")
+	rr := httptest.NewRecorder()
+	svc.makeWebhookHandler()(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+	args, err := os.ReadFile("args")
+	require.NoError(t, err)
+	assert.Contains(t, string(args), "rm db/dblab-clone-prod-old-6000")
 }
 
 func TestWebhookHandler_CloneDeleteValidation(t *testing.T) {

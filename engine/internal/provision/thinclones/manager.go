@@ -5,9 +5,7 @@
 // Package thinclones provides an interface to work different thin-clone managers.
 package thinclones
 
-import (
-	"fmt"
-)
+import "fmt"
 
 // ResetOptions defines reset options.
 type ResetOptions struct {

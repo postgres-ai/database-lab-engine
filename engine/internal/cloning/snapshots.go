@@ -5,16 +5,47 @@
 package cloning
 
 import (
+	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
-
-	"github.com/pkg/errors"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/branching"
 )
+
+// BeginCloneSnapshot prevents cleanup from checking dependencies and destroying the
+// dataset while a snapshot or branch commit is in progress. Defer release on success.
+func (c *Base) BeginCloneSnapshot(id string) (*models.Clone, func(), error) {
+	c.cloneMutex.Lock()
+	defer c.cloneMutex.Unlock()
+
+	w, ok := c.clones[id]
+	if !ok {
+		return nil, nil, errors.New("clone not found")
+	}
+
+	if w.deleting() {
+		return nil, nil, errors.New("clone is being deleted")
+	}
+
+	if w.Clone.Snapshot == nil {
+		return nil, nil, errors.New("clone has no origin snapshot")
+	}
+
+	clone := *w.Clone
+	w.snapshotsInProgress++
+
+	release := func() {
+		c.cloneMutex.Lock()
+		w.snapshotsInProgress--
+		c.cloneMutex.Unlock()
+	}
+
+	return &clone, release, nil
+}
 
 // SnapshotBox contains instance snapshots.
 type SnapshotBox struct {
@@ -34,7 +65,7 @@ type snapshotProtection struct {
 func (c *Base) fetchSnapshots() error {
 	entries, err := c.provision.GetSnapshots()
 	if err != nil {
-		return errors.Wrap(err, "failed to get snapshots")
+		return fmt.Errorf("failed to get snapshots: %w", err)
 	}
 
 	c.ensureProtectionLoaded()
@@ -264,7 +295,7 @@ func (c *Base) hasDependentSnapshots(w *CloneWrapper) bool {
 	poolName := branching.CloneName(w.Clone.Snapshot.Pool, w.Clone.Branch, w.Clone.ID, w.Clone.Revision)
 
 	for name := range c.snapshotBox.items {
-		if strings.HasPrefix(name, poolName) {
+		if strings.HasPrefix(name, poolName+"@") {
 			return true
 		}
 	}

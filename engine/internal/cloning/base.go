@@ -241,7 +241,9 @@ func (c *Base) CreateClone(cloneRequest *types.CloneCreateRequest) (*models.Clon
 	w := NewCloneWrapper(clone, createdAt)
 	cloneID := clone.ID
 
-	c.setWrapper(clone.ID, w)
+	if !c.setWrapper(clone.ID, w) {
+		return nil, models.New(models.ErrCodeBadRequest, fmt.Sprintf("clone with ID %q already exists", clone.ID))
+	}
 
 	ephemeralUser := resources.EphemeralUser{
 		Name:        cloneRequest.DB.Username,
@@ -364,15 +366,25 @@ func (c *Base) DestroyClone(cloneID string) error {
 		return models.New(models.ErrCodeNotFound, "clone not found")
 	}
 
+	return c.startDestroy(cloneID, w)
+}
+
+func (c *Base) startDestroy(cloneID string, w *CloneWrapper) error {
 	if err := c.destroyPreChecks(cloneID, w); err != nil {
 		if stderrors.Is(err, errNoSession) {
+			c.SaveClonesState()
+
 			return nil
 		}
 
 		return err
 	}
 
-	goroutine.GoOnPanic("clone destruction", func() { c.destroyClone(cloneID, w) }, func() {
+	goroutine.GoOnPanic("clone destruction", func() {
+		if err := c.destroyClone(cloneID, w); err != nil {
+			log.Err(err)
+		}
+	}, func() {
 		c.settleAfterPanic(cloneID, models.StatusDeleting, models.StatusFatal)
 	})
 
@@ -382,29 +394,30 @@ func (c *Base) DestroyClone(cloneID string) error {
 var errNoSession = errors.New("no clone session")
 
 func (c *Base) destroyPreChecks(cloneID string, w *CloneWrapper) error {
+	c.cloneMutex.Lock()
+	defer c.cloneMutex.Unlock()
+
+	if c.clones[cloneID] != w {
+		return models.New(models.ErrCodeNotFound, "clone not found")
+	}
+
 	if w.Clone.IsProtected() && w.Clone.Status.Code != models.StatusFatal {
 		return models.New(models.ErrCodeBadRequest, "clone is protected")
 	}
 
-	// A destroy in the middle of pg_upgrade would pull the dataset out from under the running
-	// upgrade container.
-	if w.Clone.Status.Code == models.StatusUpgrading {
+	if w.snapshotsInProgress > 0 {
+		return models.New(models.ErrCodeBadRequest, "cannot delete clone while a snapshot is being created")
+	}
+
+	switch w.Clone.Status.Code {
+	case models.StatusUpgrading:
 		return models.New(models.ErrCodeBadRequest, "clone is being upgraded")
-	}
-
-	if c.hasDependentSnapshots(w) {
-		log.Warn("clone has dependent snapshots", cloneID)
-	}
-
-	if err := c.UpdateCloneStatus(cloneID, models.Status{
-		Code:    models.StatusDeleting,
-		Message: models.CloneMessageDeleting,
-	}); err != nil {
-		return errors.Wrap(err, "failed to update clone status")
+	case models.StatusDeleting, models.StatusCreating, models.StatusResetting, models.StatusExporting:
+		return models.New(models.ErrCodeBadRequest, fmt.Sprintf("cannot delete clone in status %s", w.Clone.Status.Code))
 	}
 
 	if w.Session == nil {
-		c.deleteClone(cloneID)
+		delete(c.clones, cloneID)
 
 		if w.Clone.Snapshot != nil {
 			c.decrementCloneNumber(w.Clone.Snapshot.ID)
@@ -413,9 +426,20 @@ func (c *Base) destroyPreChecks(cloneID string, w *CloneWrapper) error {
 		return errNoSession
 	}
 
+	if w.Clone.Snapshot == nil {
+		return models.New(models.ErrCodeBadRequest, "clone has no origin snapshot")
+	}
+
+	if c.hasDependentSnapshots(w) {
+		log.Warn("clone has dependent snapshots", cloneID)
+	}
+
+	w.Clone.Status = models.Status{Code: models.StatusDeleting, Message: models.CloneMessageDeleting}
+
 	return nil
 }
 
+// DestroyCloneSync waits for clone deletion before the caller removes its origin snapshot.
 func (c *Base) DestroyCloneSync(cloneID string) error {
 	w, ok := c.findWrapper(cloneID)
 	if !ok {
@@ -424,43 +448,45 @@ func (c *Base) DestroyCloneSync(cloneID string) error {
 
 	if err := c.destroyPreChecks(cloneID, w); err != nil {
 		if stderrors.Is(err, errNoSession) {
+			c.SaveClonesState()
+
 			return nil
 		}
 
 		return err
 	}
 
-	c.destroyClone(cloneID, w)
-
-	return nil
+	return c.destroyClone(cloneID, w)
 }
 
-func (c *Base) destroyClone(cloneID string, w *CloneWrapper) {
-	if err := c.provision.StopSession(w.Session, w.Clone); err != nil {
-		log.Errf("failed to delete clone: %v", err)
+func (c *Base) destroyClone(cloneID string, w *CloneWrapper) error {
+	c.cloneMutex.RLock()
+	clone, pending := *w.Clone, w.CleanupPending
+	c.cloneMutex.RUnlock()
 
-		if updateErr := c.UpdateCloneStatus(cloneID, models.Status{
-			Code:    models.StatusFatal,
-			Message: errors.Cause(err).Error(),
-		}); updateErr != nil {
-			log.Errf("failed to update clone status: %v", updateErr)
+	if !pending {
+		if err := c.provision.StopSession(w.Session, &clone); err != nil {
+			return c.failDestroy(cloneID, models.StatusWarning, fmt.Errorf("failed to stop clone %q: %w", cloneID, err))
 		}
 
-		return
+		c.cloneMutex.Lock()
+		w.markCleanupPending()
+		c.cloneMutex.Unlock()
+		c.SaveClonesState()
+
+		c.observingCh <- cloneID
+		c.webhookCh <- webhooks.CloneEvent{
+			BasicEvent: webhooks.BasicEvent{EventType: webhooks.CloneStopEvent, EntityID: cloneID},
+			Port:       w.Session.Port,
+		}
+	}
+
+	if err := c.provision.CleanupCloneDataset(&clone, clone.Snapshot.Pool); err != nil {
+		return c.failDestroy(cloneID, models.StatusFatal, fmt.Errorf("failed to clean up dataset for clone %q: %w", cloneID, err))
 	}
 
 	c.deleteClone(cloneID)
-
-	if w.Clone.Snapshot != nil {
-		c.decrementCloneNumber(w.Clone.Snapshot.ID)
-	}
-
-	c.observingCh <- cloneID
-
-	if err := c.provision.CleanupCloneDataset(w.Clone, w.Clone.Snapshot.Pool); err != nil {
-		log.Errf("failed to cleanup clone dataset: %v", err)
-	}
-
+	c.decrementCloneNumber(clone.Snapshot.ID)
 	c.SaveClonesState()
 
 	c.webhookCh <- webhooks.CloneEvent{
@@ -474,67 +500,86 @@ func (c *Base) destroyClone(cloneID string, w *CloneWrapper) {
 		DBName:        w.Clone.DB.DBName,
 		ContainerName: cloneID,
 	}
+
+	return nil
+}
+
+func (c *Base) failDestroy(cloneID string, code models.StatusCode, err error) error {
+	if updateErr := c.UpdateCloneStatus(cloneID, models.Status{Code: code, Message: err.Error()}); updateErr != nil {
+		log.Errf("failed to update clone status: %v", updateErr)
+	}
+
+	c.SaveClonesState()
+
+	return err
 }
 
 // GetClone returns clone by ID.
 func (c *Base) GetClone(id string) (*models.Clone, error) {
-	w, ok := c.findWrapper(id)
+	c.cloneMutex.RLock()
+
+	w, ok := c.clones[id]
 	if !ok {
+		c.cloneMutex.RUnlock()
 		return nil, errors.New("clone not found")
 	}
 
-	c.refreshCloneMetadata(w)
+	clone, session, pending := *w.Clone, w.Session, w.CleanupPending
+	c.cloneMutex.RUnlock()
 
-	return w.Clone, nil
-}
-
-func (c *Base) refreshCloneMetadata(w *CloneWrapper) {
-	if w == nil || w.Session == nil || w.Clone == nil {
-		// Not started yet.
-		return
+	if session == nil || pending {
+		return &clone, nil
 	}
 
-	sessionState, err := c.provision.GetSessionState(w.Session, w.Clone.Branch, w.Clone.ID)
+	state, err := c.provision.GetSessionState(session, clone.Branch, id)
 	if err != nil {
-		// Session not ready yet.
 		log.Err(fmt.Errorf("failed to get session state: %w", err))
-
-		return
+		return &clone, nil
 	}
 
-	c.cloneMutex.Lock()
-	w.Clone.Metadata.CloneDiffSize = sessionState.CloneDiffSize
-	w.Clone.Metadata.LogicalSize = sessionState.LogicalReferenced
-	c.cloneMutex.Unlock()
+	clone.Metadata.CloneDiffSize = state.CloneDiffSize
+	clone.Metadata.LogicalSize = state.LogicalReferenced
+
+	return &clone, nil
 }
 
 // UpdateClone updates clone.
 func (c *Base) UpdateClone(id string, patch types.CloneUpdateRequest) (*models.Clone, error) {
-	w, ok := c.findWrapper(id)
+	c.cloneMutex.Lock()
+
+	w, ok := c.clones[id]
 	if !ok {
+		c.cloneMutex.Unlock()
 		return nil, models.New(models.ErrCodeNotFound, "clone not found")
 	}
 
-	var clone *models.Clone
-
-	c.cloneMutex.Lock()
-
-	if patch.Protected {
-		w.Clone.Protected = true
-		w.Clone.ProtectedTill = c.calculateProtectionTime(patch.ProtectionDurationMinutes)
-		w.Clone.ProtectionWarningSent = false
-	} else {
-		w.Clone.Protected = false
-		w.Clone.ProtectedTill = nil
-		w.Clone.ProtectionWarningSent = false
+	if w.deleting() {
+		c.cloneMutex.Unlock()
+		return nil, models.New(models.ErrCodeBadRequest, "clone is being deleted")
 	}
 
-	clone = w.Clone
+	var till *models.LocalTime
+	if patch.Protected {
+		till = c.calculateProtectionTime(patch.ProtectionDurationMinutes)
+	}
+
+	w.Clone.Protected = patch.Protected
+	w.Clone.ProtectedTill = till
+	w.Clone.ProtectionWarningSent = false
+
+	clone := *w.Clone
+	if clone.Snapshot != nil {
+		c.snapshotBox.snapshotMutex.RLock()
+		snapshot := *clone.Snapshot
+		c.snapshotBox.snapshotMutex.RUnlock()
+
+		clone.Snapshot = &snapshot
+	}
 	c.cloneMutex.Unlock()
 
 	c.SaveClonesState()
 
-	return clone, nil
+	return &clone, nil
 }
 
 // calculateProtectionTime calculates the protection expiry time based on the requested
@@ -553,7 +598,16 @@ func (c *Base) UpdateCloneStatus(cloneID string, status models.Status) error {
 
 	w, ok := c.clones[cloneID]
 	if !ok {
-		return errors.Errorf("clone %q not found", cloneID)
+		return models.New(models.ErrCodeNotFound, fmt.Sprintf("clone %q not found", cloneID))
+	}
+
+	// an observation export can race with deletion, including its deferred status update.
+	if w.deleting() && (status.Code == models.StatusExporting || status.Code == models.StatusOK) {
+		return models.New(models.ErrCodeBadRequest, "clone is being deleted")
+	}
+
+	if status.Code == models.StatusExporting && w.Clone.Status.Code != models.StatusOK && w.Clone.Status.Code != models.StatusWarning {
+		return models.New(models.ErrCodeBadRequest, fmt.Sprintf("cannot export clone in status %s", w.Clone.Status.Code))
 	}
 
 	w.Clone.Status = status
@@ -596,19 +650,37 @@ func (c *Base) UpdateCloneSnapshot(cloneID string, snapshot *models.Snapshot) er
 	return nil
 }
 
+func (c *Base) markResetting(cloneID string, w *CloneWrapper) error {
+	c.cloneMutex.Lock()
+	defer c.cloneMutex.Unlock()
+
+	if c.clones[cloneID] != w || w.Session == nil || w.Clone == nil {
+		return models.New(models.ErrCodeBadRequest, "clone is not started yet")
+	}
+
+	if w.deleting() {
+		return models.New(models.ErrCodeBadRequest, "clone is being deleted")
+	}
+
+	switch w.Clone.Status.Code {
+	case models.StatusUpgrading:
+		return models.New(models.ErrCodeBadRequest, "clone is being upgraded")
+	case models.StatusResetting:
+		return models.New(models.ErrCodeBadRequest, "clone is being reset")
+	case models.StatusExporting:
+		return models.New(models.ErrCodeBadRequest, "clone is being exported")
+	}
+
+	w.Clone.Status = models.Status{Code: models.StatusResetting, Message: models.CloneMessageResetting}
+
+	return nil
+}
+
 // ResetClone resets clone to chosen snapshot.
 func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) error {
 	w, ok := c.findWrapper(cloneID)
 	if !ok {
 		return models.New(models.ErrCodeNotFound, "the clone not found")
-	}
-
-	if w.Session == nil || w.Clone == nil {
-		return models.New(models.ErrCodeBadRequest, "clone is not started yet")
-	}
-
-	if w.Clone.Status.Code == models.StatusUpgrading {
-		return models.New(models.ErrCodeBadRequest, "clone is being upgraded")
 	}
 
 	var snapshotID string
@@ -622,16 +694,12 @@ func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) 
 		snapshotID = snapshot.ID
 	}
 
-	// If the snapshotID variable is empty, the latest snapshot will be chosen.
-	if snapshotID == "" && !resetOptions.Latest {
-		snapshotID = w.Clone.Snapshot.ID
+	if err := c.markResetting(cloneID, w); err != nil {
+		return err
 	}
 
-	if err := c.UpdateCloneStatus(cloneID, models.Status{
-		Code:    models.StatusResetting,
-		Message: models.CloneMessageResetting,
-	}); err != nil {
-		return errors.Wrap(err, "failed to update clone status")
+	if snapshotID == "" && !resetOptions.Latest {
+		snapshotID = w.Clone.Snapshot.ID
 	}
 
 	if c.hasDependentSnapshots(w) {
@@ -817,27 +885,28 @@ func (c *Base) GetClones() []*models.Clone {
 	c.cloneMutex.RLock()
 	requestsByPool := make(map[string][]resources.SessionStateRequest)
 
-	for _, cloneWrapper := range c.clones {
-		if cloneWrapper.Clone.Snapshot != nil {
-			snapshot, err := c.getSnapshotByID(cloneWrapper.Clone.Snapshot.ID)
+	for _, w := range c.clones {
+		clone := *w.Clone
+		if clone.Snapshot != nil {
+			snapshot, err := c.getSnapshotByID(clone.Snapshot.ID)
 			if err != nil {
-				log.Err("snapshot not found: ", cloneWrapper.Clone.Snapshot.ID)
+				log.Err("snapshot not found: ", clone.Snapshot.ID)
 			}
 
 			if snapshot != nil {
-				cloneWrapper.Clone.Snapshot = snapshot
+				clone.Snapshot = snapshot
 			}
 		}
 
-		if cloneWrapper.Session != nil && cloneWrapper.Clone != nil {
-			pool := cloneWrapper.Session.Pool
+		if w.Session != nil && !w.CleanupPending {
+			pool := w.Session.Pool
 			requestsByPool[pool] = append(requestsByPool[pool], resources.SessionStateRequest{
-				CloneID: cloneWrapper.Clone.ID,
-				Branch:  cloneWrapper.Clone.Branch,
+				CloneID: clone.ID,
+				Branch:  clone.Branch,
 			})
 		}
 
-		clones = append(clones, cloneWrapper.Clone)
+		clones = append(clones, &clone)
 	}
 	c.cloneMutex.RUnlock()
 
@@ -869,11 +938,18 @@ func (c *Base) findWrapper(id string) (*CloneWrapper, bool) {
 	return w, ok
 }
 
-// setWrapper adds a clone wrapper to the map of clones.
-func (c *Base) setWrapper(id string, wrapper *CloneWrapper) {
+// setWrapper reserves the id until deletion finishes, even for concurrent create requests.
+func (c *Base) setWrapper(id string, wrapper *CloneWrapper) bool {
 	c.cloneMutex.Lock()
+	defer c.cloneMutex.Unlock()
+
+	if _, exists := c.clones[id]; exists {
+		return false
+	}
+
 	c.clones[id] = wrapper
-	c.cloneMutex.Unlock()
+
+	return true
 }
 
 // deleteClone removes the clone by ID.
@@ -917,48 +993,71 @@ func (c *Base) getExpectedCloningTime() float64 {
 }
 
 func (c *Base) runIdleCheck(ctx context.Context) {
-	if c.Config().MaxIdleMinutes == 0 {
-		return
-	}
-
-	idleTimer := time.NewTimer(idleCheckDuration)
+	ticker := time.NewTicker(idleCheckDuration)
+	defer ticker.Stop()
 
 	for {
 		select {
-		case <-idleTimer.C:
+		case <-ticker.C:
 			c.destroyIdleClones(ctx)
-			idleTimer.Reset(idleCheckDuration)
-			c.SaveClonesState()
-
 		case <-ctx.Done():
-			idleTimer.Stop()
 			return
 		}
 	}
 }
 
+func (c *Base) cloneWrappers() []*CloneWrapper {
+	c.cloneMutex.RLock()
+	defer c.cloneMutex.RUnlock()
+
+	clones := make([]*CloneWrapper, 0, len(c.clones))
+	for _, w := range c.clones {
+		clones = append(clones, w)
+	}
+
+	return clones
+}
+
 func (c *Base) destroyIdleClones(ctx context.Context) {
-	for _, cloneWrapper := range c.clones {
-		select {
-		case <-ctx.Done():
+	for _, w := range c.cloneWrappers() {
+		if ctx.Err() != nil {
 			return
-		default:
-			isIdleClone, err := c.isIdleClone(cloneWrapper)
-			if err != nil {
-				log.Errf("failed to check idleness of clone %s: %v", cloneWrapper.Clone.ID, err)
-				continue
-			}
+		}
 
-			if isIdleClone {
-				log.Msg(fmt.Sprintf("Idle clone %q is going to be removed.", cloneWrapper.Clone.ID))
+		remove, err := c.shouldDestroy(w)
+		if err != nil {
+			log.Errf("failed to check idleness of clone %s: %v", w.Clone.ID, err)
+			continue
+		}
 
-				if err = c.DestroyClone(cloneWrapper.Clone.ID); err != nil {
-					log.Errf("failed to destroy clone: %v", err)
-					continue
-				}
-			}
+		if !remove {
+			continue
+		}
+
+		if err := c.startDestroy(w.Clone.ID, w); err != nil {
+			log.Errf("failed to destroy clone %s: %v", w.Clone.ID, err)
 		}
 	}
+}
+
+// retry only the stopped sessions whose previous cleanup failed. a pending clone has
+// no postgres process to check for activity, even when idle deletion is enabled.
+func (c *Base) shouldDestroy(w *CloneWrapper) (bool, error) {
+	c.cloneMutex.RLock()
+	wrapper, clone := *w, *w.Clone
+	c.cloneMutex.RUnlock()
+
+	if wrapper.CleanupPending {
+		return clone.Status.Code == models.StatusFatal, nil
+	}
+
+	if clone.Status.Code == models.StatusDeleting || clone.Status.Code == models.StatusResetting {
+		return false, nil
+	}
+
+	wrapper.Clone = &clone
+
+	return c.isIdleClone(&wrapper)
 }
 
 // isIdleClone checks if clone is idle.
@@ -966,6 +1065,10 @@ func (c *Base) isIdleClone(wrapper *CloneWrapper) (bool, error) {
 	currentTime := time.Now()
 
 	idleDuration := time.Duration(c.Config().MaxIdleMinutes) * time.Minute
+	if idleDuration == 0 {
+		return false, nil
+	}
+
 	minimumTime := currentTime.Add(-idleDuration)
 
 	if wrapper.Clone.IsProtected() || wrapper.Clone.Status.Code == models.StatusExporting ||
@@ -1067,16 +1170,7 @@ func (c *Base) checkProtectionLeases(ctx context.Context) {
 
 	warningDuration := time.Duration(warningMinutes) * time.Minute
 
-	c.cloneMutex.RLock()
-	clones := make([]*CloneWrapper, 0, len(c.clones))
-
-	for _, w := range c.clones {
-		clones = append(clones, w)
-	}
-
-	c.cloneMutex.RUnlock()
-
-	for _, wrapper := range clones {
+	for _, wrapper := range c.cloneWrappers() {
 		select {
 		case <-ctx.Done():
 			return
@@ -1087,92 +1181,52 @@ func (c *Base) checkProtectionLeases(ctx context.Context) {
 }
 
 func (c *Base) processProtectionLease(wrapper *CloneWrapper, warningDuration time.Duration) {
-	clone := wrapper.Clone
-
-	if !clone.Protected || clone.ProtectedTill == nil {
-		return
-	}
-
-	expiresIn := clone.ProtectionExpiresIn()
-
-	if expiresIn == 0 {
-		c.handleExpiredProtection(wrapper)
-		return
-	}
-
-	if expiresIn <= warningDuration {
-		c.sendProtectionExpiryWarning(wrapper, expiresIn)
-	}
-}
-
-func (c *Base) handleExpiredProtection(wrapper *CloneWrapper) {
-	clone := wrapper.Clone
-
-	log.Msg(fmt.Sprintf("Protection lease expired for clone %q", clone.ID))
-
+	// check and update the same lease so a concurrent renewal cannot be cleared.
 	c.cloneMutex.Lock()
-	clone.Protected = false
-	clone.ProtectedTill = nil
-	c.cloneMutex.Unlock()
 
-	c.SaveClonesState()
-
-	if wrapper.Session == nil {
-		return
-	}
-
-	c.webhookCh <- webhooks.CloneProtectionEvent{
-		BasicEvent: webhooks.BasicEvent{
-			EventType: webhooks.CloneProtectionExpiredEvent,
-			EntityID:  clone.ID,
-		},
-		Host:          c.Config().AccessHost,
-		Port:          wrapper.Session.Port,
-		Username:      clone.DB.Username,
-		DBName:        clone.DB.DBName,
-		ContainerName: clone.ID,
-	}
-}
-
-func (c *Base) sendProtectionExpiryWarning(wrapper *CloneWrapper, expiresIn time.Duration) {
 	clone := wrapper.Clone
-
-	if wrapper.Session == nil {
-		return
-	}
-
-	c.cloneMutex.Lock()
-	if clone.ProtectionWarningSent {
+	if c.clones[clone.ID] != wrapper || wrapper.deleting() || !clone.Protected || clone.ProtectedTill == nil {
 		c.cloneMutex.Unlock()
 		return
 	}
 
-	clone.ProtectionWarningSent = true
+	expiresIn := clone.ProtectionExpiresIn()
+	event := webhooks.CloneProtectionEvent{
+		BasicEvent:    webhooks.BasicEvent{EntityID: clone.ID},
+		Username:      clone.DB.Username,
+		DBName:        clone.DB.DBName,
+		ContainerName: clone.ID,
+	}
+
+	switch {
+	case expiresIn == 0:
+		clone.Protected = false
+		clone.ProtectedTill = nil
+		event.EventType = webhooks.CloneProtectionExpiredEvent
+	case expiresIn <= warningDuration && wrapper.Session != nil && !clone.ProtectionWarningSent:
+		clone.ProtectionWarningSent = true
+		event.EventType = webhooks.CloneProtectionExpiringEvent
+		event.ProtectedTill = clone.ProtectedTill.Format(time.RFC3339)
+		event.ExpiresInHours = max(1, int(expiresIn.Hours()))
+	default:
+		c.cloneMutex.Unlock()
+		return
+	}
+
+	session := wrapper.Session
+	if session != nil {
+		event.Port = session.Port
+	}
 	c.cloneMutex.Unlock()
 
 	c.SaveClonesState()
 
-	expiresInHours := int(expiresIn.Hours())
-	if expiresInHours < 1 {
-		expiresInHours = 1
+	if expiresIn == 0 {
+		log.Msg(fmt.Sprintf("protection lease expired for clone %q", event.EntityID))
 	}
 
-	protectedTillStr := ""
-	if clone.ProtectedTill != nil {
-		protectedTillStr = clone.ProtectedTill.Format(time.RFC3339)
-	}
-
-	c.webhookCh <- webhooks.CloneProtectionEvent{
-		BasicEvent: webhooks.BasicEvent{
-			EventType: webhooks.CloneProtectionExpiringEvent,
-			EntityID:  clone.ID,
-		},
-		Host:           c.Config().AccessHost,
-		Port:           wrapper.Session.Port,
-		Username:       clone.DB.Username,
-		DBName:         clone.DB.DBName,
-		ContainerName:  clone.ID,
-		ProtectedTill:  protectedTillStr,
-		ExpiresInHours: expiresInHours,
+	if session != nil {
+		event.Host = c.Config().AccessHost
+		c.webhookCh <- event
 	}
 }

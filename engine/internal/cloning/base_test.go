@@ -6,9 +6,13 @@ package cloning
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -18,7 +22,9 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/webhooks"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi/types"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/config/global"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
@@ -449,6 +455,238 @@ func (s *BaseCloningSuite) TestMarkUpgradingLeavesForeignStatusAlone() {
 	wrapper, ok := s.cloning.findWrapper("resetting")
 	s.Require().True(ok)
 	s.Equal(models.StatusResetting, wrapper.Clone.Status.Code, "a refused claim must not disturb the clone")
+}
+
+type cleanupRunner struct {
+	destroyErr error
+	attempts   int
+}
+
+func (r *cleanupRunner) Run(cmd string, _ ...bool) (string, error) {
+	switch cmd {
+	case "zfs list -H -o name -r testPool":
+		return "testPool/branch/main/c1/r0", nil
+	case "zfs list -H -o origin -r testPool/branch/main/c1":
+		return "-\ntestPool@snapshot_20260813", nil
+	case "zfs destroy -r testPool/branch/main/c1":
+		r.attempts++
+		return "", r.destroyErr
+	}
+
+	return "", nil
+}
+
+func TestUpdateCloneProtectionBeforeDeletion(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("meta", 0700))
+	w := startedWrapper("c1", models.StatusOK)
+	base := &Base{clones: map[string]*CloneWrapper{"c1": w}}
+
+	protected, err := base.UpdateClone("c1", types.CloneUpdateRequest{Protected: true})
+	require.NoError(t, err)
+	require.ErrorContains(t, base.DestroyClone("c1"), "clone is protected")
+
+	_, err = base.UpdateClone("c1", types.CloneUpdateRequest{Protected: false})
+	require.NoError(t, err)
+	require.NoError(t, base.destroyPreChecks("c1", w))
+	assert.True(t, protected.Protected)
+	assert.Equal(t, models.StatusOK, protected.Status.Code)
+}
+
+func TestProtectionRenewalDuringLeaseCheck(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("meta", 0700))
+	w := startedWrapper("c1", models.StatusOK)
+	events := make(chan webhooks.EventTyper, 4)
+	base := &Base{clones: map[string]*CloneWrapper{"c1": w}, webhookCh: events}
+	patch := types.CloneUpdateRequest{Protected: true, ProtectionDurationMinutes: ptrUint(60)}
+	_, err := base.UpdateClone("c1", patch)
+	require.NoError(t, err)
+
+	base.processProtectionLease(w, 2*time.Hour)
+	base.processProtectionLease(w, 2*time.Hour)
+	require.Len(t, events, 1)
+	assert.Equal(t, webhooks.CloneProtectionExpiringEvent, (<-events).GetType())
+
+	w.Clone.ProtectedTill = models.NewLocalTime(time.Now().Add(-time.Minute))
+	base.processProtectionLease(w, time.Minute)
+	require.Len(t, events, 1)
+	assert.Equal(t, webhooks.CloneProtectionExpiredEvent, (<-events).GetType())
+	require.False(t, w.Clone.Protected)
+
+	w.Clone.Protected = true
+	w.Clone.ProtectedTill = models.NewLocalTime(time.Now().Add(-time.Minute))
+	var checks sync.WaitGroup
+	checks.Go(func() { base.processProtectionLease(w, time.Minute) })
+	_, err = base.UpdateClone("c1", patch)
+	checks.Wait()
+	require.NoError(t, err)
+	require.True(t, w.Clone.IsProtected())
+	require.False(t, w.Clone.ProtectionWarningSent)
+	require.ErrorContains(t, base.destroyPreChecks("c1", w), "clone is protected")
+}
+
+func TestDestroyCloneRetriesDatasetCleanup(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.MkdirAll("pools/testPool", 0700))
+	require.NoError(t, os.Mkdir("meta", 0700))
+	require.NoError(t, os.WriteFile("lsblk", []byte("#!/bin/sh\necho '{}'\n"), 0700))
+	require.NoError(t, os.WriteFile("docker", []byte("#!/bin/sh\necho stop >> stops\n"), 0700))
+	require.NoError(t, os.WriteFile("rm", []byte("#!/bin/sh\nexit 0\n"), 0700))
+	t.Setenv("PATH", dir)
+
+	runner := &cleanupRunner{destroyErr: errors.New("dataset is busy")}
+	pm := pool.NewPoolManager(&pool.Config{MountDir: filepath.Join(dir, "pools")}, runner,
+		pool.WithFSInfo(func(string) (string, error) { return "zfs", nil }))
+	require.NoError(t, pm.ReloadPools())
+	prov, err := provision.New(t.Context(), &provision.Config{PortPool: provision.PortPool{From: 1, To: 5}},
+		&resources.DB{}, nil, pm, "instance", "network", "")
+	require.NoError(t, err)
+
+	observed, events := make(chan string, 2), make(chan webhooks.EventTyper, 2)
+	base := NewBase(&Config{}, &global.Config{}, prov, nil, observed, events)
+	w := startedWrapper("c1", models.StatusOK)
+	w.Clone.Branch, w.Clone.Snapshot.Pool, w.Session.Port, w.Clone.DB.Port = "main", "testPool", 1, "1"
+	w.Clone.DB.ConnStr = cloneConnStr(w.Clone.DB)
+	id := w.Clone.Snapshot.ID
+	base.snapshotBox.items[id] = &models.Snapshot{ID: id, NumClones: 1}
+	base.setWrapper("c1", w)
+	base.SaveClonesState()
+
+	require.ErrorIs(t, base.DestroyCloneSync("c1"), runner.destroyErr)
+	assert.Equal(t, 1, base.lenClones())
+	assert.Equal(t, 1, base.GetCloneNumber(id))
+	require.Len(t, observed, 1)
+	assert.Equal(t, "c1", <-observed)
+	require.Len(t, events, 1)
+	stop := (<-events).(webhooks.CloneEvent)
+	assert.Equal(t, "clone_stop", stop.GetType())
+	assert.Equal(t, uint(1), stop.Port)
+	assert.Equal(t, "c1", stop.EntityID)
+
+	clone, err := base.GetClone("c1")
+	require.NoError(t, err)
+	assert.Empty(t, clone.DB.Port)
+	assert.Empty(t, clone.DB.ConnStr)
+	list := base.GetClones()
+	require.Len(t, list, 1)
+	assert.Empty(t, list[0].DB.Port)
+	assert.Empty(t, list[0].DB.ConnStr)
+	require.Error(t, base.UpdateCloneStatus("c1", models.Status{Code: models.StatusExporting}))
+	require.Error(t, base.UpdateCloneStatus("c1", models.Status{Code: models.StatusOK}))
+	assert.Equal(t, models.StatusFatal, w.Clone.Status.Code)
+
+	require.NoError(t, base.RestoreClonesState())
+	base.snapshotBox.items[id].NumClones = 0
+	base.RecoverInterruptedUpgrades()
+	base.restartCloneContainers(t.Context())
+	base.filterRunningClones(t.Context())
+	restored, ok := base.findWrapper("c1")
+	require.True(t, ok)
+	assert.Equal(t, models.StatusFatal, restored.Clone.Status.Code)
+	assert.Contains(t, restored.Clone.Status.Message, "dataset is busy")
+	assert.True(t, restored.CleanupPending)
+	assert.Equal(t, 1, base.GetCloneNumber(id))
+	require.ErrorContains(t, base.ResetClone("c1", types.ResetCloneRequest{}), "being deleted")
+	_, err = base.UpdateClone("c1", types.CloneUpdateRequest{Protected: true})
+	require.ErrorContains(t, err, "being deleted")
+	assert.False(t, restored.Clone.Protected)
+	require.ErrorIs(t, base.DestroyCloneSync("c1"), runner.destroyErr)
+
+	runner.destroyErr = nil
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go base.runIdleCheck(ctx)
+		synctest.Wait()
+		time.Sleep(idleCheckDuration)
+		synctest.Wait()
+		require.Len(t, events, 1)
+		event := (<-events).(webhooks.CloneEvent)
+		assert.Equal(t, webhooks.CloneDeleteEvent, event.GetType())
+		assert.Equal(t, uint(1), event.Port)
+	})
+	assert.Equal(t, 3, runner.attempts)
+	stops, err := os.ReadFile("stops")
+	require.NoError(t, err)
+	assert.Equal(t, "stop\n", string(stops))
+	assert.Equal(t, 0, base.GetCloneNumber(id))
+	assert.Empty(t, observed)
+	assert.Empty(t, events)
+	require.NoError(t, base.RestoreClonesState())
+	assert.Zero(t, base.lenClones())
+}
+
+func TestCleanupMissingPoolRetainsClone(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("meta", 0700))
+	prov, err := newProvisioner()
+	require.NoError(t, err)
+	base := NewBase(&Config{}, &global.Config{}, prov, nil, nil, nil)
+	w := startedWrapper("c1", models.StatusOK)
+	w.Clone.Snapshot.Pool = "missing"
+	w.CleanupPending = true
+	base.setWrapper("c1", w)
+
+	base.filterRunningClones(t.Context())
+	require.ErrorContains(t, base.DestroyCloneSync("c1"), "pool manager not found")
+	require.NoError(t, base.RestoreClonesState())
+	restored, ok := base.findWrapper("c1")
+	require.True(t, ok)
+	retry, err := base.shouldDestroy(restored)
+	require.NoError(t, err)
+	assert.True(t, retry)
+}
+
+func TestObservationExportClaim(t *testing.T) {
+	w := startedWrapper("c1", models.StatusOK)
+	base := &Base{clones: map[string]*CloneWrapper{"c1": w}}
+	export := models.Status{Code: models.StatusExporting}
+	require.NoError(t, base.UpdateCloneStatus("c1", export))
+	require.Error(t, base.destroyPreChecks("c1", w))
+	require.Error(t, base.markResetting("c1", w))
+	require.Error(t, base.UpdateCloneStatus("c1", export))
+	require.NoError(t, base.UpdateCloneStatus("c1", models.Status{Code: models.StatusOK}))
+	require.NoError(t, base.markResetting("c1", w))
+	require.Error(t, base.UpdateCloneStatus("c1", export))
+}
+
+func TestDestroyCloneStopFailure(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("meta", 0700))
+	prov, err := newProvisioner()
+	require.NoError(t, err)
+	base := NewBase(&Config{}, &global.Config{}, prov, nil, nil, nil)
+	base.setWrapper("c1", startedWrapper("c1", models.StatusOK))
+
+	require.ErrorContains(t, base.DestroyCloneSync("c1"), "failed to stop clone")
+	require.NoError(t, base.RestoreClonesState())
+	w, ok := base.findWrapper("c1")
+	require.True(t, ok)
+	assert.Equal(t, models.StatusWarning, w.Clone.Status.Code)
+	assert.False(t, w.CleanupPending)
+	retry, err := base.shouldDestroy(w)
+	require.NoError(t, err)
+	assert.False(t, retry)
+}
+
+func TestDestroyCloneClaim(t *testing.T) {
+	base := &Base{clones: make(map[string]*CloneWrapper)}
+	w := startedWrapper("c1", models.StatusOK)
+	base.setWrapper("c1", w)
+	require.NoError(t, base.destroyPreChecks("c1", w))
+	require.Error(t, base.UpdateCloneStatus("c1", models.Status{Code: models.StatusExporting}))
+	assert.Equal(t, models.StatusDeleting, w.Clone.Status.Code)
+	require.Error(t, base.DestroyCloneSync("c1"))
+	require.Error(t, base.ResetClone("c1", types.ResetCloneRequest{}))
+
+	replacement := startedWrapper("c1", models.StatusOK)
+	require.False(t, base.setWrapper("c1", replacement))
+	base.deleteClone("c1")
+	require.True(t, base.setWrapper("c1", replacement))
+	require.Error(t, base.startDestroy("c1", w))
+	assert.Equal(t, models.StatusOK, replacement.Clone.Status.Code)
 }
 
 func (s *BaseCloningSuite) TestDestroyRefusedWhileUpgrading() {

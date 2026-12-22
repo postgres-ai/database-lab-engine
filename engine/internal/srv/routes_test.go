@@ -5,16 +5,22 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"gitlab.com/postgres-ai/database-lab/v3/internal/cloning"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/platform"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/pool"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/retrieval"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/srv/mw"
+	"gitlab.com/postgres-ai/database-lab/v3/internal/telemetry"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
 )
 
@@ -73,6 +79,42 @@ func TestOwnerFromContext_Identity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := mw.WithUserIdentity(context.Background(), platform.UserIdentity{Email: tc.email})
 			assert.Equal(t, tc.want, ownerFromContext(ctx))
+		})
+	}
+}
+
+func TestCloneOperationsDuringDeletion(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("meta", 0700))
+	pl, err := platform.New(t.Context(), platform.Config{}, "instanceID")
+	require.NoError(t, err)
+	s := &Server{Cloning: &cloning.Base{}, pm: pool.NewPoolManager(&pool.Config{}, nil), tm: telemetry.New(pl, "instanceID")}
+
+	for _, status := range []models.StatusCode{models.StatusDeleting, models.StatusFatal} {
+		t.Run(string(status), func(t *testing.T) {
+			clone := &models.Clone{ID: "c1", Branch: "main", Status: models.Status{Code: status}, Snapshot: &models.Snapshot{}}
+			wrapper := cloning.CloneWrapper{Clone: clone, Session: &resources.Session{}, CleanupPending: status == models.StatusFatal}
+			data, err := json.Marshal(map[string]cloning.CloneWrapper{"c1": wrapper})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile("meta/sessions.json", data, 0600))
+			require.NoError(t, s.Cloning.RestoreClonesState())
+
+			for _, tc := range []struct {
+				method, path, body string
+				handler            http.HandlerFunc
+			}{
+				{http.MethodPost, "/snapshot/clone", `{"cloneID":"c1"}`, s.createSnapshotClone},
+				{http.MethodPost, "/branch/snapshot", `{"cloneID":"c1"}`, s.snapshot},
+				{http.MethodPatch, "/clone/c1", `{"protected":true}`, s.patchClone},
+			} {
+				t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+					req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+					rec := httptest.NewRecorder()
+					tc.handler(rec, mux.SetURLVars(req, map[string]string{"id": "c1"}))
+					require.Equal(t, http.StatusBadRequest, rec.Code)
+					assert.Contains(t, rec.Body.String(), "clone is being deleted")
+				})
+			}
 		})
 	}
 }

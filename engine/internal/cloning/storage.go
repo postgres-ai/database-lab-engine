@@ -60,7 +60,7 @@ func (c *Base) restartCloneContainers(ctx context.Context) {
 	defer c.cloneMutex.Unlock()
 
 	for _, wrapper := range c.clones {
-		if wrapper.Clone == nil || wrapper.Session == nil {
+		if wrapper.CleanupPending || wrapper.Clone == nil || wrapper.Session == nil {
 			continue
 		}
 
@@ -90,8 +90,25 @@ func (c *Base) filterRunningClones(ctx context.Context) {
 	snapshotCache := make(map[string]struct{})
 
 	for cloneID, wrapper := range c.clones {
-		if wrapper.Clone == nil || wrapper.Clone.Snapshot == nil || wrapper.Session == nil ||
-			wrapper.Clone.Status.Code == models.StatusFatal {
+		if wrapper.Clone == nil || wrapper.Clone.Snapshot == nil || wrapper.Session == nil {
+			delete(c.clones, cloneID)
+			continue
+		}
+
+		// a stopped clone still owns its dataset until cleanup succeeds.
+		if wrapper.CleanupPending {
+			wrapper.markCleanupPending()
+
+			if wrapper.Clone.Status.Code != models.StatusFatal {
+				wrapper.Clone.Status = models.Status{Code: models.StatusFatal, Message: "clone dataset cleanup interrupted"}
+			}
+
+			c.IncrementCloneNumber(wrapper.Clone.Snapshot.ID)
+
+			continue
+		}
+
+		if wrapper.Clone.Status.Code == models.StatusFatal {
 			delete(c.clones, cloneID)
 			continue
 		}
@@ -125,6 +142,14 @@ func (c *Base) filterRunningClones(ctx context.Context) {
 
 		if !pendingUpgrade && !c.provision.IsCloneRunning(ctx, wrapper.Clone.ID) {
 			delete(c.clones, cloneID)
+			continue
+		}
+
+		switch wrapper.Clone.Status.Code {
+		case models.StatusDeleting, models.StatusResetting, models.StatusExporting:
+			wrapper.Clone.Status = models.Status{
+				Code: models.StatusWarning, Message: fmt.Sprintf("clone operation interrupted: %s", wrapper.Clone.Status.Code),
+			}
 		}
 
 		c.IncrementCloneNumber(wrapper.Clone.Snapshot.ID)
@@ -148,7 +173,10 @@ func (c *Base) saveClonesState(sessionsPath string) error {
 	c.cloneMutex.Lock()
 	defer c.cloneMutex.Unlock()
 
+	c.snapshotBox.snapshotMutex.RLock()
 	data, err := json.Marshal(c.clones)
+	c.snapshotBox.snapshotMutex.RUnlock()
+
 	if err != nil {
 		return fmt.Errorf("failed to encode session data: %w", err)
 	}

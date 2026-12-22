@@ -79,6 +79,8 @@ type mockFSManager struct {
 	cloneList   []string
 	datasets    []thinclones.CloneDataset
 	destroyed   *[]thinclones.CloneDataset
+	destroyErr  error
+	listErr     error
 	createClone func() error
 }
 
@@ -95,7 +97,7 @@ func (m mockFSManager) DestroyClone(branch, name string, revision int) error {
 		*m.destroyed = append(*m.destroyed, thinclones.CloneDataset{Branch: branch, Name: name, Revision: revision})
 	}
 
-	return nil
+	return m.destroyErr
 }
 
 func (m mockFSManager) ListClonesNames() ([]string, error) {
@@ -103,7 +105,7 @@ func (m mockFSManager) ListClonesNames() ([]string, error) {
 }
 
 func (m mockFSManager) ListCloneDatasets() ([]thinclones.CloneDataset, error) {
-	return m.datasets, nil
+	return m.datasets, m.listErr
 }
 
 func (m mockFSManager) EnsureDataOwnership(_ string) error {
@@ -275,6 +277,39 @@ type noopRunner struct{}
 
 func (noopRunner) Run(string, ...bool) (string, error) {
 	return "", nil
+}
+
+func TestStopPoolSessionsContinuesAfterBusyDataset(t *testing.T) {
+	var destroyed []thinclones.CloneDataset
+	fsm := mockFSManager{
+		pool:       &resources.Pool{Name: "test_pool"},
+		datasets:   []thinclones.CloneDataset{{Name: "busy"}, {Name: "next"}},
+		destroyed:  &destroyed,
+		destroyErr: errors.New("dataset is busy"),
+	}
+
+	p := &Provisioner{runner: noopRunner{}}
+	require.NoError(t, p.stopPoolSessions(fsm, nil))
+	assert.Equal(t, fsm.datasets, destroyed)
+
+	destroyed = nil
+	fsm.destroyErr = errors.New("failed to list origins")
+	require.NoError(t, p.stopPoolSessions(fsm, nil))
+	assert.Equal(t, fsm.datasets, destroyed)
+
+	fsm.listErr = errors.New("failed to list datasets")
+	require.ErrorIs(t, p.stopPoolSessions(fsm, nil), fsm.listErr)
+}
+
+func TestReviewDownMatchesExactRevision(t *testing.T) {
+	const dataset = "pool/branch/main/c1/r1"
+	repo := models.NewRepo()
+	repo.Snapshots[dataset+"0@commit"] = models.SnapshotDetails{}
+	assert.Empty(t, reviewDown(repo, dataset))
+	assert.Empty(t, reviewDown(nil, dataset))
+
+	repo.Snapshots[dataset+"@commit"] = models.SnapshotDetails{}
+	assert.Equal(t, dataset+"@commit", reviewDown(repo, dataset))
 }
 
 func TestStopPoolSessionsDestroysClonesByDataset(t *testing.T) {

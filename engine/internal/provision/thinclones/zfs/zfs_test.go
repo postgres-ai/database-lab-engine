@@ -108,6 +108,62 @@ func (r *recordingRunnerMock) Run(cmd string, _ ...bool) (string, error) {
 	return "", nil
 }
 
+func TestDestroyClone(t *testing.T) {
+	const (
+		dataset  = "datastore/branch/main/c1"
+		revision = dataset + "/r1"
+		list     = "zfs list -H -o name -r datastore"
+		origins  = "zfs list -H -o origin -r " + dataset
+		destroy  = "zfs destroy -r " + dataset
+	)
+	busy := errors.New("dataset is busy")
+	revisionBusy := errors.New("revision is busy")
+	lookup := errors.New("cannot list origins")
+
+	for _, tc := range []struct {
+		name, datasets, sources string
+		wantErr                 error
+	}{
+		{"last revision", revision, "-\ndatastore@snap", busy},
+		{"multiple revisions", revision, "-\ndatastore@snap\ndatastore@snap2", revisionBusy},
+		{"missing revision", revision + "0", "-", nil},
+		{"sibling revision", revision, "-\ndatastore@snap\n" + revision + "0@commit", revisionBusy},
+		{"dependent revision", revision, "-\ndatastore@snap\n" + revision + "@commit", nil},
+		{"unknown dependencies", revision, "", lookup},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := multiRunnerMock{
+				outputs: map[string]string{list: tc.datasets, origins: tc.sources},
+				errs:    map[string]error{destroy: busy, destroy + "/r1": revisionBusy},
+			}
+			if tc.sources == "" {
+				runner.errs[origins] = lookup
+			}
+
+			manager := NewFSManager(runner, Config{Pool: &resources.Pool{Name: "datastore"}})
+			err := manager.DestroyClone("main", "c1", 1)
+			require.ErrorIs(t, err, tc.wantErr)
+			if tc.wantErr == busy || tc.wantErr == revisionBusy {
+				assert.ErrorContains(t, err, "failed to destroy dataset")
+			}
+			if err != nil {
+				assert.ErrorContains(t, err, dataset)
+			}
+		})
+	}
+}
+
+func TestDestroyCloneRequiresCompleteOrigins(t *testing.T) {
+	const dataset = "datastore/branch/main/c1"
+	runner := newRecordingRunner()
+	runner.outputs["zfs list -H -o name -r datastore"] = dataset + "/r0"
+	runner.outputs["zfs list -H -o origin -r "+dataset] = "-"
+	manager := NewFSManager(runner, Config{Pool: &resources.Pool{Name: "datastore"}})
+
+	require.ErrorContains(t, manager.DestroyClone("main", "c1", 0), "incomplete origin list")
+	assert.Len(t, runner.cmds, 2)
+}
+
 func TestListClones(t *testing.T) {
 	const (
 		poolName          = "datastore"

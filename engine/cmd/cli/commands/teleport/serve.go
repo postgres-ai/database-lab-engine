@@ -311,7 +311,7 @@ func (s *service) makeWebhookHandler() http.HandlerFunc {
 		switch payload.EventType {
 		case "clone_create":
 			handleErr = s.handleCloneCreate(ctx, &payload)
-		case "clone_delete":
+		case "clone_stop", "clone_delete":
 			handleErr = s.handleCloneDelete(ctx, &payload)
 		default:
 			log.Dbg(fmt.Sprintf("webhook: unknown event_type %q, ignoring", payload.EventType))
@@ -348,18 +348,18 @@ func (s *service) handleCloneCreate(ctx context.Context, p *WebhookPayload) erro
 
 func (s *service) handleCloneDelete(ctx context.Context, p *WebhookPayload) error {
 	if p.EntityID == "" || p.Port == 0 {
-		log.Errf("webhook clone_delete: missing entity_id or port in payload")
+		log.Errf("webhook %s: missing entity_id or port in payload", p.EventType)
 		return fmt.Errorf("missing entity_id or port")
 	}
 
 	name := CloneServiceName(s.cfg.EnvironmentID, p.EntityID, int(p.Port))
 
 	if err := s.deregisterDB(ctx, name); err != nil {
-		log.Errf("webhook clone_delete: failed to remove db %s: %v", name, err)
+		log.Errf("webhook %s: failed to remove db %s: %v", p.EventType, name, err)
 		return err
 	}
 
-	log.Msg(fmt.Sprintf("webhook clone_delete: removed db %s", name))
+	log.Msg(fmt.Sprintf("webhook %s: removed db %s", p.EventType, name))
 
 	return nil
 }

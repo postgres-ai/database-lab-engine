@@ -258,7 +258,7 @@ func (c *Base) clonesToRecover() []*CloneWrapper {
 	recovering := make([]*CloneWrapper, 0)
 
 	for _, w := range c.clones {
-		if w.Clone == nil || w.Session == nil {
+		if w.CleanupPending || w.Clone == nil || w.Session == nil {
 			continue
 		}
 

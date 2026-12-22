@@ -238,6 +238,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Clone"
+        400:
+          description: The request body is invalid, deletion is in progress or dataset cleanup is pending.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         401:
           description: Unauthorized access
           content:
@@ -261,7 +267,11 @@ paths:
       tags:
         - Clones
       summary: Delete a clone
-      description: Permanently delete the specified clone. It cannot be undone.
+      description: |
+        Starts permanent clone deletion. Once the session stops, the clone releases its port
+        and reports an empty port and connection string. If dataset cleanup fails, the clone
+        remains visible with status FATAL. Repeat DELETE to retry immediately or wait for
+        the automatic retry every five minutes.
       operationId: destroyClone
       parameters:
         - in: header
@@ -277,11 +287,16 @@ paths:
           description: "Clone ID"
       responses:
         200:
-          description: Successfully deleted the specified clone
+          description: Deletion accepted. The response has no body.
+        400:
+          description: |
+            The clone is protected, has no origin snapshot, or is currently being
+            created, reset, exported, upgraded or deleted. If a snapshot or branch commit
+            is in progress, retry deletion after it finishes.
           content:
             application/json:
-              example:
-                "OK"
+              schema:
+                $ref: '#/components/schemas/Error'
         401:
           description: Unauthorized access
           content:
