@@ -23,6 +23,9 @@ type CloneWrapper struct {
 	// guarded by cloneMutex and held only for the duration of snapshot requests.
 	snapshotsInProgress int
 
+	// guarded by cloneMutex: whether the clone was FATAL when the current reset or destroy claimed it.
+	wasFatal bool
+
 	TimeCreatedAt time.Time `json:"time_created_at"`
 	TimeStartedAt time.Time `json:"time_started_at"`
 }

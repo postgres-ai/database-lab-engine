@@ -420,7 +420,8 @@ func (c *Base) finishUpgrade(cloneID string, status models.Status) {
 // revision when the clone has dependent snapshots, exactly as ResetClone does - destroying a
 // dataset that has children fails otherwise.
 func (c *Base) reprovisionAfterUpgrade(w *CloneWrapper, result provision.UpgradeResult) provision.UpgradeResult {
-	if c.hasDependentSnapshots(w) {
+	revisionBumped := c.hasDependentSnapshots(w)
+	if revisionBumped {
 		log.Warn("clone has dependent snapshots", w.Clone.ID)
 
 		c.cloneMutex.Lock()
@@ -429,6 +430,13 @@ func (c *Base) reprovisionAfterUpgrade(w *CloneWrapper, result provision.Upgrade
 	}
 
 	snapshot, err := c.provision.ResetSession(w.Session, w.Clone, result.SnapshotID)
+	// before teardown, the upgrade state still belongs to the original revision.
+	if revisionBumped && provision.IsCloneIntact(err) {
+		c.cloneMutex.Lock()
+		w.Clone.Revision--
+		c.cloneMutex.Unlock()
+	}
+
 	if err != nil {
 		log.Errf("failed to restore clone %s from snapshot %s: %v", w.Clone.ID, result.SnapshotID, err)
 

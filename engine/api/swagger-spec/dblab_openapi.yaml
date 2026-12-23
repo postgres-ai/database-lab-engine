@@ -907,7 +907,13 @@ paths:
         Consequently, users and applications can continue to use the same database credentials
         post-reset, though reconnection will be necessary. Please note that any unsaved changes
         will be irretrievably lost during this operation, so ensure necessary data is backed up
-        in a snapshot prior to resetting the clone."
+        in a snapshot prior to resetting the clone. The request returns as soon as the clone
+        enters the RESETTING state; watch the clone status for the result. On success the status
+        returns to OK. A failure before anything was touched leaves the clone as it was: a running
+        clone gets the status WARNING - the reset was not applied and can be retried - and a clone
+        that was already FATAL stays FATAL. A failure past that point is fatal: the status becomes
+        FATAL. Unless a FATAL clone is protected, the
+        idle sweeper deletes it once it is older than cloning.maxIdleMinutes."
       operationId: resetClone
       parameters:
       - name: Verification-Token

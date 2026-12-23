@@ -37,6 +37,11 @@ const (
 	CloneMessageUpgrading = "Clone is being upgraded."
 	CloneMessageFatal     = "Cloning failure."
 
+	// CloneMessageResetWarning prefixes the message of a clone left in StatusWarning by a reset
+	// that failed before it could touch the clone. The clone keeps running and its data stays as
+	// it was; the appended cause says why the reset cannot proceed, and the reset can be retried.
+	CloneMessageResetWarning = "Reset was not applied."
+
 	// CloneMessageUpgradeWarning prefixes the message of a clone left in StatusWarning by an
 	// upgrade that did not take effect. The clone is running and usable; the appended detail
 	// says on which major version and what has to be done next.

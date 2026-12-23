@@ -23,9 +23,15 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/branching"
 )
 
-type mockPortChecker struct{}
+type mockPortChecker struct {
+	busy bool
+}
 
 func (c *mockPortChecker) checkPortAvailability(string, uint) error {
+	if c.busy {
+		return errors.New("port is already in use")
+	}
+
 	return nil
 }
 
@@ -60,7 +66,7 @@ func TestPortAllocation(t *testing.T) {
 	// Impossible allocate a new port.
 	_, err = p.allocatePort()
 	assert.IsType(t, errors.Cause(err), &NoRoomError{})
-	assert.EqualError(t, err, "session cannot be started because there is no room: no available ports")
+	assert.EqualError(t, err, "no free port found in the pool 6000-6002: 3 of 3 ports allocated, 0 checked and busy on the host")
 
 	// Free port and allocate a new one.
 	require.NoError(t, p.FreePort(port))
@@ -374,6 +380,55 @@ func TestStartSessionRevertsAnUnfinishedSession(t *testing.T) {
 			assert.Equal(t, uint(6000), port)
 		})
 	}
+}
+
+func TestStartSessionNamesAnExhaustedPortPool(t *testing.T) {
+	fsm := mockFSManager{pool: &resources.Pool{Name: "test_pool"}}
+
+	testCases := []struct {
+		name         string
+		allocated    int
+		hostBusy     bool
+		expectedMess string
+	}{
+		{name: "the pool is fully allocated", allocated: 3,
+			expectedMess: "failed to get a free port: no free port found in the pool 6000-6002: 3 of 3 ports allocated, 0 checked and busy on the host"},
+		{name: "the free ports of the pool are busy on the host", allocated: 1, hostBusy: true,
+			expectedMess: "failed to get a free port: no free port found in the pool 6000-6002: 1 of 3 ports allocated, 2 checked and busy on the host"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{PortPool: PortPool{From: 6000, To: 6002}}
+
+			p, err := New(context.Background(), cfg, &resources.DB{}, &client.Client{}, &pool.Manager{},
+				"instanceID", "networkID", "127.0.0.1")
+			require.NoError(t, err)
+
+			p.portChecker = &mockPortChecker{}
+
+			for i := 0; i < tc.allocated; i++ {
+				_, err = p.allocatePort()
+				require.NoError(t, err)
+			}
+
+			p.portChecker = &mockPortChecker{busy: tc.hostBusy}
+
+			_, err = p.startSession(fsm, &models.Clone{ID: "clone"}, "snapshot", resources.EphemeralUser{}, nil)
+
+			assert.EqualError(t, err, tc.expectedMess)
+		})
+	}
+}
+
+func TestResetSessionReportsAnIntactClone(t *testing.T) {
+	p := &Provisioner{pm: pool.NewPoolManager(&pool.Config{}, nil)}
+
+	_, err := p.ResetSession(&resources.Session{Pool: "missing_pool"}, &models.Clone{ID: "c1"}, "snapshot_0001")
+
+	require.Error(t, err)
+	assert.True(t, IsCloneIntact(err), "a failure before the teardown must not make the clone look dead")
+	assert.EqualError(t, err, "failed to find filesystem manager of this session: pool manager not found: missing_pool")
 }
 
 func TestBuildPoolEntry(t *testing.T) {

@@ -247,7 +247,7 @@ func (p *Provisioner) startSession(fsm pool.FSManager, clone *models.Clone, snap
 	extraConfig map[string]string) (*resources.Session, error) {
 	port, err := p.allocatePort()
 	if err != nil {
-		return nil, errors.New("failed to get a free port")
+		return nil, errors.Wrap(err, "failed to get a free port")
 	}
 
 	name := clone.ID
@@ -329,14 +329,14 @@ func (p *Provisioner) StopSession(session *resources.Session, clone *models.Clon
 func (p *Provisioner) ResetSession(session *resources.Session, clone *models.Clone, snapshotID string) (*models.Snapshot, error) {
 	fsm, err := p.pm.GetFSManager(session.Pool)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to find filesystem manager of this session")
+		return nil, NewCloneIntactError(errors.Wrap(err, "failed to find filesystem manager of this session"))
 	}
 
 	name := clone.ID
 
 	snapshot, err := p.getSnapshot(snapshotID)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to get snapshots")
+		return nil, NewCloneIntactError(errors.Wrap(err, "failed to get snapshots"))
 	}
 
 	log.Dbg("Snapshot ID to reset session: ", snapshot.ID)
@@ -346,7 +346,7 @@ func (p *Provisioner) ResetSession(session *resources.Session, clone *models.Clo
 	if snapshot.Pool != session.Pool {
 		newFSManager, err = p.pm.GetFSManager(snapshot.Pool)
 		if err != nil {
-			return nil, errors.Wrap(err, "failed to find filesystem manager for a new session")
+			return nil, NewCloneIntactError(errors.Wrap(err, "failed to find filesystem manager for a new session"))
 		}
 
 		session.Pool = snapshot.Pool
@@ -629,12 +629,18 @@ func (p *Provisioner) allocatePort() (uint, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	// allocated and attempts say what the search actually saw: allocated counts every port the
+	// engine holds, attempts counts the free-in-bitmap ports the host check rejected. The rest of
+	// the pool is unchecked, so the error must not claim it is taken.
+	allocated := 0
+
 	for index, bind := range p.ports {
-		if attempts >= maxNumberOfPortsToCheck {
-			break
+		if bind {
+			allocated++
+			continue
 		}
 
-		if bind {
+		if attempts >= maxNumberOfPortsToCheck {
 			continue
 		}
 
@@ -657,7 +663,9 @@ func (p *Provisioner) allocatePort() (uint, error) {
 		return port, nil
 	}
 
-	return 0, errors.WithStack(NewNoRoomError("no available ports"))
+	return 0, errors.WithStack(NewNoRoomError(fmt.Sprintf(
+		"no free port found in the pool %d-%d: %d of %d ports allocated, %d checked and busy on the host",
+		portOpts.From, portOpts.To, allocated, portOpts.To-portOpts.From+1, attempts)))
 }
 
 func externalIP() (string, error) {

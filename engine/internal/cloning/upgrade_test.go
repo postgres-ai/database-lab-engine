@@ -14,7 +14,26 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/resources"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/branching"
 )
+
+func (s *BaseCloningSuite) TestReprovisionAfterUpgradeKeepsRevisionOnIntactFailure() {
+	w := startedWrapper("upgradeFailed", models.StatusUpgrading)
+	w.Clone.Branch = "main"
+	w.Clone.Snapshot.Pool = w.Session.Pool
+	w.Clone.Revision = 2
+	dependent := branching.CloneName(w.Session.Pool, w.Clone.Branch, w.Clone.ID, w.Clone.Revision)
+	s.cloning.resetSnapshots(map[string]*models.Snapshot{dependent + "@snap": {}}, nil)
+	s.Require().True(s.cloning.hasDependentSnapshots(w))
+
+	result := s.cloning.reprovisionAfterUpgrade(w, provision.UpgradeResult{
+		Outcome: provision.UpgradeRequiresReprovision, SnapshotID: w.Clone.Snapshot.ID,
+	})
+
+	s.Empty(result.Outcome)
+	s.Contains(result.Cause, "pool manager not found: testPool")
+	s.Equal(2, w.Clone.Revision)
+}
 
 func TestLocaleProvider(t *testing.T) {
 	tests := []struct {
