@@ -8,6 +8,7 @@ import (
 	"archive/tar"
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,7 +20,6 @@ import (
 	"github.com/aws/aws-sdk-go/service/rds" //nolint:staticcheck // TODO: migrate to aws-sdk-go-v2
 	"github.com/aws/aws-sdk-go/service/rds/rdsutils"
 	"github.com/moby/moby/client"
-	"github.com/pkg/errors"
 
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/log"
 )
@@ -51,7 +51,7 @@ func newRDSDumper(rdsCfg *RDSConfig) (*rdsDumper, error) {
 		Region: aws.String(rdsCfg.AWSRegion),
 	})
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to start AWS session")
+		return nil, fmt.Errorf("failed to start AWS session: %w", err)
 	}
 
 	credentials, err := awsSession.Config.Credentials.Get()
@@ -97,25 +97,31 @@ func (r *rdsDumper) SetConnectionOptions(ctx context.Context, c *Connection) err
 	const expectedDBInstances = 1
 
 	if len(dbInstancesOutput.DBInstances) != expectedDBInstances {
-		return errors.Errorf("invalid quantity of DBInstances: %d", len(dbInstancesOutput.DBInstances))
+		return fmt.Errorf("invalid quantity of DBInstances: %d", len(dbInstancesOutput.DBInstances))
 	}
 
 	dbInstance := dbInstancesOutput.DBInstances[0]
 
+	c.Host = aws.StringValue(dbInstance.Endpoint.Address)
+	c.Port = int(aws.Int64Value(dbInstance.Endpoint.Port))
+	r.setTLSOptions(c)
+
+	return r.setAuthToken(c)
+}
+
+// setAuthToken signs for the resolved rds endpoint and database user already stored in c.
+func (r *rdsDumper) setAuthToken(c *Connection) error {
 	dbAuthToken, err := rdsutils.BuildAuthToken(
-		fmt.Sprintf("%s:%d", aws.StringValue(dbInstance.Endpoint.Address), int(aws.Int64Value(dbInstance.Endpoint.Port))),
+		fmt.Sprintf("%s:%d", c.Host, c.Port),
 		r.rdsCfg.AWSRegion,
 		c.Username,
 		r.rdsSvc.Config.Credentials,
 	)
 	if err != nil {
-		return errors.Wrap(err, "failed to build an auth token")
+		return fmt.Errorf("failed to build an auth token: %w", err)
 	}
 
-	c.Host = aws.StringValue(dbInstance.Endpoint.Address)
-	c.Port = int(aws.Int64Value(dbInstance.Endpoint.Port))
 	c.Password = dbAuthToken
-	r.setTLSOptions(c)
 
 	return nil
 }

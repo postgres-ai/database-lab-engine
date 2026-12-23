@@ -74,8 +74,15 @@ curl https://s3.amazonaws.com/rds-downloads/rds-combined-ca-bundle.pem \
 
 ## 2. Start the engine
 
-The AWS credentials go to the engine as environment variables, not into the config file — the engine
-mints a short-lived IAM token per connection.
+Pass AWS credentials to the engine through environment variables. Leave `PGPASSWORD` unset
+because it overrides IAM tokens. The engine signs a token at setup for the version check and
+database discovery. It signs a fresh token before each database's `pg_dump` and a separate token
+for each source activity request.
+
+An IAM token is valid for 15 minutes. Established sessions can continue after it expires.
+In a parallel dump, workers connect after the leader reads the catalog and use the same token.
+If catalog reads or lock waits can take 15 minutes, set
+`retrieval.spec.logicalDump.options.parallelJobs` to `1` to avoid late worker logins.
 
 ```bash
 sudo docker run \
@@ -95,7 +102,16 @@ sudo docker run \
   "registry.gitlab.com/postgres-ai/database-lab/dblab-server:${TAG}"
 ```
 
-Wait for `.retrieving.status` to reach `finished`:
+To check token renewal, use two databases whose dumps each take over 15 minutes. While the
+first dump is still running after 15 minutes, check that the engine reports source activity.
+
+```bash
+curl --fail --silent --show-error --header 'Verification-Token: secret_token' \
+  "http://localhost:${DLE_SERVER_PORT}/instance/retrieval" | jq -e '.activity.source | length > 0'
+```
+
+Check that the next dump starts without authentication errors. Wait for `.retrieving.status`
+to reach `finished`.
 
 ```bash
 curl --silent --header 'Verification-Token: secret_token' \

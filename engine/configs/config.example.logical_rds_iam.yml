@@ -112,7 +112,9 @@ retrieval:  # Data retrieval: initial sync and ongoing updates. Two methods:
         #   database2:
         #   databaseN:
 
-        parallelJobs: 4 # Parallel jobs for faster dump; ignored if immediateRestore.enabled is true
+        # Workers reuse the leader's IAM token. Set to 1 if catalog reads or lock waits can delay worker
+        # connections by 15 minutes or more, or when using immediateRestore.
+        parallelJobs: 4
         
         # immediateRestore: # Direct restore to DBLab Engine instance; single-threaded unlike logicalRestore
         #   enabled: true

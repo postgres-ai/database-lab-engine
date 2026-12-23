@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -22,7 +23,6 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
-	"github.com/pkg/errors"
 
 	"gitlab.com/postgres-ai/database-lab/v3/internal/diagnostic"
 	"gitlab.com/postgres-ai/database-lab/v3/internal/provision/databases/postgres/pgconfig"
@@ -179,11 +179,11 @@ func NewDumpJob(jobCfg config.JobConfig, global *global.Config, engineProps *glo
 	}
 
 	if err := dumpJob.Reload(jobCfg.Spec.Options); err != nil {
-		return nil, errors.Wrap(err, "failed to load job config")
+		return nil, fmt.Errorf("failed to load job config: %w", err)
 	}
 
 	if err := dumpJob.setupDumper(); err != nil {
-		return nil, errors.Wrap(err, "failed to set up a dump helper")
+		return nil, fmt.Errorf("failed to set up a dump helper: %w", err)
 	}
 
 	return dumpJob, nil
@@ -243,7 +243,7 @@ func (d *DumpJob) setupDumper() error {
 
 		dumper, err := newRDSDumper(d.Source.RDS)
 		if err != nil {
-			return errors.Wrap(err, "failed to create an RDS IAM dumper")
+			return fmt.Errorf("failed to create an RDS IAM dumper: %w", err)
 		}
 
 		d.dumper = dumper
@@ -251,7 +251,7 @@ func (d *DumpJob) setupDumper() error {
 		return nil
 	}
 
-	return errors.Errorf("unknown source type given: %v", d.Source.Type)
+	return fmt.Errorf("unknown source type given: %v", d.Source.Type)
 }
 
 func (d *DumpJob) dumpContainerName() string {
@@ -266,15 +266,15 @@ func (d *DumpJob) Name() string {
 // Reload reloads job configuration.
 func (d *DumpJob) Reload(cfg map[string]interface{}) (err error) {
 	if err := options.Unmarshal(cfg, &d.DumpOptions); err != nil {
-		return errors.Wrap(err, "failed to unmarshal configuration options")
+		return fmt.Errorf("failed to unmarshal configuration options: %w", err)
 	}
 
 	if err := d.applySourceConnectionString(); err != nil {
-		return errors.Wrap(err, "invalid source connection string")
+		return fmt.Errorf("invalid source connection string: %w", err)
 	}
 
 	if err := d.validate(); err != nil {
-		return errors.Wrap(err, "invalid logical dump job")
+		return fmt.Errorf("invalid logical dump job: %w", err)
 	}
 
 	d.setDefaults()
@@ -315,18 +315,41 @@ func (d *DumpJob) applySourceConnectionString() error {
 	return nil
 }
 
+// activityConnection signs a private copy for each poll because a single dump can outlive its token.
+func (d *DumpJob) activityConnection() (*Connection, error) {
+	d.config.mu.Lock()
+	conn, ready := d.config.db, d.config.ready
+	d.config.mu.Unlock()
+
+	if !ready {
+		return nil, nil
+	}
+
+	rds, ok := d.dumper.(*rdsDumper)
+	if !ok || os.Getenv("PGPASSWORD") != "" {
+		conn.Password = d.passwordFor(conn)
+
+		return &conn, nil
+	}
+
+	if err := rds.setAuthToken(&conn); err != nil {
+		return nil, fmt.Errorf("failed to sign RDS IAM token for source activity: %w", err)
+	}
+
+	return &conn, nil
+}
+
 // ReportActivity reports the current job activity.
 func (d *DumpJob) ReportActivity(ctx context.Context) (*activity.Activity, error) {
 	jobActivity := &activity.Activity{}
 
-	d.config.mu.Lock()
-	dbConnection, ready := d.config.db, d.config.ready
-	d.config.mu.Unlock()
+	conn, err := d.activityConnection()
+	if err != nil {
+		return nil, err
+	}
 
-	if ready {
-		dbConnection.Password = d.passwordFor(dbConnection)
-
-		pgeList, err := dbSourceActivity(ctx, d.DumpOptions.Source.ConnectionString, dbConnection)
+	if conn != nil {
+		pgeList, err := dbSourceActivity(ctx, d.DumpOptions.Source.ConnectionString, *conn)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get source activity: %w", err)
 		}
@@ -355,7 +378,7 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 
 	isEmpty, err := tools.IsEmptyDirectory(dataDir)
 	if err != nil {
-		return errors.Wrap(err, "failed to explore the data directory")
+		return fmt.Errorf("failed to explore the data directory: %w", err)
 	}
 
 	if d.DumpOptions.Restore.Enabled && !isEmpty {
@@ -371,17 +394,17 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 	}
 
 	if err := os.MkdirAll(d.DumpOptions.DumpLocation, 0666); err != nil {
-		return errors.Wrap(err, "failed to create a location directory")
+		return fmt.Errorf("failed to create a location directory: %w", err)
 	}
 
 	hostConfig, err := d.buildHostConfig(ctx)
 	if err != nil {
-		return errors.Wrap(err, "failed to build container host config")
+		return fmt.Errorf("failed to build container host config: %w", err)
 	}
 
 	pwd, err := tools.GeneratePassword()
 	if err != nil {
-		return errors.Wrap(err, "failed to generate PostgreSQL password")
+		return fmt.Errorf("failed to generate PostgreSQL password: %w", err)
 	}
 
 	containerID, err := tools.CreateContainerIfMissing(ctx, d.dockerClient, d.dumpContainerName(), d.buildContainerConfig(pwd), hostConfig)
@@ -402,14 +425,14 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 
 	if _, err := d.dockerClient.ContainerStart(ctx, containerID, client.ContainerStartOptions{}); err != nil {
 		collectDiagnostics(ctx, d.dockerClient, d.dumpContainerName(), dataDir)
-		return errors.Wrapf(err, "failed to start container %q", d.dumpContainerName())
+		return fmt.Errorf("failed to start container %q: %w", d.dumpContainerName(), err)
 	}
 
 	defer d.publishConnection(d.DumpOptions.Source.Connection, false)
 
 	if err := d.setupConnectionOptions(ctx, containerID); err != nil {
 		collectDiagnostics(ctx, d.dockerClient, d.dumpContainerName(), dataDir)
-		return errors.Wrap(err, "failed to setup connection options")
+		return fmt.Errorf("failed to setup connection options: %w", err)
 	}
 
 	log.Msg("Waiting for container readiness")
@@ -426,7 +449,7 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 	if err := tools.CheckContainerReadiness(ctx, d.dockerClient, containerID); err != nil {
 		var errHealthCheck *tools.ErrHealthCheck
 		if !errors.As(err, &errHealthCheck) {
-			return errors.Wrap(err, "failed to readiness check")
+			return fmt.Errorf("failed to readiness check: %w", err)
 		}
 
 		var configs map[string]string
@@ -437,7 +460,7 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 
 		if err := setupPGData(ctx, d.dockerClient, pgDataDir, containerID, configs); err != nil {
 			collectDiagnostics(ctx, d.dockerClient, d.dumpContainerName(), pgDataDir)
-			return errors.Wrap(err, "failed to set up Postgres data")
+			return fmt.Errorf("failed to set up Postgres data: %w", err)
 		}
 	}
 
@@ -451,7 +474,7 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 	if len(dbList) == 0 {
 		dbList, err = d.getDBList(ctx)
 		if err != nil {
-			return errors.Wrap(err, "failed to extract the list of databases for dumping")
+			return fmt.Errorf("failed to extract the list of databases for dumping: %w", err)
 		}
 	}
 
@@ -459,15 +482,13 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 		return err
 	}
 
-	for dbName, dbDetails := range dbList {
-		if err := d.dumpDatabase(ctx, containerID, dbName, dbDetails); err != nil {
-			return withHint(errors.Wrapf(err, "failed to dump the database %s", dbName), versionHint)
-		}
+	if err := d.dumpDatabases(ctx, containerID, dbList); err != nil {
+		return withHint(err, versionHint)
 	}
 
 	if d.DumpOptions.Restore.Enabled {
 		if err := d.markDatabaseData(); err != nil {
-			return errors.Wrap(err, "failed to mark the created dump")
+			return fmt.Errorf("failed to mark the created dump: %w", err)
 		}
 
 		analyzeCmd := buildAnalyzeCommand(
@@ -481,15 +502,15 @@ func (d *DumpJob) Run(ctx context.Context) (err error) {
 			Cmd: analyzeCmd,
 			Env: []string{"PGAPPNAME=" + dleRetrieval},
 		}); err != nil {
-			return errors.Wrap(err, "failed to recalculate statistics after restore")
+			return fmt.Errorf("failed to recalculate statistics after restore: %w", err)
 		}
 
 		if err := tools.RunCheckpoint(ctx, d.dockerClient, containerID, d.globalCfg.Database.User(), d.globalCfg.Database.Name()); err != nil {
-			return errors.Wrap(err, "failed to run checkpoint before stop")
+			return fmt.Errorf("failed to run checkpoint before stop: %w", err)
 		}
 
 		if err := tools.StopPostgres(ctx, d.dockerClient, containerID, dataDir, tools.DefaultStopTimeout); err != nil {
-			return errors.Wrap(err, "failed to stop Postgres instance")
+			return fmt.Errorf("failed to stop Postgres instance: %w", err)
 		}
 	}
 
@@ -627,7 +648,21 @@ func (d *DumpJob) cleanupDumpLocation(ctx context.Context, dumpContID string, db
 		Cmd: cleanupCmd,
 	}); err != nil {
 		log.Err(out)
-		return errors.Wrap(err, "failed to clean up dump location")
+		return fmt.Errorf("failed to clean up dump location: %w", err)
+	}
+
+	return nil
+}
+
+func (d *DumpJob) dumpDatabases(ctx context.Context, containerID string, dbList map[string]DumpDefinition) error {
+	for dbName, dbDetails := range dbList {
+		if err := d.refreshRDSToken(); err != nil {
+			return fmt.Errorf("failed to refresh RDS IAM token for database %s: %w", dbName, err)
+		}
+
+		if err := d.dumpDatabase(ctx, containerID, dbName, dbDetails); err != nil {
+			return fmt.Errorf("failed to dump the database %s: %w", dbName, err)
+		}
 	}
 
 	return nil
@@ -672,7 +707,7 @@ func (d *DumpJob) dumpDatabase(ctx context.Context, dumpContID, dbName string, d
 func setupPGData(ctx context.Context, dockerClient *client.Client, dataDir, dumpContID string, configs map[string]string) error {
 	entryList, err := tools.LsContainerDirectory(ctx, dockerClient, dumpContID, dataDir)
 	if err != nil {
-		return errors.Wrap(err, "failed to explore the data directory")
+		return fmt.Errorf("failed to explore the data directory: %w", err)
 	}
 
 	// Already initialized.
@@ -683,11 +718,11 @@ func setupPGData(ctx context.Context, dockerClient *client.Client, dataDir, dump
 	if err := tools.ExecCommand(ctx, dockerClient, dumpContID, client.ExecCreateOptions{
 		Cmd: []string{"chown", "-R", "postgres", dataDir},
 	}); err != nil {
-		return errors.Wrap(err, "failed to set permissions")
+		return fmt.Errorf("failed to set permissions: %w", err)
 	}
 
 	if err := tools.InitDB(ctx, dockerClient, dumpContID); err != nil {
-		return errors.Wrap(err, "failed to init Postgres")
+		return fmt.Errorf("failed to init Postgres: %w", err)
 	}
 
 	log.Dbg("Database has been initialized")
@@ -697,7 +732,7 @@ func setupPGData(ctx context.Context, dockerClient *client.Client, dataDir, dump
 	}
 
 	if err := tools.StartPostgres(ctx, dockerClient, dumpContID, tools.DefaultStopTimeout); err != nil {
-		return errors.Wrap(err, "failed to init Postgres")
+		return fmt.Errorf("failed to init Postgres: %w", err)
 	}
 
 	log.Dbg("Postgres has been started")
@@ -712,11 +747,11 @@ func updateConfigs(dataDir string, configs map[string]string) error {
 
 	cfgManager, err := pgconfig.NewCorrector(dataDir)
 	if err != nil {
-		return errors.Wrap(err, "failed to create a config manager")
+		return fmt.Errorf("failed to create a config manager: %w", err)
 	}
 
 	if err := cfgManager.AppendGeneralConfig(configs); err != nil {
-		return errors.Wrap(err, "failed to append general configuration")
+		return fmt.Errorf("failed to append general configuration: %w", err)
 	}
 
 	return nil
@@ -734,7 +769,7 @@ func (d *DumpJob) setupConnectionOptions(ctx context.Context, contID string) err
 	}
 
 	if err := d.dumper.SetConnectionOptions(ctx, &conn); err != nil {
-		return errors.Wrap(err, "failed to set connection options")
+		return fmt.Errorf("failed to set connection options: %w", err)
 	}
 
 	if d.Source.Type == sourceTypeRDS && d.DumpOptions.Source.ConnectionString == "" {
@@ -748,6 +783,24 @@ func (d *DumpJob) setupConnectionOptions(ctx context.Context, contID string) err
 
 	d.publishConnection(conn, true)
 	d.warnIfSourceUnverified(conn)
+
+	return nil
+}
+
+// refreshRDSToken signs a token for each dump because rds iam tokens expire after 15 minutes.
+// publishConnection supplies the token to getExecEnvironmentVariables for pg_dump.
+func (d *DumpJob) refreshRDSToken() error {
+	rds, ok := d.dumper.(*rdsDumper)
+	if !ok {
+		return nil
+	}
+
+	conn := d.config.db
+	if err := rds.setAuthToken(&conn); err != nil {
+		return err
+	}
+
+	d.publishConnection(conn, true)
 
 	return nil
 }
@@ -1016,7 +1069,7 @@ func (d *DumpJob) buildLogicalDumpCommand(dbName string, dump DumpDefinition) ([
 // rm -rf on this directory, and without logicalDump.options.databases the names come from the source.
 func (d *DumpJob) dumpDirectory(dbName string) (string, error) {
 	if dbName == "" || dbName == "." || dbName == ".." || strings.Contains(dbName, "/") {
-		return "", errors.Errorf("database name %q cannot be a directory name in the dump location: "+
+		return "", fmt.Errorf("database name %q cannot be a directory name in the dump location: "+
 			"list the databases to dump without it in logicalDump.options.databases", dbName)
 	}
 
@@ -1080,7 +1133,7 @@ func (d *DumpJob) buildLogicalRestoreCommand(dbName string) []string {
 
 func (d *DumpJob) markDatabaseData() error {
 	if err := d.dbMarker.CreateConfig(); err != nil {
-		return errors.Wrap(err, "failed to create a DBMarker config of the database")
+		return fmt.Errorf("failed to create a DBMarker config of the database: %w", err)
 	}
 
 	return d.dbMarker.SaveConfig(d.dbMark)
