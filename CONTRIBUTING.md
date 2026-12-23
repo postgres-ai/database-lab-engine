@@ -286,6 +286,26 @@ pip install pre-commit
 pre-commit install
 ```
 
+### Pre-push checks
+
+From the repository root, install the pre-push hook alongside the pre-commit hook.
+If you already have a pre-push hook, add a call to `scripts/git-hooks/pre-push`
+to it and pass through the arguments and standard input.
+
+```bash
+ln -s "$PWD/scripts/git-hooks/pre-push" "$(git rev-parse --git-path hooks/pre-push)"
+```
+
+The hook runs `make lint` and `make test` in `engine/` for Engine changes.
+For UI changes it runs `pnpm -r run lint` and `pnpm -r run test` in `ui/`
+using Corepack, the pnpm version from the install commands in
+`ui/.gitlab-ci.yml`, and the installed workspace dependencies. When updating
+pnpm, update those CI commands together. The hook reports an error if the
+CI pin is missing or the commands specify different versions.
+It runs both suites on a new ref
+or when the previous remote commit is unavailable locally. Push the checked-out
+commit with tracked changes committed or stashed. A failed check blocks the push.
+
 ### Development setup
 - Install Docker. Example for Linux:
     ```bash

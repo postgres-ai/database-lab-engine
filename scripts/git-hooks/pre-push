@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+head=$(git rev-parse HEAD)
+check_engine=false
+check_ui=false
+
+while read -r local_ref local_oid remote_ref remote_oid; do
+    # A deletion has no local commit to verify.
+    if [[ $local_oid =~ ^0+$ ]]; then
+        continue
+    fi
+
+    commit=$(git rev-parse "${local_oid}^{commit}")
+    if [[ $commit != "$head" ]]; then
+        echo "pre-push: check out the commit for $local_ref before pushing it." >&2
+        exit 1
+    fi
+
+    # Use the previous remote commit when available. New refs and shallow
+    # checkouts may lack it, so run both checks in that case.
+    if ! base=$(git rev-parse --verify --quiet "${remote_oid}^{commit}"); then
+        check_engine=true
+        check_ui=true
+        continue
+    fi
+
+    changed=$(git diff --name-only --no-renames "$base" "$commit" -- engine/ ui/ .gitlab-ci.yml)
+    while IFS= read -r path; do
+        case "$path" in
+            engine/*) check_engine=true ;;
+            ui/*) check_ui=true ;;
+            .gitlab-ci.yml) check_engine=true; check_ui=true ;;
+        esac
+    done <<< "$changed"
+done
+
+if "$check_engine" || "$check_ui"; then
+    if ! git diff --quiet HEAD --; then
+        echo "pre-push: commit or stash tracked changes before running checks for HEAD." >&2
+        exit 1
+    fi
+fi
+
+if "$check_engine"; then
+    (cd engine && make lint && make test)
+fi
+
+if "$check_ui"; then
+    (
+        cd ui
+        if ! command -v corepack >/dev/null; then
+            echo "pre-push: install Corepack to run the UI checks." >&2
+            exit 1
+        fi
+
+        # Read the exact pin from the existing CI install commands.
+        if ! pnpm_spec=$(awk '
+            $1 == "-" && (($2 == "corepack" && $3 == "prepare") ||
+                          ($2 == "npm" && $3 == "install" && $4 == "-g")) {
+                for (i = 4; i <= NF; i++) {
+                    if ($i ~ /^pnpm@[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$/) {
+                        if (pin != "" && pin != $i) exit 1
+                        pin = $i
+                    }
+                }
+            }
+            END {
+                if (pin == "") exit 1
+                print pin
+            }
+        ' .gitlab-ci.yml); then
+            echo "pre-push: expected one exact pnpm version in ui/.gitlab-ci.yml." >&2
+            exit 1
+        fi
+
+        # Workspace scripts also invoke pnpm. Pin their version through PATH.
+        shim_dir=$(mktemp -d)
+        trap 'rm -rf -- "$shim_dir"' EXIT
+        cat > "$shim_dir/pnpm" <<'EOF'
+#!/bin/sh
+exec corepack "$DBLAB_HOOK_PNPM_SPEC" "$@"
+EOF
+        chmod +x "$shim_dir/pnpm"
+        export DBLAB_HOOK_PNPM_SPEC="$pnpm_spec"
+        export PATH="$shim_dir:$PATH"
+        pnpm -r run lint
+        pnpm -r run test
+    )
+fi
