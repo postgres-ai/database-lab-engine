@@ -366,11 +366,12 @@ func (c *Base) DestroyClone(cloneID string) error {
 		return models.New(models.ErrCodeNotFound, "clone not found")
 	}
 
-	return c.startDestroy(cloneID, w)
+	return c.startDestroy(cloneID, w, c.destroyPreChecks)
 }
 
-func (c *Base) startDestroy(cloneID string, w *CloneWrapper) error {
-	if err := c.destroyPreChecks(cloneID, w); err != nil {
+// startDestroy destroys a clone in the background once claim has moved it to DELETING.
+func (c *Base) startDestroy(cloneID string, w *CloneWrapper, claim func(string, *CloneWrapper) error) error {
+	if err := claim(cloneID, w); err != nil {
 		if stderrors.Is(err, errNoSession) {
 			c.SaveClonesState()
 
@@ -397,6 +398,25 @@ func (c *Base) destroyPreChecks(cloneID string, w *CloneWrapper) error {
 	c.cloneMutex.Lock()
 	defer c.cloneMutex.Unlock()
 
+	return c.destroyPreChecksLocked(cloneID, w)
+}
+
+// sweepPreChecks claims a clone for the idle sweeper. A user may delete a protected FATAL clone on
+// purpose, the sweeper may not, and the protection can appear after the idleness check. A clone
+// pending cleanup is already being deleted, so its protection no longer counts.
+func (c *Base) sweepPreChecks(cloneID string, w *CloneWrapper) error {
+	c.cloneMutex.Lock()
+	defer c.cloneMutex.Unlock()
+
+	if w.Clone.IsProtected() && !w.CleanupPending {
+		return models.New(models.ErrCodeBadRequest, "clone is protected")
+	}
+
+	return c.destroyPreChecksLocked(cloneID, w)
+}
+
+// destroyPreChecksLocked assumes cloneMutex is held.
+func (c *Base) destroyPreChecksLocked(cloneID string, w *CloneWrapper) error {
 	if c.clones[cloneID] != w {
 		return models.New(models.ErrCodeNotFound, "clone not found")
 	}
@@ -434,6 +454,7 @@ func (c *Base) destroyPreChecks(cloneID string, w *CloneWrapper) error {
 		log.Warn("clone has dependent snapshots", cloneID)
 	}
 
+	w.wasFatal = w.Clone.Status.Code == models.StatusFatal
 	w.Clone.Status = models.Status{Code: models.StatusDeleting, Message: models.CloneMessageDeleting}
 
 	return nil
@@ -461,12 +482,19 @@ func (c *Base) DestroyCloneSync(cloneID string) error {
 
 func (c *Base) destroyClone(cloneID string, w *CloneWrapper) error {
 	c.cloneMutex.RLock()
-	clone, pending := *w.Clone, w.CleanupPending
+	clone, pending, wasFatal := *w.Clone, w.CleanupPending, w.wasFatal
 	c.cloneMutex.RUnlock()
 
 	if !pending {
 		if err := c.provision.StopSession(w.Session, &clone); err != nil {
-			return c.failDestroy(cloneID, models.StatusWarning, fmt.Errorf("failed to stop clone %q: %w", cloneID, err))
+			// a clone that was up may still be running, but a FATAL one has to stay FATAL:
+			// the idle sweeper retries only that.
+			code := models.StatusWarning
+			if wasFatal {
+				code = models.StatusFatal
+			}
+
+			return c.failDestroy(cloneID, code, fmt.Errorf("failed to stop clone %q: %w", cloneID, err))
 		}
 
 		c.cloneMutex.Lock()
@@ -671,6 +699,7 @@ func (c *Base) markResetting(cloneID string, w *CloneWrapper) error {
 		return models.New(models.ErrCodeBadRequest, "clone is being exported")
 	}
 
+	w.wasFatal = w.Clone.Status.Code == models.StatusFatal
 	w.Clone.Status = models.Status{Code: models.StatusResetting, Message: models.CloneMessageResetting}
 
 	return nil
@@ -702,10 +731,13 @@ func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) 
 		snapshotID = w.Clone.Snapshot.ID
 	}
 
+	revisionBumped := false
+
 	if c.hasDependentSnapshots(w) {
 		log.Warn("clone has dependent snapshots", cloneID)
 		c.cloneMutex.Lock()
 		w.Clone.Revision++
+		revisionBumped = true
 		c.cloneMutex.Unlock()
 	}
 
@@ -720,10 +752,17 @@ func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) 
 		if err != nil {
 			log.Errf("failed to reset clone: %v", err)
 
-			if updateErr := c.UpdateCloneStatus(cloneID, models.Status{
-				Code:    models.StatusFatal,
-				Message: errors.Cause(err).Error(),
-			}); updateErr != nil {
+			// the clone keeps running on the old revision, and the bumped one has no dataset:
+			// leaving it in place breaks the idleness check and the retry leaks the old dataset.
+			c.cloneMutex.Lock()
+			wasFatal := w.wasFatal
+
+			if revisionBumped && provision.IsCloneIntact(err) {
+				w.Clone.Revision--
+			}
+			c.cloneMutex.Unlock()
+
+			if updateErr := c.UpdateCloneStatus(cloneID, resetFailureStatus(err, wasFatal)); updateErr != nil {
 				log.Errf("failed to update clone status: %v", updateErr)
 			}
 
@@ -776,6 +815,23 @@ func (c *Base) ResetClone(cloneID string, resetOptions types.ResetCloneRequest) 
 	})
 
 	return nil
+}
+
+// resetFailureStatus picks the status of a clone whose reset failed. A failure before the
+// teardown left the clone untouched and running, and a running clone must not be marked FATAL:
+// the startup cleanup destroys what FATAL clones point at, and so does the idle sweeper. Once
+// the teardown has begun the engine can no longer vouch for the clone, so a failure from that
+// point is fatal even when a container refuses to stop. A clone that was FATAL before the reset
+// is still dead after an early failure, and only FATAL lets the idle sweeper remove it.
+func resetFailureStatus(resetErr error, wasFatal bool) models.Status {
+	if provision.IsCloneIntact(resetErr) && !wasFatal {
+		return models.Status{
+			Code:    models.StatusWarning,
+			Message: joinNonEmpty(models.CloneMessageResetWarning, "Cause: "+errors.Cause(resetErr).Error()),
+		}
+	}
+
+	return models.Status{Code: models.StatusFatal, Message: errors.Cause(resetErr).Error()}
 }
 
 // GetCloningState returns the current state of instance.
@@ -1034,7 +1090,7 @@ func (c *Base) destroyIdleClones(ctx context.Context) {
 			continue
 		}
 
-		if err := c.startDestroy(w.Clone.ID, w); err != nil {
+		if err := c.startDestroy(w.Clone.ID, w, c.sweepPreChecks); err != nil {
 			log.Errf("failed to destroy clone %s: %v", w.Clone.ID, err)
 		}
 	}
@@ -1077,13 +1133,16 @@ func (c *Base) isIdleClone(wrapper *CloneWrapper) (bool, error) {
 		return false, nil
 	}
 
+	// a FATAL clone is beyond recovery, so no activity can save it; a session it still holds only
+	// pins a port of the pool. The age limit above counts from the clone start, not from the
+	// failure: a clone that turns FATAL when already past the limit is removed at the next sweep.
+	if wrapper.Clone.Status.Code == models.StatusFatal {
+		return true, nil
+	}
+
 	session := wrapper.Session
 
 	if session == nil {
-		if wrapper.Clone.Status.Code == models.StatusFatal {
-			return true, nil
-		}
-
 		return false, errors.New("failed to get clone session")
 	}
 

@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/lib/pq"
+	pkgerrors "github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -28,6 +29,7 @@ import (
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/client/dblabapi/types"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/config/global"
 	"gitlab.com/postgres-ai/database-lab/v3/pkg/models"
+	"gitlab.com/postgres-ai/database-lab/v3/pkg/util/branching"
 )
 
 func TestBaseCloningSuite(t *testing.T) {
@@ -671,6 +673,60 @@ func TestDestroyCloneStopFailure(t *testing.T) {
 	assert.False(t, retry)
 }
 
+func TestDestroyFatalCloneStopFailure(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("meta", 0700))
+	prov, err := newProvisioner()
+	require.NoError(t, err)
+	base := NewBase(&Config{MaxIdleMinutes: 10}, &global.Config{}, prov, nil, nil, nil)
+	w := startedWrapper("c1", models.StatusFatal)
+	w.TimeStartedAt = time.Now().Add(-24 * time.Hour)
+	base.setWrapper("c1", w)
+
+	require.ErrorContains(t, base.DestroyCloneSync("c1"), "failed to stop clone")
+	assert.Equal(t, models.StatusFatal, w.Clone.Status.Code)
+	assert.False(t, w.CleanupPending)
+	retry, err := base.shouldDestroy(w)
+	require.NoError(t, err)
+	assert.True(t, retry, "the next sweep must retry a fatal clone that could not be stopped")
+}
+
+func TestSweeperRefusesACloneProtectedAfterTheIdlenessCheck(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("meta", 0700))
+	prov, err := newProvisioner()
+	require.NoError(t, err)
+	base := NewBase(&Config{MaxIdleMinutes: 10}, &global.Config{}, prov, nil, nil, nil)
+	w := startedWrapper("c1", models.StatusFatal)
+	w.Clone.Status.Message = "reset failed"
+	w.TimeStartedAt = time.Now().Add(-24 * time.Hour)
+	base.setWrapper("c1", w)
+
+	// the idleness check reads the protection, then waits for this lock to look up dependent snapshots.
+	base.snapshotBox.snapshotMutex.Lock()
+
+	var sweep sync.WaitGroup
+	sweep.Go(func() { base.destroyIdleClones(t.Context()) })
+	time.Sleep(100 * time.Millisecond)
+
+	base.cloneMutex.Lock()
+	w.Clone.Protected = true
+	base.cloneMutex.Unlock()
+	base.snapshotBox.snapshotMutex.Unlock()
+	sweep.Wait()
+
+	base.cloneMutex.RLock()
+	status := w.Clone.Status
+	base.cloneMutex.RUnlock()
+	assert.Equal(t, models.Status{Code: models.StatusFatal, Message: "reset failed"}, status)
+
+	require.NoError(t, base.destroyPreChecks("c1", w), "a user may still delete a protected fatal clone")
+
+	w.CleanupPending = true
+	w.Clone.Status.Code = models.StatusFatal
+	require.NoError(t, base.sweepPreChecks("c1", w), "a cleanup retry must not stop at the protection of a deleted clone")
+}
+
 func TestDestroyCloneClaim(t *testing.T) {
 	base := &Base{clones: make(map[string]*CloneWrapper)}
 	w := startedWrapper("c1", models.StatusOK)
@@ -685,7 +741,7 @@ func TestDestroyCloneClaim(t *testing.T) {
 	require.False(t, base.setWrapper("c1", replacement))
 	base.deleteClone("c1")
 	require.True(t, base.setWrapper("c1", replacement))
-	require.Error(t, base.startDestroy("c1", w))
+	require.Error(t, base.startDestroy("c1", w, base.destroyPreChecks))
 	assert.Equal(t, models.StatusOK, replacement.Clone.Status.Code)
 }
 
@@ -711,6 +767,100 @@ func (s *BaseCloningSuite) TestResetRefusedWhileUpgrading() {
 	s.Contains(err.Error(), "clone is being upgraded")
 }
 
+func TestResetFailureStatus(t *testing.T) {
+	testCases := []struct {
+		name       string
+		err        error
+		wasFatal   bool
+		wantStatus models.Status
+	}{
+		{name: "a failure before the teardown keeps a fatal clone fatal", wasFatal: true,
+			err:        provision.NewCloneIntactError(errors.New("snapshot not found")),
+			wantStatus: models.Status{Code: models.StatusFatal, Message: "snapshot not found"}},
+		{name: "a failure after the teardown is fatal",
+			err:        pkgerrors.Wrap(errors.New("zfs clone error"), "failed to create clone"),
+			wantStatus: models.Status{Code: models.StatusFatal, Message: "zfs clone error"}},
+		{name: "a failure before the teardown warns and keeps the clone usable",
+			err: provision.NewCloneIntactError(
+				pkgerrors.Wrap(errors.New("pool manager not found: pool1"), "failed to find filesystem manager of this session")),
+			wantStatus: models.Status{Code: models.StatusWarning,
+				Message: models.CloneMessageResetWarning + " Cause: pool manager not found: pool1"}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.wantStatus, resetFailureStatus(tc.err, tc.wasFatal))
+		})
+	}
+}
+
+func (s *BaseCloningSuite) TestResetFailureKeepsAnIntactCloneUsable() {
+	wrapper := startedWrapper("resetFailedIntactly", models.StatusOK)
+	s.cloning.setWrapper("resetFailedIntactly", wrapper)
+
+	err := s.cloning.ResetClone("resetFailedIntactly", types.ResetCloneRequest{})
+	s.Require().NoError(err)
+
+	s.assertCloneStatusEventually(wrapper, models.StatusWarning,
+		models.CloneMessageResetWarning+" Cause: pool manager not found: testPool")
+
+	s.NotNil(wrapper.Session, "an intact failure keeps the session, so the port stays reserved for a retry")
+}
+
+func (s *BaseCloningSuite) TestResetFailureKeepsAFatalCloneSweepable() {
+	s.cloning.config = Config{MaxIdleMinutes: 10}
+
+	wrapper := startedWrapper("fatalResetFailed", models.StatusFatal)
+	wrapper.TimeStartedAt = time.Now().Add(-24 * time.Hour)
+	s.cloning.setWrapper("fatalResetFailed", wrapper)
+
+	err := s.cloning.ResetClone("fatalResetFailed", types.ResetCloneRequest{})
+	s.Require().NoError(err)
+
+	s.assertCloneStatusEventually(wrapper, models.StatusFatal, "pool manager not found: testPool")
+
+	remove, err := s.cloning.shouldDestroy(wrapper)
+	s.Require().NoError(err)
+	s.True(remove, "a dead clone must stay within the reach of the idle sweeper after a failed retry")
+}
+
+func (s *BaseCloningSuite) TestResetFailureRestoresTheRevisionOfADependentSnapshotClone() {
+	wrapper := startedWrapper("resetFailedDependent", models.StatusOK)
+	wrapper.Clone.Branch = "main"
+	wrapper.Clone.Snapshot.Pool = "testPool"
+	s.cloning.setWrapper("resetFailedDependent", wrapper)
+
+	dependent := branching.CloneName("testPool", "main", "resetFailedDependent", wrapper.Clone.Revision)
+	s.cloning.resetSnapshots(map[string]*models.Snapshot{dependent + "@snap": {}}, nil)
+
+	err := s.cloning.ResetClone("resetFailedDependent", types.ResetCloneRequest{})
+	s.Require().NoError(err)
+
+	revision := func() int {
+		s.cloning.cloneMutex.RLock()
+		defer s.cloning.cloneMutex.RUnlock()
+
+		return wrapper.Clone.Revision
+	}
+
+	assert.Eventually(s.T(), func() bool { return revision() == 0 }, 5*time.Second, 10*time.Millisecond,
+		"an intact failure must restore the revision the clone actually runs on")
+}
+
+func (s *BaseCloningSuite) assertCloneStatusEventually(wrapper *CloneWrapper, code models.StatusCode,
+	message string) {
+	status := func() models.Status {
+		s.cloning.cloneMutex.RLock()
+		defer s.cloning.cloneMutex.RUnlock()
+
+		return wrapper.Clone.Status
+	}
+
+	assert.Eventually(s.T(), func() bool {
+		return status().Code == code && status().Message == message
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
 func (s *BaseCloningSuite) TestIdleSweeperSkipsUpgradingClones() {
 	wrapper := startedWrapper("upgradingClone", models.StatusUpgrading)
 	wrapper.TimeStartedAt = time.Now().Add(-24 * time.Hour)
@@ -721,6 +871,53 @@ func (s *BaseCloningSuite) TestIdleSweeperSkipsUpgradingClones() {
 
 	s.Require().NoError(err)
 	s.False(isIdle, "an upgrading clone must survive the idle sweeper even with no recent activity")
+}
+
+func (s *BaseCloningSuite) TestIdleSweeperRemovesFatalClones() {
+	s.cloning.config = Config{MaxIdleMinutes: 10}
+
+	oldFatal := func(cloneID string) *CloneWrapper {
+		wrapper := startedWrapper(cloneID, models.StatusFatal)
+		wrapper.TimeStartedAt = time.Now().Add(-24 * time.Hour)
+
+		return wrapper
+	}
+
+	fatalAfterFailedReset := oldFatal("fatalAfterFailedReset")
+
+	fatalWithoutSession := oldFatal("fatalWithoutSession")
+	fatalWithoutSession.Session = nil
+
+	protectedFatal := oldFatal("protectedFatal")
+	protectedFatal.Clone.Protected = true
+
+	fatalWithDependents := oldFatal("fatalWithDependents")
+	fatalWithDependents.Clone.Branch = "main"
+	fatalWithDependents.Clone.Snapshot.Pool = "testPool"
+
+	dependent := branching.CloneName("testPool", "main", "fatalWithDependents", fatalWithDependents.Clone.Revision)
+	s.cloning.resetSnapshots(map[string]*models.Snapshot{dependent + "@snap": {}}, nil)
+
+	testCases := []struct {
+		name    string
+		wrapper *CloneWrapper
+		isIdle  bool
+	}{
+		{name: "a fatal clone that kept the session of a failed reset", wrapper: fatalAfterFailedReset, isIdle: true},
+		{name: "a fatal clone without a session", wrapper: fatalWithoutSession, isIdle: true},
+		{name: "a protected fatal clone", wrapper: protectedFatal, isIdle: false},
+		{name: "a fatal clone with dependent snapshots", wrapper: fatalWithDependents, isIdle: false},
+		{name: "a fatal clone younger than the idle limit", wrapper: startedWrapper("freshFatal", models.StatusFatal), isIdle: false},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			isIdle, err := s.cloning.isIdleClone(tc.wrapper)
+
+			s.Require().NoError(err)
+			s.Equal(tc.isIdle, isIdle)
+		})
+	}
 }
 
 func (s *BaseCloningSuite) TestUpgradingClonesSelection() {
