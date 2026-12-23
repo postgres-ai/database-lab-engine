@@ -9,9 +9,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"             //nolint:staticcheck // the dumper uses aws-sdk-go v1
@@ -36,7 +40,19 @@ const (
 func newFakeRDS(t *testing.T) *rds.RDS {
 	t.Helper()
 
+	rdsSvc, _ := newCountingFakeRDS(t)
+
+	return rdsSvc
+}
+
+// newCountingFakeRDS counts endpoint lookups separately from local token signing.
+func newCountingFakeRDS(t *testing.T) (*rds.RDS, *atomic.Int32) {
+	t.Helper()
+
+	var describes atomic.Int32
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		describes.Add(1)
 		w.Header().Set("Content-Type", "text/xml")
 		_, _ = w.Write([]byte(`<DescribeDBInstancesResponse xmlns="http://rds.amazonaws.com/doc/2014-10-31/">
 <DescribeDBInstancesResult><DBInstances><DBInstance>
@@ -54,7 +70,7 @@ func newFakeRDS(t *testing.T) *rds.RDS {
 	})
 	require.NoError(t, err)
 
-	return rds.New(sess)
+	return rds.New(sess), &describes
 }
 
 // newFakeDocker returns a Docker client whose container archive API serves files and symbolic links by path, as
@@ -113,6 +129,19 @@ func newRDSDumpJob(t *testing.T, connStr string, containerFiles map[string][]byt
 	}
 }
 
+func checkRDSToken(t *testing.T, token string) url.Values {
+	t.Helper()
+
+	u, err := url.Parse("https://" + token)
+	require.NoError(t, err)
+	assert.Equal(t, fmt.Sprintf("%s:%d", rdsEndpoint, rdsEndpointPort), u.Host)
+
+	query := u.Query()
+	assert.Equal(t, "alice", query.Get("DBUser"))
+
+	return query
+}
+
 func TestRDSSetupConnectionOptions_VerifiesTheTokenEndpoint(t *testing.T) {
 	isolateLibpqEnv(t)
 
@@ -129,7 +158,7 @@ func TestRDSSetupConnectionOptions_VerifiesTheTokenEndpoint(t *testing.T) {
 	require.NoError(t, d.setupConnectionOptions(context.Background(), "dump-container-id"))
 
 	token := d.config.db.Password
-	require.NotEmpty(t, token)
+	checkRDSToken(t, token)
 	require.False(t, strings.Contains(buf.String(), token), "the log must not contain the token")
 	assert.NotContains(t, buf.String(), "WARNING")
 
@@ -319,7 +348,7 @@ func TestRDSSetupConnectionOptions_VerifiedConnectionStringAsOnMaster(t *testing
 	d := newRDSDumpJob(t, connStr, nil)
 
 	require.NoError(t, d.setupConnectionOptions(context.Background(), "dump-container-id"))
-	require.NotEmpty(t, d.config.db.Password)
+	checkRDSToken(t, d.config.db.Password)
 
 	cfg, err := sourcePgxConfig(connStr, d.config.db, "shop")
 	require.NoError(t, err)
@@ -390,4 +419,140 @@ func TestRDSSetupConnectionOptions_BundleInNeitherContainer(t *testing.T) {
 	act, err := d.ReportActivity(context.Background())
 	require.NoError(t, err)
 	assert.Empty(t, act.Source, "a failed setup must not publish the connection")
+}
+
+// rotatingCredentials changes the session token even when both dumps start in the same second.
+type rotatingCredentials struct {
+	calls int
+}
+
+func (r *rotatingCredentials) IsExpired() bool { return true }
+
+func (r *rotatingCredentials) Retrieve() (credentials.Value, error) {
+	r.calls++
+
+	return credentials.Value{
+		AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "secret-key", SessionToken: fmt.Sprintf("session-%d", r.calls),
+	}, nil
+}
+
+func TestRDSRefreshToken_NewTokenForEachDatabase(t *testing.T) {
+	isolateLibpqEnv(t)
+
+	ctx := context.Background()
+	d := newRDSDumpJob(t, "", map[string][]byte{rdsBundlePath: newTestCA(t).certPEM})
+	rdsSvc, describes := newCountingFakeRDS(t)
+	d.dumper.(*rdsDumper).rdsSvc = rdsSvc
+	require.NoError(t, d.setupConnectionOptions(ctx, "dump-container-id"))
+	roots := d.config.db.rootCAs
+
+	rdsSvc.Config.Credentials = credentials.NewCredentials(&rotatingCredentials{})
+	passwords := make(chan string, 2)
+	d.dockerClient = newDumpExecClient(t, passwords)
+	dbs := map[string]DumpDefinition{"db1": {}, "db2": {}}
+	require.NoError(t, d.dumpDatabases(ctx, "dump-container-id", dbs))
+
+	require.Len(t, passwords, 2)
+	for _, session := range []string{"session-1", "session-2"} {
+		query := checkRDSToken(t, <-passwords)
+		assert.Equal(t, session, query.Get("X-Amz-Security-Token"))
+	}
+
+	assert.Equal(t, int32(1), describes.Load())
+	assert.Same(t, roots, d.config.db.rootCAs)
+	assert.True(t, d.config.ready)
+
+	rdsSvc.Config.Credentials = credentials.NewStaticCredentials("", "", "")
+	err := d.dumpDatabases(ctx, "dump-container-id", map[string]DumpDefinition{"db3": {}})
+	require.ErrorIs(t, err, credentials.ErrStaticCredentialsEmpty)
+	assert.ErrorContains(t, err, "db3")
+	assert.Empty(t, passwords, "a signing failure must stop the dump")
+}
+
+func TestRDSReportActivity_SignsEachPollWithoutChangingTheDumpToken(t *testing.T) {
+	isolateLibpqEnv(t)
+
+	ctx := context.Background()
+	d := newRDSDumpJob(t, "", map[string][]byte{rdsBundlePath: newTestCA(t).certPEM})
+	rdsSvc, describes := newCountingFakeRDS(t)
+	d.dumper.(*rdsDumper).rdsSvc = rdsSvc
+	require.NoError(t, d.setupConnectionOptions(ctx, "dump-container-id"))
+	published := d.config.db
+
+	rdsSvc.Config.Credentials = credentials.NewCredentials(&rotatingCredentials{})
+
+	for _, session := range []string{"session-1", "session-2"} {
+		conn, err := d.activityConnection()
+		require.NoError(t, err)
+		require.NotNil(t, conn)
+		assert.Same(t, published.rootCAs, conn.rootCAs)
+
+		query := checkRDSToken(t, conn.Password)
+		assert.Equal(t, session, query.Get("X-Amz-Security-Token"))
+	}
+
+	rdsSvc.Config.Credentials = credentials.NewStaticCredentials("", "", "")
+	_, err := d.ReportActivity(ctx)
+	require.ErrorIs(t, err, credentials.ErrStaticCredentialsEmpty)
+	assert.Equal(t, int32(1), describes.Load())
+	assert.True(t, d.config.db == published, "polling must preserve the dump connection")
+	assert.True(t, d.config.ready)
+
+	t.Setenv("PGPASSWORD", "override")
+	conn, err := d.activityConnection()
+	require.NoError(t, err)
+	require.NotNil(t, conn)
+	assert.Equal(t, "override", conn.Password)
+}
+
+func newDumpExecClient(t *testing.T, passwords chan<- string) *client.Client {
+	t.Helper()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/exec"):
+			var exec client.ExecCreateOptions
+			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&exec)) {
+				http.Error(w, "invalid exec request", http.StatusBadRequest)
+				return
+			}
+
+			assert.Equal(t, "pg_dump", exec.Cmd[0])
+			passwords <- envValue(exec.Env, "PGPASSWORD")
+			_, _ = w.Write([]byte(`{"Id":"dump"}`))
+		case strings.HasSuffix(r.URL.Path, "/exec/dump/start"):
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusSwitchingProtocols)
+		case strings.HasSuffix(r.URL.Path, "/exec/dump/json"):
+			_, _ = w.Write([]byte(`{"ExitCode":0}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	docker, err := client.New(client.WithHost("tcp://"+srv.Listener.Addr().String()), client.WithAPIVersion("1.47"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = docker.Close() })
+
+	return docker
+}
+
+func TestRDSRefreshToken_OtherSourcesKeepTheirConnection(t *testing.T) {
+	isolateLibpqEnv(t)
+
+	for _, sourceType := range []string{"", sourceTypeLocal, sourceTypeRemote} {
+		d := &DumpJob{DumpOptions: DumpOptions{Source: Source{Type: sourceType}}}
+		require.NoError(t, d.setupDumper())
+
+		conn := Connection{Host: "source.example.com", Username: "alice", Password: "secret"}
+		d.publishConnection(conn, true)
+
+		require.NoError(t, d.refreshRDSToken(), sourceType)
+		assert.Equal(t, conn, d.config.db, sourceType)
+
+		poll, err := d.activityConnection()
+		require.NoError(t, err)
+		assert.Equal(t, &conn, poll, sourceType)
+	}
 }
