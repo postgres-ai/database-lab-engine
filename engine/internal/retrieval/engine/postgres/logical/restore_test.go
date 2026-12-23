@@ -10,7 +10,8 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -398,7 +399,7 @@ func TestRestoreCommandBuilding(t *testing.T) {
 		logicalJob.RestoreOptions = tc.copyOptions
 		logicalJob.isDumpLocationDir = tc.isDumpLocationDir
 		for dbName, definition := range tc.copyOptions.Databases {
-			restoreCommand := logicalJob.buildLogicalRestoreCommand(dbName, definition, nil)
+			restoreCommand := logicalJob.buildLogicalRestoreCommand(dbName, definition, restorePass{})
 			assert.Equal(t, restoreCommand, tc.command)
 		}
 	}
@@ -610,7 +611,7 @@ func TestDumpLocation(t *testing.T) {
 	}
 }
 
-func TestPolicyListCommandBuilding(t *testing.T) {
+func TestListCommandBuilding(t *testing.T) {
 	testCases := []struct {
 		name              string
 		dbName            string
@@ -631,41 +632,11 @@ func TestPolicyListCommandBuilding(t *testing.T) {
 			r := &RestoreJob{isDumpLocationDir: tc.isDumpLocationDir, globalCfg: &global.Config{Database: global.Database{Username: "john"}}}
 			r.RestoreOptions.DumpLocation = tc.dumpLocation
 
-			restoreCmd := r.buildLogicalRestoreCommand(tc.dbName, tc.definition, nil)
+			restoreCmd := r.buildLogicalRestoreCommand(tc.dbName, tc.definition, restorePass{})
 			assert.Equal(t, tc.expectedArchive, restoreCmd[len(restoreCmd)-1])
 
-			listCmd := r.buildPolicyListCommand(tc.dbName, tc.definition, "/dump/app-list-file")
-			assert.Equal(t, []string{"bash", "-c", "pg_restore -l '" + tc.expectedArchive + "' | grep -v POLICY > '/dump/app-list-file'"}, listCmd)
-		})
-	}
-}
-
-func TestListFileDir(t *testing.T) {
-	dumpDir := t.TempDir()
-	require.NoError(t, os.Mkdir(filepath.Join(dumpDir, "app"), 0755))
-	require.NoError(t, os.WriteFile(filepath.Join(dumpDir, "app.dump"), []byte("dump"), 0644))
-
-	testCases := []struct {
-		name              string
-		dbName            string
-		definition        DumpDefinition
-		dumpLocation      string
-		isDumpLocationDir bool
-		expectedDir       string
-	}{
-		{name: "directory dump", dbName: "app", definition: DumpDefinition{Format: directoryFormat}, dumpLocation: dumpDir, isDumpLocationDir: true, expectedDir: filepath.Join(dumpDir, "app")},
-		{name: "explicit database", dbName: "app", definition: DumpDefinition{}, dumpLocation: dumpDir, isDumpLocationDir: true, expectedDir: filepath.Join(dumpDir, "app")},
-		{name: "missing archive", dbName: "absent", definition: DumpDefinition{}, dumpLocation: dumpDir, isDumpLocationDir: true, expectedDir: dumpDir},
-		{name: "custom file in directory", dbName: "app.dump", definition: DumpDefinition{Format: customFormat}, dumpLocation: dumpDir, isDumpLocationDir: true, expectedDir: dumpDir},
-		{name: "single custom file", dbName: "app.dump", definition: DumpDefinition{Format: customFormat}, dumpLocation: filepath.Join(dumpDir, "app.dump"), expectedDir: dumpDir},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			r := &RestoreJob{isDumpLocationDir: tc.isDumpLocationDir}
-			r.RestoreOptions.DumpLocation = tc.dumpLocation
-
-			assert.Equal(t, tc.expectedDir, r.listFileDir(tc.dbName, tc.definition))
+			listCmd := r.buildListCommand(tc.dbName, tc.definition)
+			assert.Equal(t, []string{"pg_restore", "--create", "--list", tc.expectedArchive}, listCmd)
 		})
 	}
 }
@@ -893,4 +864,137 @@ func TestRestoreJob_UpdateDataStateAtWritesPoolServedAfterReload(t *testing.T) {
 	job.updateDataStateAt()
 
 	assert.Equal(t, time.Date(2026, 10, 27, 21, 27, 55, 0, time.UTC), fsm.Pool().DSA)
+}
+
+func TestRestoreFiltersReload(t *testing.T) {
+	r := &RestoreJob{}
+	dir := t.TempDir()
+	require.NoError(t, r.Reload(map[string]any{"dumpLocation": dir, "restoreFirst": []string{"vars"}, "skipEntries": []string{"idx"}}))
+
+	for _, key := range []string{"restoreFirst", "skipEntries"} {
+		err := r.Reload(map[string]any{"dumpLocation": dir, key: []string{"["}})
+		require.ErrorContains(t, err, key)
+		require.Len(t, r.filters.first, 1)
+		require.Len(t, r.filters.skip, 1)
+	}
+	require.NoError(t, r.Reload(map[string]any{"dumpLocation": dir}))
+	assert.Empty(t, r.filters)
+}
+
+func TestSplitRestoreList(t *testing.T) {
+	const (
+		header   = ";     dbname: app\n; Selected TOC Entries:\n"
+		metadata = "1; 1262 42 DATABASE - app user\n2; 0 0 COMMENT - DATABASE app user\n" +
+			"3; 0 0 ACL - DATABASE app user\n4; 0 0 DATABASE PROPERTIES - app user\n5; 0 0 SECURITY LABEL - DATABASE app user\n"
+		schema     = "6; 2615 1 SCHEMA - settings user\n"
+		requests   = "7; 1259 2 TABLE public requests user\n"
+		vars       = "8; 1259 3 TABLE settings vars user\n"
+		data       = "9; 0 3 TABLE DATA settings vars user\n"
+		idx        = "10; 1259 4 INDEX public skip_me user\n"
+		policy     = "11; 3256 5 POLICY public requests read user\n"
+		archive    = header + metadata + schema + requests + vars + data + idx + policy
+		allIDs     = "6;\n7;\n8;\n9;\n10;\n11;\n"
+		noPolicies = "6;\n7;\n8;\n9;\n10;\n"
+	)
+	for _, tc := range []struct {
+		name        string
+		opts        RestoreOptions
+		first, rest string
+	}{
+		{"skip wins", RestoreOptions{
+			RestoreFirst: []string{"settings", "skip_me", "POLICY"}, SkipEntries: []string{"skip_me"}, SkipPolicies: true,
+		},
+			metadata + schema + vars + data, "7;\n"},
+		{"table alone", RestoreOptions{RestoreFirst: []string{" TABLE settings vars "}}, metadata + vars, "6;\n7;\n9;\n10;\n11;\n"},
+		{"no match", RestoreOptions{RestoreFirst: []string{"missing"}}, "", metadata + allIDs},
+		{"skip policies", RestoreOptions{SkipPolicies: true}, "", metadata + noPolicies},
+		{"all first", RestoreOptions{RestoreFirst: []string{".*"}}, strings.TrimPrefix(archive, header), ""},
+		{"skip database metadata", RestoreOptions{SkipEntries: []string{" DATABASE "}}, "",
+			"1; 1262 42 DATABASE - app user\n4; 0 0 DATABASE PROPERTIES - app user\n" + allIDs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filters, err := compileRestoreFilters(tc.opts)
+			require.NoError(t, err)
+			r := RestoreJob{RestoreOptions: tc.opts, filters: filters}
+			assert.Equal(t, restoreLists{first: tc.first, rest: tc.rest}, r.splitRestoreList(archive, true))
+		})
+	}
+
+	r := RestoreJob{}
+	assert.Equal(t, restoreLists{rest: allIDs}, r.splitRestoreList(archive, false))
+	assert.Equal(t, restoreLists{rest: metadata + allIDs}, r.splitRestoreList(strings.Replace(archive, "app", "postgres", 1), true))
+}
+
+func TestCreatedDatabase(t *testing.T) {
+	before := map[string]string{"1": "postgres", "2": "app"}
+	for _, tc := range []struct {
+		name          string
+		after         map[string]string
+		want, failure string
+	}{
+		{"literal name", map[string]string{"1": "postgres", "2": "app", "3": " app = 'x' "}, " app = 'x' ", ""},
+		{"recreated", map[string]string{"1": "postgres", "3": "app"}, "app", ""},
+		{"unchanged", before, "", "no database created"},
+		{"ambiguous", map[string]string{"3": "left", "4": "right"}, "", "multiple databases created"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := createdDatabase(before, tc.after)
+			if tc.failure != "" {
+				require.ErrorContains(t, err, tc.failure)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestRestoreCreateDecision(t *testing.T) {
+	r := RestoreJob{globalCfg: &global.Config{Database: global.Database{Username: "john"}}}
+	for _, tc := range []struct {
+		key, archive string
+		create       bool
+	}{
+		{"postgres", "app", false},
+		{"app", "postgres", true},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			def := DumpDefinition{Format: customFormat}
+			list := ";     dbname: " + tc.archive + "\n1; 1262 42 DATABASE - " + tc.archive + " owner\n"
+			lists := r.splitRestoreList(list, shouldCreateDatabase(tc.key, def))
+			assert.Equal(t, tc.create, lists.rest != "")
+			for _, pass := range []restorePass{{}, {listFile: "/tmp/list"}} {
+				args := r.buildPGRestoreCommand(tc.key, def, pass)
+				assert.Equal(t, tc.create, slices.Contains(args, "--create"))
+			}
+		})
+	}
+}
+
+func TestRestoreListCommands(t *testing.T) {
+	r := RestoreJob{globalCfg: &global.Config{Database: global.Database{Username: "john"}}}
+	r.DumpLocation = "/dump"
+	r.ParallelJobs = 8
+	r.CustomOptions = []string{"-L", "x", "--use-list", "y", "-Lz", "--use-list=old", "--create", "-C", "--dbname=other", "-d", "alias", "--no-owner"}
+	def := DumpDefinition{Format: directoryFormat, dbName: "app=one's"}
+	pass := restorePass{listFile: "/tmp/list"}
+	args := []string{"--jobs", "8", "/dump/alias", "--use-list=/tmp/list", "--no-owner"}
+	base := []string{"pg_restore", "--username", "john", "--dbname"}
+	assert.Equal(t, append(append(base, "postgres", "--create"), args...), r.buildLogicalRestoreCommand("alias", def, pass))
+	pass.reconnect = def.dbName
+	assert.Equal(t, append(append(base, `dbname='app=one\'s'`), args...), r.buildLogicalRestoreCommand("alias", def, pass))
+}
+
+func TestListRestoreOptions(t *testing.T) {
+	options := []string{
+		"-vC", "-cC", "-vLother.list", "-vd", "postgres", "--dbn=app", "--creat", "--use-l", "other.list",
+		"-tCity", "-nData", "--use-set-session-authorization", "--clean", "--no-owner",
+	}
+	want := []string{"-v", "-c", "-v", "-v", "-tCity", "-nData", "--use-set-session-authorization", "--clean", "--no-owner"}
+	assert.Equal(t, want, listRestoreOptions(options, false))
+
+	options = []string{"-c", "-ce", "-cCtCity", "-nc", "--cl", "--clean", "--if-exists", "--create", "--index=c", "--no-owner"}
+	want = []string{"-ce", "-ctCity", "-nc", "--cl", "--clean", "--if-exists", "--index=c", "--no-owner"}
+	assert.Equal(t, append([]string{"-c"}, want...), listRestoreOptions(options, false))
+	assert.Equal(t, []string{"-e", "-tCity", "-nc", "--index=c", "--no-owner"}, listRestoreOptions(options, true))
 }

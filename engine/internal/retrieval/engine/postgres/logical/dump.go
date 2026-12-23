@@ -1119,7 +1119,7 @@ func quoteFor(forShell bool) func(string) string {
 // pipeline. It is only ever joined into a `sh -c` string, so the user name is
 // shell-quoted; the target database is a literal of the engine.
 func (d *DumpJob) buildLogicalRestoreCommand(dbName string) []string {
-	restoreCmd := []string{"|", "pg_restore", "--username", shellQuote(d.globalCfg.Database.User()), "--dbname", defaults.DBName}
+	restoreCmd := []string{"|", pgRestoreBinary, "--username", shellQuote(d.globalCfg.Database.User()), "--dbname", defaults.DBName}
 
 	if dbName != defaults.DBName {
 		// To avoid recreating of the default database.

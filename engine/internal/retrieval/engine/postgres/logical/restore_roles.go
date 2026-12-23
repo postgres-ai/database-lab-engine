@@ -20,7 +20,7 @@ func (r *RestoreJob) prepareDatabaseRoles(ctx context.Context, contID, dbName st
 	location := r.getDumpLocation(def.Format, dbName)
 
 	metadata, err := tools.ExecCommandWithOutput(ctx, r.dockerClient, contID, client.ExecCreateOptions{
-		Cmd: []string{"pg_restore", "--create", "--use-list=/dev/null", "--no-owner", "--file=-", location},
+		Cmd: []string{pgRestoreBinary, "--create", "--use-list=/dev/null", "--no-owner", "--file=-", location},
 	})
 	if err != nil {
 		return withHint(fmt.Errorf("failed to read database properties for %q: %w", dbName, err),
