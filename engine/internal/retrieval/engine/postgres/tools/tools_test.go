@@ -276,6 +276,11 @@ func TestDiscoverDataStateAt(t *testing.T) {
 			expected: "20230115103000",
 		},
 		{
+			name:     "ignore entries outside header",
+			input:    strings.Repeat(";\n", 10) + "; Archive created at 2023-01-15 10:30:00 UTC\n",
+			hasError: true,
+		},
+		{
 			name:     "no archive header",
 			input:    "-- some line\n-- other line",
 			hasError: true,

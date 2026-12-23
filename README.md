@@ -142,6 +142,61 @@ For automation, provision the file in the home directory of the account running 
 The CLI rejects unknown, mismatched, or revoked keys without prompting. The `--insecure`
 flag only affects HTTPS certificate checks.
 
+## Restore selected archive entries first
+
+A stored generated column can call a function that reads a lookup table.
+`pg_restore` may load dependent rows before the lookup rows, either in archive
+order or when scheduling large tables first with `parallelJobs`. The restore
+can succeed with incorrect values. Use `restoreFirst` to load the lookup data
+and its prerequisites first. Use `skipEntries` to omit objects such as an index
+that the clone does not need.
+
+```yaml
+retrieval:
+  spec:
+    logicalRestore:
+      options:
+        restoreFirst:
+          - ' SCHEMA - a_settings '
+          - ' FUNCTION a_settings var\(text\) '
+          - ' TABLE a_settings vars '
+          - ' TABLE DATA a_settings vars '
+        skipEntries:
+          - ' INDEX search search_entities_xid_search_vector_idx '
+```
+
+For custom and directory archives, inspect `pg_restore --create --list`.
+Each Go regular expression matches anywhere in an entry line. Use `^` and `$`
+to anchor it. Match `TABLE DATA` explicitly to load rows. Skipping an entry
+does not skip its dependents. `skipPolicies` and `skipEntries` take precedence
+over `restoreFirst`. If `restoreFirst` selects no entries, DBLab logs a warning
+and restores the remaining entries in a single pass.
+Plain SQL dumps are restored in full with a warning.
+
+When any of these filters is active, DBLab ignores `-C/--create`, `-d/--dbname`
+and `-L/--use-list` in `customOptions`. Other filters such as `--table` apply to
+both passes. With `--strict-names`, each selected name must match in each pass.
+When the `databases` key or the name discovered from the dump is `postgres`,
+DBLab restores into the existing database. For other targets, `pg_restore --create`
+creates the database named in the archive.
+The second pass reconnects to the database that the first pass created and
+ignores `-c/--clean` and `--if-exists`, because that database is new.
+
+**PostgreSQL 10 limitations.** A partial archive or a restore with `--schema`
+can skip database creation. If DBLab expected a new database, it stops before
+the second pass. For a two-pass restore of a PostgreSQL 10 archive into the
+existing `postgres` database, omit `--clean` and `--if-exists` on a fresh target.
+Otherwise the second pass can try to drop the `public` schema after the first
+pass has populated it.
+
+**Upgrade note for `skipPolicies` users.** When creating a database, DBLab now
+includes its comments, privileges and security labels unless explicitly excluded.
+Postgres always restores the database and its properties with `--create`.
+If the target lacks source roles, use `--no-owner` and `--no-privileges` when
+you can omit ownership and grants. A first-pass error, including a failed grant,
+stops the restore even with `ignoreErrors` enabled. Single-pass and second-pass
+restores honor `ignoreErrors`.
+
 ## Clone major upgrade
 
 A single clone can be moved to a newer PostgreSQL major version without touching the rest of the

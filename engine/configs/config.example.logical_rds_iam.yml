@@ -155,6 +155,16 @@ retrieval:  # Data retrieval: initial sync and ongoing updates. Two methods:
           - "--exit-on-error"
         
         skipPolicies: true # Skip policies during restore; custom and directory dumps only, plain-text dumps restore policies
+        # These archive filters ignore -C/--create, -d/--dbname and -L/--use-list in customOptions.
+        # With database creation, skipPolicies keeps database comments, grants and security labels by default.
+        # If source roles are missing, use --no-owner and --no-privileges to omit ownership and grants.
+        # Go regexes match anywhere in pg_restore --create --list entries. Skips take precedence.
+        # Any first-pass error stops the restore, even with ignoreErrors enabled.
+        # restoreFirst:
+        #   - ' SCHEMA - settings '
+        #   - ' TABLE (DATA )?settings vars ' # Include both the table and its rows
+        # skipEntries:
+        #   - ' INDEX public unused_idx '
 
     logicalSnapshot: # Final snapshot configuration
       options:

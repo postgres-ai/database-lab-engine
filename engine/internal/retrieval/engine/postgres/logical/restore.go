@@ -49,6 +49,7 @@ const (
 
 	// const defines restore options.
 	restoreContainerPrefix = "dblab_lr_"
+	pgRestoreBinary        = "pg_restore"
 
 	// defaultParallelJobs declares a default number of parallel jobs for logical dump and restore.
 	defaultParallelJobs = 1
@@ -95,6 +96,7 @@ type RestoreJob struct {
 	dbMark            *dbmarker.Config
 	queryProcessor    *query.Processor
 	isDumpLocationDir bool
+	filters           restoreFilters
 	RestoreOptions
 }
 
@@ -110,6 +112,8 @@ type RestoreOptions struct {
 	QueryPreprocessing query.PreprocessorCfg     `yaml:"queryPreprocessing"`
 	CustomOptions      []string                  `yaml:"customOptions"`
 	SkipPolicies       bool                      `yaml:"skipPolicies"`
+	RestoreFirst       []string                  `yaml:"restoreFirst"`
+	SkipEntries        []string                  `yaml:"skipEntries"`
 }
 
 // Partial defines tables and rules for a partial logical restore.
@@ -163,28 +167,35 @@ func (r *RestoreJob) Name() string {
 
 // Reload reloads job configuration.
 func (r *RestoreJob) Reload(cfg map[string]interface{}) (err error) {
-	if err := options.Unmarshal(cfg, &r.RestoreOptions); err != nil {
+	var opts RestoreOptions
+	if err := options.Unmarshal(cfg, &opts); err != nil {
 		return errors.Wrap(err, "failed to unmarshal configuration options")
 	}
 
-	r.setDefaults()
+	filters, err := compileRestoreFilters(opts)
+	if err != nil {
+		return err
+	}
 
-	stat, err := os.Stat(r.RestoreOptions.DumpLocation)
+	stat, err := os.Stat(opts.DumpLocation)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			return errors.Wrap(err, "cannot get stats of dumpLocation")
 		}
 
-		if err := os.MkdirAll(r.RestoreOptions.DumpLocation, 0666); err != nil {
+		if err := os.MkdirAll(opts.DumpLocation, 0666); err != nil {
 			return fmt.Errorf("error creating dumpLocation directory:  %w", err)
 		}
 
-		stat, err = os.Stat(r.RestoreOptions.DumpLocation)
+		stat, err = os.Stat(opts.DumpLocation)
 		if err != nil {
 			return fmt.Errorf("cannot get stats of dumpLocation: %w", err)
 		}
 	}
 
+	r.RestoreOptions = opts
+	r.filters = filters
+	r.setDefaults()
 	r.isDumpLocationDir = stat.IsDir()
 
 	return nil
@@ -556,54 +567,14 @@ func (r *RestoreJob) restoreDB(ctx context.Context, contID, dbName string, dbDef
 		}
 	}
 
-	if dbDefinition.Format != plainFormat && restoreTargetName(dbName, dbDefinition) != defaults.DBName {
+	if dbDefinition.Format != plainFormat && shouldCreateDatabase(dbName, dbDefinition) {
 		if err := r.prepareDatabaseRoles(ctx, contID, dbName, dbDefinition); err != nil {
 			return err
 		}
 	}
 
-	var tmpListFile *os.File
-
-	if r.RestoreOptions.SkipPolicies && dbDefinition.Format == plainFormat {
-		log.Msg("Skipping policies is not available for plain-text dump. Policies will be restored for " + dbName)
-	}
-
-	// pg_restore cannot list a plain-text dump, so the list file is built for archive formats only.
-	if r.RestoreOptions.SkipPolicies && dbDefinition.Format != plainFormat {
-		listFile, err := r.createPolicyListFile(ctx, contID, dbName, dbDefinition)
-		if err != nil {
-			return err
-		}
-
-		defer func() {
-			_ = listFile.Close()
-
-			if err := os.Remove(listFile.Name()); err != nil {
-				log.Dbg("Cannot remove temporary file:", err)
-			}
-		}()
-
-		tmpListFile = listFile
-	}
-
-	restoreCommand := r.buildLogicalRestoreCommand(dbName, dbDefinition, tmpListFile)
-	log.Msg("Running restore command for "+dbName, restoreCommand)
-
-	output, err := tools.ExecCommandWithOutput(ctx, r.dockerClient, contID, client.ExecCreateOptions{
-		TTY: true,
-		Cmd: restoreCommand,
-		Env: []string{"PGAPPNAME=" + dleRetrieval},
-	})
-
-	if err != nil && !r.RestoreOptions.IgnoreErrors {
-		log.Err("restore command failed: ", output)
-
-		return withHint(fmt.Errorf("failed to exec restore command: %w. Output: %s", err, output),
-			r.dumpVersionHint(ctx, contID, dbName, dbDefinition))
-	}
-
-	if output != "" {
-		log.Dbg("Output of the restore command: ", output)
+	if err := r.restoreArchive(ctx, contID, dbName, dbDefinition); err != nil {
+		return err
 	}
 
 	if err := r.defineDSA(ctx, dbDefinition, contID, dbName); err != nil {
@@ -612,6 +583,32 @@ func (r *RestoreJob) restoreDB(ctx context.Context, contID, dbName string, dbDef
 
 	if err := r.markDatabase(); err != nil {
 		return errors.Wrap(err, "failed to mark the database")
+	}
+
+	return nil
+}
+
+func (r *RestoreJob) runRestoreCommand(ctx context.Context, contID, dbName string, dbDefinition DumpDefinition,
+	pass restorePass) error {
+	restoreCommand := r.buildLogicalRestoreCommand(dbName, dbDefinition, pass)
+	log.Msg("running restore command for "+dbName, restoreCommand)
+
+	output, err := tools.ExecCommandWithOutput(ctx, r.dockerClient, contID, client.ExecCreateOptions{
+		TTY: true,
+		Cmd: restoreCommand,
+		Env: []string{"PGAPPNAME=" + dleRetrieval},
+	})
+
+	// a failed prerequisite can silently corrupt generated columns in the next pass.
+	if err != nil && (pass.first || !r.RestoreOptions.IgnoreErrors) {
+		log.Err("restore command failed: ", output)
+
+		return withHint(fmt.Errorf("failed to exec restore command: %w. Output: %s", err, output),
+			r.dumpVersionHint(ctx, contID, dbName, dbDefinition))
+	}
+
+	if output != "" {
+		log.Dbg("output of the restore command: ", output)
 	}
 
 	return nil
@@ -638,62 +635,13 @@ func (r *RestoreJob) dumpVersionHint(ctx context.Context, contID, dbName string,
 		return ""
 	}
 
-	restoreVersionNum, err := toolVersionNum(ctx, r.dockerClient, contID, "pg_restore")
+	restoreVersionNum, err := toolVersionNum(ctx, r.dockerClient, contID, pgRestoreBinary)
 	if err != nil {
 		log.Dbg("skip the dump version check:", err)
 		return ""
 	}
 
 	return minorVersionHint(dataVersionNum, restoreVersionNum, r.DockerImage)
-}
-
-// createPolicyListFile writes a pg_restore list of the archive with POLICY entries removed.
-// The list and restore commands run in the same container, so the file only has to be reachable there;
-// a directory dumpLocation is bind-mounted as a whole and the container writes the host file directly.
-func (r *RestoreJob) createPolicyListFile(ctx context.Context, contID, dbName string, dbDefinition DumpDefinition) (*os.File, error) {
-	tmpListFile, err := os.CreateTemp(r.listFileDir(dbName, dbDefinition), dbName+"-list-file*")
-	if err != nil {
-		return nil, fmt.Errorf("failed to create temporary list file: %w", err)
-	}
-
-	preCmd := r.buildPolicyListCommand(dbName, dbDefinition, tmpListFile.Name())
-
-	log.Msg("Running preparatory command to create list file for "+dbName, preCmd)
-
-	output, err := tools.ExecCommandWithOutput(ctx, r.dockerClient, contID, client.ExecCreateOptions{
-		TTY: true,
-		Cmd: preCmd,
-		Env: []string{"PGAPPNAME=" + dleRetrieval},
-	})
-	if err != nil {
-		_ = tmpListFile.Close()
-		_ = os.Remove(tmpListFile.Name())
-
-		log.Dbg(output)
-
-		return nil, fmt.Errorf("failed to perform preparatory command: %w", err)
-	}
-
-	return tmpListFile, nil
-}
-
-// buildPolicyListCommand lists the same archive the restore command reads and drops POLICY entries.
-func (r *RestoreJob) buildPolicyListCommand(dbName string, dbDefinition DumpDefinition, listFile string) []string {
-	dumpLocation := r.getDumpLocation(dbDefinition.Format, dbName)
-
-	return []string{"bash", "-c", "pg_restore -l " + shellQuote(dumpLocation) + " | grep -v POLICY > " + shellQuote(listFile)}
-}
-
-// listFileDir returns the directory for the temporary list file: the archive itself when it is a directory dump,
-// so the dump job removes leftovers together with the archive, otherwise the directory holding the dump file.
-func (r *RestoreJob) listFileDir(dbName string, dbDefinition DumpDefinition) string {
-	dumpLocation := r.getDumpLocation(dbDefinition.Format, dbName)
-
-	if stat, err := os.Stat(dumpLocation); err == nil && stat.IsDir() {
-		return dumpLocation
-	}
-
-	return filepath.Dir(dumpLocation)
 }
 
 // prepareDB creates a new database if it does not exist in the dump file.
@@ -836,13 +784,14 @@ func (r *RestoreJob) defineDSA(ctx context.Context, dbDefinition DumpDefinition,
 }
 
 func (r *RestoreJob) retrieveDataStateAt(ctx context.Context, contID, dumpLocation string) (string, error) {
-	restoreMetaCmd := []string{"sh", "-c", "pg_restore --list " + dumpLocation + " | head -n 10"}
+	restoreMetaCmd := []string{pgRestoreBinary, "--list", dumpLocation}
 
-	log.Dbg("Running a restore metadata command: ", restoreMetaCmd)
+	log.Dbg("running a restore metadata command: ", restoreMetaCmd)
 
 	execCommand, err := r.dockerClient.ExecCreate(ctx, contID, client.ExecCreateOptions{
 		AttachStdout: true,
-		AttachStderr: true,
+		TTY:          true,
+		Env:          []string{"LC_ALL=C"},
 		Cmd:          restoreMetaCmd,
 	})
 	if err != nil {
@@ -891,12 +840,12 @@ func (r *RestoreJob) updateDataStateAt() {
 	r.cloneManager.Pool().SetDSA(dsaTime)
 }
 
-func (r *RestoreJob) buildLogicalRestoreCommand(dumpName string, definition DumpDefinition, listFile *os.File) []string {
+func (r *RestoreJob) buildLogicalRestoreCommand(dumpName string, definition DumpDefinition, pass restorePass) []string {
 	if definition.Format == plainFormat {
 		return r.buildPlainTextCommand(dumpName, definition)
 	}
 
-	return r.buildPGRestoreCommand(dumpName, definition, listFile)
+	return r.buildPGRestoreCommand(dumpName, definition, pass)
 }
 
 func (r *RestoreJob) buildPlainTextCommand(dumpName string, definition DumpDefinition) []string {
@@ -921,22 +870,25 @@ func (r *RestoreJob) buildPlainTextCommand(dumpName string, definition DumpDefin
 	}
 }
 
-// restoreTargetName returns the name used to decide whether pg_restore needs --create: the TOC name when known,
-// otherwise the database-list key of an explicit `databases` entry. pg_restore itself takes the target from the TOC.
-func restoreTargetName(dumpName string, definition DumpDefinition) string {
+// shouldCreateDatabase uses the discovered name or the explicit databases key.
+// pg_restore itself chooses the database to create from the archive.
+func shouldCreateDatabase(dumpName string, definition DumpDefinition) bool {
 	if definition.dbName != "" {
-		return definition.dbName
+		return definition.dbName != defaults.DBName
 	}
 
-	return dumpName
+	return dumpName != defaults.DBName
 }
 
-func (r *RestoreJob) buildPGRestoreCommand(dumpName string, definition DumpDefinition, listFile *os.File) []string {
-	// Using the default database name because the database for connection must exist.
-	restoreCmd := []string{"pg_restore", "--username", r.globalCfg.Database.User(), "--dbname", defaults.DBName}
+func (r *RestoreJob) buildPGRestoreCommand(dumpName string, definition DumpDefinition, pass restorePass) []string {
+	dbName := defaults.DBName
+	if pass.reconnect != "" {
+		// pg_restore accepts conninfo here, so quote the archive name as a literal database name.
+		dbName = withDatabaseKV("", pass.reconnect)
+	}
 
-	if restoreTargetName(dumpName, definition) != defaults.DBName {
-		// --create is skipped for the default database because it already exists.
+	restoreCmd := []string{pgRestoreBinary, "--username", r.globalCfg.Database.User(), "--dbname", dbName}
+	if pass.reconnect == "" && shouldCreateDatabase(dumpName, definition) {
 		restoreCmd = append(restoreCmd, "--create")
 	}
 
@@ -954,20 +906,9 @@ func (r *RestoreJob) buildPGRestoreCommand(dumpName string, definition DumpDefin
 
 	customOptions := r.RestoreOptions.CustomOptions
 
-	// Skip policies: https://gitlab.com/postgres-ai/database-lab/-/merge_requests/769
-	if listFile != nil {
-		restoreCmd = append(restoreCmd, fmt.Sprintf("--use-list=%s", listFile.Name()))
-
-		customOptions = []string{}
-
-		for _, customOption := range r.RestoreOptions.CustomOptions {
-			// Exclude -L (--use-list) in customOptions to avoid conflicts if skipping policies is enabled.
-			if strings.HasPrefix(customOption, "-L") || strings.HasPrefix(customOption, "--use-list") {
-				continue
-			}
-
-			customOptions = append(customOptions, customOption)
-		}
+	if pass.listFile != "" {
+		restoreCmd = append(restoreCmd, "--use-list="+pass.listFile)
+		customOptions = listRestoreOptions(customOptions, pass.reconnect != "")
 	}
 
 	restoreCmd = append(restoreCmd, customOptions...)

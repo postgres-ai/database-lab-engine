@@ -17,24 +17,24 @@ const (
 	// DataStateAtFormat describes format of dataStateAt.
 	DataStateAtFormat = "20060102150405"
 
+	archiveHeaderLines  = 10
 	archiveCreatedLabel = "Archive created at "
 	archiveTimeFormat   = "2006-01-02 15:04:05 MST"
 )
 
-// DiscoverDataStateAt scans input data and discovers time when the archive is created.
+// DiscoverDataStateAt reads the archive creation time from the pg_restore list header.
 func DiscoverDataStateAt(input io.Reader) (string, error) {
 	scanner := bufio.NewScanner(input)
 
-	for scanner.Scan() {
+	for i := 0; i < archiveHeaderLines && scanner.Scan(); i++ {
 		text := scanner.Text()
 
-		// Define the first index in order to cut out insufficient bytes from the start of the line.
-		i := strings.Index(text, ";")
-		if i < 0 {
+		start := strings.Index(text, ";")
+		if start < 0 {
 			continue
 		}
 
-		dataStateAt, err := parseDataStateAt(strings.TrimLeft(text[i:], "; "))
+		dataStateAt, err := parseDataStateAt(strings.TrimLeft(text[start:], "; "))
 		if err != nil {
 			return "", errors.Wrap(err, "failed to parse dataStateAt")
 		}
@@ -44,6 +44,10 @@ func DiscoverDataStateAt(input io.Reader) (string, error) {
 		}
 
 		return dataStateAt, nil
+	}
+
+	if err := scanner.Err(); err != nil {
+		return "", errors.Wrap(err, "failed to read archive header")
 	}
 
 	return "", errors.New("dataStateAt not found")
