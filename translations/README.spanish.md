@@ -122,7 +122,7 @@ Fragmento de HTML para fondos más claros:
 </p>
 
 ```html
-<a href="http://databaselab.io">
+<a href="https://postgres.ai/products/dblab_engine">
   <img width="400" src="https://postgres.ai/assets/powered-by-dle-for-light-background.svg" />
 </a>
 ```
@@ -133,7 +133,7 @@ Para fondos más oscuros:
 </p>
 
 ```html
-<a href="http://databaselab.io">
+<a href="https://postgres.ai/products/dblab_engine">
   <img width="400" src="https://postgres.ai/assets/powered-by-dle-for-dark-background.svg" />
 </a>
 ```

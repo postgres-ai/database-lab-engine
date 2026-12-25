@@ -123,7 +123,7 @@ HTML-код для светлых фонов:
 </p>
 
 ```html
-<a href="http://databaselab.io">
+<a href="https://postgres.ai/products/dblab_engine">
   <img width="400" src="https://postgres.ai/assets/powered-by-dle-for-light-background.svg" />
 </a>
 ```
@@ -134,7 +134,7 @@ HTML-код для светлых фонов:
 </p>
 
 ```html
-<a href="http://databaselab.io">
+<a href="https://postgres.ai/products/dblab_engine">
   <img width="400" src="https://postgres.ai/assets/powered-by-dle-for-dark-background.svg" />
 </a>
 ```
